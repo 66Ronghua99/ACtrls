@@ -1,0 +1,19 @@
+# Example systemd unit for ACtrls Pure Relay Hub (behind Caddy/Nginx TLS).
+# Replace <USER>, <ACTRLS_DIR>, and <DOMAIN>, then copy to /etc/systemd/system/actrls-hub.service:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now actrls-hub
+
+[Unit]
+Description=ACtrls Pure Relay Hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<USER>
+WorkingDirectory=<ACTRLS_DIR>
+ExecStart=<ACTRLS_DIR>/bin/hub serve --db <ACTRLS_DIR>/hub.db --addr 127.0.0.1:8080 --public-url https://<DOMAIN> --secure-cookies=true
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

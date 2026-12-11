@@ -1,0 +1,490 @@
+package protocol
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+)
+
+type ErrorCode string
+
+const (
+	ErrInvalidSignature ErrorCode = "ERR_INVALID_SIGNATURE"
+	ErrClockSkew        ErrorCode = "ERR_CLOCK_SKEW"
+	ErrReplayNonce      ErrorCode = "ERR_REPLAY_NONCE"
+	ErrMachineReadOnly  ErrorCode = "ERR_MACHINE_READONLY"
+	ErrMachineOffline   ErrorCode = "ERR_MACHINE_OFFLINE"
+	ErrPathForbidden    ErrorCode = "ERR_PATH_FORBIDDEN"
+	ErrSessionBusy      ErrorCode = "ERR_SESSION_BUSY"
+	ErrUnauthorized     ErrorCode = "ERR_UNAUTHORIZED"
+	ErrBadRequest       ErrorCode = "ERR_BAD_REQUEST"
+	ErrNotFound         ErrorCode = "ERR_NOT_FOUND"
+	ErrInternal         ErrorCode = "ERR_INTERNAL"
+)
+
+const (
+	FrameTypeRPCRequest    = "rpc_request"
+	FrameTypeRPCResponse   = "rpc_response"
+	FrameTypeEvent         = "event"
+	FrameTypeAuthChallenge = "auth_challenge"
+	FrameTypeAuthResponse  = "auth_response"
+	FrameTypeAuthOK        = "auth_ok"
+)
+
+const (
+	ActionSendPrompt     = "send_prompt"
+	ActionCreateSession  = "create_session"
+	ActionAbortSession   = "abort_session"
+	ActionTmuxSendKeys   = "tmux_send_keys"
+	ActionSetMachineMode = "set_machine_mode"
+
+	ActionListSessions = "list_sessions_summary"
+	ActionReadMessages = "read_messages"
+	ActionMarkRead     = "mark_read"
+	ActionSetWatch     = "set_watch"
+	ActionGitDiff      = "git_diff"
+	ActionFileTree     = "file_tree"
+	ActionFileRead     = "file_read"
+	ActionTmuxTail     = "tmux_tail"
+)
+
+type RPCError struct {
+	Code    ErrorCode `json:"code"`
+	Message string    `json:"message"`
+}
+
+func (e *RPCError) Error() string {
+	return fmt.Sprintf("%s: %s", e.Code, e.Message)
+}
+
+type WireFrame struct {
+	Type      string          `json:"type"`
+	ID        string          `json:"id,omitempty"`
+	Action    string          `json:"action,omitempty"`
+	MachineID string          `json:"machine_id,omitempty"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+	Error     *RPCError       `json:"error,omitempty"`
+}
+
+type AuthChallenge struct {
+	Nonce     string `json:"nonce"`
+	Timestamp int64  `json:"timestamp"`
+}
+
+type AuthResponse struct {
+	MachineID string `json:"machine_id"`
+	Nonce     string `json:"nonce"`
+	Timestamp int64  `json:"timestamp"`
+	Signature string `json:"signature"`
+}
+
+type SignedWriteEnvelope struct {
+	ReqID     string          `json:"req_id"`
+	MachineID string          `json:"machine_id"`
+	Action    string          `json:"action"`
+	IssuedAt  int64           `json:"issued_at"`
+	Nonce     string          `json:"nonce"`
+	Payload   json.RawMessage `json:"payload"`
+	OwnerSig  string          `json:"owner_sig,omitempty"`
+}
+
+type MachineInfo struct {
+	ID         string `json:"machine_id"`
+	Name       string `json:"name"`
+	OS         string `json:"os"`
+	Mode       string `json:"mode"`
+	Online     bool   `json:"online"`
+	LastSeenAt int64  `json:"last_seen_at"`
+}
+
+type SessionSummary struct {
+	MachineID       string `json:"machine_id"`
+	AgentType       string `json:"agent_type"`
+	ProjectID       string `json:"project_id"`
+	ProjectName     string `json:"project_name"`
+	ProjectPath     string `json:"project_path"`
+	IsGitRepo       bool   `json:"is_git_repo"`
+	SessionID       string `json:"session_id"`
+	Title           string `json:"title"`
+	Status          string `json:"status"`
+	ControlMode     string `json:"control_mode"`
+	PaneID          string `json:"pane_id,omitempty"`
+	LastContentSeq  int64  `json:"last_content_seq"`
+	LastReadSeq     int64  `json:"last_read_seq"`
+	HasUnread       bool   `json:"has_unread"`
+	Watched         bool   `json:"watched"`
+	LastCompletedAt int64  `json:"last_completed_at,omitempty"`
+	RunningSince    int64  `json:"running_since,omitempty"`
+	Preview         string `json:"preview,omitempty"`
+}
+
+type ContentMessage struct {
+	Seq       int64  `json:"seq"`
+	Role      string `json:"role"`
+	Markdown  string `json:"markdown"`
+	Timestamp int64  `json:"timestamp"`
+	Origin    string `json:"origin"`
+}
+
+type TurnCompletedEvent struct {
+	MachineID   string `json:"machine_id"`
+	MachineName string `json:"machine_name"`
+	AgentType   string `json:"agent_type"`
+	ProjectName string `json:"project_name"`
+	SessionID   string `json:"session_id"`
+	Title       string `json:"title"`
+	Status      string `json:"status"`
+	Preview     string `json:"preview"`
+	CompletedAt int64  `json:"completed_at"`
+	Notify      bool   `json:"notify"`
+}
+
+type FileTreeEntry struct {
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	IsDir bool   `json:"is_dir"`
+	Size  int64  `json:"size,omitempty"`
+}
+
+type FileContentResponse struct {
+	Path      string `json:"path"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated"`
+	Size      int64  `json:"size"`
+}
+
+type GitDiffResponse struct {
+	StatusShort string `json:"status_short"`
+	DiffStat    string `json:"diff_stat"`
+	UnifiedDiff string `json:"unified_diff"`
+}
+
+// IsControlWriteAction returns true if the action mutates machine execution state
+// and therefore requires an Owner Ed25519 signature verified by agent-server.
+func IsControlWriteAction(action string) bool {
+	switch action {
+	case ActionSendPrompt, ActionCreateSession, ActionAbortSession, ActionTmuxSendKeys, ActionSetMachineMode:
+		return true
+	default:
+		return false
+	}
+}
+
+const maxCanonicalJSONDepth = 64
+
+// CanonicalPayloadBytes parses raw JSON using a strict decoder that rejects
+// duplicate object keys at any nesting depth and returns deterministic UTF-8
+// canonical JSON bytes (or "null" when empty/whitespace-only).
+func CanonicalPayloadBytes(raw json.RawMessage) ([]byte, error) {
+	payloadVal, err := parseStrictJSONPayload(raw)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := writeCanonicalJSON(&buf, payloadVal); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// CanonicalWriteBytes produces deterministic UTF-8 JSON bytes over a SignedWriteEnvelope
+// excluding OwnerSig, with all nested JSON object keys sorted lexicographically.
+func CanonicalWriteBytes(env SignedWriteEnvelope) ([]byte, error) {
+	if env.ReqID == "" || env.MachineID == "" || env.Action == "" || env.Nonce == "" || env.IssuedAt == 0 {
+		return nil, fmt.Errorf("missing required fields in signed write envelope")
+	}
+	payloadVal, err := parseStrictJSONPayload(env.Payload)
+	if err != nil {
+		return nil, err
+	}
+	obj := map[string]any{
+		"action":     env.Action,
+		"issued_at":  env.IssuedAt,
+		"machine_id": env.MachineID,
+		"nonce":      env.Nonce,
+		"payload":    payloadVal,
+		"req_id":     env.ReqID,
+	}
+	var buf bytes.Buffer
+	if err := writeCanonicalJSON(&buf, obj); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func parseStrictJSONPayload(raw json.RawMessage) (any, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	val, err := decodeStrictJSON(dec, 0)
+	if err != nil {
+		return nil, fmt.Errorf("decode payload: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return nil, fmt.Errorf("decode payload: trailing token: %w", err)
+		}
+		return nil, fmt.Errorf("decode payload: unexpected trailing token")
+	}
+	return val, nil
+}
+
+func decodeStrictJSON(dec *json.Decoder, depth int) (any, error) {
+	if depth > maxCanonicalJSONDepth {
+		return nil, fmt.Errorf("maximum JSON nesting depth (%d) exceeded", maxCanonicalJSONDepth)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch t := tok.(type) {
+	case json.Delim:
+		switch t {
+		case '{':
+			obj := make(map[string]any)
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, ok := keyTok.(string)
+				if !ok {
+					return nil, fmt.Errorf("expected object key string, got %T", keyTok)
+				}
+				if _, dup := obj[key]; dup {
+					return nil, fmt.Errorf("duplicate JSON object key %q", key)
+				}
+				val, err := decodeStrictJSON(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				obj[key] = val
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+				return nil, fmt.Errorf("expected closing object delimiter '}', got %v", endTok)
+			}
+			return obj, nil
+		case '[':
+			arr := make([]any, 0)
+			for dec.More() {
+				elem, err := decodeStrictJSON(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, elem)
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+				return nil, fmt.Errorf("expected closing array delimiter ']', got %v", endTok)
+			}
+			return arr, nil
+		default:
+			return nil, fmt.Errorf("unexpected JSON delimiter %q", t)
+		}
+	case nil, bool, string, json.Number, float64:
+		return t, nil
+	default:
+		return nil, fmt.Errorf("unexpected JSON token type %T", tok)
+	}
+}
+
+func writeCanonicalJSON(buf *bytes.Buffer, v any) error {
+	switch val := v.(type) {
+	case nil:
+		buf.WriteString("null")
+		return nil
+	case bool:
+		if val {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+		return nil
+	case string:
+		writeCanonicalString(buf, val)
+		return nil
+	case int64:
+		buf.WriteString(strconv.FormatInt(val, 10))
+		return nil
+	case json.Number:
+		return writeCanonicalNumber(buf, val)
+	case float64:
+		return writeCanonicalFloat(buf, val)
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			return lessUTF16(keys[i], keys[j])
+		})
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeCanonicalString(buf, k)
+			buf.WriteByte(':')
+			if err := writeCanonicalJSON(buf, val[k]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+		return nil
+	case []any:
+		buf.WriteByte('[')
+		for i, elem := range val {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeCanonicalJSON(buf, elem); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	default:
+		return fmt.Errorf("unsupported canonical JSON value type %T", v)
+	}
+}
+
+const hexDigits = "0123456789abcdef"
+
+// writeCanonicalString encodes s as a JSON string matching JavaScript's
+// JSON.stringify / RFC 8785 Section 3.2.2.2 byte-for-byte.
+func writeCanonicalString(buf *bytes.Buffer, s string) {
+	buf.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			buf.WriteString(`\"`)
+		case '\\':
+			buf.WriteString(`\\`)
+		case '\b':
+			buf.WriteString(`\b`)
+		case '\f':
+			buf.WriteString(`\f`)
+		case '\n':
+			buf.WriteString(`\n`)
+		case '\r':
+			buf.WriteString(`\r`)
+		case '\t':
+			buf.WriteString(`\t`)
+		default:
+			if r < 0x20 {
+				buf.WriteString(`\u00`)
+				buf.WriteByte(hexDigits[r>>4])
+				buf.WriteByte(hexDigits[r&0x0f])
+			} else {
+				buf.WriteRune(r)
+			}
+		}
+	}
+	buf.WriteByte('"')
+}
+
+// writeCanonicalNumber parses a json.Number as IEEE 754 binary64 and writes it
+// using ES6 Number::toString / RFC 8785 Section 3.2.2.3 canonical formatting.
+func writeCanonicalNumber(buf *bytes.Buffer, n json.Number) error {
+	f, err := strconv.ParseFloat(n.String(), 64)
+	if err != nil {
+		return fmt.Errorf("invalid canonical JSON number %q: %w", n.String(), err)
+	}
+	return writeCanonicalFloat(buf, f)
+}
+
+func writeCanonicalFloat(buf *bytes.Buffer, f float64) error {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return fmt.Errorf("non-finite canonical JSON number: %v", f)
+	}
+	if f == 0 {
+		buf.WriteByte('0')
+		return nil
+	}
+	if f < 0 {
+		buf.WriteByte('-')
+		f = -f
+	}
+
+	// FormatFloat('e', -1, 64) produces shortest round-trip significant digits
+	// (matching ECMA-262 6.1.6.1.20 Number::toString / RFC 8785 Section 3.2.2.3).
+	s := strconv.FormatFloat(f, 'e', -1, 64)
+	eIdx := strings.IndexByte(s, 'e')
+	if eIdx < 0 {
+		return fmt.Errorf("unexpected formatted float %q", s)
+	}
+	mantissa := s[:eIdx]
+	exp, err := strconv.Atoi(s[eIdx+1:])
+	if err != nil {
+		return fmt.Errorf("parse formatted float exponent %q: %w", s, err)
+	}
+
+	digits := mantissa
+	if len(mantissa) > 1 && mantissa[1] == '.' {
+		digits = mantissa[:1] + mantissa[2:]
+	}
+
+	k := len(digits)
+	n := exp + 1 // Number of digits before the decimal point.
+
+	switch {
+	case k <= n && n <= 21:
+		buf.WriteString(digits)
+		for i := 0; i < n-k; i++ {
+			buf.WriteByte('0')
+		}
+	case 0 < n && n <= 21:
+		buf.WriteString(digits[:n])
+		buf.WriteByte('.')
+		buf.WriteString(digits[n:])
+	case -6 < n && n <= 0:
+		buf.WriteString("0.")
+		for i := 0; i < -n; i++ {
+			buf.WriteByte('0')
+		}
+		buf.WriteString(digits)
+	default:
+		buf.WriteByte(digits[0])
+		if k > 1 {
+			buf.WriteByte('.')
+			buf.WriteString(digits[1:])
+		}
+		buf.WriteByte('e')
+		if exp >= 0 {
+			buf.WriteByte('+')
+		}
+		buf.WriteString(strconv.Itoa(exp))
+	}
+	return nil
+}
+
+// lessUTF16 compares two strings in UTF-16 code unit order (RFC 8785 / JS Array.prototype.sort).
+func lessUTF16(a, b string) bool {
+	ua := utf16.Encode([]rune(a))
+	ub := utf16.Encode([]rune(b))
+	n := len(ua)
+	if len(ub) < n {
+		n = len(ub)
+	}
+	for i := 0; i < n; i++ {
+		if ua[i] != ub[i] {
+			return ua[i] < ub[i]
+		}
+	}
+	return len(ua) < len(ub)
+}

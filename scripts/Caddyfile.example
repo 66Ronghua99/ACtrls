@@ -1,0 +1,20 @@
+# Example Caddy v2 configuration for ACtrls Pure Relay Hub.
+# Replace hub.example.com with your own domain, or run:
+#   ./scripts/setup-caddy.sh hub.example.com
+
+hub.example.com {
+	encode gzip zstd
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	reverse_proxy 127.0.0.1:8080 {
+		# Flush NDJSON chunks immediately for /api/machines/sessions/stream.
+		# WebSocket upgrades (/ws/agent, /ws/client) work automatically in Caddy v2.
+		flush_interval -1
+	}
+}

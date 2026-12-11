@@ -1,0 +1,689 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { canonicalWriteBytes } from "./canonical.js";
+import { ACtrlsClient } from "./client.js";
+import { parseProjectFileLink } from "./markdownLinks.js";
+import { VaultKeyManager } from "./signer.js";
+
+// Cross-check vectors generated directly from Go internal/crypto/ed25519.go
+// DeriveOwnerKeyFromPassphrase("my-strong-vault-pass", []byte("0123456789abcdef"))
+const GO_VECTOR_PASSPHRASE = "my-strong-vault-pass";
+const GO_VECTOR_SALT_B64 = btoa("0123456789abcdef");
+const GO_VECTOR_PUBKEY_B64 = "m+x3JYxPkCxzjbEz9/W4fOzSN+Py1Us8LxkvwFiaNfM=";
+const GO_VECTOR_SIG_B64 =
+  "aApdpvWTXL1kA8xK/gSxVAde64T+GqtecG7NdnrG0DfFwwWZD9Zk+T0Ox541HcRji5u8w72/iyap6yiLUoioAg==";
+
+function base64ToUint8Array(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(b64);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+describe("canonicalWriteBytes", () => {
+  it("sorts nested keys identically to Go CanonicalWriteBytes", () => {
+    const out = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-1",
+        machine_id: "m-01",
+        action: "send_prompt",
+        issued_at: 1796220000,
+        nonce: "abcd1234",
+        payload: { text: "hello", agent: "codex", nested: { b: 2, a: 1 } },
+      })
+    );
+    expect(out).toBe(
+      `{"action":"send_prompt","issued_at":1796220000,"machine_id":"m-01","nonce":"abcd1234","payload":{"agent":"codex","nested":{"a":1,"b":2},"text":"hello"},"req_id":"req-1"}`
+    );
+  });
+
+  it("matches Go byte-for-byte for HTML chars, control chars, line separators, and UTF-16 key order", () => {
+    const htmlOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-html",
+        machine_id: "m-01",
+        action: "send_prompt",
+        issued_at: 1796220000,
+        nonce: "nonce-1",
+        payload: {
+          z_key: [
+            true,
+            false,
+            null,
+            0,
+            -42,
+            3.14,
+            9007199254740991,
+            { b: "x & y", a: "<tag>a && b -> c</tag>" },
+          ],
+          "a<b>&c": 'if (a < b && c > d) { return "ok"; }',
+          empty_arr: [],
+          empty_obj: {},
+        },
+      })
+    );
+    expect(htmlOut).toBe(
+      `{"action":"send_prompt","issued_at":1796220000,"machine_id":"m-01","nonce":"nonce-1","payload":{"a<b>&c":"if (a < b && c > d) { return \\"ok\\"; }","empty_arr":[],"empty_obj":{},"z_key":[true,false,null,0,-42,3.14,9007199254740991,{"a":"<tag>a && b -> c</tag>","b":"x & y"}]},"req_id":"req-html"}`
+    );
+
+    const escOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-esc",
+        machine_id: "m-01",
+        action: "send_prompt",
+        issued_at: 1796220004,
+        nonce: "nonce-esc",
+        payload: {
+          ["k\u2028\u2029"]:
+            '\b\f\n\r\t"\\\u0000\u0001\u000b\u000e\u001f\x7f<>&\u2028\u2029\u{1F600}中文',
+        },
+      })
+    );
+    expect(escOut).toBe(
+      '{"action":"send_prompt","issued_at":1796220004,"machine_id":"m-01","nonce":"nonce-esc","payload":{"k\u2028\u2029":"\\b\\f\\n\\r\\t\\"\\\\\\u0000\\u0001\\u000b\\u000e\\u001f\x7f<>&\u2028\u2029\u{1F600}中文"},"req_id":"req-esc"}'
+    );
+
+    // UTF-16 code unit order: U+1F600 (0xD83D 0xDE00) sorts before U+E000 (0xE000)
+    const u16Out = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-u16",
+        machine_id: "m-01",
+        action: "send_prompt",
+        issued_at: 1796220003,
+        nonce: "nonce-u16",
+        payload: {
+          "\uE000": 1,
+          "\u{1F600}": 2,
+        },
+      })
+    );
+    expect(u16Out).toBe(
+      '{"action":"send_prompt","issued_at":1796220003,"machine_id":"m-01","nonce":"nonce-u16","payload":{"\u{1F600}":2,"\uE000":1},"req_id":"req-u16"}'
+    );
+  });
+
+  it("matches Go ES6 canonical number formatting and handles undefined omission", () => {
+    const numOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-num",
+        machine_id: "m-01",
+        action: "send_prompt",
+        issued_at: 1796220005,
+        nonce: "nonce-num",
+        payload: [
+          -0,
+          0.0,
+          1.0,
+          1e2,
+          4.5,
+          2e-3,
+          1e-6,
+          1e-7,
+          1.23e-6,
+          1.23e-7,
+          9.999999e-7,
+          1e20,
+          1e21,
+          1.23e20,
+          1.23e21,
+          -1e-6,
+          -1e-7,
+          -1e20,
+          -1e21,
+          333333333.33333329,
+          1e-27,
+          5e-324,
+          1.7976931348623157e308,
+        ],
+      })
+    );
+    expect(numOut).toBe(
+      `{"action":"send_prompt","issued_at":1796220005,"machine_id":"m-01","nonce":"nonce-num","payload":[0,0,1,100,4.5,0.002,0.000001,1e-7,0.00000123,1.23e-7,9.999999e-7,100000000000000000000,1e+21,123000000000000000000,1.23e+21,-0.000001,-1e-7,-100000000000000000000,-1e+21,333333333.3333333,1e-27,5e-324,1.7976931348623157e+308],"req_id":"req-num"}`
+    );
+
+    const undefOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-undef",
+        machine_id: "m-01",
+        action: "send_prompt",
+        issued_at: 1796220006,
+        nonce: "nonce-undef",
+        payload: {
+          keep: 1,
+          drop: undefined,
+          arr: [1, undefined, 2],
+        },
+      })
+    );
+    expect(undefOut).toBe(
+      `{"action":"send_prompt","issued_at":1796220006,"machine_id":"m-01","nonce":"nonce-undef","payload":{"arr":[1,null,2],"keep":1},"req_id":"req-undef"}`
+    );
+
+    const nullPayloadOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-null",
+        machine_id: "m-01",
+        action: "abort_session",
+        issued_at: 1796220007,
+        nonce: "nonce-null",
+        payload: undefined,
+      })
+    );
+    expect(nullPayloadOut).toBe(
+      `{"action":"abort_session","issued_at":1796220007,"machine_id":"m-01","nonce":"nonce-null","payload":null,"req_id":"req-null"}`
+    );
+  });
+
+  it("rejects non-finite numbers and missing required envelope fields", () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(() =>
+        canonicalWriteBytes({
+          req_id: "req-bad",
+          machine_id: "m-01",
+          action: "send_prompt",
+          issued_at: 1796220000,
+          nonce: "nonce-bad",
+          payload: { x: bad },
+        })
+      ).toThrow(/Non-finite/);
+    }
+
+    expect(() =>
+      canonicalWriteBytes({
+        req_id: "",
+        machine_id: "m-01",
+        action: "send_prompt",
+        issued_at: 1796220000,
+        nonce: "nonce-1",
+        payload: {},
+      })
+    ).toThrow(/Missing required fields/);
+  });
+});
+
+function makeFakeIDB(stores: Map<string, Map<string, unknown>>): IDBFactory {
+  return {
+    open: (_name: string) => {
+      const req: Record<string, unknown> = {};
+      const db = {
+        objectStoreNames: {
+          contains: (s: string) => stores.has(s),
+        },
+        createObjectStore: (s: string) => {
+          if (!stores.has(s)) stores.set(s, new Map());
+        },
+        transaction: (s: string) => {
+          if (!stores.has(s)) stores.set(s, new Map());
+          const map = stores.get(s)!;
+          const tx: Record<string, unknown> = {};
+          const objectStore = () => ({
+            put: (val: unknown, key: string) => {
+              map.set(key, val);
+              queueMicrotask(() => (tx.oncomplete as (() => void) | undefined)?.());
+            },
+            get: (key: string) => {
+              const getReq: Record<string, unknown> = { result: map.get(key) };
+              queueMicrotask(() => (getReq.onsuccess as (() => void) | undefined)?.());
+              return getReq;
+            },
+            delete: (key: string) => {
+              map.delete(key);
+              queueMicrotask(() => (tx.oncomplete as (() => void) | undefined)?.());
+            },
+          });
+          tx.objectStore = objectStore;
+          return tx;
+        },
+        close: () => {},
+      };
+      req.result = db;
+      queueMicrotask(() => {
+        (req.onupgradeneeded as (() => void) | undefined)?.();
+        (req.onsuccess as (() => void) | undefined)?.();
+      });
+      return req;
+    },
+  } as unknown as IDBFactory;
+}
+
+describe("VaultKeyManager", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("derives non-extractable Ed25519 key matching Go vector, verifies against Go pubkey, and signs envelopes", async () => {
+    const importSpy = vi.spyOn(crypto.subtle, "importKey");
+    const vm = new VaultKeyManager();
+
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    expect(vm.isUnlocked()).toBe(true);
+
+    // Ensure the PKCS8 private key was imported strictly as non-extractable (extractable: false)
+    const pkcs8Call = importSpy.mock.calls.find(([format]) => format === "pkcs8");
+    expect(pkcs8Call).toBeDefined();
+    expect(pkcs8Call?.[3]).toBe(false);
+    expect(pkcs8Call?.[4]).toEqual(["sign"]);
+
+    // Verify that the resulting imported CryptoKey rejects exportKey
+    const importedPrivateKey = await importSpy.mock.results[
+      importSpy.mock.calls.indexOf(pkcs8Call!)
+    ].value;
+    expect(importedPrivateKey.extractable).toBe(false);
+    await expect(crypto.subtle.exportKey("pkcs8", importedPrivateKey)).rejects.toThrow();
+
+    // Verify exact byte-for-byte deterministic signature parity with Go SignBytes!
+    const fixedCanonical = canonicalWriteBytes({
+      req_id: "req-1",
+      machine_id: "m-01",
+      action: "send_prompt",
+      issued_at: 1796220000,
+      nonce: "abcd1234",
+      payload: { text: "hello", agent: "codex", nested: { b: 2, a: 1 } },
+    });
+    const fixedSigBuf = await crypto.subtle.sign(
+      { name: "Ed25519" },
+      importedPrivateKey,
+      new Uint8Array(fixedCanonical)
+    );
+    const fixedSigB64 = btoa(String.fromCharCode(...new Uint8Array(fixedSigBuf)));
+    expect(fixedSigB64).toBe(GO_VECTOR_SIG_B64);
+
+    // Sign a full envelope and verify using Web Crypto Ed25519 public key from Go vector
+    const env = await vm.signWriteEnvelope("m-01", "send_prompt", { text: "hi <world> & all" });
+    expect(env.owner_sig.length).toBeGreaterThan(20);
+
+    const goPubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    const { owner_sig, ...unsigned } = env;
+    const msgBytes = new Uint8Array(canonicalWriteBytes(unsigned));
+    const verified = await crypto.subtle.verify(
+      { name: "Ed25519" },
+      goPubKey,
+      base64ToUint8Array(owner_sig),
+      msgBytes
+    );
+    expect(verified).toBe(true);
+
+    await vm.lock();
+    expect(vm.isUnlocked()).toBe(false);
+    await expect(vm.signWriteEnvelope("m-01", "send_prompt", { text: "x" })).rejects.toThrow(
+      "Vault signing key is locked"
+    );
+  });
+
+  it("rejects wrong vault passphrase before unlocking when expectedOwnerPubKeyB64 is provided", async () => {
+    const vm = new VaultKeyManager();
+    await expect(
+      vm.unlockWithPassphrase(
+        "wrong-vault-passphrase",
+        GO_VECTOR_SALT_B64,
+        false,
+        GO_VECTOR_PUBKEY_B64
+      )
+    ).rejects.toThrow("Invalid vault passphrase");
+    expect(vm.isUnlocked()).toBe(false);
+  });
+
+  it("persists non-extractable CryptoKey to IndexedDB only in trusted mode, clears on RAM-only unlock, and clears on lock(true)", async () => {
+    const stores = new Map<string, Map<string, unknown>>();
+    vi.stubGlobal("indexedDB", makeFakeIDB(stores));
+    try {
+      // Temporary mode must NOT persist to IndexedDB
+      const tempVm = new VaultKeyManager();
+      await tempVm.unlockWithPassphrase(
+        GO_VECTOR_PASSPHRASE,
+        GO_VECTOR_SALT_B64,
+        false,
+        GO_VECTOR_PUBKEY_B64
+      );
+      expect(stores.get("keys")?.size ?? 0).toBe(0);
+
+      // Trusted mode persists non-extractable CryptoKey to IndexedDB
+      const trustedVm = new VaultKeyManager();
+      await trustedVm.unlockWithPassphrase(
+        GO_VECTOR_PASSPHRASE,
+        GO_VECTOR_SALT_B64,
+        true,
+        GO_VECTOR_PUBKEY_B64
+      );
+      const saved = stores.get("keys")?.get("owner_signing_key") as CryptoKey | undefined;
+      expect(saved).toBeDefined();
+      expect(saved?.extractable).toBe(false);
+
+      // RAM-only unlock (persistIndexedDB=false) clears previously persisted key from IndexedDB
+      const ramVm = new VaultKeyManager();
+      await ramVm.unlockWithPassphrase(
+        GO_VECTOR_PASSPHRASE,
+        GO_VECTOR_SALT_B64,
+        false,
+        GO_VECTOR_PUBKEY_B64
+      );
+      expect(ramVm.isUnlocked()).toBe(true);
+      expect(stores.get("keys")?.has("owner_signing_key")).toBe(false);
+      const reloadAfterRamVm = new VaultKeyManager();
+      await expect(reloadAfterRamVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
+
+      // Re-persist in trusted mode and verify fresh VaultKeyManager loads + lock(true) clears
+      await trustedVm.unlockWithPassphrase(
+        GO_VECTOR_PASSPHRASE,
+        GO_VECTOR_SALT_B64,
+        true,
+        GO_VECTOR_PUBKEY_B64
+      );
+      const reloadedVm = new VaultKeyManager();
+      await expect(reloadedVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(true);
+      expect(reloadedVm.isUnlocked()).toBe(true);
+      const env = await reloadedVm.signWriteEnvelope("m-01", "abort_session", { session_id: "s1" });
+      expect(env.owner_sig.length).toBeGreaterThan(20);
+
+      // lock(true) clears persisted key from IndexedDB
+      await reloadedVm.lock(true);
+      expect(reloadedVm.isUnlocked()).toBe(false);
+      expect(stores.get("keys")?.has("owner_signing_key")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("parseProjectFileLink", () => {
+  const proj = "/Users/cory/codes/ACtrls";
+
+  it("parses valid file:// and relative project file links", () => {
+    expect(
+      parseProjectFileLink("file:///Users/cory/codes/ACtrls/docs/spec.md#L10-L25", proj)
+    ).toEqual({ path: "docs/spec.md", startLine: 10, endLine: 25 });
+
+    expect(
+      parseProjectFileLink("file:///Users/cory/codes/ACtrls/docs/spec.md:42", proj)
+    ).toEqual({ path: "docs/spec.md", startLine: 42, endLine: 42 });
+
+    expect(
+      parseProjectFileLink("file:///Users/cory/codes/ACtrls/docs/my%20notes.md:10-20", proj)
+    ).toEqual({ path: "docs/my notes.md", startLine: 10, endLine: 20 });
+
+    expect(parseProjectFileLink("./src/main.go:42", proj)).toEqual({
+      path: "src/main.go",
+      startLine: 42,
+      endLine: 42,
+    });
+
+    expect(parseProjectFileLink("src/main.go:10-20", proj)).toEqual({
+      path: "src/main.go",
+      startLine: 10,
+      endLine: 20,
+    });
+
+    expect(parseProjectFileLink("README.md:42", proj)).toEqual({
+      path: "README.md",
+      startLine: 42,
+      endLine: 42,
+    });
+
+    expect(parseProjectFileLink("docs/a.md#L5", proj)).toEqual({
+      path: "docs/a.md",
+      startLine: 5,
+      endLine: 5,
+    });
+
+    expect(parseProjectFileLink("docs/a.md", proj)).toEqual({
+      path: "docs/a.md",
+    });
+  });
+
+  it("rejects anchors, external URLs, and unsafe/non-file URI schemes", () => {
+    const rejected = [
+      "",
+      "#section",
+      "#L10",
+      "//example.com/a.md",
+      "http://example.com/a.md",
+      "https://example.com/a.md",
+      "mailto:owner@example.com",
+      "tel:+1234567890",
+      "javascript:alert(1)",
+      "  JaVaScRiPt:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "vbscript:msgbox(1)",
+      "ftp://example.com/file.txt",
+      "ftp:example.com/file.txt",
+      "custom:foo/bar.md",
+      "file:///Users/cory/codes/ACtrls/bad%ZZ.md",
+    ];
+    for (const href of rejected) {
+      expect(parseProjectFileLink(href, proj), `expected null for ${href}`).toBeNull();
+    }
+  });
+});
+
+describe("ACtrlsClient", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("returns typed WireFrame error on non-2xx and non-JSON RPC responses", async () => {
+    const client = new ACtrlsClient("https://hub.example.com");
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "unauthorized" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "refresh expired" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    const unauth = await client.rpc("m-01", "file_tree", {});
+    expect(unauth).toEqual({
+      type: "rpc_response",
+      machine_id: "m-01",
+      action: "file_tree",
+      error: { code: "ERR_UNAUTHORIZED", message: "unauthorized" },
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response("<html>502 Bad Gateway</html>", {
+        status: 502,
+        statusText: "Bad Gateway",
+      })
+    );
+    const badGw = await client.rpc("m-01", "file_tree", {});
+    expect(badGw.type).toBe("rpc_response");
+    expect(badGw.error?.code).toBe("ERR_INTERNAL");
+    expect(badGw.error?.message).toContain("502 Bad Gateway");
+  });
+
+  it("deduplicates concurrent 401 refresh requests (single-flight), retries once, and triggers onUnauthorized on refresh failure", async () => {
+    const onUnauthorized = vi.fn();
+    const client = new ACtrlsClient("https://hub.example.com");
+    client.setOnUnauthorized(onUnauthorized);
+
+    let machinesAttempts = 0;
+    let rpcAttempts = 0;
+    let refreshAttempts = 0;
+    let resolveRefresh!: (resp: Response) => void;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/machines")) {
+        machinesAttempts += 1;
+        if (machinesAttempts === 1) {
+          return Promise.resolve(new Response(JSON.stringify({ error: "expired" }), { status: 401 }));
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ machines: [{ machine_id: "m-01", name: "box", online: true, mode: "control" }] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      if (url.endsWith("/api/machines/m-01/rpc")) {
+        rpcAttempts += 1;
+        if (rpcAttempts === 1) {
+          return Promise.resolve(new Response(JSON.stringify({ error: "expired" }), { status: 401 }));
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ type: "rpc_response", machine_id: "m-01", action: "read_messages", payload: { messages: [] } }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.endsWith("/api/auth/refresh")) {
+        refreshAttempts += 1;
+        return new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    const pMachines = client.listMachines();
+    const pRpc = client.rpc("m-01", "read_messages", {});
+
+    // Allow both initial 401s to settle and join the single-flight refresh
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(refreshAttempts).toBe(1);
+
+    resolveRefresh(
+      new Response(JSON.stringify({ status: "refreshed", device_id: "d-1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+
+    const [machines, rpcRes] = await Promise.all([pMachines, pRpc]);
+    expect(refreshAttempts).toBe(1);
+    expect(machinesAttempts).toBe(2);
+    expect(rpcAttempts).toBe(2);
+    expect(machines).toHaveLength(1);
+    expect(machines[0].machine_id).toBe("m-01");
+    expect(rpcRes.error).toBeUndefined();
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    // Now simulate refresh failure -> onUnauthorized must fire
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "revoked" }), { status: 401 }));
+
+    await expect(client.listMachines()).rejects.toThrow("unauthorized");
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
+
+  it("cleans up WebSocket reconnect timers on disconnect and stops reconnecting when refresh is unauthorized", async () => {
+    vi.useFakeTimers();
+
+    const created: FakeWebSocket[] = [];
+    class FakeWebSocket {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      closed = false;
+      constructor(public url: string) {
+        created.push(this);
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: "refreshed" }), { status: 200 })
+    );
+
+    const client = new ACtrlsClient("https://hub.example.com");
+    const disconnect = client.connectWS(() => {});
+
+    expect(created).toHaveLength(1);
+    expect(created[0].url).toBe("wss://hub.example.com/ws/client");
+
+    // Simulate an unexpected close -> triggers refresh then schedules reconnect timer
+    created[0].onclose?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Unmount/disconnect BEFORE reconnect timer fires
+    disconnect();
+
+    // Advance timers well past backoff -> no new WebSocket should be created
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(created).toHaveLength(1);
+
+    // When refresh returns 401 after unexpected close, invoke onUnauthorized and do NOT reconnect
+    const onUnauthorized = vi.fn();
+    client.setOnUnauthorized(onUnauthorized);
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ error: "revoked" }), { status: 401 }));
+
+    const disconnect2 = client.connectWS(() => {});
+    expect(created).toHaveLength(2);
+    created[1].onclose?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(created).toHaveLength(2);
+    disconnect2();
+  });
+
+  it("saves, loads, and clears cached snapshot in actrls_cache_v1 IndexedDB", async () => {
+    const stores = new Map<string, Map<string, unknown>>();
+    vi.stubGlobal("indexedDB", makeFakeIDB(stores));
+
+    const client = new ACtrlsClient();
+    const snapshot = {
+      updated_at: 1796220000,
+      machines: [
+        {
+          machine_id: "m-01",
+          name: "devbox",
+          os: "linux",
+          online: true,
+          last_seen_at: 1796220000,
+          mode: "control" as const,
+        },
+      ],
+      sessions_by_machine: {},
+    };
+
+    await client.saveCachedSnapshot(snapshot);
+    await expect(client.loadCachedSnapshot()).resolves.toEqual(snapshot);
+    expect(stores.get("snapshots")?.has("latest")).toBe(true);
+
+    await client.clearCachedSnapshot();
+    await expect(client.loadCachedSnapshot()).resolves.toBeNull();
+    expect(stores.get("snapshots")?.has("latest")).toBe(false);
+  });
+
+  it("gracefully no-ops snapshot cache methods when indexedDB is unavailable", async () => {
+    const client = new ACtrlsClient();
+    await expect(client.loadCachedSnapshot()).resolves.toBeNull();
+    await expect(
+      client.saveCachedSnapshot({
+        updated_at: Date.now(),
+        machines: [],
+        sessions_by_machine: {},
+      })
+    ).resolves.toBeUndefined();
+    await expect(client.clearCachedSnapshot()).resolves.toBeUndefined();
+  });
+});

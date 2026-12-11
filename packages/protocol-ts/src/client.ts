@@ -1,0 +1,433 @@
+import type {
+  CachedSnapshot,
+  ErrorCode,
+  MachineInfo,
+  SessionSummary,
+  WireFrame,
+} from "./types.js";
+
+const CACHE_IDB_NAME = "actrls_cache_v1";
+const CACHE_IDB_STORE = "snapshots";
+const CACHE_IDB_KEY = "latest";
+
+function mapStatusToErrorCode(status: number): ErrorCode {
+  switch (status) {
+    case 400:
+      return "ERR_BAD_REQUEST";
+    case 401:
+    case 403:
+      return "ERR_UNAUTHORIZED";
+    case 404:
+      return "ERR_NOT_FOUND";
+    case 503:
+      return "ERR_MACHINE_OFFLINE";
+    default:
+      return "ERR_INTERNAL";
+  }
+}
+
+async function extractErrorText(resp: Response): Promise<string> {
+  const text = await resp.text();
+  try {
+    const parsed = JSON.parse(text) as { error?: unknown };
+    if (typeof parsed.error === "string" && parsed.error.trim()) {
+      return parsed.error;
+    }
+  } catch {
+    // fall through to raw text
+  }
+  const trimmed = text.trim();
+  return trimmed || `HTTP ${resp.status} ${resp.statusText}`.trim();
+}
+
+function openCacheDB(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(CACHE_IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(CACHE_IDB_STORE)) {
+        req.result.createObjectStore(CACHE_IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error("Failed to open cache IndexedDB"));
+  });
+}
+
+export class ACtrlsClient {
+  private readonly baseURL: string;
+  private onUnauthorized?: () => void;
+  private refreshInFlight: Promise<"ok" | "unauthorized" | "error"> | null = null;
+
+  constructor(baseURL = "", onUnauthorized?: () => void) {
+    this.baseURL = baseURL.replace(/\/+$/, "");
+    this.onUnauthorized = onUnauthorized;
+  }
+
+  setOnUnauthorized(cb?: () => void): void {
+    this.onUnauthorized = cb;
+  }
+
+  private async refreshAuth(): Promise<"ok" | "unauthorized" | "error"> {
+    if (this.refreshInFlight) {
+      return this.refreshInFlight;
+    }
+    const pending = (async (): Promise<"ok" | "unauthorized" | "error"> => {
+      try {
+        const resp = await fetch(`${this.baseURL}/api/auth/refresh`, {
+          method: "POST",
+          credentials: "include",
+        });
+        if (resp.ok) return "ok";
+        if (resp.status === 401 || resp.status === 403) return "unauthorized";
+        return "error";
+      } catch {
+        return "error";
+      }
+    })();
+    this.refreshInFlight = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.refreshInFlight === pending) {
+        this.refreshInFlight = null;
+      }
+    }
+  }
+
+  async ensureRefreshed(): Promise<boolean> {
+    return (await this.refreshAuth()) === "ok";
+  }
+
+  private async fetchWithAuth(input: string, init: RequestInit = {}): Promise<Response> {
+    let resp = await fetch(input, { ...init, credentials: "include" });
+    if (resp.status !== 401 || init.signal?.aborted) {
+      return resp;
+    }
+    const refreshed = await this.ensureRefreshed();
+    if (init.signal?.aborted) {
+      return resp;
+    }
+    if (!refreshed) {
+      this.onUnauthorized?.();
+      return resp;
+    }
+    resp = await fetch(input, { ...init, credentials: "include" });
+    if (resp.status === 401 && !init.signal?.aborted) {
+      this.onUnauthorized?.();
+    }
+    return resp;
+  }
+
+  async login(body: {
+    password: string;
+    totp_code?: string;
+    recovery_code?: string;
+    device_label?: string;
+  }): Promise<{ device_id: string; vault_salt: string; owner_pubkey: string }> {
+    const resp = await fetch(`${this.baseURL}/api/auth/login`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return resp.json();
+  }
+
+  async logout(): Promise<void> {
+    const resp = await fetch(`${this.baseURL}/api/auth/logout`, {
+      method: "POST",
+      credentials: "include",
+    });
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+  }
+
+  async refresh(): Promise<{ status: string; device_id: string }> {
+    const resp = await fetch(`${this.baseURL}/api/auth/refresh`, {
+      method: "POST",
+      credentials: "include",
+    });
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return resp.json();
+  }
+
+  async me(): Promise<{ vault_salt: string; owner_pubkey: string } | null> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/auth/me`);
+    if (resp.status === 401) return null;
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return resp.json();
+  }
+
+  async listMachines(signal?: AbortSignal): Promise<MachineInfo[]> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/machines`, {
+      signal,
+    });
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    const data = (await resp.json()) as { machines?: MachineInfo[] };
+    return data.machines ?? [];
+  }
+
+  async revokeMachine(machineId: string): Promise<{ revoked: string }> {
+    const resp = await this.fetchWithAuth(
+      `${this.baseURL}/api/machines/${encodeURIComponent(machineId)}`,
+      {
+        method: "DELETE",
+      }
+    );
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return resp.json();
+  }
+
+  async createPairingToken(): Promise<{
+    token: string;
+    expires_at: number;
+    owner_fingerprint: string;
+    enroll_command: string;
+  }> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/machines/pairing-token`, {
+      method: "POST",
+    });
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return resp.json();
+  }
+
+  async rpc<T = unknown>(
+    machineId: string,
+    action: string,
+    payload: unknown
+  ): Promise<WireFrame<T>> {
+    const resp = await this.fetchWithAuth(
+      `${this.baseURL}/api/machines/${encodeURIComponent(machineId)}/rpc`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, payload }),
+      }
+    );
+
+    const text = await resp.text();
+    let parsed: unknown = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+
+    if (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      "type" in parsed &&
+      (parsed as { type?: unknown }).type === "rpc_response"
+    ) {
+      return parsed as WireFrame<T>;
+    }
+
+    if (!resp.ok) {
+      let message = text.trim() || `HTTP ${resp.status} ${resp.statusText}`.trim();
+      if (
+        parsed !== null &&
+        typeof parsed === "object" &&
+        "error" in parsed &&
+        typeof (parsed as { error?: unknown }).error === "string"
+      ) {
+        message = (parsed as { error: string }).error;
+      }
+      return {
+        type: "rpc_response",
+        machine_id: machineId,
+        action,
+        error: {
+          code: mapStatusToErrorCode(resp.status),
+          message,
+        },
+      };
+    }
+
+    return {
+      type: "rpc_response",
+      machine_id: machineId,
+      action,
+      error: {
+        code: "ERR_INTERNAL",
+        message: "Invalid JSON response from hub",
+      },
+    };
+  }
+
+  async streamSessions(
+    onMachineChunk: (machineId: string, mode: string, sessions: SessionSummary[]) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/machines/sessions/stream`, {
+      signal,
+    });
+    if (!resp.ok || !resp.body) return;
+
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+
+    const handleLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      try {
+        const chunk = JSON.parse(line) as {
+          machine_id?: string;
+          data?: { mode?: string; sessions?: SessionSummary[] };
+        };
+        if (chunk.machine_id && Array.isArray(chunk.data?.sessions)) {
+          onMachineChunk(
+            chunk.machine_id,
+            chunk.data.mode ?? "control",
+            chunk.data.sessions
+          );
+        }
+      } catch {
+        // ignore malformed NDJSON line
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx: number;
+        while ((idx = buf.indexOf("\n")) >= 0) {
+          handleLine(buf.slice(0, idx));
+          buf = buf.slice(idx + 1);
+        }
+      }
+      buf += dec.decode();
+      if (buf.trim()) {
+        handleLine(buf);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  connectWS(onEvent: (frame: WireFrame) => void): () => void {
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryMs = 1000;
+
+    const clearReconnectTimer = () => {
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+
+    const open = () => {
+      if (closed) return;
+      clearReconnectTimer();
+
+      const url = this.baseURL
+        ? this.baseURL.replace(/^http/i, "ws") + "/ws/client"
+        : `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/client`;
+
+      const socket = new WebSocket(url);
+      ws = socket;
+
+      socket.onopen = () => {
+        if (closed) {
+          socket.close();
+          return;
+        }
+        retryMs = 1000;
+      };
+
+      socket.onmessage = (ev) => {
+        if (closed) return;
+        try {
+          onEvent(JSON.parse(String(ev.data)) as WireFrame);
+        } catch {
+          // ignore malformed frame
+        }
+      };
+
+      socket.onclose = () => {
+        if (ws === socket) {
+          ws = null;
+        }
+        if (closed) return;
+        void (async () => {
+          const status = await this.refreshAuth();
+          if (closed) return;
+          if (status === "unauthorized") {
+            closed = true;
+            this.onUnauthorized?.();
+            return;
+          }
+          clearReconnectTimer();
+          reconnectTimer = setTimeout(open, retryMs);
+          retryMs = Math.min(retryMs * 2, 15000);
+        })();
+      };
+    };
+
+    open();
+
+    return () => {
+      closed = true;
+      clearReconnectTimer();
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.close();
+        ws = null;
+      }
+    };
+  }
+
+  async loadCachedSnapshot(): Promise<CachedSnapshot | null> {
+    if (typeof indexedDB === "undefined") return null;
+    const db = await openCacheDB();
+    try {
+      return await new Promise<CachedSnapshot | null>((resolve, reject) => {
+        const tx = db.transaction(CACHE_IDB_STORE, "readonly");
+        const req = tx.objectStore(CACHE_IDB_STORE).get(CACHE_IDB_KEY);
+        req.onsuccess = () => resolve((req.result as CachedSnapshot | undefined) ?? null);
+        req.onerror = () => reject(req.error ?? new Error("Failed to load cached snapshot"));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  async saveCachedSnapshot(snapshot: CachedSnapshot): Promise<void> {
+    if (typeof indexedDB === "undefined") return;
+    const db = await openCacheDB();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(CACHE_IDB_STORE, "readwrite");
+        tx.objectStore(CACHE_IDB_STORE).put(snapshot, CACHE_IDB_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error("Failed to save cached snapshot"));
+        tx.onabort = () => reject(tx.error ?? new Error("Snapshot cache transaction aborted"));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  async clearCachedSnapshot(): Promise<void> {
+    if (typeof indexedDB === "undefined") return;
+    const db = await openCacheDB();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(CACHE_IDB_STORE, "readwrite");
+        tx.objectStore(CACHE_IDB_STORE).delete(CACHE_IDB_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error("Failed to clear cached snapshot"));
+        tx.onabort = () => reject(tx.error ?? new Error("Snapshot cache clear transaction aborted"));
+      });
+    } finally {
+      db.close();
+    }
+  }
+}

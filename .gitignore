@@ -1,0 +1,42 @@
+# Local agent collaboration & planning artifacts (NEVER commit or push)
+PROGRESS.md
+MEMORY.md
+NEXT_STEP.md
+docs/superpowers/
+docs/plans/
+docs/specs/
+artifacts/
+
+# Secrets, keys, and local runtime state
+.env
+.env.*
+*.key
+*.pem
+*.db
+*.db-wal
+*.db-shm
+.actrl/
+config.local.yaml
+
+# Go build outputs & test caches
+/bin/
+*.exe
+*.out
+coverage.txt
+
+# Node / Web frontend
+node_modules/
+web/dist/
+internal/hub/webui/dist/*
+!internal/hub/webui/dist/.gitkeep
+packages/*/dist/
+.vite/
+*.tsbuildinfo
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

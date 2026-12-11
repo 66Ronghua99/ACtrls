@@ -1,0 +1,1114 @@
+package relay
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/cory/actrls/internal/crypto"
+	"github.com/cory/actrls/internal/hub/auth"
+	"github.com/cory/actrls/internal/hub/notify"
+	"github.com/cory/actrls/internal/hub/store"
+	"github.com/cory/actrls/internal/protocol"
+)
+
+type testHubEnv struct {
+	st         *store.Store
+	authSvc    *auth.Service
+	rt         *Router
+	srv        *httptest.Server
+	totpSecret string
+	ownerPub   ed25519.PublicKey
+	ownerPriv  ed25519.PrivateKey
+	pushSrv    *httptest.Server
+	pushHits   atomic.Int32
+	pushMu     sync.Mutex
+	pushBodies []map[string]string
+}
+
+func newTestHubEnv(t *testing.T) *testHubEnv {
+	t.Helper()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pwHash, err := crypto.HashPassword("owner-pass-123")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	totpSecret, err := crypto.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("GenerateTOTPSecret: %v", err)
+	}
+	ownerPub, ownerPriv, err := crypto.DeriveOwnerKeyFromPassphrase("vault-pass-123", []byte("0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("DeriveOwnerKeyFromPassphrase: %v", err)
+	}
+	if err := st.InitOwner(store.OwnerAuth{
+		PasswordHash:   pwHash,
+		TOTPSecret:     totpSecret,
+		VaultSalt:      []byte("0123456789abcdef"),
+		OwnerPubKey:    crypto.EncodePublicKey(ownerPub),
+		RecoveryHashes: []string{},
+		JWTSecret:      []byte("0123456789abcdef0123456789abcdef"),
+	}); err != nil {
+		t.Fatalf("InitOwner: %v", err)
+	}
+
+	env := &testHubEnv{
+		st:         st,
+		totpSecret: totpSecret,
+		ownerPub:   ownerPub,
+		ownerPriv:  ownerPriv,
+	}
+
+	env.pushSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		env.pushMu.Lock()
+		env.pushBodies = append(env.pushBodies, body)
+		env.pushMu.Unlock()
+		env.pushHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(env.pushSrv.Close)
+
+	cfg, _ := json.Marshal(map[string]string{"url": env.pushSrv.URL})
+	if err := st.SaveNotifier(store.NotifierRecord{
+		ID:         "w1",
+		Kind:       "webhook",
+		Name:       "TestWebhook",
+		ConfigJSON: string(cfg),
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("SaveNotifier: %v", err)
+	}
+
+	disp := notify.NewDispatcher(st, env.pushSrv.Client())
+	env.authSvc = auth.NewService(st, false, nil)
+	mux := http.NewServeMux()
+	env.authSvc.RegisterRoutes(mux)
+
+	env.srv = httptest.NewServer(mux)
+	t.Cleanup(env.srv.Close)
+
+	env.rt = NewRouter(st, env.authSvc, disp, env.srv.URL)
+	env.rt.RegisterRoutes(mux)
+
+	return env
+}
+
+func (e *testHubEnv) loginOwner(t *testing.T) []*http.Cookie {
+	t.Helper()
+	_, cookies := e.loginOwnerDevice(t, "TestWeb")
+	return cookies
+}
+
+func (e *testHubEnv) loginOwnerDevice(t *testing.T, label string) (string, []*http.Cookie) {
+	t.Helper()
+	code, err := crypto.ComputeTOTP(e.totpSecret, time.Now())
+	if err != nil {
+		t.Fatalf("ComputeTOTP: %v", err)
+	}
+	loginBody, _ := json.Marshal(map[string]string{
+		"password":     "owner-pass-123",
+		"totp_code":    code,
+		"device_label": label,
+	})
+	resp, err := http.Post(e.srv.URL+"/api/auth/login", "application/json", bytes.NewReader(loginBody))
+	if err != nil {
+		t.Fatalf("login request: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login status: got %d, want 200", resp.StatusCode)
+	}
+	var body struct {
+		DeviceID string `json:"device_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode login body: %v", err)
+	}
+	return body.DeviceID, resp.Cookies()
+}
+
+func (e *testHubEnv) enrollMachine(t *testing.T, cookies []*http.Cookie, name string) (string, ed25519.PublicKey, ed25519.PrivateKey) {
+	t.Helper()
+	pairReq, _ := http.NewRequest(http.MethodPost, e.srv.URL+"/api/machines/pairing-token", nil)
+	for _, c := range cookies {
+		pairReq.AddCookie(c)
+	}
+	pairResp, err := http.DefaultClient.Do(pairReq)
+	if err != nil {
+		t.Fatalf("pairing token request: %v", err)
+	}
+	defer pairResp.Body.Close()
+	if pairResp.StatusCode != http.StatusOK {
+		t.Fatalf("pairing token status: got %d, want 200", pairResp.StatusCode)
+	}
+	if cc := pairResp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("pairing token Cache-Control: got %q, want no-store", cc)
+	}
+	var pairData struct {
+		Token            string `json:"token"`
+		OwnerFingerprint string `json:"owner_fingerprint"`
+		EnrollCommand    string `json:"enroll_command"`
+	}
+	if err := json.NewDecoder(pairResp.Body).Decode(&pairData); err != nil {
+		t.Fatalf("decode pairing token: %v", err)
+	}
+	if pairData.Token == "" || !strings.Contains(pairData.EnrollCommand, "--owner-pubkey "+pairData.OwnerFingerprint) {
+		t.Fatalf("unexpected pairing response: %+v", pairData)
+	}
+
+	mPub, mPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	enrollBody, _ := json.Marshal(enrollRequest{
+		Token:         pairData.Token,
+		Name:          name,
+		OS:            "linux",
+		MachinePubKey: crypto.EncodePublicKey(mPub),
+	})
+	enrollResp, err := http.Post(e.srv.URL+"/api/machines/enroll", "application/json", bytes.NewReader(enrollBody))
+	if err != nil {
+		t.Fatalf("enroll request: %v", err)
+	}
+	defer enrollResp.Body.Close()
+	if enrollResp.StatusCode != http.StatusOK {
+		t.Fatalf("enroll status: got %d, want 200", enrollResp.StatusCode)
+	}
+	var enrollData struct {
+		MachineID   string `json:"machine_id"`
+		OwnerPubKey string `json:"owner_pubkey"`
+	}
+	if err := json.NewDecoder(enrollResp.Body).Decode(&enrollData); err != nil {
+		t.Fatalf("decode enroll response: %v", err)
+	}
+	if enrollData.MachineID == "" || enrollData.OwnerPubKey != crypto.EncodePublicKey(e.ownerPub) {
+		t.Fatalf("unexpected enroll response: %+v", enrollData)
+	}
+
+	// Reusing the one-time pairing token must fail.
+	reuseResp, err := http.Post(e.srv.URL+"/api/machines/enroll", "application/json", bytes.NewReader(enrollBody))
+	if err != nil {
+		t.Fatalf("reuse enroll request: %v", err)
+	}
+	_ = reuseResp.Body.Close()
+	if reuseResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("reused pairing token status: got %d, want 401", reuseResp.StatusCode)
+	}
+
+	return enrollData.MachineID, mPub, mPriv
+}
+
+func dialAndAuthAgent(t *testing.T, ctx context.Context, srvURL, machineID string, priv ed25519.PrivateKey) (*websocket.Conn, error) {
+	t.Helper()
+	wsURL := "ws" + strings.TrimPrefix(srvURL, "http") + "/ws/agent"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	_, rawChal, err := conn.Read(ctx)
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	var chalFrame protocol.WireFrame
+	if err := json.Unmarshal(rawChal, &chalFrame); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	var chal protocol.AuthChallenge
+	if err := json.Unmarshal(chalFrame.Payload, &chal); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+
+	sig := crypto.SignBytes(priv, crypto.ChallengeMessage(machineID, chal.Nonce, chal.Timestamp))
+	arPayload, _ := json.Marshal(protocol.AuthResponse{
+		MachineID: machineID,
+		Nonce:     chal.Nonce,
+		Timestamp: chal.Timestamp,
+		Signature: sig,
+	})
+	arBytes, _ := json.Marshal(protocol.WireFrame{Type: protocol.FrameTypeAuthResponse, Payload: arPayload})
+	if err := conn.Write(ctx, websocket.MessageText, arBytes); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+
+	_, rawOK, err := conn.Read(ctx)
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	var okFrame protocol.WireFrame
+	if err := json.Unmarshal(rawOK, &okFrame); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	if okFrame.Type != protocol.FrameTypeAuthOK || okFrame.MachineID != machineID {
+		_ = conn.CloseNow()
+		return nil, context.Canceled
+	}
+	return conn, nil
+}
+
+func TestHubEnrollHandshakeRelayAndOfflineNotify(t *testing.T) {
+	env := newTestHubEnv(t)
+
+	// 1. Owner login
+	cookies := env.loginOwner(t)
+
+	// 2 & 3. Mint pairing token and enroll machine
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "linux-box")
+
+	// 4. Machine connects over /ws/agent and completes Ed25519 challenge-response
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	defer agentConn.CloseNow()
+
+	// Mock agent RPC responder loop
+	var receivedWritePayload atomic.Value
+	agentDisconnected := make(chan struct{})
+	go func() {
+		defer close(agentDisconnected)
+		for {
+			_, raw, err := agentConn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var req protocol.WireFrame
+			if err := json.Unmarshal(raw, &req); err != nil || req.Type != protocol.FrameTypeRPCRequest {
+				continue
+			}
+			var respPayload json.RawMessage
+			switch req.Action {
+			case protocol.ActionListSessions:
+				respPayload = json.RawMessage(`[{"session_id":"s1","title":"Refactor router","status":"idle"}]`)
+			case protocol.ActionReadMessages:
+				respPayload = json.RawMessage(`[{"seq":1,"role":"assistant","markdown":"hello"}]`)
+			case protocol.ActionSendPrompt:
+				receivedWritePayload.Store(string(req.Payload))
+				var signedEnv protocol.SignedWriteEnvelope
+				if err := json.Unmarshal(req.Payload, &signedEnv); err != nil {
+					respPayload = json.RawMessage(`{"ok":false}`)
+				} else {
+					canon, err := protocol.CanonicalWriteBytes(signedEnv)
+					if err == nil && crypto.VerifyBytes(env.ownerPub, canon, signedEnv.OwnerSig) {
+						respPayload = json.RawMessage(`{"accepted":true}`)
+					} else {
+						respPayload = json.RawMessage(`{"accepted":false}`)
+					}
+				}
+			default:
+				respPayload = json.RawMessage(`{}`)
+			}
+			respBytes, _ := json.Marshal(protocol.WireFrame{
+				Type:      protocol.FrameTypeRPCResponse,
+				ID:        req.ID,
+				Action:    req.Action,
+				MachineID: machineID,
+				Payload:   respPayload,
+			})
+			if err := agentConn.Write(ctx, websocket.MessageText, respBytes); err != nil {
+				return
+			}
+		}
+	}()
+
+	// 5. List machines -> online == true
+	listReq, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/api/machines", nil)
+	for _, c := range cookies {
+		listReq.AddCookie(c)
+	}
+	listResp, err := http.DefaultClient.Do(listReq)
+	if err != nil {
+		t.Fatalf("list machines: %v", err)
+	}
+	if listResp.StatusCode != http.StatusOK || listResp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("list machines headers/status invalid: %d %q", listResp.StatusCode, listResp.Header.Get("Cache-Control"))
+	}
+	var listData struct {
+		Machines []protocol.MachineInfo `json:"machines"`
+	}
+	if err := json.NewDecoder(listResp.Body).Decode(&listData); err != nil {
+		t.Fatalf("decode machines: %v", err)
+	}
+	_ = listResp.Body.Close()
+	if len(listData.Machines) != 1 || listData.Machines[0].ID != machineID || !listData.Machines[0].Online {
+		t.Fatalf("expected enrolled machine online=true, got %+v", listData.Machines)
+	}
+
+	// 6. Streaming fan-out (GET /api/machines/sessions/stream)
+	streamReq, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/api/machines/sessions/stream", nil)
+	for _, c := range cookies {
+		streamReq.AddCookie(c)
+	}
+	streamResp, err := http.DefaultClient.Do(streamReq)
+	if err != nil {
+		t.Fatalf("stream sessions: %v", err)
+	}
+	if streamResp.StatusCode != http.StatusOK || !strings.HasPrefix(streamResp.Header.Get("Content-Type"), "application/x-ndjson") {
+		t.Fatalf("unexpected stream response: status=%d ct=%q", streamResp.StatusCode, streamResp.Header.Get("Content-Type"))
+	}
+	scanner := bufio.NewScanner(streamResp.Body)
+	var lines []map[string]json.RawMessage
+	for scanner.Scan() {
+		var line map[string]json.RawMessage
+		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
+			t.Fatalf("invalid NDJSON line %q: %v", scanner.Text(), err)
+		}
+		lines = append(lines, line)
+	}
+	_ = streamResp.Body.Close()
+	if len(lines) != 1 || string(lines[0]["machine_id"]) != `"`+machineID+`"` || !strings.Contains(string(lines[0]["data"]), "Refactor router") {
+		t.Fatalf("unexpected stream NDJSON lines: %+v", lines)
+	}
+
+	// 7. Read RPC proxy
+	doRPC := func(body []byte) (*http.Response, protocol.WireFrame) {
+		req, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/api/machines/"+machineID+"/rpc", bytes.NewReader(body))
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("rpc request: %v", err)
+		}
+		defer resp.Body.Close()
+		var wf protocol.WireFrame
+		_ = json.NewDecoder(resp.Body).Decode(&wf)
+		return resp, wf
+	}
+
+	readBody, _ := json.Marshal(rpcHTTPRequest{
+		Action:  protocol.ActionReadMessages,
+		Payload: json.RawMessage(`{"session_id":"s1"}`),
+	})
+	readResp, readFrame := doRPC(readBody)
+	if readResp.StatusCode != http.StatusOK || readFrame.Error != nil || !strings.Contains(string(readFrame.Payload), "hello") {
+		t.Fatalf("read RPC failed: status=%d frame=%+v", readResp.StatusCode, readFrame)
+	}
+
+	// 8. Unknown action is rejected (400)
+	unknownBody, _ := json.Marshal(rpcHTTPRequest{Action: "exec_shell", Payload: json.RawMessage(`{}`)})
+	unknownResp, unknownFrame := doRPC(unknownBody)
+	if unknownResp.StatusCode != http.StatusBadRequest || unknownFrame.Error == nil || unknownFrame.Error.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected 400 ERR_BAD_REQUEST for unknown action, got status=%d frame=%+v", unknownResp.StatusCode, unknownFrame)
+	}
+
+	// 9. Unsigned / malformed control write RPC is rejected immediately (400)
+	badWriteBody, _ := json.Marshal(rpcHTTPRequest{
+		Action:  protocol.ActionSendPrompt,
+		Payload: json.RawMessage(`{"text":"unsigned"}`),
+	})
+	badResp, badFrame := doRPC(badWriteBody)
+	if badResp.StatusCode != http.StatusBadRequest || badFrame.Error == nil || badFrame.Error.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected 400 ERR_INVALID_SIGNATURE for unsigned write RPC, got status=%d frame=%+v", badResp.StatusCode, badFrame)
+	}
+
+	// Missing nonce / issued_at must also be rejected
+	incompleteEnvBody, _ := json.Marshal(rpcHTTPRequest{
+		Action:  protocol.ActionSendPrompt,
+		Payload: json.RawMessage(`{"req_id":"r1","machine_id":"` + machineID + `","action":"send_prompt","owner_sig":"sig","payload":{}}`),
+	})
+	incResp, _ := doRPC(incompleteEnvBody)
+	if incResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for incomplete signed write envelope, got %d", incResp.StatusCode)
+	}
+
+	// 10. Signed control write RPC is relayed verbatim without re-marshaling
+	signedEnv := protocol.SignedWriteEnvelope{
+		ReqID:     "req-1",
+		MachineID: machineID,
+		Action:    protocol.ActionSendPrompt,
+		IssuedAt:  time.Now().Unix(),
+		Nonce:     "nonce-123",
+		Payload:   json.RawMessage(`{"z_key":1,"a_key":"hello <world>"}`),
+	}
+	canon, err := protocol.CanonicalWriteBytes(signedEnv)
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes: %v", err)
+	}
+	signedEnv.OwnerSig = crypto.SignBytes(env.ownerPriv, canon)
+
+	// Build raw payload with deliberate custom field order to prove Hub does NOT re-marshal via SignedWriteEnvelope.
+	rawVerbatimPayload := `{"owner_sig":"` + signedEnv.OwnerSig + `","nonce":"` + signedEnv.Nonce + `","issued_at":` +
+		jsonNumber(signedEnv.IssuedAt) + `,"action":"send_prompt","machine_id":"` + machineID +
+		`","req_id":"req-1","payload":{"z_key":1,"a_key":"hello <world>"}}`
+	signedHTTPBody := []byte(`{"action":"send_prompt","payload":` + rawVerbatimPayload + `}`)
+
+	signedResp, signedFrame := doRPC(signedHTTPBody)
+	if signedResp.StatusCode != http.StatusOK || signedFrame.Error != nil || string(signedFrame.Payload) != `{"accepted":true}` {
+		t.Fatalf("signed write RPC failed: status=%d frame=%+v", signedResp.StatusCode, signedFrame)
+	}
+	gotVerbatim, _ := receivedWritePayload.Load().(string)
+	if gotVerbatim != rawVerbatimPayload {
+		t.Fatalf("signed write payload was mutated during relay:\ngot:  %s\nwant: %s", gotVerbatim, rawVerbatimPayload)
+	}
+
+	// 11. Emit session.turn_completed with 0 clients -> triggers offline webhook push (with spoofed machine_id overridden)
+	evPayload, _ := json.Marshal(protocol.TurnCompletedEvent{
+		MachineID:   "m_spoofed_id",
+		MachineName: "linux-box",
+		AgentType:   "codex",
+		ProjectName: "ACtrls",
+		SessionID:   "s1",
+		Title:       "Fix bug",
+		Status:      "idle",
+		Preview:     "All tests pass.",
+		CompletedAt: time.Now().Unix(),
+		Notify:      true,
+	})
+	evBytes, _ := json.Marshal(protocol.WireFrame{
+		Type:    protocol.FrameTypeEvent,
+		Action:  "session.turn_completed",
+		Payload: evPayload,
+	})
+	if err := agentConn.Write(ctx, websocket.MessageText, evBytes); err != nil {
+		t.Fatalf("write offline turn_completed event: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && env.pushHits.Load() == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if env.pushHits.Load() != 1 {
+		t.Fatalf("expected 1 offline push notification, got %d", env.pushHits.Load())
+	}
+	env.pushMu.Lock()
+	pushBody := env.pushBodies[0]
+	env.pushMu.Unlock()
+	expectedClickURL := env.srv.URL + "/m/" + machineID + "/s/s1"
+	if pushBody["url"] != expectedClickURL {
+		t.Fatalf("expected push URL %q (authenticated machine ID), got %q", expectedClickURL, pushBody["url"])
+	}
+
+	// 12. Connected client WS receives live events and suppresses offline push
+	clientWSURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/client"
+	header := http.Header{}
+	for _, c := range cookies {
+		header.Add("Cookie", c.Name+"="+c.Value)
+	}
+	clientConn, _, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{HTTPHeader: header})
+	if err != nil {
+		t.Fatalf("client ws dial: %v", err)
+	}
+	defer clientConn.CloseNow()
+
+	// Wait briefly for server to register client connection before sending event
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		env.rt.mu.RLock()
+		n := len(env.rt.clients)
+		env.rt.mu.RUnlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := agentConn.Write(ctx, websocket.MessageText, evBytes); err != nil {
+		t.Fatalf("write live turn_completed event: %v", err)
+	}
+	_, clientRaw, err := clientConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("client ws read: %v", err)
+	}
+	var liveFrame protocol.WireFrame
+	if err := json.Unmarshal(clientRaw, &liveFrame); err != nil {
+		t.Fatalf("unmarshal live frame: %v", err)
+	}
+	if liveFrame.Type != protocol.FrameTypeEvent || liveFrame.Action != "session.turn_completed" || liveFrame.MachineID != machineID {
+		t.Fatalf("unexpected live event frame: %+v", liveFrame)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if env.pushHits.Load() != 1 {
+		t.Fatalf("expected offline push to be suppressed when client is connected, got %d hits", env.pushHits.Load())
+	}
+
+	// 13. Revoking nonexistent machine returns 404 JSON
+	notFoundReq, _ := http.NewRequest(http.MethodDelete, env.srv.URL+"/api/machines/m_does_not_exist", nil)
+	for _, c := range cookies {
+		notFoundReq.AddCookie(c)
+	}
+	notFoundResp, err := http.DefaultClient.Do(notFoundReq)
+	if err != nil {
+		t.Fatalf("revoke nonexistent: %v", err)
+	}
+	_ = notFoundResp.Body.Close()
+	if notFoundResp.StatusCode != http.StatusNotFound || notFoundResp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected 404 no-store for nonexistent machine, got %d %q", notFoundResp.StatusCode, notFoundResp.Header.Get("Cache-Control"))
+	}
+
+	// 14. Revoke enrolled machine -> disconnects active WS and rejects reconnect
+	revokeReq, _ := http.NewRequest(http.MethodDelete, env.srv.URL+"/api/machines/"+machineID, nil)
+	for _, c := range cookies {
+		revokeReq.AddCookie(c)
+	}
+	revokeResp, err := http.DefaultClient.Do(revokeReq)
+	if err != nil {
+		t.Fatalf("revoke machine: %v", err)
+	}
+	_ = revokeResp.Body.Close()
+	if revokeResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on revoke machine, got %d", revokeResp.StatusCode)
+	}
+
+	select {
+	case <-agentDisconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected agent websocket to be disconnected upon revocation")
+	}
+
+	reconnCtx, reconnCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer reconnCancel()
+	if conn, err := dialAndAuthAgent(t, reconnCtx, env.srv.URL, machineID, mPriv); err == nil {
+		_ = conn.CloseNow()
+		t.Fatalf("expected revoked machine reconnect to be rejected")
+	}
+}
+
+func TestStreamSessionsEmptyPayloadHandled(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "empty-payload-box")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	defer agentConn.CloseNow()
+
+	go func() {
+		_, raw, err := agentConn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var req protocol.WireFrame
+		_ = json.Unmarshal(raw, &req)
+		respBytes, _ := json.Marshal(protocol.WireFrame{
+			Type:      protocol.FrameTypeRPCResponse,
+			ID:        req.ID,
+			Action:    req.Action,
+			MachineID: machineID,
+			Payload:   nil, // empty payload must serialize as null
+		})
+		_ = agentConn.Write(ctx, websocket.MessageText, respBytes)
+	}()
+
+	req, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/api/machines/sessions/stream", nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("stream request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	scanner := bufio.NewScanner(resp.Body)
+	if !scanner.Scan() {
+		t.Fatalf("expected 1 NDJSON line, got none")
+	}
+	var line map[string]json.RawMessage
+	if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
+		t.Fatalf("invalid NDJSON line: %v", err)
+	}
+	if string(line["data"]) != "null" {
+		t.Fatalf("expected data=null for empty payload, got %s", string(line["data"]))
+	}
+}
+
+func TestAgentWSRateLimitsFailedHandshakes(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	machineID, _, _ := env.enrollMachine(t, cookies, "rate-limit-box")
+	_, wrongPriv, _ := crypto.GenerateEd25519Keypair()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// publicLimiter allows 15 failures before lockout
+	for i := 0; i < 15; i++ {
+		conn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, wrongPriv)
+		if err == nil {
+			_ = conn.CloseNow()
+			t.Fatalf("expected invalid signature handshake to fail on attempt %d", i+1)
+		}
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/agent"
+	conn, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err == nil {
+		_ = conn.CloseNow()
+		t.Fatalf("expected rate-limited /ws/agent dial to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		var code int
+		if resp != nil {
+			code = resp.StatusCode
+		}
+		t.Fatalf("expected 429 Too Many Requests after repeated failed handshakes, got %d (err=%v)", code, err)
+	}
+}
+
+func TestClientWSOriginCheckAndSlowClientIsolation(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	clientWSURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/client"
+
+	// 1. Cross-origin upgrade must be rejected (403)
+	badHeader := http.Header{}
+	for _, c := range cookies {
+		badHeader.Add("Cookie", c.Name+"="+c.Value)
+	}
+	badHeader.Set("Origin", "https://evil.example")
+	conn, resp, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{HTTPHeader: badHeader})
+	if err == nil {
+		_ = conn.CloseNow()
+		t.Fatalf("expected cross-origin /ws/client upgrade to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		var code int
+		if resp != nil {
+			code = resp.StatusCode
+		}
+		t.Fatalf("expected 403 Forbidden for cross-origin /ws/client, got %d", code)
+	}
+
+	// 2. Connect a healthy client and verify a full/slow client does not block broadcastToClients
+	goodHeader := http.Header{}
+	for _, c := range cookies {
+		goodHeader.Add("Cookie", c.Name+"="+c.Value)
+	}
+	healthyConn, _, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{HTTPHeader: goodHeader})
+	if err != nil {
+		t.Fatalf("healthy client dial: %v", err)
+	}
+	defer healthyConn.CloseNow()
+
+	// Wait for healthy client registration
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		env.rt.mu.RLock()
+		n := len(env.rt.clients)
+		env.rt.mu.RUnlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Inject a synthetic slow client whose send buffer is already completely full and has no reader/writer draining it
+	slowConn, _, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{HTTPHeader: goodHeader})
+	if err != nil {
+		t.Fatalf("slow client dial: %v", err)
+	}
+	defer slowConn.CloseNow()
+
+	syntheticSlow := &clientConn{
+		id:     "slow-client",
+		conn:   slowConn,
+		send:   make(chan []byte, 1),
+		closed: make(chan struct{}),
+	}
+	syntheticSlow.send <- []byte(`{"occupied":true}`)
+	env.rt.mu.Lock()
+	env.rt.clients[syntheticSlow.id] = syntheticSlow
+	env.rt.mu.Unlock()
+	defer func() {
+		env.rt.mu.Lock()
+		delete(env.rt.clients, syntheticSlow.id)
+		env.rt.mu.Unlock()
+	}()
+
+	start := time.Now()
+	delivered := env.rt.broadcastToClients(protocol.WireFrame{
+		Type:      protocol.FrameTypeEvent,
+		Action:    "machine.status",
+		MachineID: "m_test",
+		Payload:   json.RawMessage(`{"online":true}`),
+	})
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("broadcastToClients blocked on slow client (%v)", time.Since(start))
+	}
+	if delivered < 1 {
+		t.Fatalf("expected healthy client delivery, got %d", delivered)
+	}
+
+	// Synthetic slow client must have been closed on overflow
+	select {
+	case <-syntheticSlow.closed:
+	default:
+		t.Fatalf("expected overflowing slow client to be closed")
+	}
+
+	// Healthy client receives the broadcast frame immediately
+	_, msg, err := healthyConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("healthy client read: %v", err)
+	}
+	if !strings.Contains(string(msg), `"machine.status"`) {
+		t.Fatalf("unexpected message on healthy client: %s", string(msg))
+	}
+}
+
+func jsonNumber(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func TestRevokeDeviceDisconnectsClientWSAndReenablesPush(t *testing.T) {
+	env := newTestHubEnv(t)
+
+	devAID, devACookies := env.loginOwnerDevice(t, "PhoneA")
+	_, devBCookies := env.loginOwnerDevice(t, "AdminB")
+
+	machineID, _, mPriv := env.enrollMachine(t, devBCookies, "push-box")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	defer agentConn.CloseNow()
+
+	// Connect /ws/client as Device A
+	clientWSURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/client"
+	headerA := http.Header{}
+	for _, c := range devACookies {
+		headerA.Add("Cookie", c.Name+"="+c.Value)
+	}
+	clientA, _, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{HTTPHeader: headerA})
+	if err != nil {
+		t.Fatalf("dial client A: %v", err)
+	}
+	defer clientA.CloseNow()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		env.rt.mu.RLock()
+		n := len(env.rt.clients)
+		env.rt.mu.RUnlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	evPayload, _ := json.Marshal(protocol.TurnCompletedEvent{
+		MachineName: "push-box",
+		AgentType:   "codex",
+		ProjectName: "ACtrls",
+		SessionID:   "s1",
+		Title:       "Check push",
+		Status:      "idle",
+		Preview:     "Done",
+		CompletedAt: time.Now().Unix(),
+		Notify:      true,
+	})
+	evBytes, _ := json.Marshal(protocol.WireFrame{
+		Type:    protocol.FrameTypeEvent,
+		Action:  "session.turn_completed",
+		Payload: evPayload,
+	})
+
+	// While Device A is connected, live event arrives on WS and offline push is suppressed
+	if err := agentConn.Write(ctx, websocket.MessageText, evBytes); err != nil {
+		t.Fatalf("write live event: %v", err)
+	}
+	if _, _, err := clientA.Read(ctx); err != nil {
+		t.Fatalf("expected Device A to receive live event: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if env.pushHits.Load() != 0 {
+		t.Fatalf("expected 0 offline pushes while Device A connected, got %d", env.pushHits.Load())
+	}
+
+	// Start reading from Device A to detect server-initiated disconnect
+	clientAClosed := make(chan error, 1)
+	go func() {
+		_, _, rErr := clientA.Read(ctx)
+		clientAClosed <- rErr
+	}()
+
+	// Revoke Device A using Device B
+	revReq, _ := http.NewRequest(http.MethodDelete, env.srv.URL+"/api/auth/devices/"+devAID, nil)
+	for _, c := range devBCookies {
+		revReq.AddCookie(c)
+	}
+	revResp, err := http.DefaultClient.Do(revReq)
+	if err != nil {
+		t.Fatalf("revoke device A: %v", err)
+	}
+	_ = revResp.Body.Close()
+	if revResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 revoking device A, got %d", revResp.StatusCode)
+	}
+
+	select {
+	case rErr := <-clientAClosed:
+		if rErr == nil {
+			t.Fatalf("expected Device A websocket read to fail after revocation")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected Device A websocket to be disconnected upon revocation")
+	}
+
+	env.rt.mu.RLock()
+	remainingClients := len(env.rt.clients)
+	env.rt.mu.RUnlock()
+	if remainingClients != 0 {
+		t.Fatalf("expected 0 active clients after revoking Device A, got %d", remainingClients)
+	}
+
+	// Emitting turn_completed now must trigger offline push notification
+	if err := agentConn.Write(ctx, websocket.MessageText, evBytes); err != nil {
+		t.Fatalf("write offline event after revoke: %v", err)
+	}
+	pushDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(pushDeadline) && env.pushHits.Load() == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if env.pushHits.Load() != 1 {
+		t.Fatalf("expected offline push to be re-enabled after device revocation, got %d hits", env.pushHits.Load())
+	}
+
+	// Connect Device B and verify revoke-all disconnects it too
+	headerB := http.Header{}
+	for _, c := range devBCookies {
+		headerB.Add("Cookie", c.Name+"="+c.Value)
+	}
+	clientB, _, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{HTTPHeader: headerB})
+	if err != nil {
+		t.Fatalf("dial client B: %v", err)
+	}
+	defer clientB.CloseNow()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		env.rt.mu.RLock()
+		n := len(env.rt.clients)
+		env.rt.mu.RUnlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	clientBClosed := make(chan error, 1)
+	go func() {
+		_, _, rErr := clientB.Read(ctx)
+		clientBClosed <- rErr
+	}()
+
+	revAllReq, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/api/auth/devices/revoke-all", nil)
+	for _, c := range devBCookies {
+		revAllReq.AddCookie(c)
+	}
+	revAllResp, err := http.DefaultClient.Do(revAllReq)
+	if err != nil {
+		t.Fatalf("revoke-all: %v", err)
+	}
+	_ = revAllResp.Body.Close()
+	if revAllResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 revoke-all, got %d", revAllResp.StatusCode)
+	}
+
+	select {
+	case rErr := <-clientBClosed:
+		if rErr == nil {
+			t.Fatalf("expected Device B websocket to close on revoke-all")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected Device B websocket to be disconnected on revoke-all")
+	}
+}
+
+func TestCancelHTTPRPCContextKeepsAgentWSAlive(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "cancel-rpc-box")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	defer agentConn.CloseNow()
+
+	slowStarted := make(chan struct{}, 1)
+	agentLoopDone := make(chan error, 1)
+	go func() {
+		for {
+			_, raw, rErr := agentConn.Read(ctx)
+			if rErr != nil {
+				agentLoopDone <- rErr
+				return
+			}
+			var req protocol.WireFrame
+			if err := json.Unmarshal(raw, &req); err != nil || req.Type != protocol.FrameTypeRPCRequest {
+				continue
+			}
+			if req.Action == protocol.ActionReadMessages {
+				select {
+				case slowStarted <- struct{}{}:
+				default:
+				}
+				// Intentionally do not reply so caller cancels HTTP context mid-RPC.
+				continue
+			}
+			respBytes, _ := json.Marshal(protocol.WireFrame{
+				Type:      protocol.FrameTypeRPCResponse,
+				ID:        req.ID,
+				Action:    req.Action,
+				MachineID: machineID,
+				Payload:   json.RawMessage(`[{"session_id":"still-alive"}]`),
+			})
+			if wErr := agentConn.Write(ctx, websocket.MessageText, respBytes); wErr != nil {
+				agentLoopDone <- wErr
+				return
+			}
+		}
+	}()
+
+	// 1. Send slow RPC with cancellable HTTP context, then cancel it while in flight
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	slowBody, _ := json.Marshal(rpcHTTPRequest{
+		Action:  protocol.ActionReadMessages,
+		Payload: json.RawMessage(`{"session_id":"slow"}`),
+	})
+	slowReq, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, env.srv.URL+"/api/machines/"+machineID+"/rpc", bytes.NewReader(slowBody))
+	for _, c := range cookies {
+		slowReq.AddCookie(c)
+	}
+
+	httpErrCh := make(chan error, 1)
+	go func() {
+		resp, doErr := http.DefaultClient.Do(slowReq)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		httpErrCh <- doErr
+	}()
+
+	select {
+	case <-slowStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for agent to receive slow RPC")
+	}
+
+	reqCancel()
+
+	select {
+	case doErr := <-httpErrCh:
+		if doErr == nil {
+			t.Fatalf("expected canceled HTTP RPC request to return an error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("canceled HTTP RPC did not abort promptly")
+	}
+
+	// 2. Also verify callRPC with an already-canceled context does not touch/kill the agent WS
+	env.rt.mu.RLock()
+	mc := env.rt.machines[machineID]
+	env.rt.mu.RUnlock()
+	if mc == nil {
+		t.Fatalf("expected machine %s to remain registered after HTTP RPC cancellation", machineID)
+	}
+	preCanceled, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if _, err := mc.callRPC(preCanceled, protocol.ActionListSessions, json.RawMessage(`{}`)); err == nil {
+		t.Fatalf("expected error for pre-canceled callRPC context")
+	}
+
+	// 3. Subsequent normal HTTP RPC on the same machine must succeed
+	okBody, _ := json.Marshal(rpcHTTPRequest{
+		Action:  protocol.ActionListSessions,
+		Payload: json.RawMessage(`{}`),
+	})
+	okReq, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/api/machines/"+machineID+"/rpc", bytes.NewReader(okBody))
+	for _, c := range cookies {
+		okReq.AddCookie(c)
+	}
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatalf("follow-up RPC request failed: %v", err)
+	}
+	defer okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on follow-up RPC after canceled request, got %d", okResp.StatusCode)
+	}
+	var wf protocol.WireFrame
+	if err := json.NewDecoder(okResp.Body).Decode(&wf); err != nil {
+		t.Fatalf("decode follow-up RPC response: %v", err)
+	}
+	if !strings.Contains(string(wf.Payload), "still-alive") {
+		t.Fatalf("unexpected follow-up RPC payload: %s", string(wf.Payload))
+	}
+
+	select {
+	case loopErr := <-agentLoopDone:
+		t.Fatalf("agent websocket unexpectedly closed: %v", loopErr)
+	default:
+	}
+}
+
+func TestAgentWSPreAuthReadLimitRejectsOversizedFrame(t *testing.T) {
+	env := newTestHubEnv(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wsURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/agent"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial /ws/agent: %v", err)
+	}
+	defer conn.CloseNow()
+
+	// Read challenge frame
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatalf("read challenge: %v", err)
+	}
+
+	// Send > 4096 bytes before authentication; server must close the connection.
+	oversized := bytes.Repeat([]byte("A"), 8192)
+	_ = conn.Write(ctx, websocket.MessageText, oversized)
+	if _, _, err := conn.Read(ctx); err == nil {
+		t.Fatalf("expected server to reject oversized pre-auth /ws/agent frame")
+	}
+}

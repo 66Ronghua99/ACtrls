@@ -1,0 +1,1487 @@
+package watcher
+
+import (
+	"context"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/cory/actrls/internal/agent/adapters"
+	"github.com/cory/actrls/internal/agent/adapters/codex"
+	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/agent/store"
+	"github.com/cory/actrls/internal/agent/tmux"
+	"github.com/cory/actrls/internal/protocol"
+	"github.com/fsnotify/fsnotify"
+)
+
+type recordedEvent struct {
+	action  string
+	payload any
+}
+
+type eventRecorder struct {
+	mu     sync.Mutex
+	events []recordedEvent
+}
+
+func (r *eventRecorder) emit(_ context.Context, action string, payload any) error {
+	r.mu.Lock()
+	r.events = append(r.events, recordedEvent{action: action, payload: payload})
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *eventRecorder) snapshot() []recordedEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]recordedEvent, len(r.events))
+	copy(out, r.events)
+	return out
+}
+
+func (r *eventRecorder) countAction(action string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, ev := range r.events {
+		if ev.action == action {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *eventRecorder) reset() {
+	r.mu.Lock()
+	r.events = nil
+	r.mu.Unlock()
+}
+
+type mockTmux struct {
+	mu         sync.Mutex
+	panes      []tmux.PaneInfo
+	listCalls  int
+	sentPrompt []string
+	sentKeys   []string
+}
+
+func (m *mockTmux) setPanes(panes []tmux.PaneInfo) {
+	m.mu.Lock()
+	m.panes = append([]tmux.PaneInfo(nil), panes...)
+	m.mu.Unlock()
+}
+
+func (m *mockTmux) ListPanes(ctx context.Context) ([]tmux.PaneInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.listCalls++
+	out := make([]tmux.PaneInfo, len(m.panes))
+	copy(out, m.panes)
+	return out, nil
+}
+
+func (m *mockTmux) SendPrompt(_ context.Context, paneID, text string) error {
+	m.mu.Lock()
+	m.sentPrompt = append(m.sentPrompt, paneID+":"+text)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockTmux) SendQuickKey(_ context.Context, paneID, key string) error {
+	m.mu.Lock()
+	m.sentKeys = append(m.sentKeys, paneID+":"+key)
+	m.mu.Unlock()
+	return nil
+}
+
+func appendLine(t *testing.T, path, line string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open for append: %v", err)
+	}
+	if _, err := f.WriteString(line + "\n"); err != nil {
+		_ = f.Close()
+		t.Fatalf("append line: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close appended file: %v", err)
+	}
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func newTestCodexManager(t *testing.T, sessDir, projDir string, tb TmuxBridge, rec *eventRecorder) (*Manager, *store.StateStore, *config.Config) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("open state store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := &config.Config{
+		MachineID:        "m1",
+		MachineName:      "linux-1",
+		AllowedRoots:     []string{projDir},
+		EnabledCLIs:      []string{"codex"},
+		IdleThresholdSec: 120,
+		GraceWindowSec:   1,
+	}
+	mgr := NewManager(cfg, st, tb, []adapters.AgentAdapter{codex.New(sessDir, "codex")}, rec.emit)
+	// Disable host macOS HID polling in unit tests for deterministic behavior.
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+	return mgr, st, cfg
+}
+
+func TestWatcherBaselineReasoningRemoteReplyAndRule1(t *testing.T) {
+	sessDir := t.TempDir()
+	projDir := t.TempDir()
+	fpath := filepath.Join(sessDir, "rollout-1.jsonl")
+	initial := strings.Join([]string{
+		`{"type":"session_meta","payload":{"session_id":"s1","cwd":"` + projDir + `"}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Hi"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Old answer"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(fpath, []byte(initial), 0o644); err != nil {
+		t.Fatalf("write initial fixture: %v", err)
+	}
+
+	rec := &eventRecorder{}
+	mgr, st, _ := newTestCodexManager(t, sessDir, projDir, &mockTmux{}, rec)
+
+	// 1. Initial baseline scan -> zero unread, zero notifications.
+	mgr.scanAll(context.Background(), true)
+	list, err := mgr.ListSessions(context.Background())
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(list) != 1 || list[0].HasUnread {
+		t.Fatalf("baseline must not mark unread: %+v", list)
+	}
+	if got := rec.snapshot(); len(got) != 0 {
+		t.Fatalf("baseline must emit 0 events, got %+v", got)
+	}
+
+	// 2. Appending reasoning/tool lines -> zero unread, zero notifications.
+	appendLine(t, fpath, `{"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"hidden thoughts"}]}}`)
+	appendLine(t, fpath, `{"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"ls"}}`)
+	appendLine(t, fpath, `{"type":"response_item","payload":{"type":"function_call_output","output":"file.txt"}}`)
+	mgr.scanAll(context.Background(), false)
+
+	list, _ = mgr.ListSessions(context.Background())
+	if len(list) != 1 || list[0].HasUnread {
+		t.Fatalf("reasoning/tool lines must not mark unread: %+v", list)
+	}
+	if got := rec.snapshot(); len(got) != 0 {
+		t.Fatalf("reasoning/tool lines must emit 0 events, got %+v", got)
+	}
+
+	// 3. Remote-origin reply -> marks unread + emits session.updated & session.turn_completed + resets origin.
+	if err := st.MarkRemoteOrigin("codex", "s1", true); err != nil {
+		t.Fatalf("MarkRemoteOrigin: %v", err)
+	}
+	appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"New completed reply"}]}}`)
+	mgr.scanAll(context.Background(), false)
+
+	if rec.countAction("session.turn_completed") != 1 {
+		t.Fatalf("expected 1 session.turn_completed, got %+v", rec.snapshot())
+	}
+	if rec.countAction("session.updated") < 1 {
+		t.Fatalf("expected at least 1 session.updated, got %+v", rec.snapshot())
+	}
+	for _, ev := range rec.snapshot() {
+		if ev.action == "session.updated" {
+			summary, ok := ev.payload.(protocol.SessionSummary)
+			if !ok || !summary.HasUnread || summary.SessionID != "s1" {
+				t.Fatalf("unexpected session.updated payload: %#v", ev.payload)
+			}
+		}
+		if ev.action == "session.turn_completed" {
+			tcEv, ok := ev.payload.(protocol.TurnCompletedEvent)
+			if !ok || !tcEv.Notify || tcEv.SessionID != "s1" || tcEv.Preview != "New completed reply" {
+				t.Fatalf("unexpected session.turn_completed payload: %#v", ev.payload)
+			}
+		}
+	}
+	curSt, err := st.Get("codex", "s1")
+	if err != nil || curSt == nil {
+		t.Fatalf("state Get: %v", err)
+	}
+	if curSt.LastOrigin != "local" {
+		t.Fatalf("expected LastOrigin reset to local after remote notify, got %q", curSt.LastOrigin)
+	}
+	if !curSt.HasUnread() {
+		t.Fatalf("expected session to be unread after remote reply")
+	}
+
+	// 4. Rule 1: appending a new user turn clears prior unread automatically without notifying.
+	rec.reset()
+	appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Follow-up local question"}]}}`)
+	mgr.scanAll(context.Background(), false)
+
+	list, _ = mgr.ListSessions(context.Background())
+	if len(list) != 1 || list[0].HasUnread {
+		t.Fatalf("Rule 1 should clear prior unread after new user turn: %+v", list)
+	}
+	if rec.countAction("session.turn_completed") != 0 {
+		t.Fatalf("new user turn must not emit session.turn_completed, got %+v", rec.snapshot())
+	}
+}
+
+func TestWatcherGraceWindowLiveTmuxPresence(t *testing.T) {
+	t.Run("notifies when idle persists after grace", func(t *testing.T) {
+		sessDir := t.TempDir()
+		projDir := t.TempDir()
+		fpath := filepath.Join(sessDir, "rollout-grace-notify.jsonl")
+		if err := os.WriteFile(fpath, []byte(
+			`{"type":"session_meta","payload":{"session_id":"g1","cwd":"`+projDir+`"}}`+"\n"+
+				`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"start"}]}}`+"\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mt := &mockTmux{}
+		mt.setPanes([]tmux.PaneInfo{{
+			PaneID:         "%1",
+			SessionName:    "dev",
+			CurrentCommand: "codex",
+			CurrentPath:    projDir,
+			Attached:       true,
+			ClientIdleSec:  5, // active (< 120s) -> enters grace window
+		}})
+		rec := &eventRecorder{}
+		mgr, _, _ := newTestCodexManager(t, sessDir, projDir, mt, rec)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.scanAll(ctx, true)
+
+		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done while user stepped away"}]}}`)
+		mgr.scanAll(ctx, false)
+		// Duplicate scan while grace timer is running must not spawn duplicate grace notifications.
+		mgr.scanAll(ctx, false)
+
+		if rec.countAction("session.turn_completed") != 0 {
+			t.Fatalf("must wait for grace window before notifying, got %+v", rec.snapshot())
+		}
+
+		// Simulate idle increasing during grace window (no local typing).
+		mt.setPanes([]tmux.PaneInfo{{
+			PaneID:         "%1",
+			SessionName:    "dev",
+			CurrentCommand: "codex",
+			CurrentPath:    projDir,
+			Attached:       true,
+			ClientIdleSec:  7,
+		}})
+
+		waitForCondition(t, 3*time.Second, func() bool {
+			return rec.countAction("session.turn_completed") == 1
+		}, "grace window turn_completed notification")
+
+		// Ensure no duplicate notification arrives.
+		time.Sleep(150 * time.Millisecond)
+		if got := rec.countAction("session.turn_completed"); got != 1 {
+			t.Fatalf("expected exactly 1 turn_completed after duplicate scans, got %d", got)
+		}
+	})
+
+	t.Run("auto-reads when live tmux activity observed during grace", func(t *testing.T) {
+		sessDir := t.TempDir()
+		projDir := t.TempDir()
+		fpath := filepath.Join(sessDir, "rollout-grace-active.jsonl")
+		if err := os.WriteFile(fpath, []byte(
+			`{"type":"session_meta","payload":{"session_id":"g2","cwd":"`+projDir+`"}}`+"\n"+
+				`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"start"}]}}`+"\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mt := &mockTmux{}
+		mt.setPanes([]tmux.PaneInfo{{
+			PaneID:         "%2",
+			SessionName:    "dev",
+			CurrentCommand: "codex",
+			CurrentPath:    projDir,
+			Attached:       true,
+			ClientIdleSec:  10,
+		}})
+		rec := &eventRecorder{}
+		mgr, st, _ := newTestCodexManager(t, sessDir, projDir, mt, rec)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.scanAll(ctx, true)
+
+		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done while user actively typing"}]}}`)
+		mgr.scanAll(ctx, false)
+
+		// User types in tmux during the grace window -> ClientIdleSec resets to 0.
+		mt.setPanes([]tmux.PaneInfo{{
+			PaneID:         "%2",
+			SessionName:    "dev",
+			CurrentCommand: "codex",
+			CurrentPath:    projDir,
+			Attached:       true,
+			ClientIdleSec:  0,
+		}})
+
+		waitForCondition(t, 3*time.Second, func() bool {
+			cur, err := st.Get("codex", "g2")
+			return err == nil && cur != nil && !cur.HasUnread()
+		}, "auto-read after live tmux keyboard activity")
+
+		if got := rec.countAction("session.turn_completed"); got != 0 {
+			t.Fatalf("active local tmux typing must auto-read with 0 turn_completed, got %d", got)
+		}
+	})
+
+	t.Run("cancels grace timer cleanly on ctx cancel without notifying", func(t *testing.T) {
+		sessDir := t.TempDir()
+		projDir := t.TempDir()
+		fpath := filepath.Join(sessDir, "rollout-grace-cancel.jsonl")
+		if err := os.WriteFile(fpath, []byte(
+			`{"type":"session_meta","payload":{"session_id":"g3","cwd":"`+projDir+`"}}`+"\n"+
+				`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"start"}]}}`+"\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mt := &mockTmux{}
+		mt.setPanes([]tmux.PaneInfo{{
+			PaneID:         "%3",
+			SessionName:    "dev",
+			CurrentCommand: "codex",
+			CurrentPath:    projDir,
+			Attached:       true,
+			ClientIdleSec:  5,
+		}})
+		rec := &eventRecorder{}
+		mgr, _, cfg := newTestCodexManager(t, sessDir, projDir, mt, rec)
+		cfg.GraceWindowSec = 10
+
+		ctx, cancel := context.WithCancel(context.Background())
+		mgr.scanAll(ctx, true)
+
+		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Cancelled grace reply"}]}}`)
+		mgr.scanAll(ctx, false)
+
+		// Cancel context immediately while grace timer is pending.
+		cancel()
+		mgr.graceWG.Wait()
+
+		if got := rec.countAction("session.turn_completed"); got != 0 {
+			t.Fatalf("cancelled grace timer must not emit turn_completed, got %d", got)
+		}
+	})
+
+	t.Run("skips notification if already marked read before grace expires", func(t *testing.T) {
+		sessDir := t.TempDir()
+		projDir := t.TempDir()
+		fpath := filepath.Join(sessDir, "rollout-grace-read.jsonl")
+		if err := os.WriteFile(fpath, []byte(
+			`{"type":"session_meta","payload":{"session_id":"g4","cwd":"`+projDir+`"}}`+"\n"+
+				`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"start"}]}}`+"\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mt := &mockTmux{}
+		mt.setPanes([]tmux.PaneInfo{{
+			PaneID:         "%4",
+			SessionName:    "dev",
+			CurrentCommand: "codex",
+			CurrentPath:    projDir,
+			Attached:       true,
+			ClientIdleSec:  5,
+		}})
+		rec := &eventRecorder{}
+		mgr, st, _ := newTestCodexManager(t, sessDir, projDir, mt, rec)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.scanAll(ctx, true)
+
+		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Read before grace ends"}]}}`)
+		mgr.scanAll(ctx, false)
+
+		// User marks read remotely while grace timer is sleeping, and tmux becomes idle.
+		if err := st.MarkRead("codex", "g4", 2); err != nil {
+			t.Fatal(err)
+		}
+		mt.setPanes([]tmux.PaneInfo{{
+			PaneID:         "%4",
+			SessionName:    "dev",
+			CurrentCommand: "codex",
+			CurrentPath:    projDir,
+			Attached:       true,
+			ClientIdleSec:  50,
+		}})
+
+		mgr.graceWG.Wait()
+		if got := rec.countAction("session.turn_completed"); got != 0 {
+			t.Fatalf("already-read session must not notify after grace, got %d", got)
+		}
+	})
+}
+
+func TestWatcherReadMessagesPagination(t *testing.T) {
+	sessDir := t.TempDir()
+	projDir := t.TempDir()
+	fpath := filepath.Join(sessDir, "rollout-page.jsonl")
+	content := strings.Join([]string{
+		`{"type":"session_meta","payload":{"session_id":"p1","cwd":"` + projDir + `"}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"m1"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"m2"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"m3"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"m4"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"m5"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(fpath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, _, _ := newTestCodexManager(t, sessDir, projDir, &mockTmux{}, &eventRecorder{})
+	mgr.scanAll(context.Background(), true)
+
+	// Last 2 messages overall.
+	msgs, err := mgr.ReadMessages(context.Background(), "codex", "p1", 0, 2)
+	if err != nil {
+		t.Fatalf("ReadMessages: %v", err)
+	}
+	if len(msgs) != 2 || msgs[0].Seq != 4 || msgs[1].Seq != 5 {
+		t.Fatalf("expected seqs [4,5], got %+v", msgs)
+	}
+
+	// Before seq 4, limit 2 -> seqs [2, 3].
+	msgs, err = mgr.ReadMessages(context.Background(), "codex", "p1", 4, 2)
+	if err != nil {
+		t.Fatalf("ReadMessages beforeSeq: %v", err)
+	}
+	if len(msgs) != 2 || msgs[0].Seq != 2 || msgs[1].Seq != 3 {
+		t.Fatalf("expected seqs [2,3], got %+v", msgs)
+	}
+
+	// Before seq 1 -> empty non-nil slice.
+	msgs, err = mgr.ReadMessages(context.Background(), "codex", "p1", 1, 10)
+	if err != nil {
+		t.Fatalf("ReadMessages empty: %v", err)
+	}
+	if msgs == nil || len(msgs) != 0 {
+		t.Fatalf("expected non-nil empty slice, got %#v", msgs)
+	}
+
+	// Unknown session -> empty non-nil slice.
+	msgs, err = mgr.ReadMessages(context.Background(), "codex", "missing", 0, 10)
+	if err != nil || msgs == nil || len(msgs) != 0 {
+		t.Fatalf("expected non-nil empty slice for missing session, got %#v err=%v", msgs, err)
+	}
+
+	// Deleted transcript file -> empty non-nil slice (no error).
+	if err := os.Remove(fpath); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err = mgr.ReadMessages(context.Background(), "codex", "p1", 0, 10)
+	if err != nil || msgs == nil || len(msgs) != 0 {
+		t.Fatalf("expected non-nil empty slice when file deleted, got %#v err=%v", msgs, err)
+	}
+}
+
+func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
+	sessDir := t.TempDir()
+	projDir := t.TempDir()
+	fpath := filepath.Join(sessDir, "rollout-run.jsonl")
+	if err := os.WriteFile(fpath, []byte(
+		`{"type":"session_meta","payload":{"session_id":"r1","cwd":"`+projDir+`"}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"init"}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Helper script that sleeps until signalled so we can test busy lock, RPC ctx independence, and abort.
+	binPath := filepath.Join(t.TempDir(), "fake-codex.sh")
+	script := "#!/bin/sh\nsleep 30\n"
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:        "m1",
+		MachineName:      "linux-1",
+		AllowedRoots:     []string{projDir},
+		EnabledCLIs:      []string{"codex"},
+		IdleThresholdSec: 120,
+		GraceWindowSec:   1,
+	}
+	rec := &eventRecorder{}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(sessDir, binPath)}, rec.emit)
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+
+	mgr.scanAll(context.Background(), true)
+
+	// SendPrompt with a short-lived RPC context that cancels right after SendPrompt returns.
+	rpcCtx, rpcCancel := context.WithCancel(context.Background())
+	if rpcErr := mgr.SendPrompt(rpcCtx, "codex", "r1", "continue work", ""); rpcErr != nil {
+		t.Fatalf("SendPrompt failed: %v", rpcErr)
+	}
+	rpcCancel()
+
+	// Process must remain alive past the cancelled RPC context!
+	time.Sleep(100 * time.Millisecond)
+	key := mgr.runs.Key("codex", "r1")
+	if !mgr.runs.IsRunning(key) {
+		t.Fatalf("managed run was killed when short-lived RPC context cancelled")
+	}
+
+	// Second SendPrompt while running must fail with ErrSessionBusy.
+	busyErr := mgr.SendPrompt(context.Background(), "codex", "r1", "concurrent prompt", "")
+	if busyErr == nil || busyErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected ErrSessionBusy, got %+v", busyErr)
+	}
+
+	// AbortSession must terminate the running process cleanly.
+	if abortErr := mgr.AbortSession(context.Background(), "codex", "r1"); abortErr != nil {
+		t.Fatalf("AbortSession failed: %v", abortErr)
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		return !mgr.runs.IsRunning(key)
+	}, "managed run to stop after AbortSession")
+
+	// Disallowed project root must be rejected even if cached.
+	cfg.AllowedRoots = []string{t.TempDir()}
+	forbidErr := mgr.SendPrompt(context.Background(), "codex", "r1", "blocked", "")
+	if forbidErr == nil || forbidErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden for project outside allowed_roots, got %+v", forbidErr)
+	}
+}
+
+func TestWatcherStartNestedFSNotifyLiveAppendAndCleanShutdown(t *testing.T) {
+	sessDir := t.TempDir()
+	projDir := t.TempDir()
+
+	// Pre-existing nested directory (depth 3: 2026/12/02).
+	nestedExisting := filepath.Join(sessDir, "2026", "12", "02")
+	if err := os.MkdirAll(nestedExisting, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existingFile := filepath.Join(nestedExisting, "rollout-existing.jsonl")
+	if err := os.WriteFile(existingFile, []byte(
+		`{"type":"session_meta","payload":{"session_id":"s-exist","cwd":"`+projDir+`"}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Hello"}]}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Baseline reply"}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binPath := filepath.Join(t.TempDir(), "fake-codex-bg.sh")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:        "m1",
+		MachineName:      "linux-1",
+		AllowedRoots:     []string{projDir},
+		EnabledCLIs:      []string{"codex"},
+		IdleThresholdSec: 120,
+		GraceWindowSec:   1,
+	}
+	rec := &eventRecorder{}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(sessDir, binPath)}, rec.emit)
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+	mgr.debounceInterval = 80 * time.Millisecond
+	mgr.fallbackInterval = 10 * time.Second // force detection via fsnotify, not ticker
+
+	ctx, cancel := context.WithCancel(context.Background())
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- mgr.Start(ctx)
+	}()
+
+	// Wait for initial baseline scan to populate the existing session without unread/notifications.
+	waitForCondition(t, 3*time.Second, func() bool {
+		mgr.mu.RLock()
+		_, ok := mgr.sessions[mgr.runs.Key("codex", "s-exist")]
+		mgr.mu.RUnlock()
+		return ok
+	}, "initial baseline discovery of s-exist")
+
+	if got := rec.snapshot(); len(got) != 0 {
+		t.Fatalf("baseline Start must emit 0 events, got %+v", got)
+	}
+
+	// Append a live reply to the existing nested transcript -> fsnotify must detect it!
+	appendLine(t, existingFile, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Live fsnotify append"}]}}`)
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		return rec.countAction("session.turn_completed") >= 1
+	}, "fsnotify detection of live append in nested directory")
+
+	// Create a brand new nested directory after Start -> fsnotify.Create must add it and detect writes!
+	nestedNew := filepath.Join(sessDir, "2026", "12", "03")
+	if err := os.MkdirAll(nestedNew, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newFile := filepath.Join(nestedNew, "rollout-new.jsonl")
+	if err := os.WriteFile(newFile, []byte(
+		`{"type":"session_meta","payload":{"session_id":"s-new","cwd":"`+projDir+`"}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"New nested"}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		mgr.mu.RLock()
+		_, ok := mgr.sessions[mgr.runs.Key("codex", "s-new")]
+		mgr.mu.RUnlock()
+		return ok
+	}, "fsnotify discovery of newly created nested subdir session")
+
+	// Append assistant reply inside the newly created nested subdir.
+	prevCount := rec.countAction("session.turn_completed")
+	appendLine(t, newFile, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Reply in brand new subdir"}]}}`)
+	waitForCondition(t, 3*time.Second, func() bool {
+		return rec.countAction("session.turn_completed") > prevCount
+	}, "fsnotify detection of append inside newly created nested subdir")
+
+	// Start a managed background run so shutdown verifies AbortAll cleans up child processes.
+	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "s-new", "long task", ""); rpcErr != nil {
+		t.Fatalf("SendPrompt during Start: %v", rpcErr)
+	}
+	runKey := mgr.runs.Key("codex", "s-new")
+	if !mgr.runs.IsRunning(runKey) {
+		t.Fatalf("expected managed run to be active before shutdown")
+	}
+
+	// Cancel context -> Start must abort active runs and return cleanly.
+	cancel()
+	select {
+	case err := <-startDone:
+		if err != context.Canceled {
+			t.Fatalf("expected context.Canceled from Start, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Start did not shut down cleanly")
+	}
+
+	if mgr.runs.IsRunning(runKey) {
+		t.Fatalf("expected all managed runs to be aborted on shutdown")
+	}
+}
+
+func TestWatcherPrunesDisappearedSessionsAndTmuxRouting(t *testing.T) {
+	sessDir := t.TempDir()
+	projDir := t.TempDir()
+	fpath := filepath.Join(sessDir, "rollout-tmux.jsonl")
+	if err := os.WriteFile(fpath, []byte(
+		`{"type":"session_meta","payload":{"session_id":"t1","cwd":"`+projDir+`"}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mt := &mockTmux{}
+	mt.setPanes([]tmux.PaneInfo{{
+		PaneID:         "%9",
+		SessionName:    "work",
+		CurrentCommand: "codex",
+		CurrentPath:    projDir,
+		Attached:       true,
+		ClientIdleSec:  2,
+	}})
+	rec := &eventRecorder{}
+	mgr, _, _ := newTestCodexManager(t, sessDir, projDir, mt, rec)
+
+	// Calling ListSessions before Start must still run initial baseline without unread flood.
+	list, err := mgr.ListSessions(context.Background())
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(list) != 1 || list[0].HasUnread || list[0].ControlMode != "local_tmux" || list[0].PaneID != "%9" {
+		t.Fatalf("unexpected baseline tmux session: %+v", list)
+	}
+	if len(rec.snapshot()) != 0 {
+		t.Fatalf("expected 0 events on first ListSessions baseline, got %+v", rec.snapshot())
+	}
+
+	// SendPrompt and AbortSession route through TmuxBridge for local_tmux sessions.
+	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "t1", "run tests", ""); rpcErr != nil {
+		t.Fatalf("tmux SendPrompt: %v", rpcErr)
+	}
+	if rpcErr := mgr.AbortSession(context.Background(), "codex", "t1"); rpcErr != nil {
+		t.Fatalf("tmux AbortSession: %v", rpcErr)
+	}
+	mt.mu.Lock()
+	gotPrompts := append([]string(nil), mt.sentPrompt...)
+	gotKeys := append([]string(nil), mt.sentKeys...)
+	mt.mu.Unlock()
+	if len(gotPrompts) != 1 || gotPrompts[0] != "%9:run tests" {
+		t.Fatalf("expected tmux SendPrompt to %%9, got %v", gotPrompts)
+	}
+	if len(gotKeys) != 1 || gotKeys[0] != "%9:C-c" {
+		t.Fatalf("expected tmux AbortSession C-c to %%9, got %v", gotKeys)
+	}
+
+	// Removing transcript from disk prunes session on next scan.
+	if err := os.Remove(fpath); err != nil {
+		t.Fatal(err)
+	}
+	list, err = mgr.ListSessions(context.Background())
+	if err != nil {
+		t.Fatalf("ListSessions after remove: %v", err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("expected disappeared session to be pruned, got %+v", list)
+	}
+}
+
+func TestWatcherCreateSessionUsesLifecycleContext(t *testing.T) {
+	sessDir := t.TempDir()
+	projDir := t.TempDir()
+	binPath := filepath.Join(t.TempDir(), "fake-codex-new.sh")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m1",
+		MachineName:  "linux-1",
+		AllowedRoots: []string{projDir},
+		EnabledCLIs:  []string{"codex"},
+	}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(sessDir, binPath)}, nil)
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+
+	// Reject disallowed root.
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", t.TempDir(), "hello", ""); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden, got %+v", rpcErr)
+	}
+
+	// CreateSession with short-lived RPC ctx must keep running after RPC ctx cancels.
+	rpcCtx, rpcCancel := context.WithCancel(context.Background())
+	summary, rpcErr := mgr.CreateSession(rpcCtx, "codex", projDir, "start task", "")
+	if rpcErr != nil {
+		t.Fatalf("CreateSession failed: %v", rpcErr)
+	}
+	rpcCancel()
+
+	if summary == nil || summary.Status != "running" || summary.ControlMode != "managed" || summary.SessionID == "" {
+		t.Fatalf("unexpected CreateSession summary: %+v", summary)
+	}
+	time.Sleep(100 * time.Millisecond)
+	tmpKey := mgr.runs.Key("codex", summary.SessionID)
+	if !mgr.runs.IsRunning(tmpKey) {
+		t.Fatalf("CreateSession managed run died when RPC ctx cancelled")
+	}
+
+	if abortErr := mgr.AbortSession(context.Background(), "codex", summary.SessionID); abortErr != nil {
+		t.Fatalf("AbortSession(pendingID) failed: %v", abortErr)
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		return !mgr.runs.IsRunning(tmpKey)
+	}, "pending create run to stop after AbortSession")
+}
+
+func TestWatcherStaleTmuxPaneTOCTOU(t *testing.T) {
+	sessDir := t.TempDir()
+	projDir := t.TempDir()
+	fpath := filepath.Join(sessDir, "rollout-stale-tmux.jsonl")
+	if err := os.WriteFile(fpath, []byte(
+		`{"type":"session_meta","payload":{"session_id":"st1","cwd":"`+projDir+`"}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Name fake binary "codex" so adapter.BinaryName() == "codex".
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "codex")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mt := &mockTmux{}
+	mt.setPanes([]tmux.PaneInfo{{
+		PaneID:         "%10",
+		SessionName:    "dev",
+		CurrentCommand: "codex",
+		CurrentPath:    projDir,
+		Attached:       true,
+		ClientIdleSec:  2,
+	}})
+
+	cfg := &config.Config{
+		MachineID:        "m1",
+		MachineName:      "linux-1",
+		AllowedRoots:     []string{projDir},
+		EnabledCLIs:      []string{"codex"},
+		IdleThresholdSec: 120,
+		GraceWindowSec:   1,
+	}
+	mgr := NewManager(cfg, st, mt, []adapters.AgentAdapter{codex.New(sessDir, binPath)}, nil)
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+
+	mgr.scanAll(context.Background(), true)
+
+	// User exits codex CLI -> pane %10 now runs zsh!
+	mt.setPanes([]tmux.PaneInfo{{
+		PaneID:         "%10",
+		SessionName:    "dev",
+		CurrentCommand: "zsh",
+		CurrentPath:    projDir,
+		Attached:       true,
+		ClientIdleSec:  0,
+	}})
+
+	// 1. AbortSession MUST NOT send C-c to zsh; must return ErrNotFound.
+	abortErr := mgr.AbortSession(context.Background(), "codex", "st1")
+	if abortErr == nil || abortErr.Code != protocol.ErrNotFound {
+		t.Fatalf("expected ErrNotFound when pane switched to zsh, got %+v", abortErr)
+	}
+	mt.mu.Lock()
+	gotKeys := append([]string(nil), mt.sentKeys...)
+	mt.mu.Unlock()
+	if len(gotKeys) != 0 {
+		t.Fatalf("AbortSession must never send keys to zsh pane, got %v", gotKeys)
+	}
+
+	// Re-associate pane %10 with codex, then switch it to zsh before SendPrompt.
+	mt.setPanes([]tmux.PaneInfo{{
+		PaneID:         "%10",
+		SessionName:    "dev",
+		CurrentCommand: "codex",
+		CurrentPath:    projDir,
+		Attached:       true,
+		ClientIdleSec:  2,
+	}})
+	mgr.scanAll(context.Background(), false)
+
+	mt.setPanes([]tmux.PaneInfo{{
+		PaneID:         "%10",
+		SessionName:    "dev",
+		CurrentCommand: "zsh",
+		CurrentPath:    projDir,
+		Attached:       true,
+		ClientIdleSec:  0,
+	}})
+
+	// 2. SendPrompt MUST NOT paste into zsh; must fall back cleanly to managed RunFollowUp.
+	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "st1", "rm -rf /not-for-shell", ""); rpcErr != nil {
+		t.Fatalf("SendPrompt fallback to managed failed: %+v", rpcErr)
+	}
+	mt.mu.Lock()
+	gotPrompts := append([]string(nil), mt.sentPrompt...)
+	mt.mu.Unlock()
+	if len(gotPrompts) != 0 {
+		t.Fatalf("SendPrompt must never paste into zsh pane, got %v", gotPrompts)
+	}
+	runKey := mgr.runs.Key("codex", "st1")
+	if !mgr.runs.IsRunning(runKey) {
+		t.Fatalf("expected SendPrompt fallback to start managed run")
+	}
+	if rpcErr := mgr.AbortSession(context.Background(), "codex", "st1"); rpcErr != nil {
+		t.Fatalf("AbortSession on managed fallback run failed: %+v", rpcErr)
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		return !mgr.runs.IsRunning(runKey)
+	}, "managed fallback run to exit")
+
+	// 3. Pane still running codex but moved to a disallowed directory -> SendPrompt fails closed.
+	disallowedDir := t.TempDir()
+	mt.setPanes([]tmux.PaneInfo{{
+		PaneID:         "%10",
+		SessionName:    "dev",
+		CurrentCommand: "codex",
+		CurrentPath:    projDir,
+		Attached:       true,
+		ClientIdleSec:  2,
+	}})
+	mgr.scanAll(context.Background(), false)
+
+	mt.setPanes([]tmux.PaneInfo{{
+		PaneID:         "%10",
+		SessionName:    "dev",
+		CurrentCommand: "codex",
+		CurrentPath:    disallowedDir,
+		Attached:       true,
+		ClientIdleSec:  2,
+	}})
+	forbidErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked", "")
+	if forbidErr == nil || forbidErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden when live tmux pane path is disallowed, got %+v", forbidErr)
+	}
+
+	// 4. Empty ProjectPath in cached session must be rejected by SendPrompt.
+	mgr.mu.Lock()
+	cs := mgr.sessions[runKey]
+	cs.rec.ProjectPath = ""
+	cs.rec.Status = "idle"
+	mgr.sessions[runKey] = cs
+	mgr.mu.Unlock()
+
+	emptyPathErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked empty path", "")
+	if emptyPathErr == nil || emptyPathErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden for empty ProjectPath, got %+v", emptyPathErr)
+	}
+}
+
+func TestWatcherSendPromptCancelsActiveGraceTimer(t *testing.T) {
+	sessDir := t.TempDir()
+	projDir := t.TempDir()
+	fpath := filepath.Join(sessDir, "rollout-grace-sendprompt.jsonl")
+	if err := os.WriteFile(fpath, []byte(
+		`{"type":"session_meta","payload":{"session_id":"gc1","cwd":"`+projDir+`"}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"start"}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mt := &mockTmux{}
+	mt.setPanes([]tmux.PaneInfo{{
+		PaneID:         "%11",
+		SessionName:    "dev",
+		CurrentCommand: "codex",
+		CurrentPath:    projDir,
+		Attached:       true,
+		ClientIdleSec:  5,
+	}})
+	rec := &eventRecorder{}
+	mgr, _, cfg := newTestCodexManager(t, sessDir, projDir, mt, rec)
+	cfg.GraceWindowSec = 2
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.scanAll(ctx, true)
+
+	// Assistant replies -> enters 2s grace window.
+	appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First reply"}]}}`)
+	mgr.scanAll(ctx, false)
+
+	// Simulate user stepping away (would notify if grace timer were allowed to expire).
+	mt.setPanes([]tmux.PaneInfo{{
+		PaneID:         "%11",
+		SessionName:    "dev",
+		CurrentCommand: "codex",
+		CurrentPath:    projDir,
+		Attached:       true,
+		ClientIdleSec:  40,
+	}})
+
+	// SendPrompt must cancel the active grace timer immediately.
+	start := time.Now()
+	if rpcErr := mgr.SendPrompt(ctx, "codex", "gc1", "follow up", ""); rpcErr != nil {
+		t.Fatalf("SendPrompt failed: %+v", rpcErr)
+	}
+	mgr.graceWG.Wait()
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("expected SendPrompt to cancel grace timer immediately, waited %v", elapsed)
+	}
+	if got := rec.countAction("session.turn_completed"); got != 0 {
+		t.Fatalf("cancelled grace timer must not emit stale turn_completed, got %d", got)
+	}
+}
+
+func TestWatcherGraceWindowLastContentSeqAlignment(t *testing.T) {
+	t.Run("mark read at LastContentSeq suppresses grace even when LatestAssistantSeq is higher", func(t *testing.T) {
+		sessDir := t.TempDir()
+		projDir := t.TempDir()
+		fpath := filepath.Join(sessDir, "rollout-seq-align-read.jsonl")
+		if err := os.WriteFile(fpath, []byte(
+			`{"type":"session_meta","payload":{"session_id":"seq1","cwd":"`+projDir+`"}}`+"\n"+
+				`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"start"}]}}`+"\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mt := &mockTmux{}
+		mt.setPanes([]tmux.PaneInfo{{
+			PaneID:         "%20",
+			SessionName:    "dev",
+			CurrentCommand: "codex",
+			CurrentPath:    projDir,
+			Attached:       true,
+			ClientIdleSec:  5,
+		}})
+		rec := &eventRecorder{}
+		mgr, st, _ := newTestCodexManager(t, sessDir, projDir, mt, rec)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.scanAll(ctx, true)
+
+		// Advance LastContentSeq to 2 while status is running, then append duplicate assistant
+		// text at seq 3 so rec.LatestAssistantSeq == 3 while st.LastContentSeq remains 2.
+		key := mgr.runs.Key("codex", "seq1")
+		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Repeated reply"}]}}`)
+		if _, _, err := st.SyncSessionBaselineOrUpdate("codex", "seq1", 2, "Repeated reply", 1, false); err != nil {
+			t.Fatal(err)
+		}
+		mgr.mu.Lock()
+		cs := mgr.sessions[key]
+		cs.rec.Status = "running"
+		mgr.sessions[key] = cs
+		mgr.mu.Unlock()
+
+		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Repeated reply"}]}}`)
+		mgr.scanAll(ctx, false)
+
+		curSt, err := st.Get("codex", "seq1")
+		if err != nil || curSt == nil || curSt.LastContentSeq != 2 {
+			t.Fatalf("expected LastContentSeq=2 while LatestAssistantSeq=3, got %+v err=%v", curSt, err)
+		}
+
+		// Mark read at LastContentSeq (2) before grace expires; tmux becomes idle.
+		if err := st.MarkRead("codex", "seq1", 2); err != nil {
+			t.Fatal(err)
+		}
+		mt.setPanes([]tmux.PaneInfo{{
+			PaneID:         "%20",
+			SessionName:    "dev",
+			CurrentCommand: "codex",
+			CurrentPath:    projDir,
+			Attached:       true,
+			ClientIdleSec:  50,
+		}})
+
+		mgr.graceWG.Wait()
+		if got := rec.countAction("session.turn_completed"); got != 0 {
+			t.Fatalf("MarkRead at LastContentSeq=2 must suppress grace notification, got %d", got)
+		}
+	})
+
+	t.Run("auto-read marks LastContentSeq without overshooting or clobbering newer turn", func(t *testing.T) {
+		sessDir := t.TempDir()
+		projDir := t.TempDir()
+		fpath := filepath.Join(sessDir, "rollout-seq-align-auto.jsonl")
+		if err := os.WriteFile(fpath, []byte(
+			`{"type":"session_meta","payload":{"session_id":"seq2","cwd":"`+projDir+`"}}`+"\n"+
+				`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"start"}]}}`+"\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mt := &mockTmux{}
+		mt.setPanes([]tmux.PaneInfo{{
+			PaneID:         "%21",
+			SessionName:    "dev",
+			CurrentCommand: "codex",
+			CurrentPath:    projDir,
+			Attached:       true,
+			ClientIdleSec:  10,
+		}})
+		rec := &eventRecorder{}
+		mgr, st, _ := newTestCodexManager(t, sessDir, projDir, mt, rec)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.scanAll(ctx, true)
+
+		key := mgr.runs.Key("codex", "seq2")
+		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Repeated reply"}]}}`)
+		if _, _, err := st.SyncSessionBaselineOrUpdate("codex", "seq2", 2, "Repeated reply", 1, false); err != nil {
+			t.Fatal(err)
+		}
+		mgr.mu.Lock()
+		cs := mgr.sessions[key]
+		cs.rec.Status = "running"
+		mgr.sessions[key] = cs
+		mgr.mu.Unlock()
+
+		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Repeated reply"}]}}`)
+		mgr.scanAll(ctx, false)
+
+		// User types locally during grace -> DecisionAutoRead should advance LastReadSeq to targetSeq=2 (NOT 3).
+		mt.setPanes([]tmux.PaneInfo{{
+			PaneID:         "%21",
+			SessionName:    "dev",
+			CurrentCommand: "codex",
+			CurrentPath:    projDir,
+			Attached:       true,
+			ClientIdleSec:  0,
+		}})
+		mgr.graceWG.Wait()
+
+		curSt, err := st.Get("codex", "seq2")
+		if err != nil || curSt == nil {
+			t.Fatalf("state Get: %v", err)
+		}
+		if curSt.LastReadSeq != 2 {
+			t.Fatalf("expected auto-read LastReadSeq=2 (LastContentSeq), got %d", curSt.LastReadSeq)
+		}
+		if got := rec.countAction("session.turn_completed"); got != 0 {
+			t.Fatalf("expected 0 turn_completed on auto-read, got %d", got)
+		}
+	})
+}
+
+func TestWatcherCreateSessionConcurrentAndRemoteOriginCorrelation(t *testing.T) {
+	t.Run("concurrent CreateSession calls in same project do not collide", func(t *testing.T) {
+		sessDir := t.TempDir()
+		projDir := t.TempDir()
+		binPath := filepath.Join(t.TempDir(), "fake-codex-concurrent.sh")
+		if err := os.WriteFile(binPath, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		cfg := &config.Config{
+			MachineID:    "m1",
+			MachineName:  "linux-1",
+			AllowedRoots: []string{projDir},
+			EnabledCLIs:  []string{"codex"},
+		}
+		mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(sessDir, binPath)}, nil)
+		mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+		defer mgr.runs.AbortAll()
+
+		s1, err1 := mgr.CreateSession(context.Background(), "codex", projDir, "task 1", "")
+		if err1 != nil {
+			t.Fatalf("first CreateSession failed: %+v", err1)
+		}
+		s2, err2 := mgr.CreateSession(context.Background(), "codex", projDir, "task 2", "")
+		if err2 != nil {
+			t.Fatalf("second concurrent CreateSession failed: %+v", err2)
+		}
+		if s1.SessionID == "" || s2.SessionID == "" || s1.SessionID == s2.SessionID {
+			t.Fatalf("expected distinct non-empty pending session IDs, got %q and %q", s1.SessionID, s2.SessionID)
+		}
+
+		k1 := mgr.runs.Key("codex", s1.SessionID)
+		k2 := mgr.runs.Key("codex", s2.SessionID)
+		if !mgr.runs.IsRunning(k1) || !mgr.runs.IsRunning(k2) {
+			t.Fatalf("expected both concurrent CreateSession runs to be active")
+		}
+
+		// Aborting s1 must leave s2 running.
+		if abortErr := mgr.AbortSession(context.Background(), "codex", s1.SessionID); abortErr != nil {
+			t.Fatalf("AbortSession(s1): %+v", abortErr)
+		}
+		waitForCondition(t, 5*time.Second, func() bool {
+			return !mgr.runs.IsRunning(k1)
+		}, "first concurrent CreateSession run to stop")
+		if !mgr.runs.IsRunning(k2) {
+			t.Fatalf("aborting s1 must not stop s2")
+		}
+	})
+
+	t.Run("newly discovered session from CreateSession is marked remote-origin and notifies immediately", func(t *testing.T) {
+		sessDir := t.TempDir()
+		projDir := t.TempDir()
+		newTranscript := filepath.Join(sessDir, "rollout-created.jsonl")
+
+		binPath := filepath.Join(t.TempDir(), "fake-codex-writer.sh")
+		script := "#!/bin/sh\n" +
+			"cat <<'EOF' > '" + newTranscript + "'\n" +
+			`{"type":"session_meta","payload":{"session_id":"created-1","cwd":"` + projDir + `"}}` + "\n" +
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"build feature"}]}}` + "\n" +
+			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Feature built"}]}}` + "\n" +
+			"EOF\n"
+		if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		cfg := &config.Config{
+			MachineID:        "m1",
+			MachineName:      "linux-1",
+			AllowedRoots:     []string{projDir},
+			EnabledCLIs:      []string{"codex"},
+			IdleThresholdSec: 120,
+			GraceWindowSec:   30, // long grace window: local sessions would NOT notify immediately
+		}
+		rec := &eventRecorder{}
+		mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(sessDir, binPath)}, rec.emit)
+		// Active local desktop: local-origin sessions would enter the 30s grace window!
+		mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 2, true }
+
+		mgr.InitBaseline(context.Background())
+
+		if _, rpcErr := mgr.CreateSession(context.Background(), "codex", projDir, "build feature", ""); rpcErr != nil {
+			t.Fatalf("CreateSession failed: %+v", rpcErr)
+		}
+
+		// Remote-origin correlation must trigger immediate DecisionNotifyNow (well under 30s grace).
+		waitForCondition(t, 3*time.Second, func() bool {
+			return rec.countAction("session.turn_completed") == 1
+		}, "immediate turn_completed for remote CreateSession")
+
+		var gotEv *protocol.TurnCompletedEvent
+		for _, ev := range rec.snapshot() {
+			if ev.action == "session.turn_completed" {
+				if tc, ok := ev.payload.(protocol.TurnCompletedEvent); ok {
+					gotEv = &tc
+				}
+			}
+		}
+		if gotEv == nil || gotEv.SessionID != "created-1" || !gotEv.Notify || gotEv.Preview != "Feature built" {
+			t.Fatalf("unexpected turn_completed event: %+v", gotEv)
+		}
+	})
+}
+
+func TestWatcherReadMessagesRejectsSymlinkSwapOutsideWatchRoots(t *testing.T) {
+	sessDir := t.TempDir()
+	projDir := t.TempDir()
+	fpath := filepath.Join(sessDir, "rollout-symlink.jsonl")
+	if err := os.WriteFile(fpath, []byte(
+		`{"type":"session_meta","payload":{"session_id":"sym1","cwd":"`+projDir+`"}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"safe reply"}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, _, cfg := newTestCodexManager(t, sessDir, projDir, &mockTmux{}, &eventRecorder{})
+	mgr.scanAll(context.Background(), true)
+
+	// Sanity check: readable before swap.
+	msgs, err := mgr.ReadMessages(context.Background(), "codex", "sym1", 0, 10)
+	if err != nil || len(msgs) != 2 {
+		t.Fatalf("expected 2 messages before swap, got len=%d err=%v", len(msgs), err)
+	}
+
+	// Post-Discover symlink swap pointing to a file outside WatchRoots().
+	outsideFile := filepath.Join(t.TempDir(), "secret.jsonl")
+	if err := os.WriteFile(outsideFile, []byte(
+		`{"type":"session_meta","payload":{"session_id":"sym1","cwd":"`+projDir+`"}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"TOP SECRET"}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(fpath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, fpath); err != nil {
+		t.Fatal(err)
+	}
+
+	msgs, err = mgr.ReadMessages(context.Background(), "codex", "sym1", 0, 10)
+	if err == nil || len(msgs) != 0 {
+		t.Fatalf("expected ReadMessages to reject symlink outside WatchRoots, got msgs=%+v err=%v", msgs, err)
+	}
+
+	// Restore valid file and verify ProjectPath outside AllowedRoots is also rejected.
+	if err := os.Remove(fpath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fpath, []byte(
+		`{"type":"session_meta","payload":{"session_id":"sym1","cwd":"`+projDir+`"}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.AllowedRoots = []string{t.TempDir()}
+	msgs, err = mgr.ReadMessages(context.Background(), "codex", "sym1", 0, 10)
+	if err == nil || len(msgs) != 0 {
+		t.Fatalf("expected ReadMessages to reject project outside AllowedRoots, got msgs=%+v err=%v", msgs, err)
+	}
+}
+
+func TestHelperSIGINTProcess(t *testing.T) {
+	if os.Getenv("ACTRLS_WATCHER_SIGINT_HELPER") != "1" {
+		return
+	}
+	markerFile := os.Getenv("ACTRLS_WATCHER_SIGINT_MARKER")
+	readyFile := os.Getenv("ACTRLS_WATCHER_SIGINT_READY")
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	if readyFile != "" {
+		_ = os.WriteFile(readyFile, []byte("ready\n"), 0o644)
+	}
+	sig := <-sigCh
+	if markerFile != "" {
+		if sig == syscall.SIGINT {
+			_ = os.WriteFile(markerFile, []byte("sigint\n"), 0o644)
+		} else {
+			_ = os.WriteFile(markerFile, []byte(sig.String()+"\n"), 0o644)
+		}
+	}
+	os.Exit(0)
+}
+
+func TestWatcherPreStartRunSurvivesAndShutdownSendsGracefulSIGINT(t *testing.T) {
+	sessDir := t.TempDir()
+	projDir := t.TempDir()
+	tmpDir := t.TempDir()
+	readyFile := filepath.Join(tmpDir, "ready.log")
+	markerFile := filepath.Join(tmpDir, "signal.log")
+
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	// Wrapper invokes this Go test binary in helper mode so SIGINT handling is
+	// deterministic across macOS/Linux without /bin/sh trap quirks.
+	binPath := filepath.Join(tmpDir, "fake-codex-sigint.sh")
+	script := "#!/bin/sh\n" +
+		"export ACTRLS_WATCHER_SIGINT_HELPER=1\n" +
+		"export ACTRLS_WATCHER_SIGINT_READY='" + readyFile + "'\n" +
+		"export ACTRLS_WATCHER_SIGINT_MARKER='" + markerFile + "'\n" +
+		"exec '" + testBin + "' -test.run=^TestHelperSIGINTProcess$\n"
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m1",
+		MachineName:  "linux-1",
+		AllowedRoots: []string{projDir},
+		EnabledCLIs:  []string{"codex"},
+	}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(sessDir, binPath)}, nil)
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+
+	// Launch a managed run BEFORE Start(ctx) is invoked.
+	summary, rpcErr := mgr.CreateSession(context.Background(), "codex", projDir, "pre-start run", "")
+	if rpcErr != nil {
+		t.Fatalf("pre-Start CreateSession failed: %+v", rpcErr)
+	}
+	runKey := mgr.runs.Key("codex", summary.SessionID)
+
+	// Wait until the helper process has installed its SIGINT handler.
+	waitForCondition(t, 3*time.Second, func() bool {
+		_, statErr := os.Stat(readyFile)
+		return statErr == nil
+	}, "SIGINT helper ready")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- mgr.Start(ctx)
+	}()
+
+	// Calling Start(ctx) must NOT cancel baseCtx or kill the pre-Start managed run!
+	time.Sleep(150 * time.Millisecond)
+	if !mgr.runs.IsRunning(runKey) {
+		t.Fatalf("Start(ctx) killed a managed run launched before Start")
+	}
+
+	// Cancelling Start's ctx must run AbortAll() (delivering graceful SIGINT to -pgid)
+	// BEFORE cancelling baseCtx.
+	cancel()
+	select {
+	case err := <-startDone:
+		if err != context.Canceled {
+			t.Fatalf("expected context.Canceled from Start, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Start did not shut down cleanly")
+	}
+
+	data, err := os.ReadFile(markerFile)
+	if err != nil {
+		t.Fatalf("expected graceful SIGINT marker file, read error: %v", err)
+	}
+	if strings.TrimSpace(string(data)) != "sigint" {
+		t.Fatalf("expected marker 'sigint', got %q", strings.TrimSpace(string(data)))
+	}
+}
+
+func TestWatcherSyncAndResyncPrunesDeletedDirs(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "2026", "12")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fw, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fw.Close()
+
+	roots := []string{filepath.Clean(root)}
+	watched := make(map[string]struct{})
+	addWatchTree(fw, root, roots, watched)
+
+	cleanSub := filepath.Clean(sub)
+	if _, ok := watched[cleanSub]; !ok {
+		t.Fatalf("expected %s to be watched", cleanSub)
+	}
+
+	// Remove subdir and verify syncWatchTrees prunes the dead entry.
+	if err := os.RemoveAll(filepath.Join(root, "2026")); err != nil {
+		t.Fatal(err)
+	}
+	syncWatchTrees(fw, roots, watched)
+	if _, ok := watched[cleanSub]; ok {
+		t.Fatalf("expected deleted dir %s to be pruned from watched map", cleanSub)
+	}
+	if _, ok := watched[filepath.Clean(root)]; !ok {
+		t.Fatalf("expected existing root %s to remain watched", root)
+	}
+
+	// Recreate subdir and verify resyncWatchTrees re-adds it cleanly.
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resyncWatchTrees(fw, roots, watched)
+	if _, ok := watched[cleanSub]; !ok {
+		t.Fatalf("expected recreated dir %s to be re-watched after resync", cleanSub)
+	}
+}
+
+
+

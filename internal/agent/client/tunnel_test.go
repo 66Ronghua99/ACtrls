@@ -1,0 +1,999 @@
+package client
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/agent/files"
+	"github.com/cory/actrls/internal/agent/guard"
+	agentstore "github.com/cory/actrls/internal/agent/store"
+	"github.com/cory/actrls/internal/agent/tmux"
+	"github.com/cory/actrls/internal/crypto"
+	"github.com/cory/actrls/internal/hub/auth"
+	"github.com/cory/actrls/internal/hub/relay"
+	hubstore "github.com/cory/actrls/internal/hub/store"
+	"github.com/cory/actrls/internal/protocol"
+)
+
+type mockPromptCall struct {
+	AgentType string
+	SessionID string
+	Text      string
+	PermMode  string
+}
+
+type mockCreateCall struct {
+	AgentType   string
+	ProjectPath string
+	Text        string
+	PermMode    string
+}
+
+type mockAbortCall struct {
+	AgentType string
+	SessionID string
+}
+
+type mockSessionProvider struct {
+	mu       sync.Mutex
+	sessions []protocol.SessionSummary
+	messages map[string][]protocol.ContentMessage
+	prompts  []mockPromptCall
+	creates  []mockCreateCall
+	aborts   []mockAbortCall
+}
+
+func (m *mockSessionProvider) ListSessions(_ context.Context) ([]protocol.SessionSummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]protocol.SessionSummary, len(m.sessions))
+	copy(out, m.sessions)
+	return out, nil
+}
+
+func (m *mockSessionProvider) ReadMessages(_ context.Context, agentType, sessionID string, _ int64, _ int) ([]protocol.ContentMessage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := agentType + ":" + sessionID
+	msgs := m.messages[key]
+	out := make([]protocol.ContentMessage, len(msgs))
+	copy(out, msgs)
+	return out, nil
+}
+
+func (m *mockSessionProvider) SendPrompt(_ context.Context, agentType, sessionID, text, permMode string) *protocol.RPCError {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.prompts = append(m.prompts, mockPromptCall{
+		AgentType: agentType,
+		SessionID: sessionID,
+		Text:      text,
+		PermMode:  permMode,
+	})
+	return nil
+}
+
+func (m *mockSessionProvider) CreateSession(_ context.Context, agentType, projectPath, text, permMode string) (*protocol.SessionSummary, *protocol.RPCError) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.creates = append(m.creates, mockCreateCall{
+		AgentType:   agentType,
+		ProjectPath: projectPath,
+		Text:        text,
+		PermMode:    permMode,
+	})
+	return &protocol.SessionSummary{
+		AgentType:   agentType,
+		ProjectPath: projectPath,
+		SessionID:   "sess-created-1",
+		Title:       "New session",
+		Status:      "running",
+	}, nil
+}
+
+func (m *mockSessionProvider) AbortSession(_ context.Context, agentType, sessionID string) *protocol.RPCError {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.aborts = append(m.aborts, mockAbortCall{
+		AgentType: agentType,
+		SessionID: sessionID,
+	})
+	return nil
+}
+
+func signEnvelope(t *testing.T, ownerPriv ed25519.PrivateKey, machineID, reqID, action, nonce string, payload any) protocol.SignedWriteEnvelope {
+	t.Helper()
+	pb, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal write payload: %v", err)
+	}
+	env := protocol.SignedWriteEnvelope{
+		ReqID:     reqID,
+		MachineID: machineID,
+		Action:    action,
+		IssuedAt:  time.Now().Unix(),
+		Nonce:     nonce,
+		Payload:   pb,
+	}
+	canon, err := protocol.CanonicalWriteBytes(env)
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes: %v", err)
+	}
+	env.OwnerSig = crypto.SignBytes(ownerPriv, canon)
+	return env
+}
+
+func TestHubToAgentServerEndToEnd(t *testing.T) {
+	// 1. Start real Hub (store, auth, relay)
+	hst, err := hubstore.Open(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatalf("hubstore.Open: %v", err)
+	}
+	defer hst.Close()
+
+	pwHash, err := crypto.HashPassword("owner-pass-123")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	totpSecret, err := crypto.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("GenerateTOTPSecret: %v", err)
+	}
+	ownerPub, ownerPriv, err := crypto.DeriveOwnerKeyFromPassphrase("vault-pass-123", []byte("0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("DeriveOwnerKeyFromPassphrase: %v", err)
+	}
+	if err := hst.InitOwner(hubstore.OwnerAuth{
+		PasswordHash:   pwHash,
+		TOTPSecret:     totpSecret,
+		VaultSalt:      []byte("0123456789abcdef"),
+		OwnerPubKey:    crypto.EncodePublicKey(ownerPub),
+		RecoveryHashes: []string{},
+		JWTSecret:      []byte("0123456789abcdef0123456789abcdef"),
+	}); err != nil {
+		t.Fatalf("InitOwner: %v", err)
+	}
+
+	authSvc := auth.NewService(hst, false, nil)
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+	hubSrv := httptest.NewServer(mux)
+	defer hubSrv.Close()
+	rt := relay.NewRouter(hst, authSvc, nil, hubSrv.URL)
+	rt.RegisterRoutes(mux)
+
+	// 2. Owner login + pairing token
+	code, err := crypto.ComputeTOTP(totpSecret, time.Now())
+	if err != nil {
+		t.Fatalf("ComputeTOTP: %v", err)
+	}
+	loginBody, _ := json.Marshal(map[string]string{
+		"password":     "owner-pass-123",
+		"totp_code":    code,
+		"device_label": "TestClient",
+	})
+	lresp, err := http.Post(hubSrv.URL+"/api/auth/login", "application/json", bytes.NewReader(loginBody))
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	if lresp.StatusCode != http.StatusOK {
+		t.Fatalf("login status: got %d, want 200", lresp.StatusCode)
+	}
+	cookies := lresp.Cookies()
+	_ = lresp.Body.Close()
+
+	preq, _ := http.NewRequest(http.MethodPost, hubSrv.URL+"/api/machines/pairing-token", nil)
+	for _, c := range cookies {
+		preq.AddCookie(c)
+	}
+	presp, err := http.DefaultClient.Do(preq)
+	if err != nil {
+		t.Fatalf("pairing-token: %v", err)
+	}
+	if presp.StatusCode != http.StatusOK {
+		t.Fatalf("pairing-token status: got %d, want 200", presp.StatusCode)
+	}
+	var pairData struct {
+		Token            string `json:"token"`
+		OwnerFingerprint string `json:"owner_fingerprint"`
+	}
+	if err := json.NewDecoder(presp.Body).Decode(&pairData); err != nil {
+		t.Fatalf("decode pairing token: %v", err)
+	}
+	_ = presp.Body.Close()
+
+	// 3. Prepare project directory (allowed file, .env.local secret, symlink escape)
+	cfgDir := t.TempDir()
+	projRoot := t.TempDir()
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(projRoot, "note.md"), []byte("# Works\n"), 0o644); err != nil {
+		t.Fatalf("write note.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projRoot, ".env.local"), []byte("API_SECRET=topsecret\n"), 0o600); err != nil {
+		t.Fatalf("write .env.local: %v", err)
+	}
+	outsideSecret := filepath.Join(outsideDir, "outside.txt")
+	if err := os.WriteFile(outsideSecret, []byte("outside-data\n"), 0o644); err != nil {
+		t.Fatalf("write outside.txt: %v", err)
+	}
+	if err := os.Symlink(outsideSecret, filepath.Join(projRoot, "escape-link.txt")); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+
+	// 4. Enroll & start real TunnelClient
+	cfg, err := config.Enroll(context.Background(), config.EnrollOptions{
+		HubURL:                   hubSrv.URL,
+		Token:                    pairData.Token,
+		ExpectedOwnerFingerprint: pairData.OwnerFingerprint,
+		MachineName:              "mac-mini",
+		AllowedRoots:             []string{projRoot},
+		ConfigDir:                cfgDir,
+		HTTPClient:               hubSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("config.Enroll: %v", err)
+	}
+	_, mPriv, err := config.LoadOrCreateMachineKey(filepath.Join(cfgDir, "machine.key"))
+	if err != nil {
+		t.Fatalf("LoadOrCreateMachineKey: %v", err)
+	}
+	g, err := guard.New(cfg, filepath.Join(cfgDir, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	ast, err := agentstore.Open(filepath.Join(cfgDir, "state.db"))
+	if err != nil {
+		t.Fatalf("agentstore.Open: %v", err)
+	}
+	defer ast.Close()
+
+	mockSP := &mockSessionProvider{
+		sessions: []protocol.SessionSummary{
+			{
+				MachineID:   cfg.MachineID,
+				AgentType:   "codex",
+				ProjectName: "demo",
+				ProjectPath: projRoot,
+				SessionID:   "sess-1",
+				Title:       "Refactor tunnel",
+				Status:      "idle",
+			},
+		},
+		messages: map[string][]protocol.ContentMessage{
+			"codex:sess-1": {
+				{Seq: 1, Role: "assistant", Markdown: "Ready.", Timestamp: time.Now().Unix(), Origin: "local"},
+			},
+		},
+	}
+
+	// Start with nil SessionProvider, then bind via SetSessionProvider to exercise thread-safe setter.
+	tc := NewTunnelClient(cfg, mPriv, g, ast, tmux.NewBridge(), files.NewService(g, cfg.SecretDenyGlobs), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- tc.Run(ctx)
+	}()
+
+	callRPC := func(action string, payload any) protocol.WireFrame {
+		t.Helper()
+		pb, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload for %s: %v", action, err)
+		}
+		rb, err := json.Marshal(map[string]any{"action": action, "payload": json.RawMessage(pb)})
+		if err != nil {
+			t.Fatalf("marshal rpc body for %s: %v", action, err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, hubSrv.URL+"/api/machines/"+cfg.MachineID+"/rpc", bytes.NewReader(rb))
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("rpc %s: %v", action, err)
+		}
+		defer resp.Body.Close()
+		var wf protocol.WireFrame
+		if err := json.NewDecoder(resp.Body).Decode(&wf); err != nil {
+			t.Fatalf("decode rpc %s response: %v", action, err)
+		}
+		return wf
+	}
+
+	// Wait until agent-server finishes Ed25519 handshake and serves file_read
+	deadline := time.Now().Add(5 * time.Second)
+	connected := false
+	for time.Now().Before(deadline) {
+		wf := callRPC(protocol.ActionFileRead, map[string]string{
+			"project_path": projRoot,
+			"path":         "note.md",
+		})
+		if wf.Error == nil {
+			var fc protocol.FileContentResponse
+			if err := json.Unmarshal(wf.Payload, &fc); err != nil {
+				t.Fatalf("unmarshal FileContentResponse: %v", err)
+			}
+			if fc.Content != "# Works\n" || fc.Path != "note.md" {
+				t.Fatalf("unexpected file_read response: %+v", fc)
+			}
+			connected = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !connected {
+		t.Fatalf("agent-server did not come online within timeout")
+	}
+
+	// 5. file_read on .env.local and symlink escape must fail with ERR_PATH_FORBIDDEN
+	wfEnv := callRPC(protocol.ActionFileRead, map[string]string{
+		"project_path": projRoot,
+		"path":         ".env.local",
+	})
+	if wfEnv.Error == nil || wfEnv.Error.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for .env.local, got %+v", wfEnv.Error)
+	}
+
+	wfSym := callRPC(protocol.ActionFileRead, map[string]string{
+		"project_path": projRoot,
+		"path":         "escape-link.txt",
+	})
+	if wfSym.Error == nil || wfSym.Error.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for symlink escape, got %+v", wfSym.Error)
+	}
+
+	// 6. file_tree returns note.md and hides .env.local and escape-link.txt
+	wfTree := callRPC(protocol.ActionFileTree, map[string]any{
+		"project_path": projRoot,
+	})
+	if wfTree.Error != nil {
+		t.Fatalf("file_tree failed: %+v", wfTree.Error)
+	}
+	var treeResp struct {
+		Entries []protocol.FileTreeEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(wfTree.Payload, &treeResp); err != nil {
+		t.Fatalf("unmarshal file_tree: %v", err)
+	}
+	if len(treeResp.Entries) != 1 || treeResp.Entries[0].Name != "note.md" {
+		t.Fatalf("expected only note.md in file_tree, got %+v", treeResp.Entries)
+	}
+
+	// 7. Bind SessionProvider live, then verify list_sessions_summary (direct RPC + NDJSON stream) and read_messages
+	tc.SetSessionProvider(mockSP)
+
+	wfList := callRPC(protocol.ActionListSessions, map[string]any{})
+	if wfList.Error != nil {
+		t.Fatalf("list_sessions_summary failed: %+v", wfList.Error)
+	}
+	var listResp struct {
+		Mode     string                    `json:"mode"`
+		Sessions []protocol.SessionSummary `json:"sessions"`
+	}
+	if err := json.Unmarshal(wfList.Payload, &listResp); err != nil {
+		t.Fatalf("unmarshal list_sessions_summary: %v", err)
+	}
+	if listResp.Mode != config.ModeControl || len(listResp.Sessions) != 1 || listResp.Sessions[0].SessionID != "sess-1" {
+		t.Fatalf("unexpected list_sessions_summary response: %+v", listResp)
+	}
+
+	// Streaming fan-out via GET /api/machines/sessions/stream
+	streamReq, _ := http.NewRequest(http.MethodGet, hubSrv.URL+"/api/machines/sessions/stream", nil)
+	for _, c := range cookies {
+		streamReq.AddCookie(c)
+	}
+	streamResp, err := http.DefaultClient.Do(streamReq)
+	if err != nil {
+		t.Fatalf("sessions stream: %v", err)
+	}
+	if streamResp.StatusCode != http.StatusOK {
+		t.Fatalf("sessions stream status: got %d, want 200", streamResp.StatusCode)
+	}
+	scanner := bufio.NewScanner(streamResp.Body)
+	if !scanner.Scan() {
+		t.Fatalf("expected at least 1 NDJSON line from /api/machines/sessions/stream")
+	}
+	var streamLine struct {
+		MachineID string `json:"machine_id"`
+		Data      struct {
+			Mode     string                    `json:"mode"`
+			Sessions []protocol.SessionSummary `json:"sessions"`
+		} `json:"data"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(scanner.Bytes(), &streamLine); err != nil {
+		t.Fatalf("unmarshal stream NDJSON line: %v", err)
+	}
+	_ = streamResp.Body.Close()
+	if streamLine.Error != "" || streamLine.MachineID != cfg.MachineID || streamLine.Data.Mode != config.ModeControl || len(streamLine.Data.Sessions) != 1 || streamLine.Data.Sessions[0].SessionID != "sess-1" {
+		t.Fatalf("unexpected stream NDJSON line: %+v", streamLine)
+	}
+
+	// read_messages + mark_read + set_watch
+	wfMsgs := callRPC(protocol.ActionReadMessages, map[string]any{
+		"agent":      "codex",
+		"session_id": "sess-1",
+	})
+	if wfMsgs.Error != nil {
+		t.Fatalf("read_messages failed: %+v", wfMsgs.Error)
+	}
+	var msgsResp struct {
+		Messages []protocol.ContentMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(wfMsgs.Payload, &msgsResp); err != nil || len(msgsResp.Messages) != 1 || msgsResp.Messages[0].Markdown != "Ready." {
+		t.Fatalf("unexpected read_messages payload: %s (err=%v)", string(wfMsgs.Payload), err)
+	}
+
+	wfMark := callRPC(protocol.ActionMarkRead, map[string]any{"agent": "codex", "session_id": "sess-1", "seq": 1})
+	if wfMark.Error != nil {
+		t.Fatalf("mark_read failed: %+v", wfMark.Error)
+	}
+	wfWatch := callRPC(protocol.ActionSetWatch, map[string]any{"agent": "codex", "session_id": "sess-1", "watched": true})
+	if wfWatch.Error != nil {
+		t.Fatalf("set_watch failed: %+v", wfWatch.Error)
+	}
+	stRow, err := ast.Get("codex", "sess-1")
+	if err != nil || stRow == nil || stRow.LastReadSeq != 1 || !stRow.Watched {
+		t.Fatalf("unexpected persisted session state: %+v (err=%v)", stRow, err)
+	}
+
+	// 8. Connect /ws/client to observe live machine.status event on set_machine_mode
+	clientWSURL := "ws" + strings.TrimPrefix(hubSrv.URL, "http") + "/ws/client"
+	wsHeader := http.Header{}
+	for _, c := range cookies {
+		wsHeader.Add("Cookie", c.Name+"="+c.Value)
+	}
+	wsCtx, wsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer wsCancel()
+	clientConn, _, err := websocket.Dial(wsCtx, clientWSURL, &websocket.DialOptions{HTTPHeader: wsHeader})
+	if err != nil {
+		t.Fatalf("dial /ws/client: %v", err)
+	}
+	defer clientConn.CloseNow()
+
+	// Wait briefly for Hub to register the client WS before emitting mode change
+	time.Sleep(100 * time.Millisecond)
+
+	// 9. Valid signed set_machine_mode -> readonly succeeds & emits machine.status
+	roEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "req-ro", protocol.ActionSetMachineMode, "nonce-ro-1", map[string]string{
+		"mode": config.ModeReadOnly,
+	})
+	wfRO := callRPC(protocol.ActionSetMachineMode, roEnv)
+	if wfRO.Error != nil {
+		t.Fatalf("signed set_machine_mode readonly failed: %+v", wfRO.Error)
+	}
+	if g.Mode() != config.ModeReadOnly {
+		t.Fatalf("expected guard mode readonly, got %s", g.Mode())
+	}
+
+	// Verify live machine.status event arrived on /ws/client
+	_, evRaw, err := clientConn.Read(wsCtx)
+	if err != nil {
+		t.Fatalf("read machine.status event: %v", err)
+	}
+	var evFrame protocol.WireFrame
+	if err := json.Unmarshal(evRaw, &evFrame); err != nil {
+		t.Fatalf("unmarshal machine.status frame: %v", err)
+	}
+	var statusPayload struct {
+		MachineID string `json:"machine_id"`
+		Online    bool   `json:"online"`
+		Mode      string `json:"mode"`
+	}
+	if err := json.Unmarshal(evFrame.Payload, &statusPayload); err != nil {
+		t.Fatalf("unmarshal machine.status payload: %v", err)
+	}
+	if evFrame.Type != protocol.FrameTypeEvent || evFrame.Action != "machine.status" ||
+		statusPayload.MachineID != cfg.MachineID || !statusPayload.Online || statusPayload.Mode != config.ModeReadOnly {
+		t.Fatalf("unexpected machine.status event: frame=%+v payload=%+v", evFrame, statusPayload)
+	}
+
+	// 10. Replay of the exact same signed envelope must fail with ERR_REPLAY_NONCE
+	wfReplay := callRPC(protocol.ActionSetMachineMode, roEnv)
+	if wfReplay.Error == nil || wfReplay.Error.Code != protocol.ErrReplayNonce {
+		t.Fatalf("expected ERR_REPLAY_NONCE on replay, got %+v", wfReplay.Error)
+	}
+
+	// 11. Tampered payload (valid signature over original payload, payload altered) must fail with ERR_INVALID_SIGNATURE
+	tampered := roEnv
+	tampered.Nonce = "nonce-tampered-1"
+	tampered.Payload = json.RawMessage(`{"mode":"control"}`)
+	wfTampered := callRPC(protocol.ActionSetMachineMode, tampered)
+	if wfTampered.Error == nil || wfTampered.Error.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected ERR_INVALID_SIGNATURE on tampered payload, got %+v", wfTampered.Error)
+	}
+
+	// 12. Valid signed send_prompt while in readonly mode must fail with ERR_MACHINE_READONLY
+	promptWhileRO := signEnvelope(t, ownerPriv, cfg.MachineID, "req-prompt-ro", protocol.ActionSendPrompt, "nonce-prompt-ro", map[string]string{
+		"agent":        "codex",
+		"session_id":   "sess-1",
+		"project_path": projRoot,
+		"text":         "run tests",
+	})
+	wfPromptRO := callRPC(protocol.ActionSendPrompt, promptWhileRO)
+	if wfPromptRO.Error == nil || wfPromptRO.Error.Code != protocol.ErrMachineReadOnly {
+		t.Fatalf("expected ERR_MACHINE_READONLY in readonly mode, got %+v", wfPromptRO.Error)
+	}
+
+	// 13. Valid signed set_machine_mode -> control restores control mode
+	ctrlEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "req-ctrl", protocol.ActionSetMachineMode, "nonce-ctrl-1", map[string]string{
+		"mode": config.ModeControl,
+	})
+	wfCtrl := callRPC(protocol.ActionSetMachineMode, ctrlEnv)
+	if wfCtrl.Error != nil {
+		t.Fatalf("signed set_machine_mode control failed: %+v", wfCtrl.Error)
+	}
+	if g.Mode() != config.ModeControl {
+		t.Fatalf("expected guard mode control, got %s", g.Mode())
+	}
+
+	// 14. Valid signed send_prompt in control mode reaches mock SessionProvider & marks remote origin
+	promptOK := signEnvelope(t, ownerPriv, cfg.MachineID, "req-prompt-ok", protocol.ActionSendPrompt, "nonce-prompt-ok", map[string]string{
+		"agent":           "codex",
+		"session_id":      "sess-1",
+		"project_path":    projRoot,
+		"text":            "please fix the build",
+		"permission_mode": "workspace-write",
+	})
+	wfPromptOK := callRPC(protocol.ActionSendPrompt, promptOK)
+	if wfPromptOK.Error != nil {
+		t.Fatalf("expected signed send_prompt to succeed in control mode, got %+v", wfPromptOK.Error)
+	}
+
+	mockSP.mu.Lock()
+	promptCount := len(mockSP.prompts)
+	var gotPrompt mockPromptCall
+	if promptCount > 0 {
+		gotPrompt = mockSP.prompts[0]
+	}
+	mockSP.mu.Unlock()
+	if promptCount != 1 || gotPrompt.AgentType != "codex" || gotPrompt.SessionID != "sess-1" || gotPrompt.Text != "please fix the build" || gotPrompt.PermMode != "workspace-write" {
+		t.Fatalf("unexpected SessionProvider.SendPrompt calls: count=%d call=%+v", promptCount, gotPrompt)
+	}
+
+	stRow, err = ast.Get("codex", "sess-1")
+	if err != nil || stRow == nil || stRow.LastOrigin != "remote" {
+		t.Fatalf("expected LastOrigin=remote after send_prompt, got %+v (err=%v)", stRow, err)
+	}
+
+	// 15. Signed send_prompt with disallowed CLI or outside project path fails with ERR_PATH_FORBIDDEN
+	badCLI := signEnvelope(t, ownerPriv, cfg.MachineID, "req-bad-cli", protocol.ActionSendPrompt, "nonce-bad-cli", map[string]string{
+		"agent":        "bash",
+		"session_id":   "sess-1",
+		"project_path": projRoot,
+		"text":         "whoami",
+	})
+	wfBadCLI := callRPC(protocol.ActionSendPrompt, badCLI)
+	if wfBadCLI.Error == nil || wfBadCLI.Error.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for disallowed CLI, got %+v", wfBadCLI.Error)
+	}
+
+	badPath := signEnvelope(t, ownerPriv, cfg.MachineID, "req-bad-path", protocol.ActionSendPrompt, "nonce-bad-path", map[string]string{
+		"agent":        "codex",
+		"session_id":   "sess-1",
+		"project_path": outsideDir,
+		"text":         "inspect outside",
+	})
+	wfBadPath := callRPC(protocol.ActionSendPrompt, badPath)
+	if wfBadPath.Error == nil || wfBadPath.Error.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for outside project_path, got %+v", wfBadPath.Error)
+	}
+
+	// 16. Signed create_session & abort_session reach mock SessionProvider; disallowed abort CLI rejected
+	createEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "req-create", protocol.ActionCreateSession, "nonce-create-1", map[string]string{
+		"agent":        "codex",
+		"project_path": projRoot,
+		"text":         "start new task",
+	})
+	wfCreate := callRPC(protocol.ActionCreateSession, createEnv)
+	if wfCreate.Error != nil {
+		t.Fatalf("expected create_session to succeed, got %+v", wfCreate.Error)
+	}
+	createdRow, err := ast.Get("codex", "sess-created-1")
+	if err != nil || createdRow == nil || createdRow.LastOrigin != "remote" {
+		t.Fatalf("expected LastOrigin=remote after create_session, got %+v (err=%v)", createdRow, err)
+	}
+
+	// 17. Caller context cancellation on EmitEvent must NOT kill the shared agent WebSocket
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := tc.EmitEvent(canceledCtx, "session.updated", map[string]any{"session_id": "sess-1"}); err == nil {
+		t.Fatalf("expected EmitEvent with cancelled caller ctx to return error")
+	}
+
+	// Also simulate caller ctx cancellation while blocked on writeMu
+	tc.mu.Lock()
+	activeBefore := tc.active
+	tc.mu.Unlock()
+	if activeBefore == nil {
+		t.Fatalf("expected active tunnel connection before EmitEvent test")
+	}
+	activeBefore.writeMu.Lock()
+	queuedCtx, cancelQueued := context.WithCancel(context.Background())
+	emitErrCh := make(chan error, 1)
+	go func() {
+		emitErrCh <- tc.EmitEvent(queuedCtx, "session.updated", map[string]any{"session_id": "sess-1"})
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancelQueued()
+	activeBefore.writeMu.Unlock()
+	if err := <-emitErrCh; err == nil {
+		t.Fatalf("expected queued EmitEvent with cancelled caller ctx to return error")
+	}
+
+	// Confirm the exact same active WS connection is still alive and serving RPCs + events
+	tc.mu.Lock()
+	activeAfter := tc.active
+	tc.mu.Unlock()
+	if activeAfter != activeBefore {
+		t.Fatalf("expected shared agent WS connection to remain intact after caller ctx cancellation")
+	}
+	wfStillAlive := callRPC(protocol.ActionFileRead, map[string]string{
+		"project_path": projRoot,
+		"path":         "note.md",
+	})
+	if wfStillAlive.Error != nil {
+		t.Fatalf("expected RPC over shared WS to succeed after cancelled EmitEvent, got %+v", wfStillAlive.Error)
+	}
+	if err := tc.EmitEvent(context.Background(), "machine.status", map[string]any{
+		"machine_id": cfg.MachineID,
+		"online":     true,
+		"mode":       g.Mode(),
+	}); err != nil {
+		t.Fatalf("expected subsequent EmitEvent over shared WS to succeed, got %v", err)
+	}
+
+	abortEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "req-abort", protocol.ActionAbortSession, "nonce-abort-1", map[string]string{
+		"agent":      "codex",
+		"session_id": "sess-1",
+	})
+	wfAbort := callRPC(protocol.ActionAbortSession, abortEnv)
+	if wfAbort.Error != nil {
+		t.Fatalf("expected abort_session to succeed, got %+v", wfAbort.Error)
+	}
+
+	badAbortEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "req-bad-abort", protocol.ActionAbortSession, "nonce-bad-abort", map[string]string{
+		"agent":      "sh",
+		"session_id": "sess-1",
+	})
+	wfBadAbort := callRPC(protocol.ActionAbortSession, badAbortEnv)
+	if wfBadAbort.Error == nil || wfBadAbort.Error.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for abort_session with disallowed CLI, got %+v", wfBadAbort.Error)
+	}
+
+	// Clean shutdown of TunnelClient
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("TunnelClient.Run did not exit promptly after context cancellation")
+	}
+}
+
+func TestDispatchValidationAndActionMismatch(t *testing.T) {
+	ownerPub, ownerPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	_, mPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair machine: %v", err)
+	}
+
+	projRoot := t.TempDir()
+	cfg := &config.Config{
+		HubURL:       "https://hub.example.com/",
+		MachineID:    "m_test123",
+		MachineName:  "dev",
+		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+		Mode:         config.ModeControl,
+		AllowedRoots: []string{projRoot},
+		EnabledCLIs:  []string{"codex"},
+	}
+	g, err := guard.New(cfg, filepath.Join(t.TempDir(), "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	ast, err := agentstore.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("agentstore.Open: %v", err)
+	}
+	defer ast.Close()
+
+	tc := NewTunnelClient(cfg, mPriv, g, ast, tmux.NewBridge(), files.NewService(g, config.DefaultSecretDenyGlobs()), &mockSessionProvider{})
+
+	if got := tc.wsURL(); got != "wss://hub.example.com/ws/agent" {
+		t.Fatalf("wsURL: got %q, want wss://hub.example.com/ws/agent", got)
+	}
+
+	// EmitEvent while disconnected returns error cleanly
+	if err := tc.EmitEvent(context.Background(), "machine.status", map[string]any{"online": true}); err == nil {
+		t.Fatalf("expected EmitEvent to fail while disconnected")
+	}
+
+	// Unknown / generic shell action must be rejected
+	if _, rpcErr := tc.dispatch(context.Background(), "exec_shell", json.RawMessage(`{"cmd":"id"}`)); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for unknown action, got %+v", rpcErr)
+	}
+
+	// Action mismatch between RPC frame action and SignedWriteEnvelope.Action must fail with ERR_INVALID_SIGNATURE
+	env := signEnvelope(t, ownerPriv, cfg.MachineID, "req-mismatch", protocol.ActionAbortSession, "nonce-mismatch", map[string]string{
+		"agent":      "codex",
+		"session_id": "sess-1",
+	})
+	rawEnv, _ := json.Marshal(env)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionSendPrompt, rawEnv); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected ERR_INVALID_SIGNATURE for envelope action mismatch, got %+v", rpcErr)
+	}
+
+	// Required field validation on read/state/write RPCs
+	readMissing := []struct {
+		action  string
+		payload string
+	}{
+		{protocol.ActionReadMessages, `{"agent":"codex","session_id":""}`},
+		{protocol.ActionMarkRead, `{"agent":"","session_id":"s1","seq":1}`},
+		{protocol.ActionSetWatch, `{"agent":"codex","session_id":"   ","watched":true}`},
+		{protocol.ActionFileTree, `{"project_path":""}`},
+		{protocol.ActionFileRead, `{"project_path":"` + projRoot + `","path":""}`},
+		{protocol.ActionGitDiff, `{"project_path":""}`},
+		{protocol.ActionTmuxTail, `{"pane_id":"bad-pane","lines":10}`},
+	}
+	for _, tcCase := range readMissing {
+		if _, rpcErr := tc.dispatch(context.Background(), tcCase.action, json.RawMessage(tcCase.payload)); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("action %s with %s: expected ERR_BAD_REQUEST, got %+v", tcCase.action, tcCase.payload, rpcErr)
+		}
+	}
+
+	// Signed write with missing required text field
+	emptyTextEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "req-empty-text", protocol.ActionSendPrompt, "nonce-empty-text", map[string]string{
+		"agent":      "codex",
+		"session_id": "sess-1",
+		"text":       "   ",
+	})
+	rawEmptyText, _ := json.Marshal(emptyTextEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionSendPrompt, rawEmptyText); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for empty send_prompt text, got %+v", rpcErr)
+	}
+}
+
+type mockTmuxController struct {
+	mu           sync.Mutex
+	panes        []tmux.PaneInfo
+	tailCalls    []string
+	keyCalls     []string
+	tailOutput   string
+	captureError error
+}
+
+func (m *mockTmuxController) ListPanes(_ context.Context) ([]tmux.PaneInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]tmux.PaneInfo, len(m.panes))
+	copy(out, m.panes)
+	return out, nil
+}
+
+func (m *mockTmuxController) CaptureTail(_ context.Context, paneID string, _ int) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tailCalls = append(m.tailCalls, paneID)
+	if m.captureError != nil {
+		return "", m.captureError
+	}
+	return m.tailOutput, nil
+}
+
+func (m *mockTmuxController) SendQuickKey(_ context.Context, paneID, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.keyCalls = append(m.keyCalls, paneID+":"+key)
+	return nil
+}
+
+func TestDispatchCanonicalPayloadTamperPolicyAndTmuxScope(t *testing.T) {
+	ownerPub, ownerPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	_, mPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair machine: %v", err)
+	}
+
+	allowedRoot := t.TempDir()
+	allowedProj := filepath.Join(allowedRoot, "proj")
+	outsideDir := t.TempDir()
+	if err := os.MkdirAll(allowedProj, 0o755); err != nil {
+		t.Fatalf("mkdir allowedProj: %v", err)
+	}
+
+	cfg := &config.Config{
+		HubURL:       "https://hub.example.com",
+		MachineID:    "m_sec",
+		MachineName:  "sec-box",
+		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+		Mode:         config.ModeControl,
+		AllowedRoots: []string{allowedRoot},
+		EnabledCLIs:  []string{"codex", "omp"},
+		CLIPolicies: map[string]config.CLIPolicy{
+			"codex": {DefaultPermission: "workspace-write", AllowFullAccess: false},
+			"omp":   {DefaultPermission: "workspace-write", AllowFullAccess: true},
+		},
+	}
+	g, err := guard.New(cfg, filepath.Join(t.TempDir(), "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	ast, err := agentstore.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("agentstore.Open: %v", err)
+	}
+	defer ast.Close()
+
+	mockTmux := &mockTmuxController{
+		panes: []tmux.PaneInfo{
+			{PaneID: "%1", SessionName: "work", CurrentPath: allowedProj},
+			{PaneID: "%2", SessionName: "other", CurrentPath: outsideDir},
+			{PaneID: "%3", SessionName: "empty", CurrentPath: ""},
+		},
+		tailOutput: "tail ok\n",
+	}
+	mockSP := &mockSessionProvider{}
+	tc := NewTunnelClient(cfg, mPriv, g, ast, mockTmux, files.NewService(g, config.DefaultSecretDenyGlobs()), mockSP)
+
+	// 1. Duplicate key inside signed payload rejected with ERR_BAD_REQUEST
+	dupInnerRaw := json.RawMessage(`{"req_id":"r-dup1","machine_id":"m_sec","action":"set_machine_mode","issued_at":` +
+		jsonInt64(time.Now().Unix()) + `,"nonce":"n-dup1","payload":{"mode":"readonly","mode":"control"},"owner_sig":"sig"}`)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionSetMachineMode, dupInnerRaw); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for duplicate inner payload key, got %+v", rpcErr)
+	}
+
+	// 2. Duplicate key in outer SignedWriteEnvelope rejected with ERR_BAD_REQUEST
+	validModeEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-dup2", protocol.ActionSetMachineMode, "n-dup2", map[string]string{
+		"mode": config.ModeReadOnly,
+	})
+	dupOuterRaw := json.RawMessage(`{"req_id":"r-dup2","machine_id":"m_sec","action":"set_machine_mode","issued_at":` +
+		jsonInt64(validModeEnv.IssuedAt) + `,"nonce":"n-dup2","payload":{"mode":"readonly"},"payload":{"mode":"control"},"owner_sig":"` + validModeEnv.OwnerSig + `"}`)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionSetMachineMode, dupOuterRaw); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for duplicate outer envelope key, got %+v", rpcErr)
+	}
+
+	// 3. Tampered null payload (signature over non-null payload, payload replaced with null) -> ERR_INVALID_SIGNATURE
+	tamperedNull := validModeEnv
+	tamperedNull.Nonce = "n-null-tamper"
+	tamperedNull.Payload = json.RawMessage(`null`)
+	tamperedNullRaw, _ := json.Marshal(tamperedNull)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionSetMachineMode, tamperedNullRaw); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected ERR_INVALID_SIGNATURE for tampered null payload, got %+v", rpcErr)
+	}
+
+	// 4. Validly signed null payload -> ERR_BAD_REQUEST (payload must be JSON object)
+	signedNullEnv := protocol.SignedWriteEnvelope{
+		ReqID:     "r-null-signed",
+		MachineID: cfg.MachineID,
+		Action:    protocol.ActionSetMachineMode,
+		IssuedAt:  time.Now().Unix(),
+		Nonce:     "n-null-signed",
+		Payload:   json.RawMessage(`null`),
+	}
+	canonNull, err := protocol.CanonicalWriteBytes(signedNullEnv)
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(null): %v", err)
+	}
+	signedNullEnv.OwnerSig = crypto.SignBytes(ownerPriv, canonNull)
+	signedNullRaw, _ := json.Marshal(signedNullEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionSetMachineMode, signedNullRaw); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for signed null payload, got %+v", rpcErr)
+	}
+
+	// 5. full-access rejected when AllowFullAccess == false (both send_prompt and create_session)
+	fullPromptEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-fa-1", protocol.ActionSendPrompt, "n-fa-1", map[string]string{
+		"agent":           "codex",
+		"session_id":      "s1",
+		"project_path":    allowedProj,
+		"text":            "do it",
+		"permission_mode": "full-access",
+	})
+	rawFullPrompt, _ := json.Marshal(fullPromptEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionSendPrompt, rawFullPrompt); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for send_prompt full-access when disabled, got %+v", rpcErr)
+	}
+
+	fullCreateEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-fa-2", protocol.ActionCreateSession, "n-fa-2", map[string]string{
+		"agent":           "codex",
+		"project_path":    allowedProj,
+		"text":            "do it",
+		"permission_mode": "full-access",
+	})
+	rawFullCreate, _ := json.Marshal(fullCreateEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionCreateSession, rawFullCreate); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for create_session full-access when disabled, got %+v", rpcErr)
+	}
+
+	// full-access succeeds for omp where AllowFullAccess == true
+	ompFullCreateEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-fa-3", protocol.ActionCreateSession, "n-fa-3", map[string]string{
+		"agent":           "omp",
+		"project_path":    allowedProj,
+		"text":            "do it",
+		"permission_mode": "full-access",
+	})
+	rawOmpFullCreate, _ := json.Marshal(ompFullCreateEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionCreateSession, rawOmpFullCreate); rpcErr != nil {
+		t.Fatalf("expected create_session full-access to succeed for omp, got %+v", rpcErr)
+	}
+
+	// 6. tmux_tail scope checks: allowed pane succeeds, outside/empty pane forbidden, missing pane not found
+	resTail, rpcErr := tc.dispatch(context.Background(), protocol.ActionTmuxTail, json.RawMessage(`{"pane_id":"%1","lines":10}`))
+	if rpcErr != nil {
+		t.Fatalf("expected tmux_tail on allowed pane %%1 to succeed, got %+v", rpcErr)
+	}
+	if m, ok := resTail.(map[string]any); !ok || m["output"] != "tail ok\n" {
+		t.Fatalf("unexpected tmux_tail result: %+v", resTail)
+	}
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionTmuxTail, json.RawMessage(`{"pane_id":"%2","lines":10}`)); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for tmux_tail on outside pane %%2, got %+v", rpcErr)
+	}
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionTmuxTail, json.RawMessage(`{"pane_id":"%3","lines":10}`)); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for tmux_tail on empty-path pane %%3, got %+v", rpcErr)
+	}
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionTmuxTail, json.RawMessage(`{"pane_id":"%99","lines":10}`)); rpcErr == nil || rpcErr.Code != protocol.ErrNotFound {
+		t.Fatalf("expected ERR_NOT_FOUND for tmux_tail on missing pane %%99, got %+v", rpcErr)
+	}
+
+	// 7. tmux_send_keys scope checks: allowed pane succeeds, outside pane forbidden, missing pane not found
+	sendKeyAllowed := signEnvelope(t, ownerPriv, cfg.MachineID, "r-tk-1", protocol.ActionTmuxSendKeys, "n-tk-1", map[string]string{
+		"pane_id": "%1",
+		"key":     "y",
+	})
+	rawTK1, _ := json.Marshal(sendKeyAllowed)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionTmuxSendKeys, rawTK1); rpcErr != nil {
+		t.Fatalf("expected tmux_send_keys on allowed pane %%1 to succeed, got %+v", rpcErr)
+	}
+
+	sendKeyOutside := signEnvelope(t, ownerPriv, cfg.MachineID, "r-tk-2", protocol.ActionTmuxSendKeys, "n-tk-2", map[string]string{
+		"pane_id": "%2",
+		"key":     "y",
+	})
+	rawTK2, _ := json.Marshal(sendKeyOutside)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionTmuxSendKeys, rawTK2); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for tmux_send_keys on outside pane %%2, got %+v", rpcErr)
+	}
+
+	sendKeyMissing := signEnvelope(t, ownerPriv, cfg.MachineID, "r-tk-3", protocol.ActionTmuxSendKeys, "n-tk-3", map[string]string{
+		"pane_id": "%99",
+		"key":     "y",
+	})
+	rawTK3, _ := json.Marshal(sendKeyMissing)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionTmuxSendKeys, rawTK3); rpcErr == nil || rpcErr.Code != protocol.ErrNotFound {
+		t.Fatalf("expected ERR_NOT_FOUND for tmux_send_keys on missing pane %%99, got %+v", rpcErr)
+	}
+
+	mockTmux.mu.Lock()
+	defer mockTmux.mu.Unlock()
+	if len(mockTmux.tailCalls) != 1 || mockTmux.tailCalls[0] != "%1" {
+		t.Fatalf("expected CaptureTail called only for %%1, got %v", mockTmux.tailCalls)
+	}
+	if len(mockTmux.keyCalls) != 1 || mockTmux.keyCalls[0] != "%1:y" {
+		t.Fatalf("expected SendQuickKey called only for %%1:y, got %v", mockTmux.keyCalls)
+	}
+}
+
+func jsonInt64(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
