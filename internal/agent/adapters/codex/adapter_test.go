@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cory/actrls/internal/agent/adapters"
 	"github.com/cory/actrls/internal/agent/config"
@@ -301,5 +302,75 @@ func TestCodexRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 	}
 	if cmdDash.Stdin == nil {
 		t.Fatalf("expected non-nil Stdin when prompt is literal '-'")
+	}
+}
+
+func TestCodexAutomatedClassificationStaleRunningAndSystemPromptStripping(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Subagent review session with unclosed task_started and injected AGENTS.md/environment_context.
+	reviewPath := filepath.Join(dir, "rollout-review.jsonl")
+	reviewFixture := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-03T02:33:12Z","payload":{"id":"rev-1","cwd":"/tmp/proj","originator":"codex_exec","source":{"subagent":"review"}}}`,
+		`{"type":"event_msg","timestamp":"2026-12-03T02:33:12Z","payload":{"type":"task_started"}}`,
+		`{"type":"response_item","timestamp":"2026-12-03T02:33:12Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /tmp/proj\n\n<INSTRUCTIONS>huge prompt</INSTRUCTIONS>"},{"type":"input_text","text":"<environment_context>\n  <cwd>/tmp/proj</cwd>\n</environment_context>"}]}}`,
+		`{"type":"response_item","timestamp":"2026-12-03T02:33:13Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Review the current diff"}]}}`,
+		`{"type":"response_item","timestamp":"2026-12-03T02:33:20Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"LGTM with 1 minor note."}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(reviewPath, []byte(reviewFixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New(dir, "codex")
+	revRec, err := a.ParseSessionFile(reviewPath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile review: %v", err)
+	}
+	if !revRec.IsAutomated {
+		t.Fatalf("expected subagent review session to be IsAutomated=true")
+	}
+	if revRec.Status != "idle" {
+		t.Fatalf("automated session with unclosed task_started must not stick in running, got %q", revRec.Status)
+	}
+	if revRec.Title != "Review the current diff" {
+		t.Fatalf("expected clean title without AGENTS.md injection, got %q", revRec.Title)
+	}
+	if len(revRec.Messages) != 2 || revRec.Messages[0].Markdown != "Review the current diff" || revRec.Messages[1].Markdown != "LGTM with 1 minor note." {
+		t.Fatalf("expected injected user blocks stripped, got %+v", revRec.Messages)
+	}
+
+	// 2. Interactive human session with unclosed task_started becomes idle once stale (>5m).
+	humanPath := filepath.Join(dir, "rollout-human.jsonl")
+	humanFixture := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-07T10:52:37Z","payload":{"id":"human-1","cwd":"/tmp/proj","originator":"Codex Desktop","source":"vscode"}}`,
+		`{"type":"event_msg","timestamp":"2026-12-07T10:52:38Z","payload":{"type":"task_started"}}`,
+		`{"type":"response_item","timestamp":"2026-12-07T10:52:38Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<user_action>ignored</user_action>"},{"type":"input_text","text":"Build dashboard"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(humanPath, []byte(humanFixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	freshRec, err := a.ParseSessionFile(humanPath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile human fresh: %v", err)
+	}
+	if freshRec.IsAutomated {
+		t.Fatalf("expected Codex Desktop vscode session to be IsAutomated=false")
+	}
+	if freshRec.Status != "running" {
+		t.Fatalf("expected fresh interactive session with open task_started to be running, got %q", freshRec.Status)
+	}
+	if len(freshRec.Messages) != 1 || freshRec.Messages[0].Markdown != "Build dashboard" || freshRec.Title != "Build dashboard" {
+		t.Fatalf("unexpected human messages/title: %+v", freshRec)
+	}
+
+	// Advance clock by 6 minutes -> stale open task_started must normalize to idle.
+	a.nowFunc = func() time.Time { return time.Now().Add(6 * time.Minute) }
+	staleRec, err := a.ParseSessionFile(humanPath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile human stale: %v", err)
+	}
+	if staleRec.Status != "idle" {
+		t.Fatalf("expected stale unclosed task_started to normalize to idle, got %q", staleRec.Status)
 	}
 }

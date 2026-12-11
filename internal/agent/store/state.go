@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// SessionState tracks per-session content, user, read cursors, and watch/origin flags.
+// SessionState tracks per-session content, user, read cursors, and watch/pin/origin flags.
 type SessionState struct {
 	AgentType       string
 	SessionID       string
@@ -23,6 +23,8 @@ type SessionState struct {
 	LastUserSeq     int64
 	LastReadSeq     int64
 	Watched         bool
+	Pinned          bool
+	EverRemote      bool
 	LastOrigin      string // "local" | "remote"
 }
 
@@ -101,6 +103,8 @@ CREATE TABLE IF NOT EXISTS session_state (
 	last_user_seq INTEGER NOT NULL DEFAULT 0,
 	last_read_seq INTEGER NOT NULL DEFAULT 0,
 	watched INTEGER NOT NULL DEFAULT 0,
+	pinned INTEGER NOT NULL DEFAULT 0,
+	ever_remote INTEGER NOT NULL DEFAULT 0,
 	last_origin TEXT NOT NULL DEFAULT 'local',
 	updated_at INTEGER NOT NULL,
 	PRIMARY KEY (agent_type, session_id)
@@ -110,7 +114,52 @@ CREATE TABLE IF NOT EXISTS session_state (
 		cleanupOnErr()
 		return nil, err
 	}
+	if err := migrateSessionStateColumns(db); err != nil {
+		_ = db.Close()
+		cleanupOnErr()
+		return nil, err
+	}
 	return &StateStore{db: db}, nil
+}
+
+func migrateSessionStateColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(session_state)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		cols[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !cols["pinned"] {
+		if _, err := db.Exec(`ALTER TABLE session_state ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if !cols["ever_remote"] {
+		if _, err := db.Exec(`ALTER TABLE session_state ADD COLUMN ever_remote INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+		if _, err := db.Exec(`UPDATE session_state SET ever_remote = 1 WHERE last_origin = 'remote'`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close closes the underlying SQLite database.
@@ -124,12 +173,12 @@ type rowScanner interface {
 
 func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, error) {
 	var st SessionState
-	var watched int
+	var watched, pinned, everRemote int
 	err := q.QueryRow(
-		`SELECT agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq, watched, last_origin
+		`SELECT agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq, watched, pinned, ever_remote, last_origin
 		 FROM session_state WHERE agent_type = ? AND session_id = ?`,
 		agentType, sessionID,
-	).Scan(&st.AgentType, &st.SessionID, &st.LastContentSeq, &st.LastContentHash, &st.LastUserSeq, &st.LastReadSeq, &watched, &st.LastOrigin)
+	).Scan(&st.AgentType, &st.SessionID, &st.LastContentSeq, &st.LastContentHash, &st.LastUserSeq, &st.LastReadSeq, &watched, &pinned, &everRemote, &st.LastOrigin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -137,6 +186,8 @@ func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, 
 		return nil, err
 	}
 	st.Watched = watched != 0
+	st.Pinned = pinned != 0
+	st.EverRemote = everRemote != 0
 	return &st, nil
 }
 
@@ -291,19 +342,40 @@ func (s *StateStore) SetWatched(agentType, sessionID string, watched bool) error
 	return err
 }
 
-// MarkRemoteOrigin sets last_origin to "remote" or "local", upserting the session row if needed.
-func (s *StateStore) MarkRemoteOrigin(agentType, sessionID string, remote bool) error {
-	origin := "local"
-	if remote {
-		origin = "remote"
+// SetPinned toggles the pinned (resident dashboard) flag for a session, upserting the session row if needed.
+func (s *StateStore) SetPinned(agentType, sessionID string, pinned bool) error {
+	p := 0
+	if pinned {
+		p = 1
 	}
 	_, err := s.db.Exec(
-		`INSERT INTO session_state (agent_type, session_id, last_origin, updated_at)
+		`INSERT INTO session_state (agent_type, session_id, pinned, updated_at)
 		 VALUES (?, ?, ?, ?)
 		 ON CONFLICT(agent_type, session_id) DO UPDATE SET
-			last_origin = excluded.last_origin,
+			pinned = excluded.pinned,
 			updated_at = excluded.updated_at`,
-		agentType, sessionID, origin, time.Now().Unix(),
+		agentType, sessionID, p, time.Now().Unix(),
+	)
+	return err
+}
+
+// MarkRemoteOrigin sets last_origin to "remote" or "local", upserting the session row if needed.
+// Setting remote=true also latches ever_remote=1 monotonically so ACtrls-initiated sessions stay classified as human.
+func (s *StateStore) MarkRemoteOrigin(agentType, sessionID string, remote bool) error {
+	origin := "local"
+	everRemote := 0
+	if remote {
+		origin = "remote"
+		everRemote = 1
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO session_state (agent_type, session_id, last_origin, ever_remote, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(agent_type, session_id) DO UPDATE SET
+			last_origin = excluded.last_origin,
+			ever_remote = MAX(session_state.ever_remote, excluded.ever_remote),
+			updated_at = excluded.updated_at`,
+		agentType, sessionID, origin, everRemote, time.Now().Unix(),
 	)
 	return err
 }

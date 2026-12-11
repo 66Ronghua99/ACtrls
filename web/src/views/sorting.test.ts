@@ -3,7 +3,26 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { SessionSummary } from "@actrls/protocol";
 import { classifyMarkdownHref, MarkdownContent } from "../components/MarkdownContent.js";
-import { filterActionableInbox, sortSessionsByPriority } from "./sorting.js";
+import {
+  filterActionableInbox,
+  filterPinnedSessions,
+  filterProjectSessions,
+  formatRelativeTime,
+  groupProjectsForMachine,
+  shortenPath,
+  sortSessionsByPriority,
+  sortSessionsByRecency,
+} from "./sorting.js";
+import {
+  closeSessionNav,
+  initialNavState,
+  openProjectNav,
+  openSessionNav,
+  parseNavFromHash,
+  projectExpandKey,
+  serializeNavToHash,
+  toggleProjectExpandedNav,
+} from "./workspaceState.js";
 
 const base = (over: Partial<SessionSummary>): SessionSummary => ({
   machine_id: "m1",
@@ -128,5 +147,119 @@ describe("Markdown link classification (XSS safety)", () => {
     expect(html).toContain(">bad2</span>");
     expect(html).not.toContain("javascript:");
     expect(html).not.toContain("data:text/html");
+  });
+});
+
+describe("A2A filtering, project grouping, and time-first sorting", () => {
+  it("excludes automated A2A sessions from Actionable Inbox even if running or unread", () => {
+    const sessions = [
+      base({ session_id: "a2a-running", status: "running", is_automated: true, last_completed_at: 999 }),
+      base({ session_id: "a2a-unread", has_unread: true, is_automated: true, last_completed_at: 998 }),
+      base({ session_id: "human-unread", has_unread: true, is_automated: false, last_completed_at: 500 }),
+    ];
+    const inbox = filterActionableInbox(sessions);
+    expect(inbox.map((s) => s.session_id)).toEqual(["human-unread"]);
+  });
+
+  it("groups projects by machine and sorts recent sessions strictly by recency across all agents", () => {
+    const sessions = [
+      base({ project_id: "p1", project_name: "ACtrls", agent_type: "codex", session_id: "c1", last_completed_at: 100 }),
+      base({ project_id: "p1", project_name: "ACtrls", agent_type: "agy", session_id: "a1", last_completed_at: 300 }),
+      base({ project_id: "p1", project_name: "ACtrls", agent_type: "kimi-code", session_id: "k1", last_completed_at: 200 }),
+      base({ project_id: "p1", project_name: "ACtrls", agent_type: "codex", session_id: "a2a", is_automated: true, last_completed_at: 999 }),
+      base({ project_id: "p2", project_name: "AutoOnly", agent_type: "codex", session_id: "auto2", is_automated: true, last_completed_at: 900 }),
+    ];
+    const groups = groupProjectsForMachine(sessions, "m1");
+    expect(groups.map((g) => g.projectId)).toEqual(["p1", "p2"]);
+    expect(groups[0].recentSessions.map((s) => s.session_id)).toEqual(["a1", "k1", "c1"]);
+    expect(groups[0].automatedSessions.map((s) => s.session_id)).toEqual(["a2a"]);
+    expect(groups[1].recentSessions).toEqual([]);
+  });
+
+  it("filters project history by agent and keeps automated hidden by default", () => {
+    const sessions = [
+      base({ project_id: "p1", agent_type: "codex", session_id: "c1", last_completed_at: 200 }),
+      base({ project_id: "p1", agent_type: "agy", session_id: "a1", last_completed_at: 300 }),
+      base({ project_id: "p1", agent_type: "codex", session_id: "a2a", is_automated: true, last_completed_at: 999 }),
+    ];
+
+    expect(
+      filterProjectSessions(sessions, {
+        machineId: "m1",
+        projectId: "p1",
+        agentFilter: "all",
+        showAutomated: false,
+      }).map((s) => s.session_id)
+    ).toEqual(["a1", "c1"]);
+
+    expect(
+      filterProjectSessions(sessions, {
+        machineId: "m1",
+        projectId: "p1",
+        agentFilter: "codex",
+        showAutomated: false,
+      }).map((s) => s.session_id)
+    ).toEqual(["c1"]);
+
+    // When Show Automated is turned on, human sessions still stay ranked above automated runs.
+    expect(
+      filterProjectSessions(sessions, {
+        machineId: "m1",
+        projectId: "p1",
+        agentFilter: "all",
+        showAutomated: true,
+      }).map((s) => s.session_id)
+    ).toEqual(["a1", "c1", "a2a"]);
+  });
+
+  it("sorts pinned sessions and recency lists deterministically and formats time/paths", () => {
+    const list = [
+      base({ session_id: "old", pinned: true, last_completed_at: 100 }),
+      base({ session_id: "new", pinned: true, last_completed_at: 500 }),
+      base({ session_id: "unpinned", pinned: false, last_completed_at: 900 }),
+    ];
+    expect(filterPinnedSessions(list).map((s) => s.session_id)).toEqual(["new", "old"]);
+    expect(sortSessionsByRecency(list).map((s) => s.session_id)).toEqual(["unpinned", "new", "old"]);
+    expect(formatRelativeTime(1000, 1000 * 1000 + 30_000)).toBe("now");
+    expect(formatRelativeTime(1000, 1000 * 1000 + 5 * 60_000)).toBe("5m");
+    expect(formatRelativeTime(1000, 1000 * 1000 + 3 * 3600_000)).toBe("3h");
+    expect(shortenPath("/Users/cory/codes/ACtrls")).toBe("~/codes/ACtrls");
+  });
+});
+
+describe("Workspace navigation state preservation", () => {
+  it("preserves project detail, agent filter, and expanded projects across SessionChatView Back", () => {
+    let nav = initialNavState();
+    nav = toggleProjectExpandedNav(nav, "m1", "p1");
+    nav = openProjectNav(nav, "m1", "p1");
+    nav = { ...nav, agentFilter: "agy" };
+
+    const target = base({ machine_id: "m1", project_id: "p1", agent_type: "agy", session_id: "s9" });
+    nav = openSessionNav(nav, target, "project");
+    expect(nav.activeSessionKey).toBe("m1:agy:s9");
+
+    // Closing session returns to the exact project view with filter & expanded project intact.
+    const afterBack = closeSessionNav(nav);
+    expect(afterBack.activeSessionKey).toBeNull();
+    expect(afterBack.section).toBe("workspace");
+    expect(afterBack.focusedProject).toEqual({ machineId: "m1", projectId: "p1" });
+    expect(afterBack.agentFilter).toBe("agy");
+    expect(afterBack.expandedProjectIds[projectExpandKey("m1", "p1")]).toBe(true);
+  });
+
+  it("round-trips workspace navigation through URL hash cleanly", () => {
+    let nav = openProjectNav(initialNavState(), "m2", "proj-x");
+    nav = { ...nav, agentFilter: "kimi-code", showAutomated: true };
+    nav = openSessionNav(nav, base({ machine_id: "m2", project_id: "proj-x", agent_type: "kimi-code", session_id: "k1" }), "project");
+
+    const hash = serializeNavToHash(nav);
+    const restored = parseNavFromHash(hash);
+    expect(restored.section).toBe("workspace");
+    expect(restored.selectedMachineId).toBe("m2");
+    expect(restored.focusedProject).toEqual({ machineId: "m2", projectId: "proj-x" });
+    expect(restored.agentFilter).toBe("kimi-code");
+    expect(restored.showAutomated).toBe(true);
+    expect(restored.activeSessionKey).toBe("m2:kimi-code:k1");
+    expect(restored.returnTo).toBe("project");
   });
 });

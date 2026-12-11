@@ -1,62 +1,120 @@
 import React from "react";
+import { Inbox as InboxIcon, Pin } from "lucide-react";
 import type { MachineInfo, SessionSummary } from "@actrls/protocol";
-import { filterActionableInbox } from "./sorting.js";
+import {
+  filterActionableInbox,
+  formatRelativeTime,
+  recencyTimestamp,
+  sessionCompositeKey,
+} from "./sorting.js";
+import { AgentBadge, StatusIndicator } from "../components/AgentBadge.js";
 
 interface Props {
   machines: MachineInfo[];
   sessions: SessionSummary[];
+  activeSessionKey: string | null;
   onSelectSession: (s: SessionSummary) => void;
+  onTogglePin: (s: SessionSummary) => void;
 }
 
-function badgeMeta(s: SessionSummary): { label: string; className: string } {
-  if (s.status === "waiting_input") {
-    return { label: "Needs Input", className: "bg-amber-500/20 text-amber-300" };
-  }
-  if (s.status === "running") {
-    return { label: "Running", className: "bg-sky-500/20 text-sky-300" };
-  }
-  if (s.status === "error") {
-    return { label: "Error · Unread", className: "bg-rose-500/20 text-rose-300" };
-  }
-  return { label: "Completed · Unread", className: "bg-emerald-500/20 text-emerald-300" };
-}
-
-export function InboxView({ machines, sessions, onSelectSession }: Props) {
+export function InboxView({
+  machines,
+  sessions,
+  activeSessionKey,
+  onSelectSession,
+  onTogglePin,
+}: Props) {
   const machineNames = Object.fromEntries(machines.map((m) => [m.machine_id, m.name]));
   const items = filterActionableInbox(sessions);
 
-  if (items.length === 0) {
-    return (
-      <div className="p-8 text-center text-sm text-slate-500">
-        All quiet — no newly completed, waiting, or running sessions right now.
-      </div>
-    );
-  }
-
   return (
-    <div className="p-3 md:p-5 space-y-2.5 max-w-3xl mx-auto">
-      {items.map((s) => {
-        const badge = badgeMeta(s);
-        return (
-          <button
-            key={`${s.machine_id}:${s.agent_type}:${s.session_id}`}
-            type="button"
-            onClick={() => onSelectSession(s)}
-            className="w-full text-left rounded-xl border border-slate-800 bg-slate-900/80 hover:border-sky-600/60 p-3.5 transition space-y-1.5"
-          >
-            <div className="flex items-center justify-between gap-2 text-[11px]">
-              <span className="font-mono text-sky-400 truncate">
-                {machineNames[s.machine_id] || s.machine_id} · {s.agent_type} · {s.project_name}
-              </span>
-              <span className={`shrink-0 rounded-full px-2 py-0.5 font-medium ${badge.className}`}>
-                {badge.label}
-              </span>
-            </div>
-            <div className="text-sm font-medium text-white truncate">{s.title || s.session_id}</div>
-            {s.preview && <p className="text-xs text-slate-400 line-clamp-2">{s.preview}</p>}
-          </button>
-        );
-      })}
+    <div className="px-3 py-4 md:px-6 md:py-5 max-w-3xl mx-auto space-y-3">
+      <div className="flex items-center justify-between px-1">
+        <div className="flex items-center gap-2">
+          <h1 className="text-sm font-semibold tracking-tight text-zinc-100">Inbox</h1>
+          {items.length > 0 && (
+            <span className="tabular-nums text-xs text-zinc-500">{items.length}</span>
+          )}
+        </div>
+        <span className="text-[11px] text-zinc-500">Human sessions needing attention</span>
+      </div>
+
+      {items.length === 0 ? (
+        <div className="rounded-xl border border-white/[0.06] bg-[#111318] px-6 py-12 text-center space-y-2">
+          <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-full border border-white/[0.07] bg-white/[0.03] text-zinc-500">
+            <InboxIcon className="h-4 w-4" />
+          </div>
+          <p className="text-sm font-medium text-zinc-300">All caught up</p>
+          <p className="text-xs text-zinc-500">
+            No unread replies, input prompts, or active human sessions right now.
+          </p>
+        </div>
+      ) : (
+        <div className="rounded-xl border border-white/[0.06] bg-[#111318] divide-y divide-white/[0.05] overflow-hidden">
+          {items.map((s) => {
+            const key = sessionCompositeKey(s);
+            const selected = activeSessionKey === key;
+            const rel = formatRelativeTime(recencyTimestamp(s));
+            return (
+              <div
+                key={key}
+                className={`group relative flex items-stretch transition ${
+                  selected ? "bg-[#171A21]" : "hover:bg-[#171A21]/80"
+                }`}
+              >
+                {selected && (
+                  <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-zinc-200" />
+                )}
+                <button
+                  type="button"
+                  onClick={() => onSelectSession(s)}
+                  className="flex-1 min-w-0 text-left px-3.5 py-3 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0 text-[11px] text-zinc-400">
+                      <AgentBadge agent={s.agent_type} compact />
+                      <span className="truncate font-medium text-zinc-300">
+                        {s.project_name || s.project_id}
+                      </span>
+                      <span className="text-zinc-600">·</span>
+                      <span className="truncate text-zinc-500">
+                        {machineNames[s.machine_id] || s.machine_id}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <StatusIndicator session={s} />
+                      {rel && <span className="text-[11px] tabular-nums text-zinc-500">{rel}</span>}
+                    </div>
+                  </div>
+                  <div className="text-[13.5px] font-medium tracking-tight text-zinc-100 truncate">
+                    {s.title || s.session_id}
+                  </div>
+                  {s.preview && (
+                    <p className="text-xs text-zinc-400 line-clamp-2 leading-relaxed">
+                      {s.preview}
+                    </p>
+                  )}
+                </button>
+                <div className="flex items-start pt-2.5 pr-2">
+                  <button
+                    type="button"
+                    onClick={() => onTogglePin(s)}
+                    title={s.pinned ? "Unpin session" : "Pin session"}
+                    aria-label={s.pinned ? "Unpin session" : "Pin session"}
+                    className={`rounded-lg p-2.5 transition ${
+                      s.pinned
+                        ? "text-zinc-100 bg-white/[0.08]"
+                        : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]"
+                    }`}
+                  >
+                    <Pin className={`h-3.5 w-3.5 ${s.pinned ? "fill-current" : ""}`} />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

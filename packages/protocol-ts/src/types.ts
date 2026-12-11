@@ -66,6 +66,8 @@ export interface SessionSummary {
   last_read_seq: number;
   has_unread: boolean;
   watched: boolean;
+  pinned?: boolean;
+  is_automated?: boolean;
   last_completed_at?: number;
   running_since?: number;
   preview?: string;

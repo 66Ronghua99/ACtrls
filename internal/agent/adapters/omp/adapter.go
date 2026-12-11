@@ -152,7 +152,7 @@ func parseOMPLine(line string, rec *adapters.SessionRecord, seq *int64) {
 		if msg.Role != "user" && msg.Role != "assistant" {
 			return // strips toolResult, bashExecution, system, etc.
 		}
-		text := extractTextBlocks(msg.Content)
+		text := extractTextBlocks(msg.Content, msg.Role == "user")
 		if text == "" {
 			return
 		}
@@ -200,10 +200,24 @@ func parseTimestamp(raw json.RawMessage, fallback int64) int64 {
 	return fallback
 }
 
-func extractTextBlocks(raw json.RawMessage) string {
+func isInjectedOMPUserBlock(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	for _, prefix := range []string{"<system-reminder>", "<environment_context>"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTextBlocks(raw json.RawMessage, filterUserInjections bool) string {
 	var str string
 	if json.Unmarshal(raw, &str) == nil {
-		return strings.TrimSpace(str)
+		str = strings.TrimSpace(str)
+		if filterUserInjections && isInjectedOMPUserBlock(str) {
+			return ""
+		}
+		return str
 	}
 	var blocks []struct {
 		Type string `json:"type"`
@@ -215,7 +229,8 @@ func extractTextBlocks(raw json.RawMessage) string {
 	var parts []string
 	for _, b := range blocks {
 		if b.Type == "text" {
-			if t := strings.TrimSpace(b.Text); t != "" {
+			t := strings.TrimSpace(b.Text)
+			if t != "" && (!filterUserInjections || !isInjectedOMPUserBlock(t)) {
 				parts = append(parts, t)
 			}
 		}

@@ -2,6 +2,7 @@ package agy
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/cory/actrls/internal/agent/adapters"
 	"github.com/cory/actrls/internal/agent/config"
+	_ "modernc.org/sqlite"
 )
 
 func TestAgyParserStripsThinkingAndToolCallsAndHandlesCorruptLines(t *testing.T) {
@@ -320,5 +322,82 @@ func TestAgyRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 	}
 	if cmdNew.Dir != "/tmp/proj" {
 		t.Fatalf("unexpected RunNewSession Dir: %q", cmdNew.Dir)
+	}
+}
+
+func TestAgyConversationSummariesDBAndUserRequestUnwrapping(t *testing.T) {
+	base := t.TempDir()
+	allowedRoot := filepath.Join(base, "codes")
+	projPath := filepath.Join(allowedRoot, "ACtrls")
+	brainRoot := filepath.Join(base, "antigravity-cli", "brain")
+	if err := os.MkdirAll(projPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mkTranscript := func(convID, content string) {
+		t.Helper()
+		dir := filepath.Join(brainRoot, convID, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "transcript.jsonl"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mkTranscript("conv-human", strings.Join([]string{
+		`{"type":"USER_INPUT","content":"<USER_REQUEST>\nRefactor dashboard\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nTime: now\n</ADDITIONAL_METADATA>","created_at":"2026-12-11T02:00:00Z"}`,
+		`{"type":"PLANNER_RESPONSE","thinking":"internal","content":"Dashboard refactored.","created_at":"2026-12-11T02:01:00Z"}`,
+	}, "\n")+"\n")
+	mkTranscript("conv-subagent", `{"type":"USER_INPUT","content":"<USER_REQUEST>\nAudit file\n</USER_REQUEST>","created_at":"2026-12-11T02:02:00Z"}`+"\n")
+
+	dbPath := filepath.Join(filepath.Dir(brainRoot), "conversation_summaries.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open summaries db: %v", err)
+	}
+	_, err = db.Exec(`
+CREATE TABLE conversation_summaries (
+	conversation_id TEXT PRIMARY KEY,
+	title TEXT NOT NULL DEFAULT '',
+	workspace_uris TEXT NOT NULL DEFAULT '[]',
+	status TEXT NOT NULL DEFAULT '',
+	parent_conversation_id TEXT NOT NULL DEFAULT '',
+	nesting_depth INTEGER NOT NULL DEFAULT 0,
+	last_modified_time TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO conversation_summaries VALUES
+	('conv-human', 'Refactor Dashboard UI', '["file://`+filepath.ToSlash(projPath)+`"]', 'CASCADE_RUN_STATUS_IDLE', '', 0, '2026-12-11 02:05:00+00:00'),
+	('conv-subagent', 'Subagent Audit', '["file://`+filepath.ToSlash(projPath)+`"]', 'CASCADE_RUN_STATUS_RUNNING', 'conv-human', 1, '2026-12-11 02:06:00+00:00');
+`)
+	_ = db.Close()
+	if err != nil {
+		t.Fatalf("seed summaries db: %v", err)
+	}
+
+	a := New(brainRoot, "agy")
+	recs, err := a.Discover(context.Background(), []string{allowedRoot})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 discovered sessions via summaries db, got %d: %+v", len(recs), recs)
+	}
+	byID := make(map[string]adapters.SessionRecord, len(recs))
+	for _, r := range recs {
+		byID[r.SessionID] = r
+	}
+
+	human := byID["conv-human"]
+	if human.ProjectPath != filepath.Clean(projPath) || human.Title != "Refactor Dashboard UI" || human.IsAutomated {
+		t.Fatalf("unexpected human record: %+v", human)
+	}
+	if len(human.Messages) != 2 || human.Messages[0].Markdown != "Refactor dashboard" || human.Messages[1].Markdown != "Dashboard refactored." {
+		t.Fatalf("expected unwrapped USER_REQUEST and clean assistant reply, got %+v", human.Messages)
+	}
+
+	sub := byID["conv-subagent"]
+	if !sub.IsAutomated || sub.Status != "idle" {
+		t.Fatalf("expected nested subagent to be IsAutomated=true and status=idle, got %+v", sub)
 	}
 }

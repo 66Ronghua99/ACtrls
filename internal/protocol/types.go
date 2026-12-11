@@ -48,6 +48,7 @@ const (
 	ActionReadMessages = "read_messages"
 	ActionMarkRead     = "mark_read"
 	ActionSetWatch     = "set_watch"
+	ActionSetPin       = "set_pin"
 	ActionGitDiff      = "git_diff"
 	ActionFileTree     = "file_tree"
 	ActionFileRead     = "file_read"
@@ -119,6 +120,8 @@ type SessionSummary struct {
 	LastReadSeq     int64  `json:"last_read_seq"`
 	HasUnread       bool   `json:"has_unread"`
 	Watched         bool   `json:"watched"`
+	Pinned          bool   `json:"pinned,omitempty"`
+	IsAutomated     bool   `json:"is_automated,omitempty"`
 	LastCompletedAt int64  `json:"last_completed_at,omitempty"`
 	RunningSince    int64  `json:"running_since,omitempty"`
 	Preview         string `json:"preview,omitempty"`

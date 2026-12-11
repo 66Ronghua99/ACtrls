@@ -53,28 +53,28 @@ function CodeBlock({ children, className }: { children: React.ReactNode; classNa
   };
 
   return (
-    <div className="my-2 rounded-lg border border-slate-800 bg-slate-950 overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-1 bg-slate-900 text-[11px] text-slate-400">
+    <div className="my-2.5 rounded-lg border border-white/[0.08] bg-[#0D0F14] overflow-hidden">
+      <div className="flex items-center justify-between px-3 py-1.5 bg-[#111318] border-b border-white/[0.05] text-[11px] text-zinc-400">
         <span className="font-mono">
           {className?.replace("language-", "") || "code"} ({lines} lines)
         </span>
-        <div className="flex gap-2">
+        <div className="flex gap-2.5">
           {lines > 25 && (
             <button
               type="button"
               onClick={() => setCollapsed((c) => !c)}
-              className="hover:text-white"
+              className="hover:text-zinc-100 transition"
             >
               {collapsed ? "Expand" : "Collapse"}
             </button>
           )}
-          <button type="button" onClick={() => void copy()} className="hover:text-white">
+          <button type="button" onClick={() => void copy()} className="hover:text-zinc-100 transition">
             {copied ? "Copied" : "Copy"}
           </button>
         </div>
       </div>
       {!collapsed && (
-        <pre className="p-3 overflow-x-auto text-xs leading-relaxed text-slate-200">
+        <pre className="p-3 overflow-x-auto text-xs leading-relaxed text-zinc-200 font-mono">
           <code>{text}</code>
         </pre>
       )}
@@ -137,7 +137,7 @@ export function MarkdownContent({ markdown, projectPath, onOpenFileLink }: Props
             const isBlock = Boolean(className) || String(children).includes("\n");
             if (!isBlock) {
               return (
-                <code className="rounded bg-slate-800 px-1 py-0.5 font-mono text-xs text-sky-300">
+                <code className="rounded bg-white/[0.07] border border-white/[0.06] px-1.5 py-0.5 font-mono text-[12px] text-zinc-200">
                   {children}
                 </code>
               );

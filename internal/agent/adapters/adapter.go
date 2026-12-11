@@ -34,6 +34,7 @@ type SessionRecord struct {
 	ProjectPath             string
 	FilePath                string
 	Status                  string // "idle" | "running" | "waiting_input" | "error"
+	IsAutomated             bool
 	UpdatedAt               int64
 	Messages                []protocol.ContentMessage
 	LatestUserSeq           int64

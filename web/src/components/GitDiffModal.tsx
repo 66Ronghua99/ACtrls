@@ -50,26 +50,26 @@ export function GitDiffModal({ client, machineId, projectPath, onClose }: Props)
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-slate-950"
+      className="fixed inset-0 z-50 flex flex-col bg-[#090A0D]"
       role="dialog"
       aria-modal="true"
       aria-label="Git Diff"
     >
-      <header className="flex items-center justify-between gap-2 border-b border-slate-800 px-4 py-3 bg-slate-900">
-        <span className="text-sm font-medium text-white truncate">Git Diff — {projectPath}</span>
+      <header className="h-12 flex items-center justify-between gap-2 border-b border-white/[0.06] px-4 bg-[#0D0F14]">
+        <span className="text-xs font-mono text-zinc-200 truncate">Git Diff — {projectPath}</span>
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             disabled={loading}
             onClick={() => void loadDiff()}
-            className="rounded border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:text-white disabled:opacity-50"
+            className="rounded-lg border border-white/[0.08] px-2.5 py-1 text-xs text-zinc-300 hover:text-zinc-100 disabled:opacity-50"
           >
             {loading ? "Loading..." : "Refresh"}
           </button>
           <button
             type="button"
             onClick={onClose}
-            className="rounded bg-slate-800 hover:bg-slate-700 px-3 py-1 text-xs text-slate-200"
+            className="rounded-lg border border-white/[0.08] bg-[#171A21] hover:bg-white/[0.1] px-3 py-1 text-xs text-zinc-200"
           >
             Close
           </button>
@@ -79,32 +79,32 @@ export function GitDiffModal({ client, machineId, projectPath, onClose }: Props)
         {err && (
           <div
             role="alert"
-            className="rounded-lg border border-amber-700 bg-amber-950/40 p-3 text-amber-200"
+            className="rounded-lg border border-amber-500/30 bg-amber-950/30 p-3 text-amber-200"
           >
             {err}
           </div>
         )}
-        {loading && !data && !err && <p className="text-slate-400">Loading git status and diff...</p>}
+        {loading && !data && !err && <p className="text-zinc-500">Loading git status and diff...</p>}
         {data && (
           <>
             <section>
-              <h3 className="text-slate-400 mb-1">git status --short</h3>
-              <pre className="rounded-lg bg-slate-900 p-3 overflow-x-auto text-slate-200">
+              <h3 className="text-zinc-500 mb-1.5">git status --short</h3>
+              <pre className="rounded-lg border border-white/[0.06] bg-[#111318] p-3 overflow-x-auto text-zinc-200">
                 {data.status_short || "(working tree clean)"}
               </pre>
             </section>
             {data.diff_stat && (
               <section>
-                <h3 className="text-slate-400 mb-1">git diff --stat</h3>
-                <pre className="rounded-lg bg-slate-900 p-3 overflow-x-auto text-slate-300">
+                <h3 className="text-zinc-500 mb-1.5">git diff --stat</h3>
+                <pre className="rounded-lg border border-white/[0.06] bg-[#111318] p-3 overflow-x-auto text-zinc-300">
                   {data.diff_stat}
                 </pre>
               </section>
             )}
             {data.unified_diff && (
               <section>
-                <h3 className="text-slate-400 mb-1">git diff</h3>
-                <div className="rounded-lg bg-slate-900 p-3 overflow-x-auto">
+                <h3 className="text-zinc-500 mb-1.5">git diff</h3>
+                <div className="rounded-lg border border-white/[0.06] bg-[#111318] p-3 overflow-x-auto">
                   {data.unified_diff.split("\n").map((line, i) => (
                     <div
                       key={i}
@@ -115,7 +115,7 @@ export function GitDiffModal({ client, machineId, projectPath, onClose }: Props)
                             ? "text-rose-400"
                             : line.startsWith("@@")
                               ? "text-sky-400"
-                              : "text-slate-300"
+                              : "text-zinc-300"
                       }
                     >
                       {line || " "}

@@ -829,6 +829,7 @@ func isKnownAction(action string) bool {
 		protocol.ActionReadMessages,
 		protocol.ActionMarkRead,
 		protocol.ActionSetWatch,
+		protocol.ActionSetPin,
 		protocol.ActionGitDiff,
 		protocol.ActionFileTree,
 		protocol.ActionFileRead,

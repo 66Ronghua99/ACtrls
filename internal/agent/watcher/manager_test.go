@@ -1483,5 +1483,71 @@ func TestWatcherSyncAndResyncPrunesDeletedDirs(t *testing.T) {
 	}
 }
 
+func TestWatcherAutomatedSuppressionEverRemoteExemptionAndPinned(t *testing.T) {
+	sessDir := t.TempDir()
+	projDir := t.TempDir()
+	rec := &eventRecorder{}
+	mgr, st, _ := newTestCodexManager(t, sessDir, projDir, &mockTmux{}, rec)
+	ctx := context.Background()
+
+	// Initial empty baseline.
+	mgr.scanAll(ctx, true)
+
+	// 1. A2A codex review subagent session arrives after startup -> must stay IsAutomated=true,
+	// HasUnread=false, Status=idle, and emit zero session.turn_completed notifications.
+	reviewPath := filepath.Join(sessDir, "rollout-a2a.jsonl")
+	if err := os.WriteFile(reviewPath, []byte(
+		`{"type":"session_meta","payload":{"id":"a2a-1","cwd":"`+projDir+`","originator":"codex_exec","source":{"subagent":"review"}}}`+"\n"+
+			`{"type":"event_msg","payload":{"type":"task_started"}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Review diff"}]}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"No issues"}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Remote ACtrls-initiated codex_exec session (ever_remote=true) -> must be exempted
+	// from IsAutomated, trigger HasUnread=true + turn_completed, and carry Pinned=true.
+	if err := st.MarkRemoteOrigin("codex", "remote-exec-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetPinned("codex", "remote-exec-1", true); err != nil {
+		t.Fatal(err)
+	}
+	remotePath := filepath.Join(sessDir, "rollout-remote.jsonl")
+	if err := os.WriteFile(remotePath, []byte(
+		`{"type":"session_meta","payload":{"id":"remote-exec-1","cwd":"`+projDir+`","originator":"codex_exec","source":"exec"}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run migrations"}]}}`+"\n"+
+			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Migrations complete"}]}}`+"\n"+
+			`{"type":"event_msg","payload":{"type":"task_complete"}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr.scanAll(ctx, false)
+
+	list, err := mgr.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	byID := make(map[string]protocol.SessionSummary, len(list))
+	for _, s := range list {
+		byID[s.SessionID] = s
+	}
+
+	a2a := byID["a2a-1"]
+	if !a2a.IsAutomated || a2a.HasUnread || a2a.Status != "idle" {
+		t.Fatalf("expected A2A session automated/read/idle, got %+v", a2a)
+	}
+
+	rem := byID["remote-exec-1"]
+	if rem.IsAutomated || !rem.HasUnread || !rem.Pinned {
+		t.Fatalf("expected remote-exec session human/unread/pinned, got %+v", rem)
+	}
+
+	if got := rec.countAction("session.turn_completed"); got != 1 {
+		t.Fatalf("expected exactly 1 turn_completed (only for remote-exec-1), got %d", got)
+	}
+}
+
 
 

@@ -49,12 +49,13 @@ type TmuxBridge interface {
 }
 
 type cachedSession struct {
-	rec          adapters.SessionRecord
-	paneID       string
-	pane         *tmux.PaneInfo
-	mode         string // "managed" | "local_tmux" | "local_readonly"
-	hasUnread    bool
-	evaluatedSeq int64
+	rec                adapters.SessionRecord
+	paneID             string
+	pane               *tmux.PaneInfo
+	mode               string // "managed" | "local_tmux" | "local_readonly"
+	hasUnread          bool
+	effectiveAutomated bool
+	evaluatedSeq       int64
 }
 
 type activeGrace struct {
@@ -477,8 +478,14 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				_ = m.state.MarkRemoteOrigin(rec.AgentType, rec.SessionID, true)
 			}
 
+			var everRemote bool
+			if existingSt, getErr := m.state.Get(rec.AgentType, rec.SessionID); getErr == nil && existingSt != nil {
+				everRemote = existingSt.EverRemote
+			}
+			effectiveAutomated := rec.IsAutomated && !everRemote
 			if m.isSessionRunning(rec.AgentType, rec.SessionID) {
 				rec.Status = "running"
+				effectiveAutomated = false
 			}
 
 			var matchedPane *tmux.PaneInfo
@@ -496,16 +503,17 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				}
 			}
 
+			suppressUnread := initialBaseline || effectiveAutomated
 			st, hasNewContent, err := m.state.SyncSessionBaselineOrUpdate(
 				rec.AgentType, rec.SessionID,
 				rec.LatestAssistantSeq, rec.LatestAssistantMarkdown,
-				rec.LatestUserSeq, initialBaseline,
+				rec.LatestUserSeq, suppressUnread,
 			)
 			if err != nil {
 				continue
 			}
 
-			hasUnread := st.HasUnread()
+			hasUnread := st.HasUnread() && !effectiveAutomated
 			if !hasUnread {
 				m.cancelGraceTimer(key)
 			}
@@ -513,10 +521,11 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			m.mu.Lock()
 			prev, hadPrev := m.sessions[key]
 			evaluatedSeq := prev.evaluatedSeq
-			if initialBaseline {
+			if initialBaseline || effectiveAutomated {
 				evaluatedSeq = st.LastContentSeq
 			}
 			shouldEvaluateTurn := !initialBaseline &&
+				!effectiveAutomated &&
 				rec.Status == "idle" &&
 				hasUnread &&
 				(hasNewContent || (hadPrev && prev.rec.Status == "running")) &&
@@ -526,11 +535,12 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			}
 
 			cs := cachedSession{
-				rec:          rec,
-				mode:         mode,
-				pane:         matchedPane,
-				hasUnread:    hasUnread,
-				evaluatedSeq: evaluatedSeq,
+				rec:                rec,
+				mode:               mode,
+				pane:               matchedPane,
+				hasUnread:          hasUnread,
+				effectiveAutomated: effectiveAutomated,
+				evaluatedSeq:       evaluatedSeq,
 			}
 			if matchedPane != nil {
 				cs.paneID = matchedPane.PaneID
@@ -939,16 +949,27 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		st, _ = m.state.Get(cs.rec.AgentType, cs.rec.SessionID)
 	}
 	var lastRead, lastContent int64
-	var hasUnread, watched bool
+	var hasUnread, watched, pinned, everRemote bool
 	if st != nil {
 		lastRead = st.LastReadSeq
 		lastContent = st.LastContentSeq
 		hasUnread = st.HasUnread()
 		watched = st.Watched
+		pinned = st.Pinned
+		everRemote = st.EverRemote
 	}
+	effectiveAutomated := cs.rec.IsAutomated && !everRemote
 	status := cs.rec.Status
 	if m.isSessionRunning(cs.rec.AgentType, cs.rec.SessionID) {
 		status = "running"
+		effectiveAutomated = false
+	}
+	if effectiveAutomated {
+		hasUnread = false
+	}
+	var runningSince int64
+	if status == "running" {
+		runningSince = cs.rec.UpdatedAt
 	}
 	return protocol.SessionSummary{
 		MachineID:       m.cfg.MachineID,
@@ -966,7 +987,10 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		LastReadSeq:     lastRead,
 		HasUnread:       hasUnread,
 		Watched:         watched,
+		Pinned:          pinned,
+		IsAutomated:     effectiveAutomated,
 		LastCompletedAt: cs.rec.UpdatedAt,
+		RunningSince:    runningSince,
 		Preview:         adapters.TruncatePreview(cs.rec.LatestAssistantMarkdown, 160),
 	}
 }

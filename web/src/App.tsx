@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut } from "lucide-react";
 import {
   ACtrlsClient,
   VaultKeyManager,
@@ -7,10 +8,29 @@ import {
 } from "@actrls/protocol";
 import { LoginView } from "./components/LoginView.js";
 import { VaultUnlockModal } from "./components/VaultUnlockModal.js";
+import { NewSessionModal } from "./components/NewSessionModal.js";
+import { DesktopWorkbench } from "./components/DesktopWorkbench.js";
 import { InboxView } from "./views/InboxView.js";
-import { MachineTreeView } from "./views/MachineTreeView.js";
+import { WorkspaceView } from "./views/WorkspaceView.js";
+import { ProjectDetailView } from "./views/ProjectDetailView.js";
 import { SessionChatView } from "./views/SessionChatView.js";
-import { filterActionableInbox } from "./views/sorting.js";
+import {
+  filterActionableInbox,
+  filterPinnedSessions,
+  sessionCompositeKey,
+} from "./views/sorting.js";
+import {
+  closeProjectNav,
+  closeSessionNav,
+  initialNavState,
+  openProjectNav,
+  openSessionNav,
+  parseNavFromHash,
+  serializeNavToHash,
+  toggleProjectExpandedNav,
+  type ReturnTarget,
+  type WorkspaceNavState,
+} from "./views/workspaceState.js";
 
 interface EnrollModalState {
   command: string;
@@ -18,9 +38,33 @@ interface EnrollModalState {
   expiresAt: number;
 }
 
+interface NewSessionDefaults {
+  machineId?: string;
+  projectPath?: string;
+  agent?: string;
+}
+
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia("(min-width: 1024px)").matches : false
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const update = () => setIsDesktop(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
+  return isDesktop;
+}
+
 export function App() {
   const client = useMemo(() => new ACtrlsClient(), []);
   const vault = useMemo(() => new VaultKeyManager(), []);
+  const isDesktop = useIsDesktop();
 
   const [authMeta, setAuthMeta] = useState<{ vault_salt: string; owner_pubkey: string } | null>(
     null
@@ -30,20 +74,77 @@ export function App() {
   const [showUnlock, setShowUnlock] = useState(false);
   const [enrollModal, setEnrollModal] = useState<EnrollModalState | null>(null);
   const [copiedEnroll, setCopiedEnroll] = useState(false);
-  const [tab, setTab] = useState<"inbox" | "machines">("inbox");
+  const [newSessionDefaults, setNewSessionDefaults] = useState<NewSessionDefaults | null>(null);
+  const [createdSessionForDesktop, setCreatedSessionForDesktop] = useState<SessionSummary | null>(
+    null
+  );
+
+  const [nav, setNav] = useState<WorkspaceNavState>(() =>
+    typeof window !== "undefined" ? parseNavFromHash(window.location.hash) : initialNavState()
+  );
   const [machines, setMachines] = useState<MachineInfo[]>([]);
   const [sessionsByMachine, setSessionsByMachine] = useState<Record<string, SessionSummary[]>>({});
-  const [activeSession, setActiveSession] = useState<SessionSummary | null>(null);
+  const [fallbackActiveSession, setFallbackActiveSession] = useState<SessionSummary | null>(null);
   const [bannerErr, setBannerErr] = useState("");
 
   const sessionsRef = useRef<Record<string, SessionSummary[]>>({});
   sessionsRef.current = sessionsByMachine;
+
+  const mainScrollRef = useRef<HTMLDivElement | null>(null);
+  const savedScrollTopRef = useRef<Record<string, number>>({});
+  const prevMainViewKeyRef = useRef<string>("");
+  const fromHistoryEventRef = useRef<boolean>(false);
+  const prevStructuralKeyRef = useRef<string>("");
 
   const refreshEpochRef = useRef(0);
   const refreshInFlightRef = useRef(false);
   const refreshQueuedEpochRef = useRef<number | null>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
+
+  // Sync mobile navigation state to URL hash using pushState for structural view transitions
+  // (so Android hardware Back steps cleanly out of chat -> project -> workspace).
+  useEffect(() => {
+    if (typeof window === "undefined" || isDesktop) return;
+    const nextHash = serializeNavToHash(nav);
+    const structuralKey = [
+      nav.section,
+      nav.focusedProject ? `${nav.focusedProject.machineId}:${nav.focusedProject.projectId}` : "",
+      nav.activeSessionKey ?? "",
+    ].join("|");
+
+    if (fromHistoryEventRef.current) {
+      fromHistoryEventRef.current = false;
+      prevStructuralKeyRef.current = structuralKey;
+      return;
+    }
+
+    const isInitial = prevStructuralKeyRef.current === "";
+    const isStructuralChange = !isInitial && prevStructuralKeyRef.current !== structuralKey;
+    prevStructuralKeyRef.current = structuralKey;
+
+    if (window.location.hash !== nextHash) {
+      if (isStructuralChange) {
+        window.history.pushState(null, "", nextHash);
+      } else {
+        window.history.replaceState(null, "", nextHash);
+      }
+    }
+  }, [nav, isDesktop]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || isDesktop) return;
+    const onHistoryNav = () => {
+      fromHistoryEventRef.current = true;
+      setNav(parseNavFromHash(window.location.hash));
+    };
+    window.addEventListener("popstate", onHistoryNav);
+    window.addEventListener("hashchange", onHistoryNav);
+    return () => {
+      window.removeEventListener("popstate", onHistoryNav);
+      window.removeEventListener("hashchange", onHistoryNav);
+    };
+  }, [isDesktop]);
 
   const refreshAll = useCallback(async () => {
     const epoch = refreshEpochRef.current;
@@ -90,7 +191,7 @@ export function App() {
             sessions_by_machine: nextSessions,
           })
           .catch(() => {
-            // IndexedDB unavailable or blocked; keep in-memory state working
+            // IndexedDB unavailable or blocked
           });
       }
     } catch (e) {
@@ -139,7 +240,10 @@ export function App() {
     setUnlocked(false);
     setShowUnlock(false);
     setEnrollModal(null);
-    setActiveSession(null);
+    setNewSessionDefaults(null);
+    setFallbackActiveSession(null);
+    setCreatedSessionForDesktop(null);
+    setNav(initialNavState());
     setMachines([]);
     setSessionsByMachine({});
     setBannerErr("");
@@ -226,17 +330,59 @@ export function App() {
     [allSessions]
   );
 
-  // Keep activeSession synchronized with the latest session state from sessionsByMachine
+  const pinnedSessions = useMemo(() => filterPinnedSessions(allSessions), [allSessions]);
+
   const syncedActiveSession = useMemo(() => {
-    if (!activeSession) return null;
-    const machineList = sessionsByMachine[activeSession.machine_id] ?? [];
-    const match = machineList.find(
-      (s) =>
-        s.agent_type === activeSession.agent_type &&
-        s.session_id === activeSession.session_id
-    );
-    return match ?? activeSession;
-  }, [activeSession, sessionsByMachine]);
+    if (!nav.activeSessionKey) return null;
+    const match = allSessions.find((s) => sessionCompositeKey(s) === nav.activeSessionKey);
+    if (match) return match;
+    if (fallbackActiveSession && sessionCompositeKey(fallbackActiveSession) === nav.activeSessionKey) {
+      return fallbackActiveSession;
+    }
+    return null;
+  }, [allSessions, nav.activeSessionKey, fallbackActiveSession]);
+
+  // Preserve & restore scroll positions on mobile when navigating between lists and SessionChatView.
+  const currentMainViewKey = syncedActiveSession
+    ? `chat:${nav.activeSessionKey}`
+    : nav.section === "inbox"
+      ? "inbox"
+      : nav.focusedProject
+        ? `project:${nav.focusedProject.machineId}:${nav.focusedProject.projectId}`
+        : `workspace:${nav.selectedMachineId ?? "default"}`;
+
+  const saveCurrentScroll = useCallback(() => {
+    const el = mainScrollRef.current;
+    if (el && prevMainViewKeyRef.current && !prevMainViewKeyRef.current.startsWith("chat:")) {
+      savedScrollTopRef.current[prevMainViewKeyRef.current] = el.scrollTop;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isDesktop) return;
+    prevMainViewKeyRef.current = currentMainViewKey;
+    const el = mainScrollRef.current;
+    if (!el || currentMainViewKey.startsWith("chat:")) return;
+    const saved = savedScrollTopRef.current[currentMainViewKey] ?? 0;
+    requestAnimationFrame(() => {
+      if (mainScrollRef.current) {
+        mainScrollRef.current.scrollTop = saved;
+      }
+    });
+  }, [currentMainViewKey, isDesktop]);
+
+  const handleSelectSession = useCallback(
+    (s: SessionSummary, source: ReturnTarget) => {
+      saveCurrentScroll();
+      setFallbackActiveSession(s);
+      setNav((prev) => openSessionNav(prev, s, source));
+    },
+    [saveCurrentScroll]
+  );
+
+  const handleBackFromSession = useCallback(() => {
+    setNav((prev) => closeSessionNav(prev));
+  }, []);
 
   const handleLoggedIn = async (meta: { vault_salt: string; owner_pubkey: string }) => {
     setBannerErr("");
@@ -256,14 +402,17 @@ export function App() {
     try {
       await client.logout();
     } catch {
-      // proceed with local lock & logout even if session already expired
+      // proceed with local lock & logout
     }
     await client.clearCachedSnapshot().catch(() => {});
     await vault.lock(true).catch(() => {});
     setUnlocked(false);
     setShowUnlock(false);
     setEnrollModal(null);
-    setActiveSession(null);
+    setNewSessionDefaults(null);
+    setFallbackActiveSession(null);
+    setCreatedSessionForDesktop(null);
+    setNav(initialNavState());
     setMachines([]);
     setSessionsByMachine({});
     setBannerErr("");
@@ -291,6 +440,39 @@ export function App() {
     }
   };
 
+  const handleTogglePin = async (session: SessionSummary) => {
+    const nextPinned = !session.pinned;
+    setBannerErr("");
+    setSessionsByMachine((prev) => {
+      const list = prev[session.machine_id];
+      if (!list) return prev;
+      return {
+        ...prev,
+        [session.machine_id]: list.map((item) =>
+          item.agent_type === session.agent_type && item.session_id === session.session_id
+            ? { ...item, pinned: nextPinned }
+            : item
+        ),
+      };
+    });
+    try {
+      const resp = await client.rpc(session.machine_id, "set_pin", {
+        agent: session.agent_type,
+        session_id: session.session_id,
+        pinned: nextPinned,
+      });
+      if (resp.error) {
+        setBannerErr(`${resp.error.code}: ${resp.error.message}`);
+        void refreshAll();
+      } else {
+        void refreshAll();
+      }
+    } catch (e) {
+      setBannerErr(e instanceof Error ? e.message : "Failed to update pin");
+      void refreshAll();
+    }
+  };
+
   const openAddMachine = async () => {
     setBannerErr("");
     try {
@@ -306,9 +488,20 @@ export function App() {
     }
   };
 
+  const toggleUnlock = () => {
+    if (unlocked) {
+      void vault
+        .lock(true)
+        .catch(() => {})
+        .then(() => setUnlocked(false));
+    } else {
+      setShowUnlock(true);
+    }
+  };
+
   if (!checkedAuth) {
     return (
-      <div className="min-h-screen flex items-center justify-center text-sm text-slate-400">
+      <div className="h-dvh flex items-center justify-center bg-[#090A0D] text-xs text-zinc-500">
         Loading...
       </div>
     );
@@ -317,120 +510,241 @@ export function App() {
     return <LoginView client={client} onLoggedIn={(m) => void handleLoggedIn(m)} />;
   }
 
-  return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="sticky top-0 z-30 h-14 border-b border-slate-800 bg-slate-900/90 backdrop-blur px-3 md:px-4 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-3 md:gap-4 min-w-0">
-          <span className="font-semibold text-white shrink-0">ACtrls</span>
-          <nav className="flex gap-1">
-            <button
-              type="button"
-              onClick={() => {
-                setActiveSession(null);
-                setTab("inbox");
-              }}
-              className={`rounded-lg px-2.5 md:px-3 py-1 text-xs font-medium flex items-center gap-1.5 ${
-                tab === "inbox" && !syncedActiveSession
-                  ? "bg-sky-600 text-white"
-                  : "text-slate-400 hover:text-white"
-              }`}
-            >
-              <span>Inbox</span>
-              {actionableCount > 0 && (
-                <span className="rounded-full bg-slate-950/60 px-1.5 py-0.2 text-[10px]">
-                  {actionableCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveSession(null);
-                setTab("machines");
-              }}
-              className={`rounded-lg px-2.5 md:px-3 py-1 text-xs font-medium ${
-                tab === "machines" && !syncedActiveSession
-                  ? "bg-sky-600 text-white"
-                  : "text-slate-400 hover:text-white"
-              }`}
-            >
-              Machines
-            </button>
-          </nav>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() =>
-              unlocked
-                ? void vault
-                    .lock(true)
-                    .catch(() => {})
-                    .then(() => setUnlocked(false))
-                : setShowUnlock(true)
-            }
-            className={`rounded-lg border px-2.5 py-1 text-xs ${
-              unlocked
-                ? "border-emerald-700 bg-emerald-950/40 text-emerald-300"
-                : "border-amber-700 bg-amber-950/40 text-amber-300"
-            }`}
-          >
-            {unlocked ? "Key Unlocked" : "Unlock Key"}
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleLogout()}
-            className="rounded-lg border border-slate-700 hover:border-slate-500 px-2.5 py-1 text-xs text-slate-300 hover:text-white"
-          >
-            Logout
-          </button>
-        </div>
-      </header>
+  const focusedMachineObj = nav.focusedProject
+    ? machines.find((m) => m.machine_id === nav.focusedProject?.machineId) ?? null
+    : null;
+  const onlineCount = machines.filter((m) => m.online).length;
 
-      {bannerErr && (
-        <div
-          role="alert"
-          className="max-w-4xl mx-auto mt-3 px-3"
-        >
-          <div className="rounded-lg border border-rose-800 bg-rose-950/60 px-3 py-2 text-xs text-rose-200 flex items-center justify-between gap-2">
-            <span className="font-mono break-all">{bannerErr}</span>
-            <button
-              type="button"
-              onClick={() => setBannerErr("")}
-              className="text-[11px] text-rose-300 hover:text-white shrink-0"
+  return (
+    <>
+      {isDesktop ? (
+        /* Desktop (>= 768px): Orca / VS Code 3-zone Workbench */
+        <DesktopWorkbench
+          client={client}
+          vault={vault}
+          machines={machines}
+          sessions={allSessions}
+          actionableCount={actionableCount}
+          selectedMachineId={nav.selectedMachineId}
+          expandedProjectIds={nav.expandedProjectIds}
+          unlocked={unlocked}
+          bannerErr={bannerErr}
+          onDismissBannerErr={() => setBannerErr("")}
+          onSelectMachine={(id) => setNav((prev) => ({ ...prev, selectedMachineId: id }))}
+          onToggleExpandProject={(mId, pId) =>
+            setNav((prev) => toggleProjectExpandedNav(prev, mId, pId))
+          }
+          onTogglePin={(s) => void handleTogglePin(s)}
+          onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
+          onOpenAddMachine={() => void openAddMachine()}
+          onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
+          onToggleUnlock={toggleUnlock}
+          onRequestUnlock={() => setShowUnlock(true)}
+          onLogout={() => void handleLogout()}
+          onSessionChanged={handleSessionChanged}
+          externalOpenSession={createdSessionForDesktop}
+          onConsumeExternalOpenSession={() => setCreatedSessionForDesktop(null)}
+        />
+      ) : (
+        /* Mobile (< 768px): Standalone Full-Screen Pages */
+        <div className="h-dvh flex flex-col bg-[#090A0D] text-zinc-100 overflow-hidden">
+          {!syncedActiveSession && (
+            <header className="h-12 shrink-0 border-b border-white/[0.06] bg-[#0D0F14]/95 backdrop-blur px-3.5 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`h-2 w-2 rounded-full shrink-0 ${
+                    onlineCount > 0 ? "bg-emerald-400" : "bg-zinc-600"
+                  }`}
+                />
+                <span className="text-[13.5px] font-semibold tracking-tight text-zinc-100">
+                  ACtrls
+                </span>
+                <span className="text-[11px] tabular-nums text-zinc-500">
+                  {onlineCount}/{machines.length}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={toggleUnlock}
+                  className={`h-8 inline-flex items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium transition ${
+                    unlocked
+                      ? "border-emerald-500/25 bg-emerald-950/25 text-emerald-300"
+                      : "border-amber-500/25 bg-amber-950/25 text-amber-300"
+                  }`}
+                >
+                  {unlocked ? <KeyRound className="h-3 w-3" /> : <Lock className="h-3 w-3" />}
+                  <span>{unlocked ? "Unlocked" : "Unlock"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  aria-label="Logout"
+                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-white/[0.07] text-zinc-400 hover:text-zinc-100"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </header>
+          )}
+
+          {bannerErr && (
+            <div role="alert" className="shrink-0 px-3 pt-2.5">
+              <div className="max-w-3xl mx-auto rounded-lg border border-rose-500/30 bg-rose-950/40 px-3 py-2 text-xs text-rose-200 flex items-center justify-between gap-2">
+                <span className="font-mono break-all">{bannerErr}</span>
+                <button
+                  type="button"
+                  onClick={() => setBannerErr("")}
+                  className="text-[11px] text-rose-300 hover:text-white shrink-0"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
+          {syncedActiveSession ? (
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <SessionChatView
+                client={client}
+                vault={vault}
+                session={syncedActiveSession}
+                pinnedSessions={pinnedSessions}
+                onBack={handleBackFromSession}
+                onSelectSession={(s) => handleSelectSession(s, nav.returnTo)}
+                onTogglePin={(s) => void handleTogglePin(s)}
+                onRequestUnlock={() => setShowUnlock(true)}
+                onSessionChanged={handleSessionChanged}
+              />
+            </div>
+          ) : (
+            <main ref={mainScrollRef} className="flex-1 min-h-0 overflow-y-auto pb-20">
+              {nav.section === "inbox" ? (
+                <InboxView
+                  machines={machines}
+                  sessions={allSessions}
+                  activeSessionKey={nav.activeSessionKey}
+                  onSelectSession={(s) => handleSelectSession(s, "inbox")}
+                  onTogglePin={(s) => void handleTogglePin(s)}
+                />
+              ) : nav.focusedProject ? (
+                <ProjectDetailView
+                  machine={focusedMachineObj}
+                  sessions={allSessions}
+                  machineId={nav.focusedProject.machineId}
+                  projectId={nav.focusedProject.projectId}
+                  agentFilter={nav.agentFilter}
+                  showAutomated={nav.showAutomated}
+                  activeSessionKey={nav.activeSessionKey}
+                  onBack={() => {
+                    saveCurrentScroll();
+                    setNav((prev) => closeProjectNav(prev));
+                  }}
+                  onChangeAgentFilter={(agent) =>
+                    setNav((prev) => ({ ...prev, agentFilter: agent }))
+                  }
+                  onToggleShowAutomated={() =>
+                    setNav((prev) => ({ ...prev, showAutomated: !prev.showAutomated }))
+                  }
+                  onSelectSession={(s) => handleSelectSession(s, "project")}
+                  onTogglePin={(s) => void handleTogglePin(s)}
+                  onOpenNewSession={(opts) => setNewSessionDefaults(opts)}
+                />
+              ) : (
+                <WorkspaceView
+                  machines={machines}
+                  sessions={allSessions}
+                  selectedMachineId={nav.selectedMachineId}
+                  expandedProjectIds={nav.expandedProjectIds}
+                  activeSessionKey={nav.activeSessionKey}
+                  onSelectMachine={(id) =>
+                    setNav((prev) => ({ ...prev, selectedMachineId: id }))
+                  }
+                  onToggleExpandProject={(mId, pId) =>
+                    setNav((prev) => toggleProjectExpandedNav(prev, mId, pId))
+                  }
+                  onOpenProjectHistory={(mId, pId) => {
+                    saveCurrentScroll();
+                    setNav((prev) => openProjectNav(prev, mId, pId));
+                  }}
+                  onSelectSession={(s) => handleSelectSession(s, "workspace")}
+                  onTogglePin={(s) => void handleTogglePin(s)}
+                  onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
+                  onOpenAddMachine={() => void openAddMachine()}
+                  onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
+                />
+              )}
+            </main>
+          )}
+
+          {!syncedActiveSession && (
+            <nav
+              aria-label="Primary navigation"
+              className="fixed bottom-0 left-0 right-0 z-30 border-t border-white/[0.06] bg-[#0D0F14]/95 backdrop-blur safe-nav-pb"
             >
-              Dismiss
-            </button>
-          </div>
+              <div className="grid grid-cols-2 px-2 pt-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    saveCurrentScroll();
+                    setNav((prev) => ({ ...prev, section: "inbox" }));
+                  }}
+                  className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
+                    nav.section === "inbox" ? "text-zinc-100" : "text-zinc-500"
+                  }`}
+                >
+                  <span className="relative">
+                    <InboxIcon className="h-4 w-4" />
+                    {actionableCount > 0 && (
+                      <span className="absolute -top-1.5 -right-3 min-w-[16px] h-4 rounded-full bg-emerald-500 px-1 text-[9.5px] font-bold text-zinc-950 flex items-center justify-center tabular-nums">
+                        {actionableCount > 99 ? "99+" : actionableCount}
+                      </span>
+                    )}
+                  </span>
+                  <span>Inbox</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    saveCurrentScroll();
+                    setNav((prev) => ({ ...prev, section: "workspace" }));
+                  }}
+                  className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
+                    nav.section === "workspace" ? "text-zinc-100" : "text-zinc-500"
+                  }`}
+                >
+                  <FolderKanban className="h-4 w-4" />
+                  <span>Workspace</span>
+                </button>
+              </div>
+            </nav>
+          )}
         </div>
       )}
 
-      {syncedActiveSession ? (
-        <SessionChatView
-          client={client}
-          vault={vault}
-          session={syncedActiveSession}
-          onBack={() => setActiveSession(null)}
-          onRequestUnlock={() => setShowUnlock(true)}
-          onSessionChanged={handleSessionChanged}
-        />
-      ) : tab === "inbox" ? (
-        <InboxView
-          machines={machines}
-          sessions={allSessions}
-          onSelectSession={setActiveSession}
-        />
-      ) : (
-        <MachineTreeView
+      {/* Shared Modals */}
+      {newSessionDefaults && (
+        <NewSessionModal
           client={client}
           vault={vault}
           machines={machines}
           sessions={allSessions}
-          onSelectSession={setActiveSession}
-          onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
-          onOpenAddMachine={() => void openAddMachine()}
+          defaultMachineId={newSessionDefaults.machineId ?? nav.selectedMachineId ?? undefined}
+          defaultProjectPath={newSessionDefaults.projectPath}
+          defaultAgent={newSessionDefaults.agent}
+          onClose={() => setNewSessionDefaults(null)}
           onRequestUnlock={() => setShowUnlock(true)}
-          onSessionChanged={handleSessionChanged}
+          onCreated={(created) => {
+            setNewSessionDefaults(null);
+            handleSessionChanged();
+            if (created && created.session_id) {
+              if (isDesktop) {
+                setCreatedSessionForDesktop(created);
+              } else {
+                handleSelectSession(created, nav.focusedProject ? "project" : "workspace");
+              }
+            }
+          }}
         />
       )}
 
@@ -449,22 +763,22 @@ export function App() {
 
       {enrollModal && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-xs p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-label="Enroll New Machine"
         >
-          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-3 shadow-2xl">
-            <h3 className="text-sm font-semibold text-white">
+          <div className="w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl border border-white/[0.08] bg-[#111318] p-5 space-y-3 shadow-2xl safe-pb">
+            <h3 className="text-sm font-semibold tracking-tight text-zinc-100">
               Enroll New Machine (10-min one-time token)
             </h3>
-            <p className="text-[11px] text-slate-400 font-mono break-all">
+            <p className="text-[11px] text-zinc-400 font-mono break-all">
               Owner key fingerprint: {enrollModal.fingerprint}
             </p>
-            <pre className="rounded-lg bg-slate-950 p-3 text-xs font-mono text-sky-300 overflow-x-auto whitespace-pre-wrap break-all">
+            <pre className="rounded-lg border border-white/[0.06] bg-[#090A0D] p-3 text-xs font-mono text-zinc-200 overflow-x-auto whitespace-pre-wrap break-all">
               {enrollModal.command}
             </pre>
-            <div className="flex justify-end gap-2">
+            <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => {
@@ -476,14 +790,14 @@ export function App() {
                     })
                     .catch(() => {});
                 }}
-                className="rounded-lg bg-sky-600 hover:bg-sky-500 px-3 py-1.5 text-xs text-white"
+                className="rounded-lg bg-zinc-100 hover:bg-white px-3.5 py-2 text-xs font-semibold text-zinc-950 transition"
               >
                 {copiedEnroll ? "Copied!" : "Copy Command"}
               </button>
               <button
                 type="button"
                 onClick={() => setEnrollModal(null)}
-                className="rounded-lg bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs text-slate-300"
+                className="rounded-lg border border-white/[0.08] hover:bg-white/[0.05] px-3.5 py-2 text-xs text-zinc-300 transition"
               >
                 Close
               </button>
@@ -491,6 +805,6 @@ export function App() {
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

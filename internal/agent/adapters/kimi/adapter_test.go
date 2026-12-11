@@ -293,7 +293,6 @@ func TestKimiRunFollowUpAndNewSessionSecurity(t *testing.T) {
 		"/opt/bin/kimi-custom",
 		"-S",
 		"kimi-123",
-		"--auto",
 		"--output-format",
 		"stream-json",
 		"-p=--yolo",
@@ -340,7 +339,6 @@ func TestKimiRunFollowUpAndNewSessionSecurity(t *testing.T) {
 	}
 	wantNewArgs := []string{
 		"kimi",
-		"--auto",
 		"--output-format",
 		"stream-json",
 		"-p=--yolo",
@@ -350,6 +348,43 @@ func TestKimiRunFollowUpAndNewSessionSecurity(t *testing.T) {
 	}
 	if newCmd.Dir != "/tmp/proj" {
 		t.Fatalf("expected newCmd.Dir=/tmp/proj, got %q", newCmd.Dir)
+	}
+}
+
+func TestKimiWireV15LoopEventsAndSystemReminderStripping(t *testing.T) {
+	dir := t.TempDir()
+	wirePath := filepath.Join(dir, "wire.jsonl")
+	wire := strings.Join([]string{
+		`{"type":"metadata","protocol_version":"1.5","created_at":1796959184761}`,
+		`{"type":"turn.prompt","time":1796959184830,"input":[{"type":"text","text":"Review dashboard design"}]}`,
+		`{"type":"context.append_message","time":1796959184831,"message":{"role":"user","content":[{"type":"text","text":"Review dashboard design"}]}}`,
+		`{"type":"context.append_message","time":1796959184853,"message":{"role":"user","content":[{"type":"text","text":"<system-reminder>\nToday is 2026-12-11\n</system-reminder>"}]}}`,
+		`{"type":"context.append_message","time":1796959184854,"message":{"role":"user","content":[{"type":"text","text":"<bash-input>\ngit status\n</bash-input>"}]}}`,
+		`{"type":"context.append_message","time":1796959184855,"message":{"role":"user","content":[{"type":"text","text":"<bash-stdout>clean</bash-stdout>"}]}}`,
+		`{"type":"context.append_loop_event","time":1796959185000,"event":{"type":"content.part","stepUuid":"step-1","part":{"type":"think","think":"hidden chain of thought"}}}`,
+		`{"type":"context.append_loop_event","time":1796959185100,"event":{"type":"content.part","stepUuid":"step-1","part":{"type":"text","text":"Use obsidian surfaces."}}}`,
+		`{"type":"context.append_loop_event","time":1796959185200,"event":{"type":"content.part","stepUuid":"step-1","part":{"type":"text","text":"Keep rows to 2 lines."}}}`,
+		`{"type":"context.append_loop_event","time":1796959185300,"event":{"type":"tool.call","stepUuid":"step-1","toolCallId":"t1"}}`,
+	}, "\n") + "\n"
+	writeFile(t, wirePath, wire)
+
+	a := New(dir, "kimi")
+	rec, err := a.ParseSessionFile(wirePath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if rec.Title != "Review dashboard design" {
+		t.Fatalf("unexpected title: %q", rec.Title)
+	}
+	if len(rec.Messages) != 2 {
+		t.Fatalf("expected 2 clean messages (deduplicated user + coalesced assistant), got %d: %+v", len(rec.Messages), rec.Messages)
+	}
+	if rec.Messages[0].Role != "user" || rec.Messages[0].Markdown != "Review dashboard design" {
+		t.Fatalf("unexpected user message: %+v", rec.Messages[0])
+	}
+	wantAsst := "Use obsidian surfaces.\n\nKeep rows to 2 lines."
+	if rec.Messages[1].Role != "assistant" || rec.Messages[1].Markdown != wantAsst || rec.LatestAssistantMarkdown != wantAsst {
+		t.Fatalf("unexpected assistant message: %+v", rec.Messages[1])
 	}
 }
 

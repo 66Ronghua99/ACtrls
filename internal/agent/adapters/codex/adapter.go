@@ -19,13 +19,17 @@ import (
 	"github.com/cory/actrls/internal/protocol"
 )
 
-const readBufSize = 64 * 1024
+const (
+	readBufSize        = 64 * 1024
+	runningStaleWindow = 5 * time.Minute
+)
 
 var _ adapters.AgentAdapter = (*Adapter)(nil)
 
 type Adapter struct {
 	sessionsRoot string
 	binary       string
+	nowFunc      func() time.Time
 }
 
 func New(sessionsRoot, binary string) *Adapter {
@@ -97,6 +101,7 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 
 	reader := bufio.NewReaderSize(f, readBufSize)
 	var seq int64
+	hasOpenTask := false
 	for {
 		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
 		if !oversized && len(rawLine) > 0 {
@@ -112,9 +117,11 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 					switch env.Type {
 					case "session_meta":
 						var meta struct {
-							ID        string `json:"id"`
-							SessionID string `json:"session_id"`
-							CWD       string `json:"cwd"`
+							ID         string          `json:"id"`
+							SessionID  string          `json:"session_id"`
+							CWD        string          `json:"cwd"`
+							Originator string          `json:"originator"`
+							Source     json.RawMessage `json:"source"`
 						}
 						if json.Unmarshal(env.Payload, &meta) == nil {
 							if s := strings.TrimSpace(meta.SessionID); s != "" {
@@ -125,6 +132,9 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 							if cwd := strings.TrimSpace(meta.CWD); cwd != "" {
 								rec.ProjectPath = cwd
 							}
+							if isAutomatedCodexMeta(meta.Originator, meta.Source) {
+								rec.IsAutomated = true
+							}
 						}
 					case "event_msg":
 						var ev struct {
@@ -133,9 +143,9 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 						if json.Unmarshal(env.Payload, &ev) == nil {
 							switch ev.Type {
 							case "task_started":
-								rec.Status = "running"
+								hasOpenTask = true
 							case "task_complete", "turn_complete", "turn_aborted":
-								rec.Status = "idle"
+								hasOpenTask = false
 							}
 						}
 					case "response_item":
@@ -151,8 +161,12 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 							(item.Role == "user" || item.Role == "assistant") {
 							var parts []string
 							for _, blk := range item.Content {
-								if (item.Role == "user" && blk.Type == "input_text") ||
-									(item.Role == "assistant" && blk.Type == "output_text") {
+								if item.Role == "user" && blk.Type == "input_text" {
+									t := strings.TrimSpace(blk.Text)
+									if t != "" && !isInjectedCodexUserBlock(t) {
+										parts = append(parts, t)
+									}
+								} else if item.Role == "assistant" && blk.Type == "output_text" {
 									if t := strings.TrimSpace(blk.Text); t != "" {
 										parts = append(parts, t)
 									}
@@ -190,7 +204,64 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 			return nil, readErr
 		}
 	}
+
+	now := time.Now()
+	if a.nowFunc != nil {
+		now = a.nowFunc()
+	}
+	if hasOpenTask && !rec.IsAutomated && info != nil && now.Sub(info.ModTime()) <= runningStaleWindow {
+		rec.Status = "running"
+	} else {
+		rec.Status = "idle"
+	}
 	return rec, nil
+}
+
+func isAutomatedCodexMeta(originator string, rawSource json.RawMessage) bool {
+	if strings.EqualFold(strings.TrimSpace(originator), "codex_exec") {
+		return true
+	}
+	trimmed := bytes.TrimSpace(rawSource)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == '{' {
+		// Any structured source object (e.g. {"subagent": "review"} or {"subagent": {"thread_spawn": ...}})
+		return true
+	}
+	var src string
+	if json.Unmarshal(trimmed, &src) == nil {
+		if strings.EqualFold(strings.TrimSpace(src), "exec") {
+			return true
+		}
+	}
+	return false
+}
+
+var injectedCodexUserPrefixes = []string{
+	"# AGENTS.md instructions",
+	"<environment_context>",
+	"<user_action>",
+	"<INSTRUCTIONS>",
+	"<permissions instructions>",
+	"<skills_instructions>",
+	"<collaboration_mode>",
+	"<turn_aborted>",
+	"<subagent_notification>",
+	"<system-reminder>",
+	"<multi_agent_role>",
+	"<multi_agent_mode>",
+	"<tools>",
+}
+
+func isInjectedCodexUserBlock(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	for _, prefix := range injectedCodexUserPrefixes {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Adapter) buildExecArgs(opts adapters.PromptOptions) []string {

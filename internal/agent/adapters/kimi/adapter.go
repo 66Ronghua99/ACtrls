@@ -155,12 +155,13 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	var seq int64
+	state := &kimiParseState{}
 	for {
 		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
 		if !oversized && len(rawLine) > 0 {
 			line := strings.TrimSpace(string(rawLine))
 			if line != "" {
-				parseKimiLine(line, rec, &seq)
+				parseKimiLine(line, rec, &seq, state)
 			}
 		}
 		if readErr != nil {
@@ -173,39 +174,108 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 	return rec, nil
 }
 
-func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64) {
+type kimiParseState struct {
+	lastTurnPrompt   string
+	lastLoopStepUUID string
+}
+
+func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *kimiParseState) {
 	var row struct {
 		Type    string          `json:"type"`
 		Time    json.RawMessage `json:"time"`
+		Input   json.RawMessage `json:"input"`
 		Message json.RawMessage `json:"message"`
+		Event   json.RawMessage `json:"event"`
 	}
-	if json.Unmarshal([]byte(line), &row) != nil || row.Type != "context.append_message" {
+	if json.Unmarshal([]byte(line), &row) != nil {
 		return
 	}
-	var msg struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
-	}
-	if json.Unmarshal(row.Message, &msg) != nil {
-		return
-	}
-	if msg.Role != "user" && msg.Role != "assistant" {
-		return // strips tool, system, etc.
-	}
-	text := extractKimiText(msg.Content)
-	if text == "" {
-		return
-	}
-	*seq++
 	ts := parseKimiTimestamp(row.Time, rec.UpdatedAt)
+
+	switch row.Type {
+	case "turn.prompt":
+		text := extractKimiUserText(row.Input)
+		if text == "" {
+			return
+		}
+		state.lastLoopStepUUID = ""
+		state.lastTurnPrompt = text
+		appendKimiMessage(rec, seq, "user", text, ts)
+
+	case "context.append_message":
+		var msg struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(row.Message, &msg) != nil {
+			return
+		}
+		if msg.Role != "user" && msg.Role != "assistant" {
+			return // strips tool, system, etc.
+		}
+		if msg.Role == "user" {
+			text := extractKimiUserText(msg.Content)
+			if text == "" {
+				return
+			}
+			if state.lastTurnPrompt != "" && text == state.lastTurnPrompt {
+				state.lastTurnPrompt = ""
+				return // avoid duplicating prompt already emitted by turn.prompt
+			}
+			state.lastTurnPrompt = ""
+			state.lastLoopStepUUID = ""
+			appendKimiMessage(rec, seq, "user", text, ts)
+			return
+		}
+		text := extractKimiText(msg.Content)
+		if text == "" {
+			return
+		}
+		state.lastLoopStepUUID = ""
+		appendKimiMessage(rec, seq, "assistant", text, ts)
+
+	case "context.append_loop_event":
+		var ev struct {
+			Type     string `json:"type"`
+			StepUUID string `json:"stepUuid"`
+			Part     struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"part"`
+		}
+		if json.Unmarshal(row.Event, &ev) != nil || ev.Type != "content.part" {
+			return
+		}
+		if ev.Part.Type != "text" {
+			return // strips think / thinking blocks
+		}
+		text := strings.TrimSpace(ev.Part.Text)
+		if text == "" {
+			return
+		}
+		state.lastTurnPrompt = ""
+		if ev.StepUUID != "" && ev.StepUUID == state.lastLoopStepUUID && len(rec.Messages) > 0 && rec.Messages[len(rec.Messages)-1].Role == "assistant" {
+			last := &rec.Messages[len(rec.Messages)-1]
+			last.Markdown = strings.TrimSpace(last.Markdown + "\n\n" + text)
+			last.Timestamp = ts
+			rec.LatestAssistantMarkdown = last.Markdown
+			return
+		}
+		state.lastLoopStepUUID = ev.StepUUID
+		appendKimiMessage(rec, seq, "assistant", text, ts)
+	}
+}
+
+func appendKimiMessage(rec *adapters.SessionRecord, seq *int64, role, text string, ts int64) {
+	*seq++
 	rec.Messages = append(rec.Messages, protocol.ContentMessage{
 		Seq:       *seq,
-		Role:      msg.Role,
+		Role:      role,
 		Markdown:  text,
 		Timestamp: ts,
 		Origin:    "local",
 	})
-	if msg.Role == "user" {
+	if role == "user" {
 		rec.LatestUserSeq = *seq
 		if rec.Title == "" {
 			rec.Title = adapters.TruncatePreview(text, 60)
@@ -214,6 +284,53 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64) {
 		rec.LatestAssistantSeq = *seq
 		rec.LatestAssistantMarkdown = text
 	}
+}
+
+var injectedKimiUserPrefixes = []string{
+	"<system-reminder>",
+	"<kimi-skill-loaded",
+	"<bash-input>",
+	"<bash-stdout>",
+	"<bash-stderr>",
+	"User activated the skill ",
+}
+
+func isInjectedKimiUserBlock(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	for _, prefix := range injectedKimiUserPrefixes {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractKimiUserText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		s = strings.TrimSpace(s)
+		if s == "" || isInjectedKimiUserBlock(s) {
+			return ""
+		}
+		return s
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return ""
+	}
+	var parts []string
+	for _, b := range blocks {
+		if b.Type == "text" {
+			t := strings.TrimSpace(b.Text)
+			if t != "" && !isInjectedKimiUserBlock(t) {
+				parts = append(parts, t)
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n\n"))
 }
 
 func parseKimiTimestamp(raw json.RawMessage, fallback int64) int64 {
@@ -262,15 +379,16 @@ func extractKimiText(raw json.RawMessage) string {
 	return strings.TrimSpace(strings.Join(parts, "\n\n"))
 }
 
-func (a *Adapter) permFlag(opts adapters.PromptOptions) string {
+func (a *Adapter) permArgs(opts adapters.PromptOptions) []string {
 	perm := strings.TrimSpace(opts.PermissionMode)
 	if perm == "" {
 		perm = strings.TrimSpace(opts.Policy.DefaultPermission)
 	}
 	if perm == "full-access" && opts.Policy.AllowFullAccess {
-		return "--yolo"
+		return []string{"--yolo"}
 	}
-	return "--auto"
+	// kimi CLI forbids combining --auto with --prompt (-p), so default mode omits --auto.
+	return nil
 }
 
 func validateSessionID(id string) error {
@@ -302,7 +420,10 @@ func (a *Adapter) RunFollowUp(ctx context.Context, rec adapters.SessionRecord, p
 	if opts.Policy.BinaryPath != "" {
 		bin = opts.Policy.BinaryPath
 	}
-	cmd := exec.CommandContext(ctx, bin, "-S", rec.SessionID, a.permFlag(opts), "--output-format", "stream-json", "-p="+prompt)
+	args := []string{"-S", rec.SessionID}
+	args = append(args, a.permArgs(opts)...)
+	args = append(args, "--output-format", "stream-json", "-p="+prompt)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = rec.ProjectPath
 	return cmd, nil
 }
@@ -318,7 +439,9 @@ func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string,
 	if opts.Policy.BinaryPath != "" {
 		bin = opts.Policy.BinaryPath
 	}
-	cmd := exec.CommandContext(ctx, bin, a.permFlag(opts), "--output-format", "stream-json", "-p="+prompt)
+	args := a.permArgs(opts)
+	args = append(args, "--output-format", "stream-json", "-p="+prompt)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = projectPath
 	return cmd, nil
 }

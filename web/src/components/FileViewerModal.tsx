@@ -180,21 +180,21 @@ export function FileViewerModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-slate-950"
+      className="fixed inset-0 z-50 flex flex-col bg-[#090A0D]"
       role="dialog"
       aria-modal="true"
       aria-label="Project File Viewer"
     >
-      <header className="flex items-center justify-between gap-2 border-b border-slate-800 px-3 py-2.5 bg-slate-900">
+      <header className="h-12 flex items-center justify-between gap-2 border-b border-white/[0.06] px-3 bg-[#0D0F14]">
         <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={() => setDrawerOpen((d) => !d)}
-            className="md:hidden rounded border border-slate-700 px-2 py-1 text-xs text-slate-200 hover:border-slate-500 shrink-0"
+            className="md:hidden rounded-lg border border-white/[0.08] px-2.5 py-1 text-xs text-zinc-200 hover:bg-white/[0.05] shrink-0"
           >
             Files
           </button>
-          <span className="truncate font-mono text-xs text-slate-200" title={selectedPath || projectPath}>
+          <span className="truncate font-mono text-xs text-zinc-200" title={selectedPath || projectPath}>
             {selectedPath || projectPath}
           </span>
         </div>
@@ -203,7 +203,7 @@ export function FileViewerModal({
             <button
               type="button"
               onClick={() => setMdPreview((p) => !p)}
-              className="rounded border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:text-white"
+              className="rounded-lg border border-white/[0.08] px-2.5 py-1 text-xs text-zinc-300 hover:text-zinc-100"
             >
               {mdPreview ? "Raw" : "Preview"}
             </button>
@@ -211,7 +211,7 @@ export function FileViewerModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
+            className="rounded-lg border border-white/[0.08] bg-[#171A21] px-2.5 py-1 text-xs text-zinc-200 hover:bg-white/[0.1]"
           >
             Close
           </button>
@@ -232,15 +232,15 @@ export function FileViewerModal({
         <aside
           className={`${
             drawerOpen ? "absolute inset-y-0 left-0 z-20 flex w-72 shadow-2xl" : "hidden"
-          } md:static md:inset-auto md:z-auto md:flex md:w-64 border-r border-slate-800 bg-slate-900/95 flex-col shrink-0`}
+          } md:static md:inset-auto md:z-auto md:flex md:w-64 border-r border-white/[0.06] bg-[#0D0F14] flex-col shrink-0`}
         >
-          <div className="p-2 border-b border-slate-800">
+          <div className="p-2 border-b border-white/[0.06]">
             <input
               type="text"
               placeholder="Filter files..."
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              className="w-full rounded bg-slate-950 border border-slate-700 px-2 py-1 text-xs text-white focus:border-sky-500 focus:outline-none"
+              className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-white/25 focus:outline-none"
             />
           </div>
           {treeErr && (

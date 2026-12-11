@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -289,5 +290,78 @@ func TestRule1OrderingRepeatedReplyAndRestartBaseline(t *testing.T) {
 	persisted, err := st.Get("codex", "s-restart")
 	if err != nil || persisted == nil || persisted.LastReadSeq != 10 || persisted.HasUnread() {
 		t.Fatalf("(d) persisted state after restart baseline mismatch: got=%+v err=%v", persisted, err)
+	}
+}
+
+func TestPinnedEverRemoteAndLegacyMigration(t *testing.T) {
+	// 1. Legacy state.db without pinned / ever_remote columns migrates cleanly on Open.
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy sqlite: %v", err)
+	}
+	_, err = rawDB.Exec(`
+CREATE TABLE session_state (
+	agent_type TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	last_content_seq INTEGER NOT NULL DEFAULT 0,
+	last_content_hash TEXT NOT NULL DEFAULT '',
+	last_user_seq INTEGER NOT NULL DEFAULT 0,
+	last_read_seq INTEGER NOT NULL DEFAULT 0,
+	watched INTEGER NOT NULL DEFAULT 0,
+	last_origin TEXT NOT NULL DEFAULT 'local',
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (agent_type, session_id)
+);
+INSERT INTO session_state (agent_type, session_id, last_content_seq, last_read_seq, watched, last_origin, updated_at)
+VALUES ('codex', 'legacy-remote', 4, 4, 1, 'remote', 100),
+       ('codex', 'legacy-local', 2, 2, 0, 'local', 100);
+`)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatalf("seed legacy db: %v", err)
+	}
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer st.Close()
+
+	rem, err := st.Get("codex", "legacy-remote")
+	if err != nil || rem == nil || !rem.EverRemote || rem.Pinned || !rem.Watched {
+		t.Fatalf("legacy remote row migration mismatch: %+v err=%v", rem, err)
+	}
+	loc, err := st.Get("codex", "legacy-local")
+	if err != nil || loc == nil || loc.EverRemote || loc.Pinned {
+		t.Fatalf("legacy local row migration mismatch: %+v err=%v", loc, err)
+	}
+
+	// 2. SetPinned upserts and toggles without clobbering cursors.
+	if err := st.SetPinned("codex", "legacy-local", true); err != nil {
+		t.Fatalf("SetPinned(true): %v", err)
+	}
+	loc, _ = st.Get("codex", "legacy-local")
+	if !loc.Pinned || loc.LastContentSeq != 2 {
+		t.Fatalf("expected pinned=true and cursor preserved, got %+v", loc)
+	}
+	if err := st.SetPinned("codex", "legacy-local", false); err != nil {
+		t.Fatalf("SetPinned(false): %v", err)
+	}
+	loc, _ = st.Get("codex", "legacy-local")
+	if loc.Pinned {
+		t.Fatalf("expected pinned=false, got %+v", loc)
+	}
+
+	// 3. MarkRemoteOrigin latches EverRemote monotonically even after resetting LastOrigin to local.
+	if err := st.MarkRemoteOrigin("codex", "legacy-local", true); err != nil {
+		t.Fatalf("MarkRemoteOrigin(true): %v", err)
+	}
+	if err := st.MarkRemoteOrigin("codex", "legacy-local", false); err != nil {
+		t.Fatalf("MarkRemoteOrigin(false): %v", err)
+	}
+	loc, _ = st.Get("codex", "legacy-local")
+	if loc.LastOrigin != "local" || !loc.EverRemote {
+		t.Fatalf("expected EverRemote to stay true after local reset: %+v", loc)
 	}
 }

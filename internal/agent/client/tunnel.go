@@ -474,6 +474,33 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 		}
 		return map[string]any{"ok": true}, nil
 
+	case protocol.ActionSetPin:
+		var p struct {
+			Agent     string `json:"agent"`
+			SessionID string `json:"session_id"`
+			Pinned    bool   `json:"pinned"`
+		}
+		if err := json.Unmarshal(rawPayload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid set_pin"}
+		}
+		p.Agent = strings.TrimSpace(p.Agent)
+		p.SessionID = strings.TrimSpace(p.SessionID)
+		if p.Agent == "" || p.SessionID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
+		}
+		if tc.state == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}
+		}
+		if err := tc.state.SetPinned(p.Agent, p.SessionID, p.Pinned); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		}
+		_ = tc.EmitEvent(ctx, "session.updated", map[string]any{
+			"agent_type": p.Agent,
+			"session_id": p.SessionID,
+			"pinned":     p.Pinned,
+		})
+		return map[string]any{"ok": true}, nil
+
 	case protocol.ActionFileTree:
 		var p struct {
 			ProjectPath    string `json:"project_path"`
