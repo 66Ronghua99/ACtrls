@@ -1,0 +1,85 @@
+package runtime
+
+import (
+	"context"
+	"time"
+
+	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/protocol"
+)
+
+// SessionKey uniquely identifies a session within an agent-server instance.
+type SessionKey struct {
+	AgentType string
+	SessionID string
+}
+
+func (k SessionKey) String() string {
+	return k.AgentType + ":" + k.SessionID
+}
+
+// ConfigPatch represents an incremental update to a session's runtime configuration.
+type ConfigPatch struct {
+	PermissionMode *string `json:"permission_mode,omitempty"`
+	Model          *string `json:"model,omitempty"`
+	Effort         *string `json:"effort,omitempty"`
+	AgentMode      *string `json:"agent_mode,omitempty"`
+}
+
+func (p ConfigPatch) IsEmpty() bool {
+	return p.PermissionMode == nil && p.Model == nil && p.Effort == nil && p.AgentMode == nil
+}
+
+// InteractionResponse delivers the owner's decision or answers for a PendingInteraction.
+type InteractionResponse struct {
+	InteractionID string              `json:"interaction_id"`
+	Decision      string              `json:"decision,omitempty"`
+	Answers       map[string][]string `json:"answers,omitempty"`
+	CustomTexts   map[string]string   `json:"custom_texts,omitempty"`
+}
+
+// OpenSessionRequest opens (creates or resumes) an interactive native session.
+type OpenSessionRequest struct {
+	AgentType   string
+	SessionID   string // empty when CreateNew is true
+	ProjectPath string
+	CreateNew   bool
+	Patch       ConfigPatch
+	Policy      config.CLIPolicy
+}
+
+// ActiveSessionSnapshot captures the driver's live view immediately after OpenSession.
+type ActiveSessionSnapshot struct {
+	SessionID string
+	Config    protocol.SessionConfigState
+	Running   bool
+}
+
+// DriverCallbacks receives asynchronous real-time events from a Driver.
+// All callbacks must be safe for concurrent invocation by drivers.
+type DriverCallbacks struct {
+	OnConfigChanged        func(key SessionKey, cfg protocol.SessionConfigState)
+	OnActivity             func(key SessionKey, act protocol.LiveActivity)
+	OnContentDelta         func(key SessionKey, turnID, deltaMarkdown string)
+	OnInteractionRequested func(key SessionKey, item protocol.PendingInteraction)
+	OnInteractionResolved  func(key SessionKey, interactionID string)
+	OnTurnFinished         func(key SessionKey, turnID string, err error)
+	OnProcessExited        func(agentType string, sessionIDs []string, err error)
+	OnAutoApproved         func(key SessionKey, title, optionID string)
+}
+
+// Driver abstracts a native bidirectional CLI protocol backend (ACP or Codex app-server).
+type Driver interface {
+	AgentType() string
+	Available(policy config.CLIPolicy) bool
+	SetCallbacks(cb DriverCallbacks)
+	ListCatalog(ctx context.Context, policy config.CLIPolicy) (*protocol.CLICatalog, error)
+	OpenSession(ctx context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error)
+	UpdateConfig(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error)
+	SendPrompt(ctx context.Context, sessionID, text string, patch *ConfigPatch, policy config.CLIPolicy) error
+	RespondInteraction(ctx context.Context, sessionID string, resp InteractionResponse) error
+	CancelTurn(ctx context.Context, sessionID string) error
+	CloseSession(ctx context.Context, sessionID string) error
+	EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
+	Shutdown(ctx context.Context) error
+}

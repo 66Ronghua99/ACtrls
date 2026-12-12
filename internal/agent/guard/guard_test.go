@@ -598,3 +598,49 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateModelPolicy(t *testing.T) {
+	ownerPub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	g, err := New(&config.Config{
+		MachineID:    "m_model",
+		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+		Mode:         config.ModeControl,
+		AllowedRoots: config.DefaultAllowedRoots(),
+		EnabledCLIs:  []string{"codex", "agy"},
+		CLIPolicies: map[string]config.CLIPolicy{
+			"codex": {AllowFullAccess: true, AllowedModels: []string{"gpt-6.2-sol"}},
+			"agy":   {AllowFullAccess: false},
+		},
+	}, "")
+	if err != nil {
+		t.Fatalf("New guard: %v", err)
+	}
+
+	if rpcErr := g.ValidateModel("codex", ""); rpcErr != nil {
+		t.Fatalf("empty model should be allowed, got %v", rpcErr)
+	}
+	if rpcErr := g.ValidateModel("codex", "gpt-6.2-sol"); rpcErr != nil {
+		t.Fatalf("allowlisted model should be allowed, got %v", rpcErr)
+	}
+	if rpcErr := g.ValidateModel("codex", "forbidden-model"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for unlisted model, got %v", rpcErr)
+	}
+	if rpcErr := g.ValidateModel("agy", "gemini-4-neon"); rpcErr != nil {
+		t.Fatalf("empty allowlist should allow any valid model, got %v", rpcErr)
+	}
+	if rpcErr := g.ValidateModel("agy", "bad\nmodel"); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for control chars in model, got %v", rpcErr)
+	}
+	if rpcErr := g.ValidateAgentMode("agy", "auto"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for agent_mode=auto when allow_full_access=false, got %v", rpcErr)
+	}
+	if rpcErr := g.ValidateAgentMode("agy", "plan"); rpcErr != nil {
+		t.Fatalf("expected agent_mode=plan allowed, got %v", rpcErr)
+	}
+	if rpcErr := g.ValidateAgentMode("codex", "auto"); rpcErr != nil {
+		t.Fatalf("expected agent_mode=auto allowed when allow_full_access=true, got %v", rpcErr)
+	}
+}

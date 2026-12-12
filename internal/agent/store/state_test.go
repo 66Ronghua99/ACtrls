@@ -364,43 +364,6 @@ VALUES ('codex', 'legacy-remote', 4, 4, 1, 'remote', 100),
 	if loc.LastOrigin != "local" || !loc.EverRemote {
 		t.Fatalf("expected EverRemote to stay true after local reset: %+v", loc)
 	}
-
-	// 4. Managed tmux pane persistence: SetManagedPane, TouchManagedPaneActivity, ListManagedPanes, ClearManagedPane.
-	if err := st.SetManagedPane("agy", "s-tmux", "%12", 1000); err != nil {
-		t.Fatalf("SetManagedPane: %v", err)
-	}
-	if err := st.TouchManagedPaneActivity("agy", "s-tmux", 1500); err != nil {
-		t.Fatalf("TouchManagedPaneActivity: %v", err)
-	}
-	// Monotonic touch ignores older timestamps.
-	if err := st.TouchManagedPaneActivity("agy", "s-tmux", 1200); err != nil {
-		t.Fatalf("TouchManagedPaneActivity older: %v", err)
-	}
-	rows, err := st.ListManagedPanes()
-	if err != nil || len(rows) != 1 || rows[0].ManagedPaneID != "%12" || rows[0].ManagedPaneCreatedAt != 1000 || rows[0].ManagedPaneLastActiveAt != 1500 {
-		t.Fatalf("ListManagedPanes unexpected: rows=%+v err=%v", rows, err)
-	}
-	// Reassigning the same pane ID (e.g. after tmux server restart) atomically clears the stale row.
-	if err := st.SetManagedPane("codex", "s-tmux-new", "%12", 2000); err != nil {
-		t.Fatalf("SetManagedPane reuse: %v", err)
-	}
-	if oldRow, _ := st.Get("agy", "s-tmux"); oldRow == nil || oldRow.ManagedPaneID != "" {
-		t.Fatalf("expected stale row managed_pane_id cleared on pane reuse, got %+v", oldRow)
-	}
-	// ClearManagedPaneIfMatch ignores mismatched pane ID and clears matching pane ID.
-	if err := st.ClearManagedPaneIfMatch("codex", "s-tmux-new", "%99"); err != nil {
-		t.Fatalf("ClearManagedPaneIfMatch mismatch: %v", err)
-	}
-	if newRow, _ := st.Get("codex", "s-tmux-new"); newRow == nil || newRow.ManagedPaneID != "%12" {
-		t.Fatalf("ClearManagedPaneIfMatch must not clear mismatched pane, got %+v", newRow)
-	}
-	if err := st.ClearManagedPaneIfMatch("codex", "s-tmux-new", "%12"); err != nil {
-		t.Fatalf("ClearManagedPaneIfMatch match: %v", err)
-	}
-	rowsAfter, err := st.ListManagedPanes()
-	if err != nil || len(rowsAfter) != 0 {
-		t.Fatalf("expected 0 managed panes after ClearManagedPaneIfMatch, got %+v err=%v", rowsAfter, err)
-	}
 }
 
 func TestSameSeqContentGrowthReMarksUnread(t *testing.T) {
@@ -429,5 +392,47 @@ func TestSameSeqContentGrowthReMarksUnread(t *testing.T) {
 	s2, changed, err := st.SyncSessionBaselineOrUpdate("kimi-code", "k1", 2, "First paragraph.\n\nFinal summary.", 1, false)
 	if err != nil || !changed || !s2.HasUnread() || s2.LastContentSeq != 2 || s2.LastContentHash == s1.LastContentHash {
 		t.Fatalf("same-seq content growth must trigger update and unread: s=%+v changed=%v err=%v", s2, changed, err)
+	}
+}
+
+func TestSetSessionConfigAndNativeTakeover(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	perm := "full-access"
+	model := "gpt-6.2-sol"
+	effort := "high"
+	mode := "default"
+	if err := st.SetSessionConfig("codex", "s-cfg", &perm, &model, &effort, &mode); err != nil {
+		t.Fatalf("SetSessionConfig: %v", err)
+	}
+	got, err := st.Get("codex", "s-cfg")
+	if err != nil || got == nil {
+		t.Fatalf("Get: %+v err=%v", got, err)
+	}
+	if got.PermissionMode != "full-access" || got.Model != "gpt-6.2-sol" || got.Effort != "high" || got.AgentMode != "default" {
+		t.Fatalf("unexpected persisted config: %+v", got)
+	}
+
+	// Partial update preserves untouched fields.
+	newEffort := "xhigh"
+	if err := st.SetSessionConfig("codex", "s-cfg", nil, nil, &newEffort, nil); err != nil {
+		t.Fatalf("SetSessionConfig partial: %v", err)
+	}
+	got, _ = st.Get("codex", "s-cfg")
+	if got.PermissionMode != "full-access" || got.Model != "gpt-6.2-sol" || got.Effort != "xhigh" || got.AgentMode != "default" {
+		t.Fatalf("partial update clobbered fields: %+v", got)
+	}
+
+	// Native takeover records pane ID and marks ever_remote.
+	if err := st.SetNativeTakeover("codex", "s-cfg", "%7"); err != nil {
+		t.Fatalf("SetNativeTakeover: %v", err)
+	}
+	got, _ = st.Get("codex", "s-cfg")
+	if got.NativeTakeoverPaneID != "%7" || !got.EverRemote || got.LastOrigin != "remote" {
+		t.Fatalf("unexpected takeover state: %+v", got)
 	}
 }

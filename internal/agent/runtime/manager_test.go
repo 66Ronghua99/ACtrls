@@ -1,0 +1,427 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/agent/store"
+	"github.com/cory/actrls/internal/protocol"
+)
+
+type fakeDriver struct {
+	agent      string
+	available  bool
+	mu         sync.Mutex
+	cb         DriverCallbacks
+	catalog    *protocol.CLICatalog
+	sessions   map[string]protocol.SessionConfigState
+	openCount  int
+	openDelay  time.Duration
+	prompts    []string
+	responses  []InteractionResponse
+	canceled   []string
+	closed     []string
+	evictCalls int
+}
+
+func newFakeDriver(agent string) *fakeDriver {
+	return &fakeDriver{
+		agent:     agent,
+		available: true,
+		sessions:  make(map[string]protocol.SessionConfigState),
+		catalog: &protocol.CLICatalog{
+			AgentType:     agent,
+			DefaultModel:  "model-a",
+			DefaultEffort: "medium",
+			Models: []protocol.ModelOption{
+				{ID: "model-a", Name: "Model A", SupportedEfforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+				{ID: "model-b", Name: "Model B", SupportedEfforts: []string{"medium", "high"}},
+			},
+			Efforts: []string{"low", "medium", "high"},
+			Modes: []protocol.ModeOption{
+				{ID: "default", Name: "Default"},
+				{ID: "plan", Name: "Plan"},
+				{ID: "auto", Name: "Auto"},
+			},
+		},
+	}
+}
+
+func (f *fakeDriver) AgentType() string              { return f.agent }
+func (f *fakeDriver) Available(_ config.CLIPolicy) bool { return f.available }
+func (f *fakeDriver) SetCallbacks(cb DriverCallbacks) { f.mu.Lock(); f.cb = cb; f.mu.Unlock() }
+
+func (f *fakeDriver) ListCatalog(_ context.Context, _ config.CLIPolicy) (*protocol.CLICatalog, error) {
+	cp := *f.catalog
+	return &cp, nil
+}
+
+func (f *fakeDriver) OpenSession(_ context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error) {
+	f.mu.Lock()
+	delay := f.openDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.openCount++
+	sid := req.SessionID
+	if req.CreateNew || sid == "" {
+		sid = "new-sess-1"
+	}
+	cfg := protocol.SessionConfigState{
+		PermissionMode:      "default",
+		CurrentModel:        "model-a",
+		AvailableModels:     f.catalog.Models,
+		CurrentEffort:       "medium",
+		AvailableEfforts:    f.catalog.Efforts,
+		AvailableAgentModes: f.catalog.Modes,
+	}
+	if req.Patch.PermissionMode != nil {
+		cfg.PermissionMode = *req.Patch.PermissionMode
+	}
+	if req.Patch.Model != nil {
+		cfg.CurrentModel = *req.Patch.Model
+	}
+	if req.Patch.Effort != nil {
+		cfg.CurrentEffort = *req.Patch.Effort
+	}
+	if req.Patch.AgentMode != nil {
+		cfg.CurrentAgentMode = *req.Patch.AgentMode
+	}
+	f.sessions[sid] = cfg
+	return &ActiveSessionSnapshot{SessionID: sid, Config: cfg}, nil
+}
+
+func (f *fakeDriver) UpdateConfig(_ context.Context, sessionID string, patch ConfigPatch, _ config.CLIPolicy) (*protocol.SessionConfigState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cfg := f.sessions[sessionID]
+	if patch.PermissionMode != nil {
+		cfg.PermissionMode = *patch.PermissionMode
+	}
+	if patch.Model != nil {
+		cfg.CurrentModel = *patch.Model
+	}
+	if patch.Effort != nil {
+		cfg.CurrentEffort = *patch.Effort
+	}
+	if patch.AgentMode != nil {
+		cfg.CurrentAgentMode = *patch.AgentMode
+	}
+	f.sessions[sessionID] = cfg
+	cp := cfg
+	return &cp, nil
+}
+
+func (f *fakeDriver) SendPrompt(_ context.Context, _ string, text string, _ *ConfigPatch, _ config.CLIPolicy) error {
+	f.mu.Lock()
+	f.prompts = append(f.prompts, text)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeDriver) RespondInteraction(_ context.Context, _ string, resp InteractionResponse) error {
+	f.mu.Lock()
+	f.responses = append(f.responses, resp)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeDriver) CancelTurn(_ context.Context, sessionID string) error {
+	f.mu.Lock()
+	f.canceled = append(f.canceled, sessionID)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeDriver) CloseSession(_ context.Context, sessionID string) error {
+	f.mu.Lock()
+	f.closed = append(f.closed, sessionID)
+	delete(f.sessions, sessionID)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeDriver) EvictIdleProcess(_ context.Context, _ time.Duration) {
+	f.mu.Lock()
+	f.evictCalls++
+	f.mu.Unlock()
+}
+
+func (f *fakeDriver) Shutdown(_ context.Context) error { return nil }
+
+func TestManagerLifecycleInteractionsPolicyAndEviction(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	drv := newFakeDriver("codex")
+	var reqEvents []protocol.InteractionRequestedEvent
+	var resEvents []protocol.InteractionResolvedEvent
+	var liveEvents []protocol.SessionLiveUpdateEvent
+	var evMu sync.Mutex
+
+	now := time.Unix(1700000000, 0)
+	cfg := &config.Config{
+		MachineID:           "m-1",
+		MachineName:         "devbox",
+		RuntimeIdleEvictSec: 60,
+		CLIPolicies: map[string]config.CLIPolicy{
+			"codex": {
+				DefaultPermission: "default",
+				AllowFullAccess:   true,
+				AllowedModels:     []string{"model-a", "model-b"},
+			},
+		},
+	}
+
+	mgr := NewManager(cfg, st, []Driver{drv}, ManagerCallbacks{
+		OnInteractionRequested: func(_ context.Context, ev protocol.InteractionRequestedEvent) {
+			evMu.Lock()
+			reqEvents = append(reqEvents, ev)
+			evMu.Unlock()
+		},
+		OnInteractionResolved: func(_ context.Context, ev protocol.InteractionResolvedEvent) {
+			evMu.Lock()
+			resEvents = append(resEvents, ev)
+			evMu.Unlock()
+		},
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			evMu.Lock()
+			liveEvents = append(liveEvents, ev)
+			evMu.Unlock()
+		},
+		LookupSessionMeta: func(_, _ string) (string, string) {
+			return "ACtrls", "Test Session"
+		},
+	})
+	mgr.nowFunc = func() time.Time { return now }
+	mgr.streamThrottle = 5 * time.Millisecond
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+
+	// 1. CreateSession with allowed model & full-access rejected when disallowed model passed.
+	badModel := "model-blocked"
+	if _, _, rpcErr := mgr.CreateSession(ctx, "codex", "/proj", "hi", ConfigPatch{Model: &badModel}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for blocked model, got %v", rpcErr)
+	}
+
+	modelB := "model-b"
+	sid, scfg, rpcErr := mgr.CreateSession(ctx, "codex", "/proj", "hello", ConfigPatch{Model: &modelB})
+	if rpcErr != nil || sid != "new-sess-1" || scfg.CurrentModel != "model-b" {
+		t.Fatalf("CreateSession failed: sid=%q cfg=%+v err=%v", sid, scfg, rpcErr)
+	}
+
+	// 2. Streaming delta & pending interaction (waiting_input) + warm re-attach.
+	key := SessionKey{AgentType: "codex", SessionID: sid}
+	drv.cb.OnContentDelta(key, "t1", "Hello ")
+	drv.cb.OnContentDelta(key, "t1", "world")
+	drv.cb.OnInteractionRequested(key, protocol.PendingInteraction{
+		InteractionID: "int-1",
+		Kind:          "approval",
+		Title:         "Run command",
+		Summary:       "go test ./...",
+	})
+
+	// SendPrompt while waiting_input must return ERR_SESSION_BUSY.
+	if rpcErr := mgr.SendPrompt(ctx, "codex", sid, "/proj", "next", ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected ERR_SESSION_BUSY while waiting_input, got %v", rpcErr)
+	}
+
+	// Warm re-attach returns streaming text + pending interaction + waiting_input status.
+	live, rpcErr := mgr.GetSessionLiveState(ctx, "codex", sid, "/proj", false)
+	if rpcErr != nil {
+		t.Fatalf("GetSessionLiveState: %v", rpcErr)
+	}
+	if live.Status != "waiting_input" || len(live.PendingInteractions) != 1 || live.StreamingMarkdown != "Hello world" {
+		t.Fatalf("unexpected warm re-attach live state: %+v", live)
+	}
+
+	// Overlay reflects waiting_input and pending count.
+	ov, ok := mgr.OverlaySummary("codex", sid)
+	if !ok || ov.Status != "waiting_input" || ov.PendingInteractionCount != 1 || ov.Model != "model-b" {
+		t.Fatalf("unexpected overlay: %+v ok=%v", ov, ok)
+	}
+
+	// 3. RespondInteraction resolves once; duplicate click returns ERR_NOT_FOUND.
+	if rpcErr := mgr.RespondInteraction(ctx, "codex", sid, InteractionResponse{InteractionID: "int-1", Decision: "accept"}); rpcErr != nil {
+		t.Fatalf("RespondInteraction: %v", rpcErr)
+	}
+	if rpcErr := mgr.RespondInteraction(ctx, "codex", sid, InteractionResponse{InteractionID: "int-1", Decision: "accept"}); rpcErr == nil || rpcErr.Code != protocol.ErrNotFound {
+		t.Fatalf("expected ERR_NOT_FOUND on duplicate response, got %v", rpcErr)
+	}
+
+	// 4. Finish turn -> status idle, streaming cleared.
+	drv.cb.OnTurnFinished(key, "t1", nil)
+	live, _ = mgr.GetSessionLiveState(ctx, "codex", sid, "/proj", false)
+	if live.Status != "idle" || live.StreamingMarkdown != "" {
+		t.Fatalf("expected idle & cleared stream after turn finish, got %+v", live)
+	}
+
+	// 5. SetSessionConfig updates live & persists to state.db.
+	full := "full-access"
+	high := "high"
+	updatedCfg, rpcErr := mgr.SetSessionConfig(ctx, "codex", sid, "/proj", ConfigPatch{PermissionMode: &full, Effort: &high})
+	if rpcErr != nil || updatedCfg.PermissionMode != "full-access" || updatedCfg.CurrentEffort != "high" {
+		t.Fatalf("SetSessionConfig unexpected: cfg=%+v err=%v", updatedCfg, rpcErr)
+	}
+	persisted, _ := st.Get("codex", sid)
+	if persisted == nil || persisted.PermissionMode != "full-access" || persisted.Effort != "high" {
+		t.Fatalf("expected persisted config in state.db, got %+v", persisted)
+	}
+
+	// 6. Idle eviction closes session after TTL, and subsequent GetSessionLiveState transparently resumes it.
+	now = now.Add(61 * time.Second)
+	evicted := mgr.EvictIdleSessions(ctx)
+	if evicted != 1 {
+		t.Fatalf("expected 1 evicted session, got %d", evicted)
+	}
+	if _, ok := mgr.OverlaySummary("codex", sid); ok {
+		t.Fatalf("expected evicted session removed from active overlay")
+	}
+	reopened, rpcErr := mgr.GetSessionLiveState(ctx, "codex", sid, "/proj", true)
+	if rpcErr != nil || !reopened.Config.RuntimeActive || reopened.Config.PermissionMode != "full-access" || reopened.Config.CurrentEffort != "high" {
+		t.Fatalf("expected transparent resume with persisted config, got %+v err=%v", reopened, rpcErr)
+	}
+
+	// 7. Process crash clears pending interactions cleanly.
+	drv.cb.OnInteractionRequested(key, protocol.PendingInteraction{InteractionID: "int-crash", Kind: "question", Title: "Pick one"})
+	drv.cb.OnProcessExited("codex", []string{sid}, errors.New("boom"))
+	evMu.Lock()
+	resolvedCount := len(resEvents)
+	reqCount := len(reqEvents)
+	evMu.Unlock()
+	if reqCount != 2 || resolvedCount != 2 {
+		t.Fatalf("expected 2 requested and 2 resolved interactions (incl. crash cleanup), got req=%d res=%d", reqCount, resolvedCount)
+	}
+}
+
+func TestManagerSecurityHardeningSingleFlightAndCancel(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Pre-persist a model & full-access agent_mode from before policy was tightened.
+	oldModel := "model-b"
+	oldMode := "auto"
+	oldPerm := "full-access"
+	if err := st.SetSessionConfig("agy", "s-hard", &oldPerm, &oldModel, nil, &oldMode); err != nil {
+		t.Fatal(err)
+	}
+
+	drv := newFakeDriver("agy")
+	drv.openDelay = 30 * time.Millisecond
+
+	cfg := &config.Config{
+		MachineID: "m-sec",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {
+				DefaultPermission: "default",
+				AllowFullAccess:   false,
+				AllowedModels:     []string{"model-a"}, // model-b is now disallowed!
+			},
+		},
+	}
+	mgr := NewManager(cfg, st, []Driver{drv}, ManagerCallbacks{})
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+
+	// 1. Catalog filters out auto-approval modes and disallowed models when AllowFullAccess=false.
+	cat, rpcErr := mgr.ListCatalog(ctx, "agy")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog: %v", rpcErr)
+	}
+	if len(cat.Models) != 1 || cat.Models[0].ID != "model-a" {
+		t.Fatalf("expected only model-a allowed in catalog, got %+v", cat.Models)
+	}
+	for _, m := range cat.Modes {
+		if m.ID == "auto" {
+			t.Fatalf("expected auto mode filtered when AllowFullAccess=false, got %+v", cat.Modes)
+		}
+	}
+
+	// 2. Concurrent cold opens must single-flight (OpenSession called exactly once) and clamp persisted disallowed model/mode!
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = mgr.GetSessionLiveState(ctx, "agy", "s-hard", "/proj", true)
+		}()
+	}
+	wg.Wait()
+
+	drv.mu.Lock()
+	opens := drv.openCount
+	drv.mu.Unlock()
+	if opens != 1 {
+		t.Fatalf("expected single-flight OpenSession count=1, got %d", opens)
+	}
+
+	live, _ := mgr.GetSessionLiveState(ctx, "agy", "s-hard", "/proj", false)
+	if live.Config.CurrentModel != "model-a" || live.Config.PermissionMode != "default" || live.Config.CurrentAgentMode == "auto" {
+		t.Fatalf("persisted disallowed model/mode must be clamped on open, got %+v", live.Config)
+	}
+
+	// 3. Explicit agent_mode="auto" must be rejected when AllowFullAccess=false.
+	autoMode := "auto"
+	if _, rpcErr := mgr.SetSessionConfig(ctx, "agy", "s-hard", "/proj", ConfigPatch{AgentMode: &autoMode}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for agent_mode=auto when AllowFullAccess=false, got %v", rpcErr)
+	}
+
+	// 4. CancelTurn while waiting_input must unblock future SendPrompt.
+	key := SessionKey{AgentType: "agy", SessionID: "s-hard"}
+	drv.cb.OnInteractionRequested(key, protocol.PendingInteraction{InteractionID: "int-cancel", Kind: "approval", Title: "Cmd"})
+	if rpcErr := mgr.CancelTurn(ctx, "agy", "s-hard"); rpcErr != nil {
+		t.Fatalf("CancelTurn: %v", rpcErr)
+	}
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-hard", "/proj", "after cancel", ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("expected SendPrompt to succeed after CancelTurn cleared waiting_input, got %v", rpcErr)
+	}
+}
+
+func TestLiveCLICatalogSmoke(t *testing.T) {
+	if os.Getenv("ACTRLS_LIVE_CLI_SMOKE") != "1" {
+		t.Skip("set ACTRLS_LIVE_CLI_SMOKE=1 to run live CLI catalog smoke test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	drivers := []Driver{
+		NewCodexDriver(CodexDriverOptions{DefaultBinary: "codex"}),
+		NewACPDriver(ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy"}),
+		NewACPDriver(ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp"}),
+		NewACPDriver(ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi"}),
+	}
+	for _, d := range drivers {
+		defer d.Shutdown(context.Background())
+		policy := config.CLIPolicy{AllowFullAccess: true}
+		if !d.Available(policy) {
+			t.Logf("[SKIP] %s not on PATH", d.AgentType())
+			continue
+		}
+		cat, err := d.ListCatalog(ctx, policy)
+		if err != nil {
+			t.Errorf("[FAIL] %s ListCatalog: %v", d.AgentType(), err)
+			continue
+		}
+		t.Logf("[OK] %s models=%d defaultModel=%q efforts=%v modes=%d",
+			d.AgentType(), len(cat.Models), cat.DefaultModel, cat.Efforts, len(cat.Modes))
+		if len(cat.Models) == 0 {
+			t.Errorf("[FAIL] %s returned 0 models", d.AgentType())
+		}
+	}
+}

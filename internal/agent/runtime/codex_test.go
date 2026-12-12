@@ -1,0 +1,322 @@
+package runtime
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/protocol"
+)
+
+func TestHelperCodexAppServer(t *testing.T) {
+	if os.Getenv("GO_WANT_CODEX_HELPER") != "1" {
+		return
+	}
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	enc := json.NewEncoder(os.Stdout)
+
+	var mu sync.Mutex
+	write := func(v any) {
+		mu.Lock()
+		_ = enc.Encode(v)
+		mu.Unlock()
+	}
+
+	serverRespCh := make(chan json.RawMessage, 4)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var env rpcEnvelope
+		if json.Unmarshal([]byte(line), &env) != nil {
+			continue
+		}
+		if env.Method == "" {
+			select {
+			case serverRespCh <- env.Result:
+			default:
+			}
+			continue
+		}
+		switch env.Method {
+		case "initialize":
+			// Omit jsonrpc just like real codex app-server.
+			write(map[string]any{"id": json.RawMessage(env.ID), "result": map[string]any{"userAgent": "codex-helper/1.0"}})
+		case "initialized":
+			// notification
+		case "model/list":
+			write(map[string]any{
+				"id": json.RawMessage(env.ID),
+				"result": map[string]any{
+					"data": []map[string]any{
+						{
+							"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol",
+							"isDefault": true, "defaultReasoningEffort": "medium",
+							"supportedReasoningEfforts": []map[string]any{
+								{"reasoningEffort": "low"},
+								{"reasoningEffort": "medium"},
+								{"reasoningEffort": "high"},
+							},
+						},
+						{
+							"id": "gpt-6.2-astra", "model": "gpt-6.2-astra", "displayName": "GPT-6.2-Astra",
+							"isDefault": false, "defaultReasoningEffort": "high",
+							"supportedReasoningEfforts": []map[string]any{
+								{"reasoningEffort": "medium"},
+								{"reasoningEffort": "high"},
+								{"reasoningEffort": "xhigh"},
+							},
+						},
+					},
+				},
+			})
+		case "thread/start", "thread/resume":
+			tid := "codex-thread-1"
+			var p struct {
+				ThreadID string `json:"threadId"`
+				Model    string `json:"model"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			if p.ThreadID != "" {
+				tid = p.ThreadID
+			}
+			model := p.Model
+			if model == "" {
+				model = "gpt-6.2-sol"
+			}
+			write(map[string]any{
+				"id": json.RawMessage(env.ID),
+				"result": map[string]any{
+					"thread":          map[string]any{"id": tid},
+					"model":           model,
+					"reasoningEffort": "medium",
+				},
+			})
+		case "thread/settings/update":
+			// Simulate stable codex app-server returning -32601 (method not found);
+			// CodexDriver must gracefully treat this as a no-op since turn/start carries all overrides.
+			write(map[string]any{
+				"id":    json.RawMessage(env.ID),
+				"error": map[string]any{"code": -32601, "message": "method not found"},
+			})
+		case "turn/start":
+			var p struct {
+				ThreadID       string `json:"threadId"`
+				ApprovalPolicy string `json:"approvalPolicy"`
+				Model          string `json:"model"`
+				Effort         string `json:"effort"`
+				Input          []struct {
+					Text string `json:"text"`
+				} `json:"input"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			write(map[string]any{
+				"id":     json.RawMessage(env.ID),
+				"result": map[string]any{"turn": map[string]any{"id": "turn-1"}},
+			})
+			text := ""
+			if len(p.Input) > 0 {
+				text = p.Input[0].Text
+			}
+			go func() {
+				if strings.Contains(text, "ask_cmd") {
+					write(map[string]any{
+						"id":     101,
+						"method": "item/commandExecution/requestApproval",
+						"params": map[string]any{
+							"threadId": p.ThreadID,
+							"turnId":   "turn-1",
+							"itemId":   "item-1",
+							"command":  "rm -rf build",
+							"cwd":      "/tmp",
+						},
+					})
+					ans := <-serverRespCh
+					write(map[string]any{
+						"method": "item/agentMessage/delta",
+						"params": map[string]any{"threadId": p.ThreadID, "turnId": "turn-1", "delta": "cmd=" + string(ans)},
+					})
+				} else if strings.Contains(text, "ask_question") {
+					write(map[string]any{
+						"id":     102,
+						"method": "item/tool/requestUserInput",
+						"params": map[string]any{
+							"threadId":   p.ThreadID,
+							"turnId":     "turn-1",
+							"itemId":     "item-2",
+							"isBlocking": true,
+							"questions": []map[string]any{
+								{
+									"id":       "q_env",
+									"header":   "Target Environment",
+									"question": "Which environment?",
+									"isOther":  true,
+									"options": []map[string]any{
+										{"label": "Staging", "description": "Safe test env"},
+										{"label": "Prod", "description": "Production"},
+									},
+								},
+							},
+						},
+					})
+					ans := <-serverRespCh
+					write(map[string]any{
+						"method": "item/agentMessage/delta",
+						"params": map[string]any{"threadId": p.ThreadID, "turnId": "turn-1", "delta": "q=" + string(ans)},
+					})
+				} else {
+					write(map[string]any{
+						"method": "item/agentMessage/delta",
+						"params": map[string]any{
+							"threadId": p.ThreadID,
+							"turnId":   "turn-1",
+							"delta":    "policy=" + p.ApprovalPolicy + " model=" + p.Model + " effort=" + p.Effort,
+						},
+					})
+				}
+				write(map[string]any{
+					"method": "turn/completed",
+					"params": map[string]any{
+						"threadId": p.ThreadID,
+						"turn":     map[string]any{"id": "turn-1", "status": "completed"},
+					},
+				})
+			}()
+		case "turn/interrupt", "thread/unsubscribe":
+			write(map[string]any{"id": json.RawMessage(env.ID), "result": map[string]any{}})
+		}
+	}
+	os.Exit(0)
+}
+
+func TestCodexDriverCatalogConfigApprovalsAndUserInput(t *testing.T) {
+	drv := NewCodexDriver(CodexDriverOptions{
+		DefaultBinary: os.Args[0],
+		Args:          []string{"-test.run=^TestHelperCodexAppServer$"},
+		ExtraEnv:      []string{"GO_WANT_CODEX_HELPER=1"},
+	})
+	defer drv.Shutdown(context.Background())
+
+	var mu sync.Mutex
+	var deltas []string
+	reqCh := make(chan protocol.PendingInteraction, 4)
+	doneCh := make(chan error, 4)
+
+	drv.SetCallbacks(DriverCallbacks{
+		OnContentDelta: func(_ SessionKey, _ string, delta string) {
+			mu.Lock()
+			deltas = append(deltas, delta)
+			mu.Unlock()
+		},
+		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
+			reqCh <- item
+		},
+		OnTurnFinished: func(_ SessionKey, _ string, err error) {
+			doneCh <- err
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	policy := config.CLIPolicy{AllowFullAccess: true}
+
+	// 1. Catalog discovery via model/list.
+	cat, err := drv.ListCatalog(ctx, policy)
+	if err != nil {
+		t.Fatalf("ListCatalog: %v", err)
+	}
+	if cat.DefaultModel != "gpt-6.2-sol" || len(cat.Models) != 2 {
+		t.Fatalf("unexpected codex catalog: %+v", cat)
+	}
+
+	// 2. OpenSession & dynamic UpdateConfig.
+	snap, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "codex",
+		ProjectPath: "/tmp",
+		CreateNew:   true,
+		Policy:      policy,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	m := "gpt-6.2-astra"
+	e := "xhigh"
+	full := "full-access"
+	cfg, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{Model: &m, Effort: &e, PermissionMode: &full}, policy)
+	if err != nil || cfg.CurrentModel != "gpt-6.2-astra" || cfg.CurrentEffort != "xhigh" || cfg.PermissionMode != "full-access" {
+		t.Fatalf("UpdateConfig unexpected: cfg=%+v err=%v", cfg, err)
+	}
+
+	// Verify turn/start receives updated policy/model/effort.
+	if err := drv.SendPrompt(ctx, snap.SessionID, "check settings", nil, policy); err != nil {
+		t.Fatalf("SendPrompt: %v", err)
+	}
+	if err := <-doneCh; err != nil {
+		t.Fatalf("turn failed: %v", err)
+	}
+	mu.Lock()
+	out1 := strings.Join(deltas, "")
+	deltas = nil
+	mu.Unlock()
+	if out1 != "policy=never model=gpt-6.2-astra effort=xhigh" {
+		t.Fatalf("unexpected turn/start params: %q", out1)
+	}
+
+	// 3. Command approval server request round-trip.
+	if err := drv.SendPrompt(ctx, snap.SessionID, "ask_cmd", nil, policy); err != nil {
+		t.Fatalf("SendPrompt ask_cmd: %v", err)
+	}
+	req1 := <-reqCh
+	if req1.Kind != "approval" || req1.Summary != "rm -rf build" {
+		t.Fatalf("unexpected command approval: %+v", req1)
+	}
+	if err := drv.RespondInteraction(ctx, snap.SessionID, InteractionResponse{
+		InteractionID: req1.InteractionID,
+		Decision:      "acceptForSession",
+	}); err != nil {
+		t.Fatalf("RespondInteraction cmd: %v", err)
+	}
+	if err := <-doneCh; err != nil {
+		t.Fatalf("ask_cmd turn failed: %v", err)
+	}
+	mu.Lock()
+	out2 := strings.Join(deltas, "")
+	deltas = nil
+	mu.Unlock()
+	if !strings.Contains(out2, `"decision":"acceptForSession"`) {
+		t.Fatalf("expected acceptForSession echoed, got %q", out2)
+	}
+
+	// 4. ask_user_question (item/tool/requestUserInput) round-trip.
+	if err := drv.SendPrompt(ctx, snap.SessionID, "ask_question", nil, policy); err != nil {
+		t.Fatalf("SendPrompt ask_question: %v", err)
+	}
+	req2 := <-reqCh
+	if req2.Kind != "question" || len(req2.Questions) != 1 || req2.Questions[0].ID != "q_env" {
+		t.Fatalf("unexpected question interaction: %+v", req2)
+	}
+	if err := drv.RespondInteraction(ctx, snap.SessionID, InteractionResponse{
+		InteractionID: req2.InteractionID,
+		Answers:       map[string][]string{"q_env": {"Staging"}},
+	}); err != nil {
+		t.Fatalf("RespondInteraction question: %v", err)
+	}
+	if err := <-doneCh; err != nil {
+		t.Fatalf("ask_question turn failed: %v", err)
+	}
+	mu.Lock()
+	out3 := strings.Join(deltas, "")
+	mu.Unlock()
+	if !strings.Contains(out3, `"q_env":{"answers":["Staging"]}`) {
+		t.Fatalf("expected structured Codex answers echoed, got %q", out3)
+	}
+}

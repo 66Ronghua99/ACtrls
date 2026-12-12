@@ -24,10 +24,7 @@ const (
 	runningStaleWindow = 5 * time.Minute
 )
 
-var (
-	_ adapters.AgentAdapter       = (*Adapter)(nil)
-	_ adapters.InteractiveAdapter = (*Adapter)(nil)
-)
+var _ adapters.AgentAdapter = (*Adapter)(nil)
 
 type Adapter struct {
 	sessionsRoot string
@@ -329,65 +326,6 @@ func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string,
 	}
 	cmd.Dir = projectPath
 	return cmd, nil
-}
-
-func (a *Adapter) buildInteractivePermArgs(opts adapters.PromptOptions) []string {
-	perm := opts.PermissionMode
-	if perm == "" {
-		perm = opts.Policy.DefaultPermission
-	}
-	switch perm {
-	case "full-access":
-		if opts.Policy.AllowFullAccess {
-			return []string{"--dangerously-bypass-approvals-and-sandbox"}
-		}
-		return []string{"--sandbox", "workspace-write"}
-	case "read-only":
-		return []string{"--sandbox", "read-only"}
-	default:
-		return []string{"--sandbox", "workspace-write"}
-	}
-}
-
-func (a *Adapter) InteractiveNewSessionSpec(projectPath, prompt string, opts adapters.PromptOptions) (adapters.InteractiveLaunchSpec, error) {
-	if strings.TrimSpace(projectPath) == "" {
-		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("project path is required")
-	}
-	if strings.ContainsRune(prompt, 0) {
-		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("prompt must not contain NUL byte")
-	}
-	bin := a.binary
-	if p := strings.TrimSpace(opts.Policy.BinaryPath); p != "" {
-		bin = p
-	}
-	args := append(a.buildInteractivePermArgs(opts), "--", prompt)
-	return adapters.InteractiveLaunchSpec{
-		Binary:               bin,
-		Args:                 args,
-		NeedsPromptInjection: false,
-	}, nil
-}
-
-func (a *Adapter) InteractiveResumeSpec(rec adapters.SessionRecord, prompt string, opts adapters.PromptOptions) (adapters.InteractiveLaunchSpec, error) {
-	if err := validateSessionID(rec.SessionID); err != nil {
-		return adapters.InteractiveLaunchSpec{}, err
-	}
-	if strings.TrimSpace(rec.ProjectPath) == "" {
-		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("project path is required")
-	}
-	if strings.ContainsRune(prompt, 0) {
-		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("prompt must not contain NUL byte")
-	}
-	bin := a.binary
-	if p := strings.TrimSpace(opts.Policy.BinaryPath); p != "" {
-		bin = p
-	}
-	args := append(a.buildInteractivePermArgs(opts), "resume", "--", rec.SessionID, prompt)
-	return adapters.InteractiveLaunchSpec{
-		Binary:               bin,
-		Args:                 args,
-		NeedsPromptInjection: false,
-	}, nil
 }
 
 func validateSessionID(id string) error {

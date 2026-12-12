@@ -21,9 +21,11 @@ import (
 	"github.com/cory/actrls/internal/agent/config"
 	"github.com/cory/actrls/internal/agent/files"
 	"github.com/cory/actrls/internal/agent/guard"
+	"github.com/cory/actrls/internal/agent/runtime"
 	"github.com/cory/actrls/internal/agent/store"
 	"github.com/cory/actrls/internal/agent/tmux"
 	"github.com/cory/actrls/internal/agent/watcher"
+	"github.com/cory/actrls/internal/protocol"
 )
 
 func main() {
@@ -152,6 +154,36 @@ func runServe(args []string) {
 	}
 	mgr := watcher.NewManager(cfg, st, tb, adapterList, tc.EmitEvent)
 	mgr.SetAuditFunc(g.RecordAudit)
+
+	rtDrivers := []runtime.Driver{
+		runtime.NewCodexDriver(runtime.CodexDriverOptions{DefaultBinary: "codex"}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy"}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp"}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi"}),
+	}
+	rtMgr := runtime.NewManager(cfg, st, rtDrivers, runtime.ManagerCallbacks{
+		OnSessionUpdated: func(evCtx context.Context, agentType, sessionID string) {
+			mgr.NotifySessionStateChanged(evCtx, agentType, sessionID)
+		},
+		OnInteractionRequested: func(evCtx context.Context, ev protocol.InteractionRequestedEvent) {
+			_ = tc.EmitEvent(evCtx, "session.interaction_requested", ev)
+		},
+		OnInteractionResolved: func(evCtx context.Context, ev protocol.InteractionResolvedEvent) {
+			_ = tc.EmitEvent(evCtx, "session.interaction_resolved", ev)
+		},
+		OnLiveUpdate: func(evCtx context.Context, ev protocol.SessionLiveUpdateEvent) {
+			_ = tc.EmitEvent(evCtx, "session.live_update", ev)
+		},
+		OnTurnFinished: func(evCtx context.Context, agentType, sessionID string, turnErr error) {
+			if turnErr != nil {
+				mgr.MarkNativeTurnFailed(evCtx, agentType, sessionID)
+			}
+			mgr.TriggerScan(evCtx)
+		},
+		Audit:             g.RecordAudit,
+		LookupSessionMeta: mgr.LookupSessionMeta,
+	})
+	mgr.SetRuntime(rtMgr)
 	tc.SetSessionProvider(mgr)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -161,6 +193,7 @@ func runServe(args []string) {
 
 	// Complete initial baseline scan before accepting RPCs over the tunnel.
 	mgr.InitBaseline(ctx)
+	rtMgr.Start(ctx)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -174,6 +207,7 @@ func runServe(args []string) {
 	log.Printf("agent-server %s (%s) connecting to %s", cfg.MachineID, cfg.MachineName, cfg.HubURL)
 	runErr := tc.Run(ctx)
 	cancel()
+	rtMgr.Shutdown(context.Background())
 	wg.Wait()
 	if runErr != nil && sigCtx.Err() == nil {
 		log.Fatalf("tunnel stopped: %v", runErr)

@@ -15,6 +15,7 @@ import (
 	"github.com/cory/actrls/internal/agent/config"
 	"github.com/cory/actrls/internal/agent/files"
 	"github.com/cory/actrls/internal/agent/guard"
+	"github.com/cory/actrls/internal/agent/runtime"
 	"github.com/cory/actrls/internal/agent/store"
 	"github.com/cory/actrls/internal/agent/tmux"
 	"github.com/cory/actrls/internal/crypto"
@@ -42,14 +43,18 @@ type TmuxController interface {
 	SendQuickKey(ctx context.Context, paneID, key string) error
 }
 
-// SessionProvider abstracts CLI adapter session operations (implemented by AdapterManager).
+// SessionProvider abstracts CLI adapter & native runtime session operations (implemented by watcher.Manager).
 type SessionProvider interface {
 	ListSessions(ctx context.Context) ([]protocol.SessionSummary, error)
 	ReadMessages(ctx context.Context, agentType, sessionID string, beforeSeq int64, limit int) ([]protocol.ContentMessage, error)
-	SendPrompt(ctx context.Context, agentType, sessionID, text, permMode string, useTmux bool) *protocol.RPCError
-	CreateSession(ctx context.Context, agentType, projectPath, text, permMode string, useTmux bool) (*protocol.SessionSummary, *protocol.RPCError)
+	GetCLICatalog(ctx context.Context, agentType string) (*protocol.CLICatalog, *protocol.RPCError)
+	GetSessionLiveState(ctx context.Context, agentType, sessionID string) (*protocol.SessionLiveState, *protocol.RPCError)
+	SendPrompt(ctx context.Context, agentType, sessionID, text string, patch runtime.ConfigPatch) *protocol.RPCError
+	CreateSession(ctx context.Context, agentType, projectPath, text string, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError)
+	SetSessionConfig(ctx context.Context, agentType, sessionID, projectPath string, patch runtime.ConfigPatch) (*protocol.SessionConfigState, *protocol.RPCError)
+	RespondInteraction(ctx context.Context, agentType, sessionID string, resp runtime.InteractionResponse) *protocol.RPCError
+	TakeoverNative(ctx context.Context, agentType, sessionID, projectPath string) (*protocol.SessionSummary, *protocol.RPCError)
 	AbortSession(ctx context.Context, agentType, sessionID string) *protocol.RPCError
-	CloseManagedTmuxPane(ctx context.Context, agentType, sessionID, paneID string) *protocol.RPCError
 }
 
 type stateChangeNotifier interface {
@@ -396,14 +401,12 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 			mode = tc.guard.Mode()
 		}
 		tmuxAvailable := tc.tmux != nil && tc.tmux.Available()
-		allowManagedTmux := tc.cfg != nil && tc.cfg.IsManagedTmuxAllowed()
 		sp := tc.sessionProvider()
 		if sp == nil {
 			return map[string]any{
-				"mode":               mode,
-				"sessions":           []protocol.SessionSummary{},
-				"tmux_available":     tmuxAvailable,
-				"allow_managed_tmux": allowManagedTmux,
+				"mode":           mode,
+				"sessions":       []protocol.SessionSummary{},
+				"tmux_available": tmuxAvailable,
 			}, nil
 		}
 		list, err := sp.ListSessions(ctx)
@@ -414,11 +417,58 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 			list = []protocol.SessionSummary{}
 		}
 		return map[string]any{
-			"mode":               mode,
-			"sessions":           list,
-			"tmux_available":     tmuxAvailable,
-			"allow_managed_tmux": allowManagedTmux,
+			"mode":           mode,
+			"sessions":       list,
+			"tmux_available": tmuxAvailable,
 		}, nil
+
+	case protocol.ActionGetCLICatalog:
+		if tc.guard == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "control guard not configured"}
+		}
+		var p struct {
+			Agent string `json:"agent"`
+		}
+		if err := json.Unmarshal(rawPayload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid get_cli_catalog"}
+		}
+		p.Agent = strings.TrimSpace(p.Agent)
+		if p.Agent == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent is required"}
+		}
+		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
+			return nil, rpcErr
+		}
+		sp := tc.sessionProvider()
+		if sp == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
+		}
+		return sp.GetCLICatalog(ctx, p.Agent)
+
+	case protocol.ActionGetSessionLiveState:
+		if tc.guard == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "control guard not configured"}
+		}
+		var p struct {
+			Agent     string `json:"agent"`
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(rawPayload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid get_session_live_state"}
+		}
+		p.Agent = strings.TrimSpace(p.Agent)
+		p.SessionID = strings.TrimSpace(p.SessionID)
+		if p.Agent == "" || p.SessionID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
+		}
+		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
+			return nil, rpcErr
+		}
+		sp := tc.sessionProvider()
+		if sp == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
+		}
+		return sp.GetSessionLiveState(ctx, p.Agent, p.SessionID)
 
 	case protocol.ActionReadMessages:
 		var p struct {
@@ -700,23 +750,69 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		}
 		return map[string]any{"ok": true}, nil
 
-	case protocol.ActionTmuxClosePane:
+	case protocol.ActionSetSessionConfig:
 		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
-			PaneID    string `json:"pane_id"`
+			Agent          string  `json:"agent"`
+			SessionID      string  `json:"session_id"`
+			ProjectPath    string  `json:"project_path"`
+			PermissionMode *string `json:"permission_mode,omitempty"`
+			Model          *string `json:"model,omitempty"`
+			Effort         *string `json:"effort,omitempty"`
+			AgentMode      *string `json:"agent_mode,omitempty"`
 		}
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid tmux_close_pane"}
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid set_session_config"}
 		}
 		p.Agent = strings.TrimSpace(p.Agent)
 		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.PaneID = strings.TrimSpace(p.PaneID)
-		if p.Agent == "" || p.SessionID == "" || p.PaneID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and pane_id are required"}
+		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
+		if p.Agent == "" || p.SessionID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
 		}
-		if err := tmux.ValidatePaneID(p.PaneID); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
+			return nil, rpcErr
+		}
+		if p.PermissionMode != nil && strings.EqualFold(strings.TrimSpace(*p.PermissionMode), "full-access") && !tc.guard.AllowFullAccess(p.Agent) {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
+		}
+		if p.Model != nil {
+			if rpcErr := tc.guard.ValidateModel(p.Agent, *p.Model); rpcErr != nil {
+				return nil, rpcErr
+			}
+		}
+		if p.AgentMode != nil {
+			if rpcErr := tc.guard.ValidateAgentMode(p.Agent, *p.AgentMode); rpcErr != nil {
+				return nil, rpcErr
+			}
+		}
+		sp := tc.sessionProvider()
+		if sp == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
+		}
+		return sp.SetSessionConfig(ctx, p.Agent, p.SessionID, p.ProjectPath, runtime.ConfigPatch{
+			PermissionMode: p.PermissionMode,
+			Model:          p.Model,
+			Effort:         p.Effort,
+			AgentMode:      p.AgentMode,
+		})
+
+	case protocol.ActionRespondInteraction:
+		var p struct {
+			Agent         string              `json:"agent"`
+			SessionID     string              `json:"session_id"`
+			InteractionID string              `json:"interaction_id"`
+			Decision      string              `json:"decision,omitempty"`
+			Answers       map[string][]string `json:"answers,omitempty"`
+			CustomTexts   map[string]string   `json:"custom_texts,omitempty"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid respond_interaction"}
+		}
+		p.Agent = strings.TrimSpace(p.Agent)
+		p.SessionID = strings.TrimSpace(p.SessionID)
+		p.InteractionID = strings.TrimSpace(p.InteractionID)
+		if p.Agent == "" || p.SessionID == "" || p.InteractionID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and interaction_id are required"}
 		}
 		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
 			return nil, rpcErr
@@ -725,19 +821,50 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		if sp == nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
 		}
-		if rpcErr := sp.CloseManagedTmuxPane(ctx, p.Agent, p.SessionID, p.PaneID); rpcErr != nil {
+		if rpcErr := sp.RespondInteraction(ctx, p.Agent, p.SessionID, runtime.InteractionResponse{
+			InteractionID: p.InteractionID,
+			Decision:      p.Decision,
+			Answers:       p.Answers,
+			CustomTexts:   p.CustomTexts,
+		}); rpcErr != nil {
 			return nil, rpcErr
 		}
 		return map[string]any{"ok": true}, nil
 
+	case protocol.ActionTakeoverNative:
+		var p struct {
+			Agent       string `json:"agent"`
+			SessionID   string `json:"session_id"`
+			ProjectPath string `json:"project_path"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid takeover_native"}
+		}
+		p.Agent = strings.TrimSpace(p.Agent)
+		p.SessionID = strings.TrimSpace(p.SessionID)
+		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
+		if p.Agent == "" || p.SessionID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
+		}
+		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
+			return nil, rpcErr
+		}
+		sp := tc.sessionProvider()
+		if sp == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
+		}
+		return sp.TakeoverNative(ctx, p.Agent, p.SessionID, p.ProjectPath)
+
 	case protocol.ActionSendPrompt:
 		var p struct {
-			Agent          string `json:"agent"`
-			SessionID      string `json:"session_id"`
-			ProjectPath    string `json:"project_path"`
-			Text           string `json:"text"`
-			PermissionMode string `json:"permission_mode"`
-			UseTmux        bool   `json:"use_tmux"`
+			Agent          string  `json:"agent"`
+			SessionID      string  `json:"session_id"`
+			ProjectPath    string  `json:"project_path"`
+			Text           string  `json:"text"`
+			PermissionMode *string `json:"permission_mode,omitempty"`
+			Model          *string `json:"model,omitempty"`
+			Effort         *string `json:"effort,omitempty"`
+			AgentMode      *string `json:"agent_mode,omitempty"`
 		}
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid send_prompt"}
@@ -745,56 +872,86 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		p.Agent = strings.TrimSpace(p.Agent)
 		p.SessionID = strings.TrimSpace(p.SessionID)
 		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		p.PermissionMode = strings.TrimSpace(p.PermissionMode)
 		if p.Agent == "" || p.SessionID == "" || strings.TrimSpace(p.Text) == "" {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and text are required"}
 		}
 		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
 			return nil, rpcErr
 		}
-		if strings.EqualFold(p.PermissionMode, "full-access") && !tc.guard.AllowFullAccess(p.Agent) {
+		if p.PermissionMode != nil && strings.EqualFold(strings.TrimSpace(*p.PermissionMode), "full-access") && !tc.guard.AllowFullAccess(p.Agent) {
 			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
+		}
+		if p.Model != nil {
+			if rpcErr := tc.guard.ValidateModel(p.Agent, *p.Model); rpcErr != nil {
+				return nil, rpcErr
+			}
+		}
+		if p.AgentMode != nil {
+			if rpcErr := tc.guard.ValidateAgentMode(p.Agent, *p.AgentMode); rpcErr != nil {
+				return nil, rpcErr
+			}
 		}
 		sp := tc.sessionProvider()
 		if sp == nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
 		}
+		if rpcErr := sp.SendPrompt(ctx, p.Agent, p.SessionID, p.Text, runtime.ConfigPatch{
+			PermissionMode: p.PermissionMode,
+			Model:          p.Model,
+			Effort:         p.Effort,
+			AgentMode:      p.AgentMode,
+		}); rpcErr != nil {
+			return nil, rpcErr
+		}
 		if tc.state != nil {
 			_ = tc.state.MarkRemoteOrigin(p.Agent, p.SessionID, true)
-		}
-		if rpcErr := sp.SendPrompt(ctx, p.Agent, p.SessionID, p.Text, p.PermissionMode, p.UseTmux); rpcErr != nil {
-			return nil, rpcErr
 		}
 		return map[string]any{"ok": true}, nil
 
 	case protocol.ActionCreateSession:
 		var p struct {
-			Agent          string `json:"agent"`
-			ProjectPath    string `json:"project_path"`
-			Text           string `json:"text"`
-			PermissionMode string `json:"permission_mode"`
-			UseTmux        bool   `json:"use_tmux"`
+			Agent          string  `json:"agent"`
+			ProjectPath    string  `json:"project_path"`
+			Text           string  `json:"text"`
+			PermissionMode *string `json:"permission_mode,omitempty"`
+			Model          *string `json:"model,omitempty"`
+			Effort         *string `json:"effort,omitempty"`
+			AgentMode      *string `json:"agent_mode,omitempty"`
 		}
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid create_session"}
 		}
 		p.Agent = strings.TrimSpace(p.Agent)
 		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		p.PermissionMode = strings.TrimSpace(p.PermissionMode)
 		if p.Agent == "" || p.ProjectPath == "" || strings.TrimSpace(p.Text) == "" {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, project_path, and text are required"}
 		}
 		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
 			return nil, rpcErr
 		}
-		if strings.EqualFold(p.PermissionMode, "full-access") && !tc.guard.AllowFullAccess(p.Agent) {
+		if p.PermissionMode != nil && strings.EqualFold(strings.TrimSpace(*p.PermissionMode), "full-access") && !tc.guard.AllowFullAccess(p.Agent) {
 			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
+		}
+		if p.Model != nil {
+			if rpcErr := tc.guard.ValidateModel(p.Agent, *p.Model); rpcErr != nil {
+				return nil, rpcErr
+			}
+		}
+		if p.AgentMode != nil {
+			if rpcErr := tc.guard.ValidateAgentMode(p.Agent, *p.AgentMode); rpcErr != nil {
+				return nil, rpcErr
+			}
 		}
 		sp := tc.sessionProvider()
 		if sp == nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
 		}
-		sess, rpcErr := sp.CreateSession(ctx, p.Agent, p.ProjectPath, p.Text, p.PermissionMode, p.UseTmux)
+		sess, rpcErr := sp.CreateSession(ctx, p.Agent, p.ProjectPath, p.Text, runtime.ConfigPatch{
+			PermissionMode: p.PermissionMode,
+			Model:          p.Model,
+			Effort:         p.Effort,
+			AgentMode:      p.AgentMode,
+		})
 		if rpcErr != nil {
 			return nil, rpcErr
 		}

@@ -1,0 +1,1091 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/protocol"
+	"github.com/google/uuid"
+)
+
+// ACPDriverOptions configures an ACPDriver for a specific CLI (agy, omp, kimi-code).
+type ACPDriverOptions struct {
+	AgentType      string
+	DefaultBinary  string
+	ACPArgs        []string // defaults to []string{"acp"}
+	ExtraEnv       []string
+	InitTimeout    time.Duration
+	RequestTimeout time.Duration
+}
+
+type acpPendingReq struct {
+	sessionID string
+	ch        chan InteractionResponse
+}
+
+type acpSessionMeta struct {
+	sessionID      string
+	projectPath    string
+	permissionMode string
+	allowFull      bool
+	config         protocol.SessionConfigState
+	configIDs      map[string]string // category -> configOption ID
+	hasConfigOpts  bool
+	activeTurn     bool
+	turnID         string
+}
+
+// ACPDriver implements Driver for any ACP v1 stdio JSON-RPC CLI (agy, omp, kimi-code).
+type ACPDriver struct {
+	opts ACPDriverOptions
+
+	connStartMu sync.Mutex
+	mu          sync.Mutex
+	cb          DriverCallbacks
+	conn        *jsonrpcConn
+	connBin     string
+	lastUsedAt  time.Time
+	sessions    map[string]*acpSessionMeta
+	pending     map[string]*acpPendingReq
+	catalog     *protocol.CLICatalog
+	baseCtx     context.Context
+	cancel      context.CancelFunc
+}
+
+func NewACPDriver(opts ACPDriverOptions) *ACPDriver {
+	if len(opts.ACPArgs) == 0 {
+		opts.ACPArgs = []string{"acp"}
+	}
+	if opts.InitTimeout <= 0 {
+		opts.InitTimeout = 10 * time.Second
+	}
+	if opts.RequestTimeout <= 0 {
+		opts.RequestTimeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &ACPDriver{
+		opts:     opts,
+		sessions: make(map[string]*acpSessionMeta),
+		pending:  make(map[string]*acpPendingReq),
+		baseCtx:  ctx,
+		cancel:   cancel,
+	}
+}
+
+func (d *ACPDriver) AgentType() string { return d.opts.AgentType }
+
+func (d *ACPDriver) resolveBinary(policy config.CLIPolicy) string {
+	if p := strings.TrimSpace(policy.BinaryPath); p != "" {
+		return p
+	}
+	return d.opts.DefaultBinary
+}
+
+func binaryAvailable(bin string) bool {
+	bin = strings.TrimSpace(bin)
+	if bin == "" {
+		return false
+	}
+	if filepath.IsAbs(bin) || strings.ContainsRune(bin, filepath.Separator) {
+		info, err := os.Stat(bin)
+		return err == nil && !info.IsDir() && info.Mode()&0o111 != 0
+	}
+	_, err := exec.LookPath(bin)
+	return err == nil
+}
+
+func (d *ACPDriver) Available(policy config.CLIPolicy) bool {
+	return binaryAvailable(d.resolveBinary(policy))
+}
+
+func (d *ACPDriver) SetCallbacks(cb DriverCallbacks) {
+	d.mu.Lock()
+	d.cb = cb
+	d.mu.Unlock()
+}
+
+func (d *ACPDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (*jsonrpcConn, error) {
+	bin := d.resolveBinary(policy)
+	d.mu.Lock()
+	if d.conn != nil {
+		select {
+		case <-d.conn.Done():
+			d.conn = nil
+		default:
+			c := d.conn
+			d.lastUsedAt = time.Now()
+			d.mu.Unlock()
+			return c, nil
+		}
+	}
+	d.mu.Unlock()
+
+	d.connStartMu.Lock()
+	defer d.connStartMu.Unlock()
+
+	d.mu.Lock()
+	if d.conn != nil {
+		select {
+		case <-d.conn.Done():
+			d.conn = nil
+		default:
+			c := d.conn
+			d.lastUsedAt = time.Now()
+			d.mu.Unlock()
+			return c, nil
+		}
+	}
+	d.mu.Unlock()
+
+	conn, err := startJSONRPCProcess(d.baseCtx, bin, d.opts.ACPArgs, "", d.opts.ExtraEnv, rpcHandlers{
+		OnRequest:      d.handleServerRequest,
+		OnNotification: d.handleNotification,
+		OnExit:         d.handleConnExit,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	initCtx, cancel := context.WithTimeout(ctx, d.opts.InitTimeout)
+	defer cancel()
+	initParams := map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    "actrls",
+			"version": "0.2.0",
+		},
+	}
+	var initRes json.RawMessage
+	if err := conn.Call(initCtx, "initialize", initParams, &initRes); err != nil {
+		_ = conn.Close(context.Background())
+		return nil, fmt.Errorf("%s acp initialize: %w", d.opts.AgentType, err)
+	}
+
+	d.mu.Lock()
+	d.conn = conn
+	d.connBin = bin
+	d.lastUsedAt = time.Now()
+	d.mu.Unlock()
+	return conn, nil
+}
+
+func (d *ACPDriver) handleConnExit(exited *jsonrpcConn, err error) {
+	d.mu.Lock()
+	if d.conn != exited {
+		d.mu.Unlock()
+		return
+	}
+	sids := make([]string, 0, len(d.sessions))
+	for sid := range d.sessions {
+		sids = append(sids, sid)
+	}
+	d.sessions = make(map[string]*acpSessionMeta)
+	for id, pr := range d.pending {
+		close(pr.ch)
+		delete(d.pending, id)
+	}
+	d.conn = nil
+	cb := d.cb
+	d.mu.Unlock()
+
+	if cb.OnProcessExited != nil && len(sids) > 0 {
+		cb.OnProcessExited(d.opts.AgentType, sids, err)
+	}
+}
+
+func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration) {
+	d.mu.Lock()
+	if d.conn == nil || len(d.sessions) > 0 || time.Since(d.lastUsedAt) < idleTTL {
+		d.mu.Unlock()
+		return
+	}
+	conn := d.conn
+	d.conn = nil
+	d.mu.Unlock()
+	_ = conn.Close(ctx)
+}
+
+// ListCatalog discovers available models/efforts/modes for this ACP CLI without creating stray sessions.
+func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy) (*protocol.CLICatalog, error) {
+	d.mu.Lock()
+	if d.catalog != nil && len(d.catalog.Models) > 0 {
+		cp := *d.catalog
+		d.mu.Unlock()
+		return &cp, nil
+	}
+	for _, meta := range d.sessions {
+		if len(meta.config.AvailableModels) > 0 {
+			cat := catalogFromSessionConfig(d.opts.AgentType, meta.config)
+			d.catalog = cat
+			cp := *cat
+			d.mu.Unlock()
+			return &cp, nil
+		}
+	}
+	d.mu.Unlock()
+
+	// Fast non-invasive CLI model probe for agy (`agy models`).
+	if d.opts.AgentType == "agy" {
+		if cat, err := d.probeAgyModelsCLI(ctx, policy); err == nil && len(cat.Models) > 0 {
+			d.mu.Lock()
+			d.catalog = cat
+			d.mu.Unlock()
+			return cat, nil
+		}
+	}
+
+	// Probe an existing session via session/list + read-only session/resume + immediate session/close.
+	conn, err := d.ensureConn(ctx, policy)
+	if err != nil {
+		return nil, err
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var listRes struct {
+		Sessions []struct {
+			SessionID string `json:"sessionId"`
+			CWD       string `json:"cwd"`
+		} `json:"sessions"`
+	}
+	if err := conn.Call(listCtx, "session/list", map[string]any{}, &listRes); err == nil && len(listRes.Sessions) > 0 {
+		first := listRes.Sessions[0]
+		if first.SessionID != "" && first.CWD != "" {
+			var res acpSessionResponse
+			if rErr := conn.Call(listCtx, "session/resume", map[string]any{
+				"sessionId":  first.SessionID,
+				"cwd":        first.CWD,
+				"mcpServers": []any{},
+			}, &res); rErr == nil {
+				_ = conn.Call(listCtx, "session/close", map[string]any{"sessionId": first.SessionID}, nil)
+				cfg, _, _ := parseACPSessionConfig(res, "default", policy.AllowFullAccess)
+				cat := catalogFromSessionConfig(d.opts.AgentType, cfg)
+				d.mu.Lock()
+				d.catalog = cat
+				d.mu.Unlock()
+				return cat, nil
+			}
+		}
+	}
+
+	return &protocol.CLICatalog{
+		AgentType:       d.opts.AgentType,
+		NativeSupported: true,
+		Models:          []protocol.ModelOption{},
+	}, nil
+}
+
+func (d *ACPDriver) probeAgyModelsCLI(ctx context.Context, policy config.CLIPolicy) (*protocol.CLICatalog, error) {
+	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	bin := d.resolveBinary(policy)
+	out, err := exec.CommandContext(pCtx, bin, "models").Output()
+	if err != nil {
+		return nil, err
+	}
+	var models []protocol.ModelOption
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "Fetching") {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		if len(parts) < 2 {
+			continue
+		}
+		id := strings.TrimSpace(parts[0])
+		name := strings.TrimSpace(parts[1])
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		models = append(models, protocol.ModelOption{ID: id, Name: name})
+	}
+	return &protocol.CLICatalog{
+		AgentType:       d.opts.AgentType,
+		NativeSupported: true,
+		Models:          models,
+		Efforts:         []string{"low", "medium", "high", "xhigh"},
+	}, nil
+}
+
+func catalogFromSessionConfig(agentType string, cfg protocol.SessionConfigState) *protocol.CLICatalog {
+	return &protocol.CLICatalog{
+		AgentType:       agentType,
+		NativeSupported: true,
+		DefaultModel:    cfg.CurrentModel,
+		DefaultEffort:   cfg.CurrentEffort,
+		Models:          append([]protocol.ModelOption(nil), cfg.AvailableModels...),
+		Efforts:         append([]string(nil), cfg.AvailableEfforts...),
+		Modes:           append([]protocol.ModeOption(nil), cfg.AvailableAgentModes...),
+	}
+}
+
+type acpConfigOption struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Category     string `json:"category"`
+	Type         string `json:"type"`
+	CurrentValue string `json:"currentValue"`
+	Options      []struct {
+		Value       string `json:"value"`
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	} `json:"options"`
+}
+
+type acpSessionResponse struct {
+	SessionID     string            `json:"sessionId"`
+	ConfigOptions []acpConfigOption `json:"configOptions"`
+	Models        *struct {
+		CurrentModelID  string `json:"currentModelId"`
+		AvailableModels []struct {
+			ModelID string `json:"modelId"`
+			Name    string `json:"name"`
+		} `json:"availableModels"`
+	} `json:"models"`
+	Modes *struct {
+		CurrentModeID  string `json:"currentModeId"`
+		AvailableModes []struct {
+			ID          string `json:"id"`
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		} `json:"availableModes"`
+	} `json:"modes"`
+}
+
+func parseACPSessionConfig(res acpSessionResponse, permMode string, allowFull bool) (protocol.SessionConfigState, map[string]string, bool) {
+	cfg := protocol.SessionConfigState{
+		PermissionMode:  permMode,
+		AllowFullAccess: allowFull,
+		AvailableModels: []protocol.ModelOption{},
+		RuntimeActive:   true,
+	}
+	configIDs := make(map[string]string)
+	hasConfigOpts := len(res.ConfigOptions) > 0
+
+	for _, opt := range res.ConfigOptions {
+		cat := strings.ToLower(strings.TrimSpace(opt.Category))
+		if cat == "" {
+			cat = strings.ToLower(strings.TrimSpace(opt.ID))
+		}
+		configIDs[cat] = opt.ID
+		switch cat {
+		case "model":
+			cfg.CurrentModel = opt.CurrentValue
+			models := make([]protocol.ModelOption, 0, len(opt.Options))
+			for _, o := range opt.Options {
+				name := strings.TrimSpace(o.Name)
+				if name == "" {
+					name = o.Value
+				}
+				models = append(models, protocol.ModelOption{ID: o.Value, Name: name})
+			}
+			cfg.AvailableModels = models
+		case "thought_level", "thinking", "effort", "reasoning_effort":
+			configIDs["thought_level"] = opt.ID
+			cfg.CurrentEffort = opt.CurrentValue
+			efforts := make([]string, 0, len(opt.Options))
+			for _, o := range opt.Options {
+				efforts = append(efforts, o.Value)
+			}
+			cfg.AvailableEfforts = efforts
+		case "mode":
+			cfg.CurrentAgentMode = opt.CurrentValue
+			modes := make([]protocol.ModeOption, 0, len(opt.Options))
+			for _, o := range opt.Options {
+				modes = append(modes, protocol.ModeOption{
+					ID:          o.Value,
+					Name:        o.Name,
+					Description: o.Description,
+				})
+			}
+			cfg.AvailableAgentModes = modes
+		}
+	}
+
+	// Fallback to legacy models/modes fields if configOptions omitted them.
+	if len(cfg.AvailableModels) == 0 && res.Models != nil {
+		cfg.CurrentModel = res.Models.CurrentModelID
+		for _, m := range res.Models.AvailableModels {
+			name := strings.TrimSpace(m.Name)
+			if name == "" {
+				name = m.ModelID
+			}
+			cfg.AvailableModels = append(cfg.AvailableModels, protocol.ModelOption{ID: m.ModelID, Name: name})
+		}
+	}
+	if len(cfg.AvailableAgentModes) == 0 && res.Modes != nil {
+		cfg.CurrentAgentMode = res.Modes.CurrentModeID
+		for _, m := range res.Modes.AvailableModes {
+			cfg.AvailableAgentModes = append(cfg.AvailableAgentModes, protocol.ModeOption{
+				ID:          m.ID,
+				Name:        m.Name,
+				Description: m.Description,
+			})
+		}
+	}
+
+	return cfg, configIDs, hasConfigOpts
+}
+
+func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error) {
+	conn, err := d.ensureConn(ctx, req.Policy)
+	if err != nil {
+		return nil, err
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
+	defer cancel()
+
+	var res acpSessionResponse
+	if req.CreateNew || strings.TrimSpace(req.SessionID) == "" {
+		if err := conn.Call(callCtx, "session/new", map[string]any{
+			"cwd":        req.ProjectPath,
+			"mcpServers": []any{},
+		}, &res); err != nil {
+			return nil, fmt.Errorf("%s session/new: %w", d.opts.AgentType, err)
+		}
+	} else {
+		params := map[string]any{
+			"sessionId":  req.SessionID,
+			"cwd":        req.ProjectPath,
+			"mcpServers": []any{},
+		}
+		if err := conn.Call(callCtx, "session/resume", params, &res); err != nil {
+			// Fallback to session/load for ACP servers preferring load over resume.
+			if loadErr := conn.Call(callCtx, "session/load", params, &res); loadErr != nil {
+				return nil, fmt.Errorf("%s session/resume: %w (load fallback: %v)", d.opts.AgentType, err, loadErr)
+			}
+		}
+		if res.SessionID == "" {
+			res.SessionID = req.SessionID
+		}
+	}
+
+	sid := strings.TrimSpace(res.SessionID)
+	if sid == "" {
+		return nil, fmt.Errorf("%s acp returned empty sessionId", d.opts.AgentType)
+	}
+
+	permMode := normalizePermissionMode("", req.Policy)
+	if req.Patch.PermissionMode != nil {
+		permMode = normalizePermissionMode(*req.Patch.PermissionMode, req.Policy)
+	}
+	cfg, configIDs, hasConfigOpts := parseACPSessionConfig(res, permMode, req.Policy.AllowFullAccess)
+
+	meta := &acpSessionMeta{
+		sessionID:      sid,
+		projectPath:    req.ProjectPath,
+		permissionMode: permMode,
+		allowFull:      req.Policy.AllowFullAccess,
+		config:         cfg,
+		configIDs:      configIDs,
+		hasConfigOpts:  hasConfigOpts,
+	}
+
+	d.mu.Lock()
+	d.sessions[sid] = meta
+	if len(cfg.AvailableModels) > 0 {
+		d.catalog = catalogFromSessionConfig(d.opts.AgentType, cfg)
+	}
+	d.mu.Unlock()
+
+	if !req.Patch.IsEmpty() {
+		updated, err := d.UpdateConfig(ctx, sid, req.Patch, req.Policy)
+		if err == nil && updated != nil {
+			cfg = *updated
+		}
+	}
+
+	return &ActiveSessionSnapshot{
+		SessionID: sid,
+		Config:    cfg,
+		Running:   false,
+	}, nil
+}
+
+func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error) {
+	conn, err := d.ensureConn(ctx, policy)
+	if err != nil {
+		return nil, err
+	}
+
+	d.mu.Lock()
+	meta, ok := d.sessions[sessionID]
+	if !ok {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("acp session %q not open", sessionID)
+	}
+	configIDs := make(map[string]string, len(meta.configIDs))
+	for k, v := range meta.configIDs {
+		configIDs[k] = v
+	}
+	hasConfigOpts := meta.hasConfigOpts
+	availableModes := append([]protocol.ModeOption(nil), meta.config.AvailableAgentModes...)
+	d.mu.Unlock()
+
+	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
+	defer cancel()
+
+	setOpt := func(category, fallbackMethod, fallbackField, val string) error {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return nil
+		}
+		if hasConfigOpts {
+			if cfgID := configIDs[category]; cfgID != "" {
+				var out struct {
+					ConfigOptions []acpConfigOption `json:"configOptions"`
+				}
+				if err := conn.Call(callCtx, "session/set_config_option", map[string]any{
+					"sessionId": sessionID,
+					"configId":  cfgID,
+					"value":     val,
+				}, &out); err == nil {
+					if len(out.ConfigOptions) > 0 {
+						d.applyConfigOptionsUpdate(sessionID, out.ConfigOptions)
+					}
+					return nil
+				}
+			}
+		}
+		if fallbackMethod != "" {
+			return conn.Call(callCtx, fallbackMethod, map[string]any{
+				"sessionId":   sessionID,
+				fallbackField: val,
+			}, nil)
+		}
+		return nil
+	}
+
+	if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
+		if err := setOpt("model", "session/set_model", "modelId", *patch.Model); err != nil {
+			return nil, fmt.Errorf("%s set model: %w", d.opts.AgentType, err)
+		}
+	}
+	if patch.Effort != nil && strings.TrimSpace(*patch.Effort) != "" {
+		if err := setOpt("thought_level", "", "", *patch.Effort); err != nil {
+			return nil, fmt.Errorf("%s set effort: %w", d.opts.AgentType, err)
+		}
+	}
+
+	desiredAgentMode := ""
+	if patch.AgentMode != nil && strings.TrimSpace(*patch.AgentMode) != "" {
+		desiredAgentMode = strings.TrimSpace(*patch.AgentMode)
+	} else if patch.PermissionMode != nil {
+		// Sync CLI-native mode cleanly when switching default <-> full-access if supported by CLI.
+		pm := normalizePermissionMode(*patch.PermissionMode, policy)
+		if pm == "full-access" {
+			if hasModeID(availableModes, "auto") {
+				desiredAgentMode = "auto"
+			}
+		} else if pm == "default" {
+			if hasModeID(availableModes, "default") {
+				desiredAgentMode = "default"
+			}
+		}
+	}
+	if desiredAgentMode != "" {
+		if err := setOpt("mode", "session/set_mode", "modeId", desiredAgentMode); err != nil {
+			return nil, fmt.Errorf("%s set mode: %w", d.opts.AgentType, err)
+		}
+	}
+
+	d.mu.Lock()
+	meta, ok = d.sessions[sessionID]
+	if !ok {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("acp session %q closed during config update", sessionID)
+	}
+	meta.allowFull = policy.AllowFullAccess
+	if patch.PermissionMode != nil {
+		meta.permissionMode = normalizePermissionMode(*patch.PermissionMode, policy)
+		meta.config.PermissionMode = meta.permissionMode
+	}
+	meta.config.AllowFullAccess = policy.AllowFullAccess
+	if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
+		meta.config.CurrentModel = strings.TrimSpace(*patch.Model)
+	}
+	if patch.Effort != nil && strings.TrimSpace(*patch.Effort) != "" {
+		meta.config.CurrentEffort = strings.TrimSpace(*patch.Effort)
+	}
+	if desiredAgentMode != "" {
+		meta.config.CurrentAgentMode = desiredAgentMode
+	}
+	outCfg := meta.config
+	d.mu.Unlock()
+	return &outCfg, nil
+}
+
+func hasModeID(modes []protocol.ModeOption, id string) bool {
+	for _, m := range modes {
+		if m.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *ACPDriver) applyConfigOptionsUpdate(sessionID string, opts []acpConfigOption) {
+	d.mu.Lock()
+	meta, ok := d.sessions[sessionID]
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	cfg, ids, has := parseACPSessionConfig(acpSessionResponse{ConfigOptions: opts}, meta.permissionMode, meta.allowFull)
+	meta.config = cfg
+	meta.configIDs = ids
+	meta.hasConfigOpts = has
+	cb := d.cb
+	d.mu.Unlock()
+
+	if cb.OnConfigChanged != nil {
+		cb.OnConfigChanged(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, cfg)
+	}
+}
+
+func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID, text string, _ *ConfigPatch, policy config.CLIPolicy) error {
+	conn, err := d.ensureConn(ctx, policy)
+	if err != nil {
+		return err
+	}
+
+	turnID := uuid.NewString()
+	d.mu.Lock()
+	meta, ok := d.sessions[sessionID]
+	if !ok {
+		d.mu.Unlock()
+		return fmt.Errorf("acp session %q not open", sessionID)
+	}
+	meta.activeTurn = true
+	meta.turnID = turnID
+	d.mu.Unlock()
+
+	// ACP session/prompt blocks until the turn finishes; run asynchronously so SendPrompt RPC returns immediately.
+	go func() {
+		params := map[string]any{
+			"sessionId": sessionID,
+			"prompt": []map[string]any{
+				{"type": "text", "text": text},
+			},
+		}
+		var promptRes json.RawMessage
+		callErr := conn.Call(d.baseCtx, "session/prompt", params, &promptRes)
+
+		d.mu.Lock()
+		if cur, exists := d.sessions[sessionID]; exists && cur.turnID == turnID {
+			cur.activeTurn = false
+		}
+		cb := d.cb
+		d.mu.Unlock()
+
+		if cb.OnTurnFinished != nil {
+			cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, turnID, callErr)
+		}
+	}()
+	return nil
+}
+
+func (d *ACPDriver) RespondInteraction(_ context.Context, _ string, resp InteractionResponse) error {
+	d.mu.Lock()
+	pr, ok := d.pending[resp.InteractionID]
+	if ok {
+		delete(d.pending, resp.InteractionID)
+	}
+	d.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("interaction %q not pending", resp.InteractionID)
+	}
+	select {
+	case pr.ch <- resp:
+		return nil
+	default:
+		return fmt.Errorf("interaction %q already answered", resp.InteractionID)
+	}
+}
+
+func (d *ACPDriver) CancelTurn(ctx context.Context, sessionID string) error {
+	d.mu.Lock()
+	conn := d.conn
+	for id, pr := range d.pending {
+		if pr.sessionID == sessionID {
+			delete(d.pending, id)
+			close(pr.ch)
+		}
+	}
+	d.mu.Unlock()
+	if conn == nil {
+		return nil
+	}
+	// ACP session/cancel is a notification.
+	return conn.Notify("session/cancel", map[string]any{"sessionId": sessionID})
+}
+
+func (d *ACPDriver) CloseSession(ctx context.Context, sessionID string) error {
+	d.mu.Lock()
+	conn := d.conn
+	delete(d.sessions, sessionID)
+	for id, pr := range d.pending {
+		if pr.sessionID == sessionID {
+			delete(d.pending, id)
+			close(pr.ch)
+		}
+	}
+	d.mu.Unlock()
+
+	if conn != nil {
+		cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = conn.Call(cCtx, "session/close", map[string]any{"sessionId": sessionID}, nil)
+		cancel()
+
+		d.mu.Lock()
+		shouldClose := d.conn == conn && len(d.sessions) == 0
+		if shouldClose {
+			d.conn = nil
+		}
+		d.mu.Unlock()
+		if shouldClose {
+			_ = conn.Close(ctx)
+		}
+	}
+	return nil
+}
+
+func (d *ACPDriver) Shutdown(ctx context.Context) error {
+	d.cancel()
+	d.mu.Lock()
+	conn := d.conn
+	d.conn = nil
+	for id, pr := range d.pending {
+		delete(d.pending, id)
+		close(pr.ch)
+	}
+	d.sessions = make(map[string]*acpSessionMeta)
+	d.mu.Unlock()
+	if conn != nil {
+		return conn.Close(ctx)
+	}
+	return nil
+}
+
+// --- Incoming ACP Notifications & Server Requests ---
+
+func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
+	if method != "session/update" {
+		return
+	}
+	var payload struct {
+		SessionID string `json:"sessionId"`
+		Update    struct {
+			SessionUpdate string `json:"sessionUpdate"`
+			Content       *struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			Title         string            `json:"title"`
+			Kind          string            `json:"kind"`
+			Status        string            `json:"status"`
+			CurrentModeID string            `json:"currentModeId"`
+			ConfigOptions []acpConfigOption `json:"configOptions"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(params, &payload) != nil || payload.SessionID == "" {
+		return
+	}
+
+	d.mu.Lock()
+	meta, ok := d.sessions[payload.SessionID]
+	turnID := ""
+	if ok {
+		turnID = meta.turnID
+	}
+	cb := d.cb
+	d.mu.Unlock()
+
+	key := SessionKey{AgentType: d.opts.AgentType, SessionID: payload.SessionID}
+
+	switch payload.Update.SessionUpdate {
+	case "agent_message_chunk":
+		if payload.Update.Content != nil && payload.Update.Content.Type == "text" && payload.Update.Content.Text != "" {
+			if cb.OnContentDelta != nil {
+				cb.OnContentDelta(key, turnID, payload.Update.Content.Text)
+			}
+		}
+	case "agent_thought_chunk":
+		// Strictly omit reasoning text (Content-Only Sync); emit lightweight status only.
+		if cb.OnActivity != nil {
+			cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Thinking..."})
+		}
+	case "tool_call", "tool_call_update":
+		if cb.OnActivity != nil {
+			label := strings.TrimSpace(payload.Update.Title)
+			if label == "" {
+				label = "Running tool..."
+			} else if len([]rune(label)) > 72 {
+				label = string([]rune(label)[:72]) + "..."
+			}
+			cb.OnActivity(key, protocol.LiveActivity{Phase: "tool", Label: label})
+		}
+	case "config_option_update":
+		if len(payload.Update.ConfigOptions) > 0 {
+			d.applyConfigOptionsUpdate(payload.SessionID, payload.Update.ConfigOptions)
+		}
+	case "current_mode_update":
+		if payload.Update.CurrentModeID != "" {
+			d.mu.Lock()
+			if m, exists := d.sessions[payload.SessionID]; exists {
+				m.config.CurrentAgentMode = payload.Update.CurrentModeID
+				cfgCopy := m.config
+				d.mu.Unlock()
+				if cb.OnConfigChanged != nil {
+					cb.OnConfigChanged(key, cfgCopy)
+				}
+				return
+			}
+			d.mu.Unlock()
+		}
+	}
+}
+
+func (d *ACPDriver) handleServerRequest(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	if method != "session/request_permission" {
+		return nil, ErrRPCMethodNotFound
+	}
+
+	var req struct {
+		SessionID string `json:"sessionId"`
+		ToolCall  struct {
+			ToolCallID string          `json:"toolCallId"`
+			Title      string          `json:"title"`
+			Kind       string          `json:"kind"`
+			RawInput   json.RawMessage `json:"rawInput"`
+		} `json:"toolCall"`
+		Options []struct {
+			OptionID string `json:"optionId"`
+			Name     string `json:"name"`
+			Kind     string `json:"kind"` // allow_once, allow_always, reject_once, reject_always
+		} `json:"options"`
+	}
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, fmt.Errorf("invalid session/request_permission params: %w", err)
+	}
+
+	// Detect if this is an interactive user question (never auto-answered even in full-access).
+	isQuestion := isACPQuestionRequest(req.ToolCall.Title, req.ToolCall.Kind, req.ToolCall.RawInput)
+
+	d.mu.Lock()
+	meta := d.sessions[req.SessionID]
+	autoApprove := !isQuestion && meta != nil && meta.permissionMode == "full-access" && meta.allowFull
+	cb := d.cb
+	d.mu.Unlock()
+
+	if autoApprove {
+		if optID := pickAutoApproveOption(req.Options); optID != "" {
+			if cb.OnAutoApproved != nil {
+				cb.OnAutoApproved(SessionKey{AgentType: d.opts.AgentType, SessionID: req.SessionID}, strings.TrimSpace(req.ToolCall.Title), optID)
+			}
+			return map[string]any{
+				"outcome": map[string]any{
+					"outcome":  "selected",
+					"optionId": optID,
+				},
+			}, nil
+		}
+	}
+
+	interactionID := "acp-" + uuid.NewString()
+	ch := make(chan InteractionResponse, 1)
+
+	d.mu.Lock()
+	d.pending[interactionID] = &acpPendingReq{sessionID: req.SessionID, ch: ch}
+	d.mu.Unlock()
+
+	defer func() {
+		d.mu.Lock()
+		delete(d.pending, interactionID)
+		d.mu.Unlock()
+	}()
+
+	title := strings.TrimSpace(req.ToolCall.Title)
+	if title == "" {
+		title = "Tool approval required"
+	}
+	summary := summarizeACPRawInput(req.ToolCall.RawInput)
+	opts := make([]protocol.InteractionOption, 0, len(req.Options))
+	for _, o := range req.Options {
+		style := "secondary"
+		switch o.Kind {
+		case "allow_once", "allow_always":
+			style = "primary"
+		case "reject_once", "reject_always":
+			style = "danger"
+		}
+		label := strings.TrimSpace(o.Name)
+		if label == "" {
+			label = o.OptionID
+		}
+		opts = append(opts, protocol.InteractionOption{
+			ID:    o.OptionID,
+			Label: label,
+			Style: style,
+		})
+	}
+
+	pendingItem := protocol.PendingInteraction{
+		InteractionID: interactionID,
+		AgentType:     d.opts.AgentType,
+		SessionID:     req.SessionID,
+		Kind:          "approval",
+		Title:         title,
+		Summary:       summary,
+		Options:       opts,
+		CreatedAt:     time.Now().Unix(),
+	}
+	if isQuestion {
+		// ACP session/request_permission returns a single optionId, so preserve real ACP
+		// option IDs when rendering a single interactive question prompt.
+		promptText := summarizeACPQuestionPrompt(req.ToolCall.RawInput, title)
+		if len(opts) > 0 {
+			pendingItem.Kind = "question"
+			pendingItem.Questions = []protocol.InteractionQuestion{
+				{
+					ID:              "q1",
+					Header:          title,
+					Prompt:          promptText,
+					AllowCustomText: false,
+					Options:         opts,
+				},
+			}
+		}
+	}
+
+	if cb.OnInteractionRequested != nil {
+		cb.OnInteractionRequested(SessionKey{AgentType: d.opts.AgentType, SessionID: req.SessionID}, pendingItem)
+	}
+
+	validOpts := make(map[string]bool, len(req.Options))
+	for _, o := range req.Options {
+		validOpts[o.OptionID] = true
+	}
+
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+		}
+		chosen := strings.TrimSpace(resp.Decision)
+		if chosen == "" {
+			if vals, exists := resp.Answers["q1"]; exists && len(vals) > 0 {
+				chosen = strings.TrimSpace(vals[0])
+			} else if custom := strings.TrimSpace(resp.CustomTexts["q1"]); custom != "" {
+				chosen = custom
+			}
+		}
+		if chosen == "" || (len(validOpts) > 0 && !validOpts[chosen]) {
+			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+		}
+		return map[string]any{
+			"outcome": map[string]any{
+				"outcome":  "selected",
+				"optionId": chosen,
+			},
+		}, nil
+	case <-ctx.Done():
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+	}
+}
+
+func pickAutoApproveOption(opts []struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}) string {
+	// Prefer allow_once so switching back from full-access to default never leaves
+	// persistent CLI-side auto-allow rules behind.
+	for _, o := range opts {
+		if o.Kind == "allow_once" {
+			return o.OptionID
+		}
+	}
+	for _, o := range opts {
+		if o.Kind == "allow_always" {
+			return o.OptionID
+		}
+	}
+	return ""
+}
+
+func isACPQuestionRequest(title, kind string, rawInput json.RawMessage) bool {
+	norm := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(title + " " + kind))
+	if strings.Contains(norm, "askquestion") ||
+		strings.Contains(norm, "askuser") ||
+		strings.Contains(norm, "requestuserinput") ||
+		strings.Contains(norm, "question") {
+		return true
+	}
+	var m map[string]any
+	if len(rawInput) > 0 && json.Unmarshal(rawInput, &m) == nil {
+		if _, ok := m["questions"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func summarizeACPQuestionPrompt(rawInput json.RawMessage, fallbackTitle string) string {
+	var parsed struct {
+		Questions []struct {
+			Question string `json:"question"`
+			Prompt   string `json:"prompt"`
+		} `json:"questions"`
+		Question string `json:"question"`
+	}
+	if len(rawInput) > 0 && json.Unmarshal(rawInput, &parsed) == nil {
+		var parts []string
+		for _, q := range parsed.Questions {
+			t := strings.TrimSpace(firstNonEmpty(q.Question, q.Prompt))
+			if t != "" {
+				parts = append(parts, t)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+		if q := strings.TrimSpace(parsed.Question); q != "" {
+			return q
+		}
+	}
+	return fallbackTitle
+}
+
+func summarizeACPRawInput(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) == nil {
+		for _, k := range []string{"command", "CommandLine", "cmd", "path", "Path", "file_path"} {
+			if v, ok := obj[k]; ok {
+				if s, okStr := v.(string); okStr && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+	}
+	s := strings.TrimSpace(string(raw))
+	if len(s) > 300 {
+		s = s[:300] + "..."
+	}
+	return s
+}

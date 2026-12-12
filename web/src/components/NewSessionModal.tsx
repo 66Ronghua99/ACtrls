@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { FolderOpen, Terminal, X } from "lucide-react";
+import { FolderOpen, X } from "lucide-react";
 import type {
   ACtrlsClient,
+  CLICatalog,
   MachineInfo,
   SessionSummary,
   VaultKeyManager,
@@ -47,24 +48,13 @@ export function NewSessionModal({
   const [projectPath, setProjectPath] = useState(defaultProjectPath || "");
   const [pickerOpen, setPickerOpen] = useState(!defaultProjectPath);
   const [permMode, setPermMode] = useState<"default" | "full-access">("default");
-  const [useTmux, setUseTmux] = useState(false);
+  const [model, setModel] = useState("");
+  const [effort, setEffort] = useState("");
+  const [catalog, setCatalog] = useState<CLICatalog | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-
-  const selectedMachine = useMemo(
-    () => onlineMachines.find((m) => m.machine_id === machineId) ?? null,
-    [onlineMachines, machineId]
-  );
-  const canLaunchTmux = Boolean(
-    selectedMachine?.tmux_available && selectedMachine?.allow_managed_tmux !== false
-  );
-
-  useEffect(() => {
-    if (!canLaunchTmux && useTmux) {
-      setUseTmux(false);
-    }
-  }, [canLaunchTmux, useTmux]);
 
   useEffect(() => {
     if (onlineMachines.length === 0) {
@@ -83,6 +73,44 @@ export function NewSessionModal({
   }, [onlineMachines, machineId, defaultMachineId]);
 
   useEffect(() => {
+    if (!machineId || !agent) {
+      setCatalog(null);
+      return;
+    }
+    let cancelled = false;
+    setCatalogLoading(true);
+    setModel("");
+    setEffort("");
+    void (async () => {
+      try {
+        const resp = await client.rpc<CLICatalog>(machineId, "get_cli_catalog", { agent });
+        if (cancelled) return;
+        if (!resp.error && resp.payload) {
+          setCatalog(resp.payload);
+          if (!resp.payload.allow_full_access) {
+            setPermMode("default");
+          }
+          if (resp.payload.default_model) {
+            setModel(resp.payload.default_model);
+          }
+          if (resp.payload.default_effort) {
+            setEffort(resp.payload.default_effort);
+          }
+        } else {
+          setCatalog(null);
+        }
+      } catch {
+        if (!cancelled) setCatalog(null);
+      } finally {
+        if (!cancelled) setCatalogLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [client, machineId, agent]);
+
+  useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape" && !busy) {
         onClose();
@@ -92,14 +120,26 @@ export function NewSessionModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [busy, onClose]);
 
+  const activeModelObj = useMemo(
+    () => catalog?.models.find((m) => m.id === model) ?? null,
+    [catalog, model]
+  );
+
+  const availableEfforts = useMemo(() => {
+    if (activeModelObj?.supported_efforts && activeModelObj.supported_efforts.length > 0) {
+      return activeModelObj.supported_efforts;
+    }
+    return catalog?.efforts ?? [];
+  }, [activeModelObj, catalog]);
+
   const recentPaths = useMemo(() => {
     if (!machineId) return [];
     const groups = groupProjectsForMachine(sessions, machineId, 1);
     const { active, inactive } = splitProjectsByActivity(groups);
-    return [...active, ...inactive]
-      .map((g) => g.projectPath)
-      .filter(Boolean);
+    return [...active, ...inactive].map((g) => g.projectPath).filter(Boolean);
   }, [sessions, machineId]);
+
+  const allowFullAccess = catalog ? catalog.allow_full_access : false;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -121,10 +161,13 @@ export function NewSessionModal({
         agent,
         project_path: trimmedPath,
         text: trimmedPrompt,
-        permission_mode: permMode,
+        permission_mode: allowFullAccess ? permMode : "default",
       };
-      if (useTmux && canLaunchTmux) {
-        payload.use_tmux = true;
+      if (model.trim()) {
+        payload.model = model.trim();
+      }
+      if (effort.trim()) {
+        payload.effort = effort.trim();
       }
       const signed = await vault.signWriteEnvelope(machineId, "create_session", payload);
       const resp = await client.rpc<SessionSummary>(machineId, "create_session", signed);
@@ -218,12 +261,64 @@ export function NewSessionModal({
               <label className="block space-y-1.5">
                 <span className="text-[11px] font-medium text-zinc-400">Permission</span>
                 <select
-                  value={permMode}
+                  value={allowFullAccess ? permMode : "default"}
                   onChange={(e) => setPermMode(e.target.value as "default" | "full-access")}
                   className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 focus:border-white/25 focus:outline-none"
                 >
-                  <option value="default">Default Policy</option>
-                  <option value="full-access">Full Access</option>
+                  <option value="default">Default (Ask to confirm)</option>
+                  <option value="full-access" disabled={!allowFullAccess}>
+                    {allowFullAccess ? "Full Access" : "Full Access (Disabled)"}
+                  </option>
+                </select>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block space-y-1.5">
+                <span className="text-[11px] font-medium text-zinc-400">
+                  Model {catalogLoading ? "(loading...)" : ""}
+                </span>
+                <select
+                  value={model}
+                  disabled={catalogLoading || !catalog || catalog.models.length === 0}
+                  onChange={(e) => {
+                    const nextModel = e.target.value;
+                    setModel(nextModel);
+                    const found = catalog?.models.find((m) => m.id === nextModel);
+                    const nextEfforts = found?.supported_efforts ?? catalog?.efforts ?? [];
+                    if (!nextModel) {
+                      setEffort(catalog?.default_effort ?? "");
+                    } else if (found?.default_effort) {
+                      setEffort(found.default_effort);
+                    } else if (effort && !nextEfforts.includes(effort)) {
+                      setEffort("");
+                    }
+                  }}
+                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-xs text-zinc-100 disabled:opacity-55 focus:border-white/25 focus:outline-none"
+                >
+                  <option value="">CLI Default</option>
+                  {(catalog?.models ?? []).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-[11px] font-medium text-zinc-400">Reasoning Effort</span>
+                <select
+                  value={effort}
+                  disabled={catalogLoading || availableEfforts.length === 0}
+                  onChange={(e) => setEffort(e.target.value)}
+                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-xs text-zinc-100 disabled:opacity-55 focus:border-white/25 focus:outline-none"
+                >
+                  <option value="">Default</option>
+                  {availableEfforts.map((eff) => (
+                    <option key={eff} value={eff}>
+                      {eff}
+                    </option>
+                  ))}
                 </select>
               </label>
             </div>
@@ -287,27 +382,6 @@ export function NewSessionModal({
                 placeholder="Describe the task to start in this project..."
                 className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none"
               />
-            </label>
-
-            <label
-              title={
-                canLaunchTmux
-                  ? "在托管 tmux 窗口中启动交互式 CLI，可随时本地 tmux attach 接管；闲置 24h 自动关闭"
-                  : "该机器未安装 tmux 或已禁用托管 tmux"
-              }
-              className={`flex items-center gap-2 rounded-lg border border-white/[0.07] bg-[#090A0D] px-3 py-2 text-xs transition ${
-                canLaunchTmux ? "text-zinc-200 cursor-pointer hover:border-white/[0.14]" : "text-zinc-500 opacity-55 cursor-not-allowed"
-              }`}
-            >
-              <input
-                type="checkbox"
-                checked={useTmux && canLaunchTmux}
-                disabled={!canLaunchTmux || busy}
-                onChange={(e) => setUseTmux(e.target.checked)}
-                className="rounded border-white/20 bg-[#111318] accent-amber-400"
-              />
-              <Terminal className="h-3.5 w-3.5 text-amber-300/80 shrink-0" />
-              <span>在 tmux 中启动（闲置 24h 自动关闭）</span>
             </label>
 
             <div className="flex justify-end gap-2 pt-1">

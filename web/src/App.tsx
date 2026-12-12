@@ -178,7 +178,7 @@ export function App() {
       const ms = await client.listMachines(abortCtrl.signal);
       if (abortCtrl.signal.aborted || epoch !== refreshEpochRef.current) return;
 
-      // Preserve runtime capabilities (mode, tmux_available, allow_managed_tmux)
+      // Preserve runtime capabilities (mode, tmux_available)
       // from previous machine chunks while streaming fresh summaries so toggles never flicker off.
       const prevByID = new Map(machinesRef.current.map((m) => [m.machine_id, m]));
       let latestMachines = ms.map((m) => {
@@ -188,7 +188,6 @@ export function App() {
           ...m,
           mode: m.mode ?? prev.mode,
           tmux_available: m.tmux_available ?? prev.tmux_available,
-          allow_managed_tmux: m.allow_managed_tmux ?? prev.allow_managed_tmux,
         };
       });
       const nextSessions: Record<string, SessionSummary[]> = { ...sessionsRef.current };
@@ -211,7 +210,6 @@ export function App() {
                 ...m,
                 mode: normalizedMode,
                 tmux_available: caps?.tmux_available,
-                allow_managed_tmux: caps?.allow_managed_tmux,
               }
             : m
         );
@@ -444,6 +442,14 @@ export function App() {
           if (!cameOnline) {
             return;
           }
+        } else if (
+          frame.action === "session.live_update" ||
+          frame.action === "session.interaction_requested" ||
+          frame.action === "session.interaction_resolved"
+        ) {
+          // Delivered directly to active SessionChatView subscribers via client.subscribeEvent;
+          // status changes arrive via session.updated so avoid redundant full refreshes.
+          return;
         } else if (frame.action === "session.turn_completed") {
           // session.updated already delivered the state transition; only fallback-refresh
           // if the session is not yet present locally.
@@ -803,12 +809,6 @@ export function App() {
                 client={client}
                 vault={vault}
                 session={syncedActiveSession}
-                canLaunchManagedTmux={Boolean(
-                  machines.find((m) => m.machine_id === syncedActiveSession.machine_id)
-                    ?.tmux_available &&
-                    machines.find((m) => m.machine_id === syncedActiveSession.machine_id)
-                      ?.allow_managed_tmux !== false
-                )}
                 pinnedSessions={pinnedSessions}
                 onBack={handleBackFromSession}
                 onSelectSession={(s) => handleSelectSession(s, nav.returnTo)}

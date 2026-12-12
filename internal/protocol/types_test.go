@@ -343,6 +343,9 @@ func TestIsControlWriteAction(t *testing.T) {
 		ActionAbortSession,
 		ActionTmuxSendKeys,
 		ActionSetMachineMode,
+		ActionSetSessionConfig,
+		ActionRespondInteraction,
+		ActionTakeoverNative,
 	}
 	for _, a := range writeActions {
 		if !IsControlWriteAction(a) {
@@ -359,6 +362,8 @@ func TestIsControlWriteAction(t *testing.T) {
 		ActionFileTree,
 		ActionFileRead,
 		ActionTmuxTail,
+		ActionGetCLICatalog,
+		ActionGetSessionLiveState,
 		"",
 		"unknown_action",
 	}

@@ -179,6 +179,55 @@ func (g *Guard) AllowFullAccess(agentType string) bool {
 	return ok && p.AllowFullAccess
 }
 
+// ValidateModel verifies that model (when non-empty) satisfies the CLI's
+// optional allowed_models allowlist in local config.yaml.
+func (g *Guard) ValidateModel(agentType, model string) *protocol.RPCError {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return nil
+	}
+	if strings.ContainsAny(model, "\x00\r\n") || len(model) > 256 {
+		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid model identifier"}
+	}
+	p, ok := g.cliPolicies[agentType]
+	if !ok || len(p.AllowedModels) == 0 {
+		return nil
+	}
+	for _, allowed := range p.AllowedModels {
+		if strings.TrimSpace(allowed) == model {
+			return nil
+		}
+	}
+	return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "model not in local allowed_models policy: " + model}
+}
+
+// ValidateAgentMode verifies that agentMode (when non-empty) is well-formed and does not
+// bypass allow_full_access=false by selecting an auto-approval CLI mode (e.g. "auto", "yolo").
+func (g *Guard) ValidateAgentMode(agentType, mode string) *protocol.RPCError {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		return nil
+	}
+	if strings.ContainsAny(mode, "\x00\r\n") || len(mode) > 128 {
+		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid agent_mode identifier"}
+	}
+	if IsFullAccessAgentMode(mode) && !g.AllowFullAccess(agentType) {
+		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "auto-approval agent_mode is disabled by local machine policy"}
+	}
+	return nil
+}
+
+// IsFullAccessAgentMode reports whether an agent workflow mode bypasses confirmation prompts.
+func IsFullAccessAgentMode(mode string) bool {
+	norm := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(mode)))
+	switch norm {
+	case "auto", "yolo", "bypass", "bypasspermissions", "fullaccess", "neverask":
+		return true
+	default:
+		return false
+	}
+}
+
 func (g *Guard) VerifyWrite(env protocol.SignedWriteEnvelope, now time.Time) *protocol.RPCError {
 	if env.MachineID != g.machineID {
 		g.RecordAudit(env.Action, "rejected", "machine_id_mismatch")

@@ -764,7 +764,11 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 
 func (rt *Router) handleAgentEvent(frame protocol.WireFrame) {
 	onlineClients := rt.broadcastToClients(frame)
-	if frame.Action == "session.turn_completed" && onlineClients == 0 && rt.notifier != nil {
+	if onlineClients > 0 || rt.notifier == nil {
+		return
+	}
+	switch frame.Action {
+	case "session.turn_completed":
 		var ev protocol.TurnCompletedEvent
 		if json.Unmarshal(frame.Payload, &ev) == nil && ev.Notify {
 			ev.MachineID = frame.MachineID
@@ -773,6 +777,41 @@ func (rt *Router) handleAgentEvent(frame protocol.WireFrame) {
 			if body == "" {
 				body = ev.Title + " completed"
 			}
+			clickURL := fmt.Sprintf("%s/m/%s/s/%s", rt.publicBaseURL, url.PathEscape(ev.MachineID), url.PathEscape(ev.SessionID))
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
+				defer cancel()
+				rt.notifier.Send(ctx, title, body, clickURL)
+			}()
+		}
+	case "session.interaction_requested":
+		var ev protocol.InteractionRequestedEvent
+		if json.Unmarshal(frame.Payload, &ev) == nil && ev.Notify {
+			ev.MachineID = frame.MachineID
+			machineLabel := ev.MachineName
+			if machineLabel == "" {
+				machineLabel = ev.MachineID
+			}
+			projLabel := ev.ProjectName
+			if projLabel == "" {
+				projLabel = ev.SessionTitle
+			}
+			title := fmt.Sprintf("[%s · %s] %s", machineLabel, ev.AgentType, projLabel)
+			prefix := "Approval needed: "
+			if ev.Kind == "question" {
+				prefix = "Question: "
+			}
+			detail := strings.TrimSpace(ev.Summary)
+			if detail == "" {
+				detail = strings.TrimSpace(ev.Title)
+			}
+			if detail == "" && len(ev.Questions) > 0 {
+				detail = strings.TrimSpace(ev.Questions[0].Prompt)
+			}
+			if runes := []rune(detail); len(runes) > 180 {
+				detail = string(runes[:180]) + "..."
+			}
+			body := prefix + detail
 			clickURL := fmt.Sprintf("%s/m/%s/s/%s", rt.publicBaseURL, url.PathEscape(ev.MachineID), url.PathEscape(ev.SessionID))
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
@@ -824,8 +863,10 @@ func isKnownAction(action string) bool {
 		protocol.ActionCreateSession,
 		protocol.ActionAbortSession,
 		protocol.ActionTmuxSendKeys,
-		protocol.ActionTmuxClosePane,
 		protocol.ActionSetMachineMode,
+		protocol.ActionSetSessionConfig,
+		protocol.ActionRespondInteraction,
+		protocol.ActionTakeoverNative,
 		protocol.ActionListSessions,
 		protocol.ActionReadMessages,
 		protocol.ActionMarkRead,
@@ -835,7 +876,9 @@ func isKnownAction(action string) bool {
 		protocol.ActionFileTree,
 		protocol.ActionFileRead,
 		protocol.ActionListDirs,
-		protocol.ActionTmuxTail:
+		protocol.ActionTmuxTail,
+		protocol.ActionGetCLICatalog,
+		protocol.ActionGetSessionLiveState:
 		return true
 	default:
 		return false

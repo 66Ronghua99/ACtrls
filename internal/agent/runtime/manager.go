@@ -1,0 +1,1424 @@
+package runtime
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/agent/guard"
+	"github.com/cory/actrls/internal/agent/store"
+	"github.com/cory/actrls/internal/protocol"
+)
+
+const (
+	defaultStreamThrottle  = 100 * time.Millisecond
+	defaultIdleCheckPeriod = 60 * time.Second
+	defaultCatalogCacheTTL = 5 * time.Minute
+	maxStreamingBytes      = 512 * 1024
+)
+
+// ManagerCallbacks bridges runtime events into watcher.Manager and TunnelClient.
+type ManagerCallbacks struct {
+	OnSessionUpdated       func(ctx context.Context, agentType, sessionID string)
+	OnInteractionRequested func(ctx context.Context, ev protocol.InteractionRequestedEvent)
+	OnInteractionResolved  func(ctx context.Context, ev protocol.InteractionResolvedEvent)
+	OnLiveUpdate           func(ctx context.Context, ev protocol.SessionLiveUpdateEvent)
+	OnTurnFinished         func(ctx context.Context, agentType, sessionID string, err error)
+	Audit                  func(action, status, detail string)
+	LookupSessionMeta      func(agentType, sessionID string) (projectName, title string)
+}
+
+// SessionOverlay supplies live runtime state to SessionSummary construction.
+type SessionOverlay struct {
+	RuntimeActive           bool
+	Status                  string // "" if idle/unmodified
+	PermissionMode          string
+	Model                   string
+	Effort                  string
+	AgentMode               string
+	PendingInteractionCount int
+}
+
+type managedSession struct {
+	key            SessionKey
+	projectPath    string
+	config         protocol.SessionConfigState
+	status         string // "idle" | "running" | "waiting_input" | "error"
+	activity       *protocol.LiveActivity
+	streamingBuf   strings.Builder
+	activeTurnID   string
+	pendingOrder   []string
+	pending        map[string]protocol.PendingInteraction
+	resolving      map[string]bool
+	lastActiveAt   time.Time
+	lastStreamEmit time.Time
+	streamTimer    *time.Timer
+	streamDirty    bool
+}
+
+type catalogCacheEntry struct {
+	catalog   *protocol.CLICatalog
+	fetchedAt time.Time
+}
+
+// Manager coordinates native interactive Drivers, session pools, idle eviction,
+// pending human interactions, streaming coalescing, and policy enforcement.
+type Manager struct {
+	cfg       *config.Config
+	state     *store.StateStore
+	drivers   map[string]Driver
+	callbacks ManagerCallbacks
+
+	nowFunc         func() time.Time
+	streamThrottle  time.Duration
+	idleCheckPeriod time.Duration
+	catalogCacheTTL time.Duration
+
+	mu           sync.Mutex
+	sessions     map[SessionKey]*managedSession
+	opening      map[SessionKey]chan struct{}
+	catalogCache map[string]catalogCacheEntry
+	stopping     bool
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	bgWG       sync.WaitGroup
+}
+
+func NewManager(
+	cfg *config.Config,
+	st *store.StateStore,
+	driverList []Driver,
+	cb ManagerCallbacks,
+) *Manager {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	m := &Manager{
+		cfg:             cfg,
+		state:           st,
+		drivers:         make(map[string]Driver),
+		callbacks:       cb,
+		nowFunc:         time.Now,
+		streamThrottle:  defaultStreamThrottle,
+		idleCheckPeriod: defaultIdleCheckPeriod,
+		catalogCacheTTL: defaultCatalogCacheTTL,
+		sessions:        make(map[SessionKey]*managedSession),
+		opening:         make(map[SessionKey]chan struct{}),
+		catalogCache:    make(map[string]catalogCacheEntry),
+		baseCtx:         baseCtx,
+		baseCancel:      baseCancel,
+	}
+	for _, d := range driverList {
+		if d == nil {
+			continue
+		}
+		name := strings.TrimSpace(d.AgentType())
+		if name == "" {
+			continue
+		}
+		d.SetCallbacks(DriverCallbacks{
+			OnConfigChanged:        m.handleConfigChanged,
+			OnActivity:             m.handleActivity,
+			OnContentDelta:         m.handleContentDelta,
+			OnInteractionRequested: m.handleInteractionRequested,
+			OnInteractionResolved:  m.handleInteractionResolved,
+			OnTurnFinished:         m.handleTurnFinished,
+			OnProcessExited:        m.handleProcessExited,
+			OnAutoApproved:         m.handleAutoApproved,
+		})
+		m.drivers[name] = d
+	}
+	return m
+}
+
+func (m *Manager) now() time.Time {
+	if m.nowFunc != nil {
+		return m.nowFunc()
+	}
+	return time.Now()
+}
+
+// Start runs the background idle eviction loop until ctx is canceled or Shutdown is called.
+func (m *Manager) Start(ctx context.Context) {
+	period := m.idleCheckPeriod
+	if period <= 0 {
+		period = defaultIdleCheckPeriod
+	}
+	m.bgWG.Add(1)
+	go func() {
+		defer m.bgWG.Done()
+		ticker := time.NewTicker(period)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-m.baseCtx.Done():
+				return
+			case <-ticker.C:
+				m.EvictIdleSessions(ctx)
+			}
+		}
+	}()
+}
+
+// Shutdown stops background loops, cancels pending stream timers, and shuts down all drivers.
+func (m *Manager) Shutdown(ctx context.Context) {
+	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return
+	}
+	m.stopping = true
+	for _, ms := range m.sessions {
+		if ms.streamTimer != nil {
+			ms.streamTimer.Stop()
+			ms.streamTimer = nil
+		}
+	}
+	drivers := make([]Driver, 0, len(m.drivers))
+	for _, d := range m.drivers {
+		drivers = append(drivers, d)
+	}
+	m.mu.Unlock()
+
+	m.baseCancel()
+	m.bgWG.Wait()
+
+	shutCtx := ctx
+	if shutCtx == nil {
+		var cancel context.CancelFunc
+		shutCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+	}
+	for _, d := range drivers {
+		_ = d.Shutdown(shutCtx)
+	}
+}
+
+// HasNativeDriver reports whether agentType has an available, policy-enabled native runtime driver.
+func (m *Manager) HasNativeDriver(agentType string) bool {
+	if m == nil {
+		return false
+	}
+	policy := m.cfg.CLIPolicies[agentType]
+	if policy.DisableNativeRuntime {
+		return false
+	}
+	d, ok := m.drivers[agentType]
+	return ok && d.Available(policy)
+}
+
+func (m *Manager) policyFor(agentType string) config.CLIPolicy {
+	return m.cfg.CLIPolicies[agentType]
+}
+
+func normalizePermissionMode(raw string, policy config.CLIPolicy) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "full-access":
+		if policy.AllowFullAccess {
+			return "full-access"
+		}
+		return "default"
+	case "default", "workspace-write", "":
+		if v == "" && strings.EqualFold(strings.TrimSpace(policy.DefaultPermission), "full-access") && policy.AllowFullAccess {
+			return "full-access"
+		}
+		return "default"
+	default:
+		return "default"
+	}
+}
+
+func (m *Manager) validatePatch(agentType string, patch ConfigPatch) *protocol.RPCError {
+	policy := m.policyFor(agentType)
+	if patch.PermissionMode != nil {
+		pm := strings.ToLower(strings.TrimSpace(*patch.PermissionMode))
+		if pm != "" && pm != "default" && pm != "full-access" {
+			return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid permission_mode: " + pm}
+		}
+		if pm == "full-access" && !policy.AllowFullAccess {
+			return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
+		}
+	}
+	if patch.Model != nil {
+		model := strings.TrimSpace(*patch.Model)
+		if model != "" {
+			if strings.ContainsAny(model, "\x00\r\n") || len(model) > 256 {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid model identifier"}
+			}
+			if len(policy.AllowedModels) > 0 {
+				allowed := false
+				for _, am := range policy.AllowedModels {
+					if strings.TrimSpace(am) == model {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "model not in local allowed_models policy: " + model}
+				}
+			}
+		}
+	}
+	if patch.AgentMode != nil {
+		mode := strings.TrimSpace(*patch.AgentMode)
+		if mode != "" {
+			if strings.ContainsAny(mode, "\x00\r\n") || len(mode) > 128 {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid agent_mode identifier"}
+			}
+			if guard.IsFullAccessAgentMode(mode) && !policy.AllowFullAccess {
+				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "auto-approval agent_mode is disabled by local machine policy"}
+			}
+		}
+	}
+	return nil
+}
+
+func filterAllowedModes(modes []protocol.ModeOption, allowFull bool) []protocol.ModeOption {
+	if allowFull || len(modes) == 0 {
+		out := make([]protocol.ModeOption, len(modes))
+		copy(out, modes)
+		return out
+	}
+	out := make([]protocol.ModeOption, 0, len(modes))
+	for _, m := range modes {
+		if !guard.IsFullAccessAgentMode(m.ID) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func filterAllowedModels(models []protocol.ModelOption, allowed []string) []protocol.ModelOption {
+	if len(allowed) == 0 {
+		out := make([]protocol.ModelOption, len(models))
+		copy(out, models)
+		return out
+	}
+	allowSet := make(map[string]bool, len(allowed))
+	for _, a := range allowed {
+		if t := strings.TrimSpace(a); t != "" {
+			allowSet[t] = true
+		}
+	}
+	out := make([]protocol.ModelOption, 0, len(models))
+	for _, item := range models {
+		if allowSet[item.ID] {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// ListCatalog queries (with short TTL cache) the CLI's live model/effort/mode catalog.
+func (m *Manager) ListCatalog(ctx context.Context, agentType string) (*protocol.CLICatalog, *protocol.RPCError) {
+	agentType = strings.TrimSpace(agentType)
+	policy := m.policyFor(agentType)
+	defPerm := normalizePermissionMode("", policy)
+
+	if !m.HasNativeDriver(agentType) {
+		return &protocol.CLICatalog{
+			AgentType:         agentType,
+			NativeSupported:   false,
+			AllowFullAccess:   policy.AllowFullAccess,
+			DefaultPermission: defPerm,
+			Models:            []protocol.ModelOption{},
+			Diagnostic:        "native interactive runtime is unavailable or disabled for " + agentType,
+		}, nil
+	}
+
+	m.mu.Lock()
+	if cached, ok := m.catalogCache[agentType]; ok && m.now().Sub(cached.fetchedAt) < m.catalogCacheTTL {
+		cp := *cached.catalog
+		m.mu.Unlock()
+		return &cp, nil
+	}
+	d := m.drivers[agentType]
+	m.mu.Unlock()
+
+	cat, err := d.ListCatalog(ctx, policy)
+	if err != nil {
+		return &protocol.CLICatalog{
+			AgentType:         agentType,
+			NativeSupported:   true,
+			AllowFullAccess:   policy.AllowFullAccess,
+			DefaultPermission: defPerm,
+			Models:            []protocol.ModelOption{},
+			Diagnostic:        err.Error(),
+		}, nil
+	}
+	if cat == nil {
+		cat = &protocol.CLICatalog{AgentType: agentType}
+	}
+	cat.AgentType = agentType
+	cat.NativeSupported = true
+	cat.AllowFullAccess = policy.AllowFullAccess
+	cat.DefaultPermission = defPerm
+	cat.Models = filterAllowedModels(cat.Models, policy.AllowedModels)
+	cat.Modes = filterAllowedModes(cat.Modes, policy.AllowFullAccess)
+
+	m.mu.Lock()
+	cp := *cat
+	m.catalogCache[agentType] = catalogCacheEntry{catalog: &cp, fetchedAt: m.now()}
+	m.mu.Unlock()
+	return cat, nil
+}
+
+func (m *Manager) persistedPatch(agentType, sessionID string) ConfigPatch {
+	if m.state == nil || sessionID == "" {
+		return ConfigPatch{}
+	}
+	st, err := m.state.Get(agentType, sessionID)
+	if err != nil || st == nil {
+		return ConfigPatch{}
+	}
+	var p ConfigPatch
+	if st.PermissionMode != "" {
+		v := st.PermissionMode
+		p.PermissionMode = &v
+	}
+	if st.Model != "" {
+		v := st.Model
+		p.Model = &v
+	}
+	if st.Effort != "" {
+		v := st.Effort
+		p.Effort = &v
+	}
+	if st.AgentMode != "" {
+		v := st.AgentMode
+		p.AgentMode = &v
+	}
+	return p
+}
+
+func mergePatches(base, override ConfigPatch) ConfigPatch {
+	out := base
+	if override.PermissionMode != nil {
+		out.PermissionMode = override.PermissionMode
+	}
+	if override.Model != nil {
+		out.Model = override.Model
+	}
+	if override.Effort != nil {
+		out.Effort = override.Effort
+	}
+	if override.AgentMode != nil {
+		out.AgentMode = override.AgentMode
+	}
+	return out
+}
+
+func (m *Manager) persistConfig(agentType, sessionID string, patch ConfigPatch) {
+	if m.state == nil || sessionID == "" || patch.IsEmpty() {
+		return
+	}
+	_ = m.state.SetSessionConfig(agentType, sessionID, patch.PermissionMode, patch.Model, patch.Effort, patch.AgentMode)
+}
+
+func (m *Manager) normalizeSessionConfig(agentType string, cfg protocol.SessionConfigState, policy config.CLIPolicy) protocol.SessionConfigState {
+	cfg.AllowFullAccess = policy.AllowFullAccess
+	cfg.PermissionMode = normalizePermissionMode(cfg.PermissionMode, policy)
+	cfg.AvailableModels = filterAllowedModels(cfg.AvailableModels, policy.AllowedModels)
+	cfg.AvailableAgentModes = filterAllowedModes(cfg.AvailableAgentModes, policy.AllowFullAccess)
+	if !policy.AllowFullAccess && guard.IsFullAccessAgentMode(cfg.CurrentAgentMode) {
+		cfg.CurrentAgentMode = "default"
+	}
+	if cfg.AvailableModels == nil {
+		cfg.AvailableModels = []protocol.ModelOption{}
+	}
+	return cfg
+}
+
+// EnsureSession opens or resumes a native session and returns an error if the driver fails.
+func (m *Manager) EnsureSession(ctx context.Context, agentType, sessionID, projectPath string) (*protocol.SessionConfigState, *protocol.RPCError) {
+	ms, _, rpcErr := m.ensureOpenSession(ctx, agentType, sessionID, projectPath, ConfigPatch{})
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	m.mu.Lock()
+	cfg := ms.config
+	m.mu.Unlock()
+	return &cfg, nil
+}
+
+func (m *Manager) ensureOpenSession(ctx context.Context, agentType, sessionID, projectPath string, patch ConfigPatch) (*managedSession, Driver, *protocol.RPCError) {
+	if !m.HasNativeDriver(agentType) {
+		return nil, nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "native interactive runtime unavailable for " + agentType}
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	policy := m.policyFor(agentType)
+
+	// Single-flight open per SessionKey to prevent duplicate resume RPCs/leaks.
+	for {
+		m.mu.Lock()
+		if existing, ok := m.sessions[key]; ok {
+			existing.lastActiveAt = m.now()
+			d := m.drivers[agentType]
+			m.mu.Unlock()
+			return existing, d, nil
+		}
+		if waitCh, inFlight := m.opening[key]; inFlight {
+			m.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: ctx.Err().Error()}
+			}
+		}
+		waitCh := make(chan struct{})
+		m.opening[key] = waitCh
+		d := m.drivers[agentType]
+		m.mu.Unlock()
+
+		defer func() {
+			m.mu.Lock()
+			if ch, ok := m.opening[key]; ok && ch == waitCh {
+				delete(m.opening, key)
+				close(waitCh)
+			}
+			m.mu.Unlock()
+		}()
+
+		merged := mergePatches(m.persistedPatch(agentType, sessionID), patch)
+		if merged.PermissionMode != nil && *merged.PermissionMode == "full-access" && !policy.AllowFullAccess {
+			def := "default"
+			merged.PermissionMode = &def
+		}
+		// Re-validate persisted model and agent_mode against current local policy (in case admin tightened rules).
+		if merged.Model != nil && m.validatePatch(agentType, ConfigPatch{Model: merged.Model}) != nil {
+			merged.Model = nil
+		}
+		if merged.AgentMode != nil && m.validatePatch(agentType, ConfigPatch{AgentMode: merged.AgentMode}) != nil {
+			merged.AgentMode = nil
+		}
+
+		snap, err := d.OpenSession(ctx, OpenSessionRequest{
+			AgentType:   agentType,
+			SessionID:   sessionID,
+			ProjectPath: projectPath,
+			CreateNew:   false,
+			Patch:       merged,
+			Policy:      policy,
+		})
+		if err != nil {
+			return nil, nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		}
+
+		cfg := m.normalizeSessionConfig(agentType, snap.Config, policy)
+		cfg.RuntimeActive = true
+
+		m.mu.Lock()
+		status := "idle"
+		if snap.Running {
+			status = "running"
+		}
+		ms := &managedSession{
+			key:          key,
+			projectPath:  projectPath,
+			config:       cfg,
+			status:       status,
+			pending:      make(map[string]protocol.PendingInteraction),
+			resolving:    make(map[string]bool),
+			lastActiveAt: m.now(),
+		}
+		m.sessions[key] = ms
+		m.mu.Unlock()
+		return ms, d, nil
+	}
+}
+
+// GetSessionLiveState returns the live config, status, activity, streaming buffer,
+// and pending interactions for warm re-attach. If openIfInactive is true and a native
+// driver is available, it opens/resumes the session to discover live model/mode options.
+func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID, projectPath string, openIfInactive bool) (*protocol.SessionLiveState, *protocol.RPCError) {
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	policy := m.policyFor(agentType)
+
+	m.mu.Lock()
+	ms, ok := m.sessions[key]
+	if ok {
+		state := m.snapshotLiveStateLocked(ms)
+		m.mu.Unlock()
+		return state, nil
+	}
+	m.mu.Unlock()
+
+	if openIfInactive && projectPath != "" && m.HasNativeDriver(agentType) {
+		opened, _, rpcErr := m.ensureOpenSession(ctx, agentType, sessionID, projectPath, ConfigPatch{})
+		if rpcErr == nil && opened != nil {
+			m.mu.Lock()
+			state := m.snapshotLiveStateLocked(opened)
+			m.mu.Unlock()
+			return state, nil
+		}
+	}
+
+	// Fallback: return persisted config + catalog models (if available) with runtime_active=false.
+	persisted := m.persistedPatch(agentType, sessionID)
+	perm := normalizePermissionMode("", policy)
+	if persisted.PermissionMode != nil {
+		perm = normalizePermissionMode(*persisted.PermissionMode, policy)
+	}
+	cfg := protocol.SessionConfigState{
+		PermissionMode:  perm,
+		AllowFullAccess: policy.AllowFullAccess,
+		AvailableModels: []protocol.ModelOption{},
+		RuntimeActive:   false,
+	}
+	if persisted.Model != nil {
+		cfg.CurrentModel = *persisted.Model
+	}
+	if persisted.Effort != nil {
+		cfg.CurrentEffort = *persisted.Effort
+	}
+	if persisted.AgentMode != nil {
+		cfg.CurrentAgentMode = *persisted.AgentMode
+	}
+	if m.HasNativeDriver(agentType) {
+		if cat, _ := m.ListCatalog(ctx, agentType); cat != nil {
+			cfg.AvailableModels = cat.Models
+			cfg.AvailableEfforts = cat.Efforts
+			cfg.AvailableAgentModes = cat.Modes
+			if cfg.CurrentModel == "" {
+				cfg.CurrentModel = cat.DefaultModel
+			}
+			if cfg.CurrentEffort == "" {
+				cfg.CurrentEffort = cat.DefaultEffort
+			}
+		}
+	}
+	return &protocol.SessionLiveState{
+		AgentType:           agentType,
+		SessionID:           sessionID,
+		Status:              "idle",
+		Config:              cfg,
+		PendingInteractions: []protocol.PendingInteraction{},
+	}, nil
+}
+
+func (m *Manager) snapshotLiveStateLocked(ms *managedSession) *protocol.SessionLiveState {
+	pending := make([]protocol.PendingInteraction, 0, len(ms.pendingOrder))
+	for _, id := range ms.pendingOrder {
+		if item, ok := ms.pending[id]; ok {
+			pending = append(pending, item)
+		}
+	}
+	var act *protocol.LiveActivity
+	if ms.activity != nil {
+		cp := *ms.activity
+		act = &cp
+	}
+	return &protocol.SessionLiveState{
+		AgentType:           ms.key.AgentType,
+		SessionID:           ms.key.SessionID,
+		Status:              ms.status,
+		Config:              ms.config,
+		Activity:            act,
+		StreamingMarkdown:   ms.streamingBuf.String(),
+		PendingInteractions: pending,
+	}
+}
+
+// CreateSession opens a brand-new native interactive session and sends its initial prompt.
+func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, text string, patch ConfigPatch) (string, *protocol.SessionConfigState, *protocol.RPCError) {
+	if rpcErr := m.validatePatch(agentType, patch); rpcErr != nil {
+		return "", nil, rpcErr
+	}
+	if !m.HasNativeDriver(agentType) {
+		return "", nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "native interactive runtime unavailable for " + agentType}
+	}
+	policy := m.policyFor(agentType)
+	m.mu.Lock()
+	d := m.drivers[agentType]
+	m.mu.Unlock()
+
+	snap, err := d.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   agentType,
+		ProjectPath: projectPath,
+		CreateNew:   true,
+		Patch:       patch,
+		Policy:      policy,
+	})
+	if err != nil {
+		return "", nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+	sessionID := strings.TrimSpace(snap.SessionID)
+	if sessionID == "" {
+		return "", nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "driver returned empty session_id"}
+	}
+
+	cfg := m.normalizeSessionConfig(agentType, snap.Config, policy)
+	cfg.RuntimeActive = true
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+
+	m.mu.Lock()
+	ms := &managedSession{
+		key:          key,
+		projectPath:  projectPath,
+		config:       cfg,
+		status:       "running",
+		pending:      make(map[string]protocol.PendingInteraction),
+		resolving:    make(map[string]bool),
+		lastActiveAt: m.now(),
+		activity: &protocol.LiveActivity{
+			Phase:     "thinking",
+			Label:     "Starting...",
+			UpdatedAt: m.now().Unix(),
+		},
+	}
+	m.sessions[key] = ms
+	m.mu.Unlock()
+
+	effectivePersist := patch
+	if effectivePersist.PermissionMode == nil && cfg.PermissionMode != "" {
+		v := cfg.PermissionMode
+		effectivePersist.PermissionMode = &v
+	}
+	if effectivePersist.Model == nil && cfg.CurrentModel != "" {
+		v := cfg.CurrentModel
+		effectivePersist.Model = &v
+	}
+	if effectivePersist.Effort == nil && cfg.CurrentEffort != "" {
+		v := cfg.CurrentEffort
+		effectivePersist.Effort = &v
+	}
+	if effectivePersist.AgentMode == nil && cfg.CurrentAgentMode != "" {
+		v := cfg.CurrentAgentMode
+		effectivePersist.AgentMode = &v
+	}
+	m.persistConfig(agentType, sessionID, effectivePersist)
+
+	if err := d.SendPrompt(ctx, sessionID, text, &patch, policy); err != nil {
+		m.mu.Lock()
+		delete(m.sessions, key)
+		m.mu.Unlock()
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = d.CloseSession(closeCtx, sessionID)
+		cancel()
+		return "", nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+
+	if m.callbacks.OnSessionUpdated != nil {
+		m.callbacks.OnSessionUpdated(ctx, agentType, sessionID)
+	}
+	return sessionID, &cfg, nil
+}
+
+// SendPrompt dispatches a user prompt to an existing session via its native driver.
+func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectPath, text string, patch ConfigPatch) *protocol.RPCError {
+	if rpcErr := m.validatePatch(agentType, patch); rpcErr != nil {
+		return rpcErr
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+
+	m.mu.Lock()
+	if cur, ok := m.sessions[key]; ok {
+		if cur.status == "waiting_input" || len(cur.pending) > 0 {
+			m.mu.Unlock()
+			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is waiting for interaction response; answer or abort first"}
+		}
+		if cur.status == "running" {
+			m.mu.Unlock()
+			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
+		}
+	}
+	m.mu.Unlock()
+
+	ms, d, rpcErr := m.ensureOpenSession(ctx, agentType, sessionID, projectPath, patch)
+	if rpcErr != nil {
+		return rpcErr
+	}
+
+	policy := m.policyFor(agentType)
+	if !patch.IsEmpty() {
+		updatedCfg, err := d.UpdateConfig(ctx, sessionID, patch, policy)
+		if err != nil {
+			return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		}
+		if updatedCfg != nil {
+			norm := m.normalizeSessionConfig(agentType, *updatedCfg, policy)
+			norm.RuntimeActive = true
+			m.mu.Lock()
+			ms.config = norm
+			m.mu.Unlock()
+		}
+		m.persistConfig(agentType, sessionID, patch)
+	}
+
+	m.mu.Lock()
+	if ms.status == "waiting_input" || len(ms.pending) > 0 {
+		m.mu.Unlock()
+		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is waiting for interaction response; answer or abort first"}
+	}
+	if ms.status == "running" {
+		m.mu.Unlock()
+		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
+	}
+	ms.status = "running"
+	ms.streamingBuf.Reset()
+	ms.lastActiveAt = m.now()
+	ms.activity = &protocol.LiveActivity{
+		Phase:     "thinking",
+		Label:     "Thinking...",
+		UpdatedAt: m.now().Unix(),
+	}
+	m.mu.Unlock()
+
+	if err := d.SendPrompt(ctx, sessionID, text, &patch, policy); err != nil {
+		m.mu.Lock()
+		ms.status = "error"
+		ms.activity = nil
+		m.mu.Unlock()
+		return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+
+	if m.callbacks.OnSessionUpdated != nil {
+		m.callbacks.OnSessionUpdated(ctx, agentType, sessionID)
+	}
+	if m.callbacks.OnLiveUpdate != nil {
+		m.callbacks.OnLiveUpdate(ctx, protocol.SessionLiveUpdateEvent{
+			MachineID:   m.cfg.MachineID,
+			AgentType:   agentType,
+			SessionID:   sessionID,
+			Activity:    &protocol.LiveActivity{Phase: "thinking", Label: "Thinking...", UpdatedAt: m.now().Unix()},
+			ResetStream: true,
+		})
+	}
+	return nil
+}
+
+// SetSessionConfig updates a session's permission_mode, model, effort, or agent_mode live without restart.
+func (m *Manager) SetSessionConfig(ctx context.Context, agentType, sessionID, projectPath string, patch ConfigPatch) (*protocol.SessionConfigState, *protocol.RPCError) {
+	if rpcErr := m.validatePatch(agentType, patch); rpcErr != nil {
+		return nil, rpcErr
+	}
+	policy := m.policyFor(agentType)
+
+	if !m.HasNativeDriver(agentType) {
+		m.persistConfig(agentType, sessionID, patch)
+		state, rpcErr := m.GetSessionLiveState(ctx, agentType, sessionID, projectPath, false)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		if m.callbacks.OnSessionUpdated != nil {
+			m.callbacks.OnSessionUpdated(ctx, agentType, sessionID)
+		}
+		return &state.Config, nil
+	}
+
+	ms, d, rpcErr := m.ensureOpenSession(ctx, agentType, sessionID, projectPath, patch)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+
+	updatedCfg, err := d.UpdateConfig(ctx, sessionID, patch, policy)
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+
+	var norm protocol.SessionConfigState
+	m.mu.Lock()
+	if updatedCfg != nil {
+		norm = m.normalizeSessionConfig(agentType, *updatedCfg, policy)
+	} else {
+		norm = m.normalizeSessionConfig(agentType, ms.config, policy)
+	}
+	norm.RuntimeActive = true
+	ms.config = norm
+	ms.lastActiveAt = m.now()
+	m.mu.Unlock()
+
+	m.persistConfig(agentType, sessionID, patch)
+	if m.callbacks.OnSessionUpdated != nil {
+		m.callbacks.OnSessionUpdated(ctx, agentType, sessionID)
+	}
+	return &norm, nil
+}
+
+// RespondInteraction resolves a pending approval or ask_user_question interaction atomically.
+func (m *Manager) RespondInteraction(ctx context.Context, agentType, sessionID string, resp InteractionResponse) *protocol.RPCError {
+	resp.InteractionID = strings.TrimSpace(resp.InteractionID)
+	if resp.InteractionID == "" {
+		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "interaction_id is required"}
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+
+	m.mu.Lock()
+	ms, ok := m.sessions[key]
+	if !ok {
+		m.mu.Unlock()
+		return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "no active runtime session"}
+	}
+	if _, exists := ms.pending[resp.InteractionID]; !exists || ms.resolving[resp.InteractionID] {
+		m.mu.Unlock()
+		return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "interaction already resolved or expired"}
+	}
+	ms.resolving[resp.InteractionID] = true
+	d := m.drivers[agentType]
+	m.mu.Unlock()
+
+	if err := d.RespondInteraction(ctx, sessionID, resp); err != nil {
+		m.mu.Lock()
+		delete(ms.resolving, resp.InteractionID)
+		m.mu.Unlock()
+		return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+
+	m.markInteractionResolved(ctx, key, resp.InteractionID)
+	return nil
+}
+
+// CancelTurn aborts an active turn and clears any pending interactions on that session.
+func (m *Manager) CancelTurn(ctx context.Context, agentType, sessionID string) *protocol.RPCError {
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	ms, ok := m.sessions[key]
+	if !ok {
+		m.mu.Unlock()
+		return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "no active runtime session"}
+	}
+	d := m.drivers[agentType]
+	pendingIDs := append([]string(nil), ms.pendingOrder...)
+	ms.pendingOrder = nil
+	ms.pending = make(map[string]protocol.PendingInteraction)
+	ms.resolving = make(map[string]bool)
+	ms.activity = nil
+	ms.streamingBuf.Reset()
+	if ms.status == "waiting_input" {
+		ms.status = "idle"
+	}
+	ms.lastActiveAt = m.now()
+	m.mu.Unlock()
+
+	for _, id := range pendingIDs {
+		if m.callbacks.OnInteractionResolved != nil {
+			m.callbacks.OnInteractionResolved(ctx, protocol.InteractionResolvedEvent{
+				MachineID:     m.cfg.MachineID,
+				AgentType:     agentType,
+				SessionID:     sessionID,
+				InteractionID: id,
+			})
+		}
+	}
+
+	if err := d.CancelTurn(ctx, sessionID); err != nil {
+		m.mu.Lock()
+		if cur, exists := m.sessions[key]; exists {
+			cur.status = "idle"
+		}
+		m.mu.Unlock()
+		if m.callbacks.OnSessionUpdated != nil {
+			m.callbacks.OnSessionUpdated(ctx, agentType, sessionID)
+		}
+		return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+	if m.callbacks.OnSessionUpdated != nil {
+		m.callbacks.OnSessionUpdated(ctx, agentType, sessionID)
+	}
+	return nil
+}
+
+// OverlaySummary returns live runtime status, config, and pending interaction counts for a session.
+func (m *Manager) OverlaySummary(agentType, sessionID string) (SessionOverlay, bool) {
+	if m == nil {
+		return SessionOverlay{}, false
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms, ok := m.sessions[key]
+	if !ok {
+		return SessionOverlay{}, false
+	}
+	status := ""
+	if len(ms.pending) > 0 {
+		status = "waiting_input"
+	} else if ms.status == "running" || ms.status == "error" {
+		status = ms.status
+	}
+	return SessionOverlay{
+		RuntimeActive:           true,
+		Status:                  status,
+		PermissionMode:          ms.config.PermissionMode,
+		Model:                   ms.config.CurrentModel,
+		Effort:                  ms.config.CurrentEffort,
+		AgentMode:               ms.config.CurrentAgentMode,
+		PendingInteractionCount: len(ms.pending),
+	}, true
+}
+
+// IsSessionWaitingInput reports whether a session currently has unanswered blocking interactions.
+func (m *Manager) IsSessionWaitingInput(agentType, sessionID string) bool {
+	if m == nil {
+		return false
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms, ok := m.sessions[key]
+	if !ok {
+		return false
+	}
+	return ms.status == "waiting_input" || len(ms.pending) > 0
+}
+
+// IsSessionBusy reports whether a session has an active turn or pending interaction in the native runtime.
+func (m *Manager) IsSessionBusy(agentType, sessionID string) bool {
+	if m == nil {
+		return false
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms, ok := m.sessions[key]
+	if !ok {
+		return false
+	}
+	return ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0
+}
+
+// EvictIdleSessions closes idle native sessions whose inactivity exceeds RuntimeIdleEvictSec.
+func (m *Manager) EvictIdleSessions(ctx context.Context) int {
+	ttl := time.Duration(m.cfg.EffectiveRuntimeIdleEvictSec()) * time.Second
+	now := m.now()
+
+	type victim struct {
+		key    SessionKey
+		driver Driver
+	}
+	var victims []victim
+
+	m.mu.Lock()
+	for key, ms := range m.sessions {
+		if ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0 {
+			continue
+		}
+		if now.Sub(ms.lastActiveAt) < ttl {
+			continue
+		}
+		if ms.streamTimer != nil {
+			ms.streamTimer.Stop()
+			ms.streamTimer = nil
+		}
+		victims = append(victims, victim{key: key, driver: m.drivers[key.AgentType]})
+		delete(m.sessions, key)
+	}
+	m.mu.Unlock()
+
+	for _, v := range victims {
+		if v.driver != nil {
+			closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = v.driver.CloseSession(closeCtx, v.key.SessionID)
+			cancel()
+		}
+		if m.callbacks.Audit != nil {
+			m.callbacks.Audit("runtime_idle_evict", "ok", fmt.Sprintf("agent=%s session=%s", v.key.AgentType, v.key.SessionID))
+		}
+	}
+
+	// Reap idle zero-session runtime processes (e.g. spawned by ListCatalog) after 60s.
+	m.mu.Lock()
+	allDrivers := make([]Driver, 0, len(m.drivers))
+	for _, d := range m.drivers {
+		allDrivers = append(allDrivers, d)
+	}
+	m.mu.Unlock()
+	for _, d := range allDrivers {
+		d.EvictIdleProcess(ctx, 60*time.Second)
+	}
+	return len(victims)
+}
+
+func (m *Manager) handleAutoApproved(key SessionKey, title, optionID string) {
+	if m.callbacks.Audit != nil {
+		m.callbacks.Audit("runtime_auto_approve", "ok", fmt.Sprintf("agent=%s session=%s option=%s tool=%q", key.AgentType, key.SessionID, optionID, title))
+	}
+}
+
+// --- Driver callbacks ---
+
+func (m *Manager) handleConfigChanged(key SessionKey, cfg protocol.SessionConfigState) {
+	policy := m.policyFor(key.AgentType)
+	norm := m.normalizeSessionConfig(key.AgentType, cfg, policy)
+	norm.RuntimeActive = true
+	m.mu.Lock()
+	if ms, ok := m.sessions[key]; ok {
+		ms.config = norm
+		ms.lastActiveAt = m.now()
+	}
+	m.mu.Unlock()
+	if m.callbacks.OnSessionUpdated != nil {
+		m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
+	}
+}
+
+func (m *Manager) handleActivity(key SessionKey, act protocol.LiveActivity) {
+	if act.UpdatedAt == 0 {
+		act.UpdatedAt = m.now().Unix()
+	}
+	var emit bool
+	var streamText string
+	m.mu.Lock()
+	if ms, ok := m.sessions[key]; ok {
+		cp := act
+		ms.activity = &cp
+		ms.lastActiveAt = m.now()
+		streamText = ms.streamingBuf.String()
+		emit = true
+	}
+	m.mu.Unlock()
+
+	if emit && m.callbacks.OnLiveUpdate != nil {
+		m.callbacks.OnLiveUpdate(m.baseCtx, protocol.SessionLiveUpdateEvent{
+			MachineID:         m.cfg.MachineID,
+			AgentType:         key.AgentType,
+			SessionID:         key.SessionID,
+			Activity:          &act,
+			StreamingMarkdown: streamText,
+		})
+	}
+}
+
+func (m *Manager) handleContentDelta(key SessionKey, turnID, delta string) {
+	if delta == "" {
+		return
+	}
+	var emitNow bool
+	var ev protocol.SessionLiveUpdateEvent
+
+	m.mu.Lock()
+	ms, ok := m.sessions[key]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	if turnID != "" && ms.activeTurnID != "" && ms.activeTurnID != turnID {
+		ms.streamingBuf.Reset()
+	}
+	if turnID != "" {
+		ms.activeTurnID = turnID
+	}
+	if ms.streamingBuf.Len()+len(delta) <= maxStreamingBytes {
+		ms.streamingBuf.WriteString(delta)
+	}
+	ms.lastActiveAt = m.now()
+	ms.activity = &protocol.LiveActivity{
+		Phase:     "streaming",
+		Label:     "Responding...",
+		UpdatedAt: m.now().Unix(),
+	}
+	throttle := m.streamThrottle
+	if throttle <= 0 {
+		throttle = defaultStreamThrottle
+	}
+	now := m.now()
+	if now.Sub(ms.lastStreamEmit) >= throttle {
+		ms.lastStreamEmit = now
+		ms.streamDirty = false
+		if ms.streamTimer != nil {
+			ms.streamTimer.Stop()
+			ms.streamTimer = nil
+		}
+		act := *ms.activity
+		ev = protocol.SessionLiveUpdateEvent{
+			MachineID:         m.cfg.MachineID,
+			AgentType:         key.AgentType,
+			SessionID:         key.SessionID,
+			Activity:          &act,
+			StreamingMarkdown: ms.streamingBuf.String(),
+		}
+		emitNow = true
+	} else {
+		ms.streamDirty = true
+		if ms.streamTimer == nil && !m.stopping {
+			wait := throttle - now.Sub(ms.lastStreamEmit)
+			ms.streamTimer = time.AfterFunc(wait, func() {
+				m.flushStreamingDelta(key)
+			})
+		}
+	}
+	m.mu.Unlock()
+
+	if emitNow && m.callbacks.OnLiveUpdate != nil {
+		m.callbacks.OnLiveUpdate(m.baseCtx, ev)
+	}
+}
+
+func (m *Manager) flushStreamingDelta(key SessionKey) {
+	var emitNow bool
+	var ev protocol.SessionLiveUpdateEvent
+
+	m.mu.Lock()
+	ms, ok := m.sessions[key]
+	if ok {
+		ms.streamTimer = nil
+		if ms.streamDirty && !m.stopping {
+			ms.streamDirty = false
+			ms.lastStreamEmit = m.now()
+			var act *protocol.LiveActivity
+			if ms.activity != nil {
+				cp := *ms.activity
+				act = &cp
+			}
+			ev = protocol.SessionLiveUpdateEvent{
+				MachineID:         m.cfg.MachineID,
+				AgentType:         key.AgentType,
+				SessionID:         key.SessionID,
+				Activity:          act,
+				StreamingMarkdown: ms.streamingBuf.String(),
+			}
+			emitNow = true
+		}
+	}
+	m.mu.Unlock()
+
+	if emitNow && m.callbacks.OnLiveUpdate != nil {
+		m.callbacks.OnLiveUpdate(m.baseCtx, ev)
+	}
+}
+
+func (m *Manager) handleInteractionRequested(key SessionKey, item protocol.PendingInteraction) {
+	item.MachineID = m.cfg.MachineID
+	item.AgentType = key.AgentType
+	item.SessionID = key.SessionID
+	if item.CreatedAt == 0 {
+		item.CreatedAt = m.now().Unix()
+	}
+
+	m.mu.Lock()
+	ms, ok := m.sessions[key]
+	if !ok {
+		ms = &managedSession{
+			key:       key,
+			pending:   make(map[string]protocol.PendingInteraction),
+			resolving: make(map[string]bool),
+		}
+		m.sessions[key] = ms
+	}
+	if _, dup := ms.pending[item.InteractionID]; !dup {
+		ms.pendingOrder = append(ms.pendingOrder, item.InteractionID)
+	}
+	ms.pending[item.InteractionID] = item
+	ms.status = "waiting_input"
+	ms.lastActiveAt = m.now()
+	ms.activity = &protocol.LiveActivity{
+		Phase:     "waiting_input",
+		Label:     "Waiting for your response",
+		UpdatedAt: m.now().Unix(),
+	}
+	m.mu.Unlock()
+
+	var projName, sessTitle string
+	if m.callbacks.LookupSessionMeta != nil {
+		projName, sessTitle = m.callbacks.LookupSessionMeta(key.AgentType, key.SessionID)
+	}
+	if m.callbacks.OnInteractionRequested != nil {
+		m.callbacks.OnInteractionRequested(m.baseCtx, protocol.InteractionRequestedEvent{
+			PendingInteraction: item,
+			MachineName:        m.cfg.MachineName,
+			ProjectName:        projName,
+			SessionTitle:       sessTitle,
+			Notify:             true,
+		})
+	}
+	if m.callbacks.OnSessionUpdated != nil {
+		m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
+	}
+}
+
+func (m *Manager) handleInteractionResolved(key SessionKey, interactionID string) {
+	m.markInteractionResolved(m.baseCtx, key, interactionID)
+}
+
+func (m *Manager) markInteractionResolved(ctx context.Context, key SessionKey, interactionID string) {
+	var existed bool
+	var nextAct *protocol.LiveActivity
+	m.mu.Lock()
+	if ms, ok := m.sessions[key]; ok {
+		if _, found := ms.pending[interactionID]; found {
+			delete(ms.pending, interactionID)
+			delete(ms.resolving, interactionID)
+			kept := ms.pendingOrder[:0]
+			for _, id := range ms.pendingOrder {
+				if id != interactionID {
+					kept = append(kept, id)
+				}
+			}
+			ms.pendingOrder = kept
+			existed = true
+		}
+		if len(ms.pending) == 0 && ms.status == "waiting_input" {
+			ms.status = "running"
+			act := protocol.LiveActivity{
+				Phase:     "thinking",
+				Label:     "Continuing...",
+				UpdatedAt: m.now().Unix(),
+			}
+			ms.activity = &act
+			cp := act
+			nextAct = &cp
+		}
+		ms.lastActiveAt = m.now()
+	}
+	m.mu.Unlock()
+
+	if existed {
+		if m.callbacks.OnInteractionResolved != nil {
+			m.callbacks.OnInteractionResolved(ctx, protocol.InteractionResolvedEvent{
+				MachineID:     m.cfg.MachineID,
+				AgentType:     key.AgentType,
+				SessionID:     key.SessionID,
+				InteractionID: interactionID,
+			})
+		}
+		if nextAct != nil && m.callbacks.OnLiveUpdate != nil {
+			m.callbacks.OnLiveUpdate(ctx, protocol.SessionLiveUpdateEvent{
+				MachineID: m.cfg.MachineID,
+				AgentType: key.AgentType,
+				SessionID: key.SessionID,
+				Activity:  nextAct,
+			})
+		}
+		if m.callbacks.OnSessionUpdated != nil {
+			m.callbacks.OnSessionUpdated(ctx, key.AgentType, key.SessionID)
+		}
+	}
+}
+
+func (m *Manager) handleTurnFinished(key SessionKey, _ string, err error) {
+	var clearedIDs []string
+	var existed, stopping bool
+	m.mu.Lock()
+	stopping = m.stopping
+	if ms, ok := m.sessions[key]; ok {
+		existed = true
+		if ms.streamTimer != nil {
+			ms.streamTimer.Stop()
+			ms.streamTimer = nil
+		}
+		ms.streamDirty = false
+		ms.streamingBuf.Reset()
+		ms.activeTurnID = ""
+		ms.activity = nil
+		if err != nil {
+			ms.status = "error"
+		} else {
+			ms.status = "idle"
+		}
+		clearedIDs = append(clearedIDs, ms.pendingOrder...)
+		ms.pendingOrder = nil
+		ms.pending = make(map[string]protocol.PendingInteraction)
+		ms.resolving = make(map[string]bool)
+		ms.lastActiveAt = m.now()
+	}
+	m.mu.Unlock()
+
+	if !existed || stopping {
+		return
+	}
+
+	for _, id := range clearedIDs {
+		if m.callbacks.OnInteractionResolved != nil {
+			m.callbacks.OnInteractionResolved(m.baseCtx, protocol.InteractionResolvedEvent{
+				MachineID:     m.cfg.MachineID,
+				AgentType:     key.AgentType,
+				SessionID:     key.SessionID,
+				InteractionID: id,
+			})
+		}
+	}
+	if m.callbacks.OnLiveUpdate != nil {
+		m.callbacks.OnLiveUpdate(m.baseCtx, protocol.SessionLiveUpdateEvent{
+			MachineID:   m.cfg.MachineID,
+			AgentType:   key.AgentType,
+			SessionID:   key.SessionID,
+			Activity:    &protocol.LiveActivity{Phase: "idle", Label: "", UpdatedAt: m.now().Unix()},
+			ResetStream: true,
+		})
+	}
+	if m.callbacks.OnTurnFinished != nil {
+		m.callbacks.OnTurnFinished(m.baseCtx, key.AgentType, key.SessionID, err)
+	}
+	if m.callbacks.OnSessionUpdated != nil {
+		m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
+	}
+}
+
+func (m *Manager) handleProcessExited(agentType string, sessionIDs []string, err error) {
+	type cleared struct {
+		key        SessionKey
+		wasActive  bool
+		pendingIDs []string
+	}
+	var affected []cleared
+
+	m.mu.Lock()
+	stopping := m.stopping
+	targetSet := make(map[string]bool, len(sessionIDs))
+	for _, sid := range sessionIDs {
+		targetSet[sid] = true
+	}
+	for key, ms := range m.sessions {
+		if key.AgentType != agentType {
+			continue
+		}
+		if len(targetSet) > 0 && !targetSet[key.SessionID] {
+			continue
+		}
+		if ms.streamTimer != nil {
+			ms.streamTimer.Stop()
+			ms.streamTimer = nil
+		}
+		wasActive := ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0
+		affected = append(affected, cleared{
+			key:        key,
+			wasActive:  wasActive,
+			pendingIDs: append([]string(nil), ms.pendingOrder...),
+		})
+		delete(m.sessions, key)
+	}
+	m.mu.Unlock()
+
+	if stopping {
+		return
+	}
+	for _, a := range affected {
+		for _, id := range a.pendingIDs {
+			if m.callbacks.OnInteractionResolved != nil {
+				m.callbacks.OnInteractionResolved(m.baseCtx, protocol.InteractionResolvedEvent{
+					MachineID:     m.cfg.MachineID,
+					AgentType:     a.key.AgentType,
+					SessionID:     a.key.SessionID,
+					InteractionID: id,
+				})
+			}
+		}
+		if m.callbacks.OnLiveUpdate != nil {
+			m.callbacks.OnLiveUpdate(m.baseCtx, protocol.SessionLiveUpdateEvent{
+				MachineID:   m.cfg.MachineID,
+				AgentType:   a.key.AgentType,
+				SessionID:   a.key.SessionID,
+				Activity:    &protocol.LiveActivity{Phase: "idle", Label: "", UpdatedAt: m.now().Unix()},
+				ResetStream: true,
+			})
+		}
+		if a.wasActive && m.callbacks.OnTurnFinished != nil {
+			m.callbacks.OnTurnFinished(m.baseCtx, a.key.AgentType, a.key.SessionID, err)
+		}
+		if m.callbacks.OnSessionUpdated != nil {
+			m.callbacks.OnSessionUpdated(m.baseCtx, a.key.AgentType, a.key.SessionID)
+		}
+	}
+	if err != nil && m.callbacks.Audit != nil {
+		m.callbacks.Audit("runtime_process_exit", "error", fmt.Sprintf("agent=%s err=%v", agentType, err))
+	}
+}

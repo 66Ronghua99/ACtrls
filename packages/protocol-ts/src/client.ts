@@ -57,10 +57,18 @@ export class ACtrlsClient {
   private readonly baseURL: string;
   private onUnauthorized?: () => void;
   private refreshInFlight: Promise<"ok" | "unauthorized" | "error"> | null = null;
+  private eventListeners = new Set<(frame: WireFrame) => void>();
 
   constructor(baseURL = "", onUnauthorized?: () => void) {
     this.baseURL = baseURL.replace(/\/+$/, "");
     this.onUnauthorized = onUnauthorized;
+  }
+
+  subscribeEvent(listener: (frame: WireFrame) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
   }
 
   setOnUnauthorized(cb?: () => void): void {
@@ -259,7 +267,7 @@ export class ACtrlsClient {
       machineId: string,
       mode: string,
       sessions: SessionSummary[],
-      caps?: { tmux_available?: boolean; allow_managed_tmux?: boolean }
+      caps?: { tmux_available?: boolean }
     ) => void,
     signal?: AbortSignal
   ): Promise<void> {
@@ -282,7 +290,6 @@ export class ACtrlsClient {
             mode?: string;
             sessions?: SessionSummary[];
             tmux_available?: boolean;
-            allow_managed_tmux?: boolean;
           };
         };
         if (chunk.machine_id && Array.isArray(chunk.data?.sessions)) {
@@ -292,7 +299,6 @@ export class ACtrlsClient {
             chunk.data.sessions,
             {
               tmux_available: chunk.data.tmux_available,
-              allow_managed_tmux: chunk.data.allow_managed_tmux,
             }
           );
         }
@@ -361,7 +367,15 @@ export class ACtrlsClient {
       socket.onmessage = (ev) => {
         if (closed) return;
         try {
-          onEvent(JSON.parse(String(ev.data)) as WireFrame);
+          const parsed = JSON.parse(String(ev.data)) as WireFrame;
+          onEvent(parsed);
+          for (const listener of this.eventListeners) {
+            try {
+              listener(parsed);
+            } catch {
+              // isolate subscriber errors
+            }
+          }
         } catch {
           // ignore malformed frame
         }

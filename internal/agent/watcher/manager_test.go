@@ -17,6 +17,7 @@ import (
 	"github.com/cory/actrls/internal/agent/adapters/codex"
 	"github.com/cory/actrls/internal/agent/adapters/kimi"
 	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/agent/runtime"
 	"github.com/cory/actrls/internal/agent/store"
 	"github.com/cory/actrls/internal/agent/tmux"
 	"github.com/cory/actrls/internal/protocol"
@@ -134,51 +135,6 @@ func (m *mockTmux) CaptureTail(_ context.Context, _ string, _ int) (string, erro
 		return m.tailOutput, nil
 	}
 	return "ready>\n", nil
-}
-
-func (m *mockTmux) SpawnWindow(_ context.Context, sessionName, windowName, workDir, bin string, args []string) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.nextPaneNum++
-	paneID := "%" + string(rune('0'+m.nextPaneNum%10))
-	if m.nextPaneNum >= 10 {
-		paneID = "%1" + string(rune('0'+m.nextPaneNum%10))
-	}
-	argsCopy := append([]string(nil), args...)
-	m.spawns = append(m.spawns, mockSpawnCall{
-		SessionName: sessionName,
-		WindowName:  windowName,
-		WorkDir:     workDir,
-		Bin:         bin,
-		Args:        argsCopy,
-		PaneID:      paneID,
-	})
-	m.panes = append(m.panes, tmux.PaneInfo{
-		PaneID:         paneID,
-		SessionName:    sessionName,
-		CurrentCommand: filepath.Base(bin),
-		CurrentPath:    workDir,
-		Attached:       false,
-		ClientIdleSec:  999999,
-		BoundSessionID: tmux.ExtractSessionIDFromArgs(strings.Join(append([]string{bin}, argsCopy...), " ")),
-	})
-	return paneID, nil
-}
-
-func (m *mockTmux) KillWindow(_ context.Context, expectedSession, paneID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for i, p := range m.panes {
-		if p.PaneID == paneID {
-			if p.SessionName != expectedSession {
-				return os.ErrPermission
-			}
-			m.panes = append(m.panes[:i], m.panes[i+1:]...)
-			m.killed = append(m.killed, expectedSession+":"+paneID)
-			return nil
-		}
-	}
-	return nil
 }
 
 func appendLine(t *testing.T, path, line string) {
@@ -624,7 +580,7 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 
 	// SendPrompt with a short-lived RPC context that cancels right after SendPrompt returns.
 	rpcCtx, rpcCancel := context.WithCancel(context.Background())
-	if rpcErr := mgr.SendPrompt(rpcCtx, "codex", "r1", "continue work", "", false); rpcErr != nil {
+	if rpcErr := mgr.SendPrompt(rpcCtx, "codex", "r1", "continue work", runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt failed: %v", rpcErr)
 	}
 	rpcCancel()
@@ -637,7 +593,7 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 	}
 
 	// Second SendPrompt while running must fail with ErrSessionBusy.
-	busyErr := mgr.SendPrompt(context.Background(), "codex", "r1", "concurrent prompt", "", false)
+	busyErr := mgr.SendPrompt(context.Background(), "codex", "r1", "concurrent prompt", runtime.ConfigPatch{})
 	if busyErr == nil || busyErr.Code != protocol.ErrSessionBusy {
 		t.Fatalf("expected ErrSessionBusy, got %+v", busyErr)
 	}
@@ -652,7 +608,7 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 
 	// Disallowed project root must be rejected even if cached.
 	cfg.AllowedRoots = []string{t.TempDir()}
-	forbidErr := mgr.SendPrompt(context.Background(), "codex", "r1", "blocked", "", false)
+	forbidErr := mgr.SendPrompt(context.Background(), "codex", "r1", "blocked", runtime.ConfigPatch{})
 	if forbidErr == nil || forbidErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ErrPathForbidden for project outside allowed_roots, got %+v", forbidErr)
 	}
@@ -754,7 +710,7 @@ func TestWatcherStartNestedFSNotifyLiveAppendAndCleanShutdown(t *testing.T) {
 	}, "fsnotify detection of append inside newly created nested subdir")
 
 	// Start a managed background run so shutdown verifies AbortAll cleans up child processes.
-	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "s-new", "long task", "", false); rpcErr != nil {
+	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "s-new", "long task", runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt during Start: %v", rpcErr)
 	}
 	runKey := mgr.runs.Key("codex", "s-new")
@@ -815,7 +771,7 @@ func TestWatcherPrunesDisappearedSessionsAndTmuxRouting(t *testing.T) {
 	}
 
 	// SendPrompt and AbortSession route through TmuxBridge for local_tmux sessions.
-	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "t1", "run tests", "", false); rpcErr != nil {
+	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "t1", "run tests", runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("tmux SendPrompt: %v", rpcErr)
 	}
 	if rpcErr := mgr.AbortSession(context.Background(), "codex", "t1"); rpcErr != nil {
@@ -869,13 +825,13 @@ func TestWatcherCreateSessionUsesLifecycleContext(t *testing.T) {
 	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
 
 	// Reject disallowed root.
-	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", t.TempDir(), "hello", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", t.TempDir(), "hello", runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ErrPathForbidden, got %+v", rpcErr)
 	}
 
 	// CreateSession with short-lived RPC ctx must keep running after RPC ctx cancels.
 	rpcCtx, rpcCancel := context.WithCancel(context.Background())
-	summary, rpcErr := mgr.CreateSession(rpcCtx, "codex", projDir, "start task", "", false)
+	summary, rpcErr := mgr.CreateSession(rpcCtx, "codex", projDir, "start task", runtime.ConfigPatch{})
 	if rpcErr != nil {
 		t.Fatalf("CreateSession failed: %v", rpcErr)
 	}
@@ -989,7 +945,7 @@ func TestWatcherStaleTmuxPaneTOCTOU(t *testing.T) {
 	}})
 
 	// 2. SendPrompt MUST NOT paste into zsh; must fall back cleanly to managed RunFollowUp.
-	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "st1", "rm -rf /not-for-shell", "", false); rpcErr != nil {
+	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "st1", "rm -rf /not-for-shell", runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt fallback to managed failed: %+v", rpcErr)
 	}
 	mt.mu.Lock()
@@ -1029,7 +985,7 @@ func TestWatcherStaleTmuxPaneTOCTOU(t *testing.T) {
 		Attached:       true,
 		ClientIdleSec:  2,
 	}})
-	forbidErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked", "", false)
+	forbidErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked", runtime.ConfigPatch{})
 	if forbidErr == nil || forbidErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ErrPathForbidden when live tmux pane path is disallowed, got %+v", forbidErr)
 	}
@@ -1042,7 +998,7 @@ func TestWatcherStaleTmuxPaneTOCTOU(t *testing.T) {
 	mgr.sessions[runKey] = cs
 	mgr.mu.Unlock()
 
-	emptyPathErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked empty path", "", false)
+	emptyPathErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked empty path", runtime.ConfigPatch{})
 	if emptyPathErr == nil || emptyPathErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ErrPathForbidden for empty ProjectPath, got %+v", emptyPathErr)
 	}
@@ -1092,7 +1048,7 @@ func TestWatcherSendPromptCancelsActiveGraceTimer(t *testing.T) {
 
 	// SendPrompt must cancel the active grace timer immediately.
 	start := time.Now()
-	if rpcErr := mgr.SendPrompt(ctx, "codex", "gc1", "follow up", "", false); rpcErr != nil {
+	if rpcErr := mgr.SendPrompt(ctx, "codex", "gc1", "follow up", runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt failed: %+v", rpcErr)
 	}
 	mgr.graceWG.Wait()
@@ -1262,11 +1218,11 @@ func TestWatcherCreateSessionConcurrentAndRemoteOriginCorrelation(t *testing.T) 
 		mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
 		defer mgr.runs.AbortAll()
 
-		s1, err1 := mgr.CreateSession(context.Background(), "codex", projDir, "task 1", "", false)
+		s1, err1 := mgr.CreateSession(context.Background(), "codex", projDir, "task 1", runtime.ConfigPatch{})
 		if err1 != nil {
 			t.Fatalf("first CreateSession failed: %+v", err1)
 		}
-		s2, err2 := mgr.CreateSession(context.Background(), "codex", projDir, "task 2", "", false)
+		s2, err2 := mgr.CreateSession(context.Background(), "codex", projDir, "task 2", runtime.ConfigPatch{})
 		if err2 != nil {
 			t.Fatalf("second concurrent CreateSession failed: %+v", err2)
 		}
@@ -1329,7 +1285,7 @@ func TestWatcherCreateSessionConcurrentAndRemoteOriginCorrelation(t *testing.T) 
 
 		mgr.InitBaseline(context.Background())
 
-		if _, rpcErr := mgr.CreateSession(context.Background(), "codex", projDir, "build feature", "", false); rpcErr != nil {
+		if _, rpcErr := mgr.CreateSession(context.Background(), "codex", projDir, "build feature", runtime.ConfigPatch{}); rpcErr != nil {
 			t.Fatalf("CreateSession failed: %+v", rpcErr)
 		}
 
@@ -1472,7 +1428,7 @@ func TestWatcherPreStartRunSurvivesAndShutdownSendsGracefulSIGINT(t *testing.T) 
 	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
 
 	// Launch a managed run BEFORE Start(ctx) is invoked.
-	summary, rpcErr := mgr.CreateSession(context.Background(), "codex", projDir, "pre-start run", "", false)
+	summary, rpcErr := mgr.CreateSession(context.Background(), "codex", projDir, "pre-start run", runtime.ConfigPatch{})
 	if rpcErr != nil {
 		t.Fatalf("pre-Start CreateSession failed: %+v", rpcErr)
 	}
@@ -1710,7 +1666,7 @@ func TestWatcherTmuxPaneDoesNotHijackOtherOrRemoteSessions(t *testing.T) {
 	}
 
 	// Sending a prompt to sess-remote-created MUST use managed CLI, NEVER tmux pane %2!
-	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "sess-remote-created", "按照方案一", "", false); rpcErr != nil {
+	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "sess-remote-created", "按照方案一", runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt to sess-remote-created failed: %+v", rpcErr)
 	}
 	waitForCondition(t, 3*time.Second, func() bool {
@@ -1791,19 +1747,19 @@ func TestWatcherCreateSessionValidatesDirectoryAndSensitivePath(t *testing.T) {
 	ad := codex.New(t.TempDir(), "true")
 	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{ad}, nil)
 
-	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", ".", "hi", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", ".", "hi", runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 		t.Fatalf("expected ERR_BAD_REQUEST for relative path, got %+v", rpcErr)
 	}
-	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", sshDir, "hi", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", sshDir, "hi", runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ERR_PATH_FORBIDDEN for .ssh, got %+v", rpcErr)
 	}
-	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", linkToSSH, "hi", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", linkToSSH, "hi", runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ERR_PATH_FORBIDDEN for symlink to .ssh, got %+v", rpcErr)
 	}
-	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", filePath, "hi", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", filePath, "hi", runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 		t.Fatalf("expected ERR_BAD_REQUEST for non-dir file, got %+v", rpcErr)
 	}
-	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", filepath.Join(base, "missing-dir"), "hi", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrNotFound {
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", filepath.Join(base, "missing-dir"), "hi", runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrNotFound {
 		t.Fatalf("expected ERR_NOT_FOUND for missing dir, got %+v", rpcErr)
 	}
 
@@ -1812,7 +1768,7 @@ func TestWatcherCreateSessionValidatesDirectoryAndSensitivePath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, rpcErr := mgr.CreateSession(context.Background(), "codex", linkToProj, "hello", "", false)
+	summary, rpcErr := mgr.CreateSession(context.Background(), "codex", linkToProj, "hello", runtime.ConfigPatch{})
 	if rpcErr != nil {
 		t.Fatalf("CreateSession(linkToProj) failed: %+v", rpcErr)
 	}
@@ -1983,6 +1939,174 @@ func TestWatcherAgyExtraDBWatchAndKimiSameStepAppendAndMarkReadNotify(t *testing
 		}
 		return false
 	}, "NotifySessionStateChanged emitting session.updated with HasUnread=false")
+}
+
+type stubNativeDriver struct {
+	agent   string
+	mu      sync.Mutex
+	cb      runtime.DriverCallbacks
+	prompts []string
+	cfg     protocol.SessionConfigState
+}
+
+func (s *stubNativeDriver) AgentType() string                    { return s.agent }
+func (s *stubNativeDriver) Available(_ config.CLIPolicy) bool    { return true }
+func (s *stubNativeDriver) SetCallbacks(cb runtime.DriverCallbacks) { s.mu.Lock(); s.cb = cb; s.mu.Unlock() }
+func (s *stubNativeDriver) ListCatalog(_ context.Context, _ config.CLIPolicy) (*protocol.CLICatalog, error) {
+	return &protocol.CLICatalog{
+		AgentType:       s.agent,
+		NativeSupported: true,
+		DefaultModel:    "gpt-6.2-sol",
+		Models:          []protocol.ModelOption{{ID: "gpt-6.2-sol", Name: "GPT-6.2-Sol"}},
+	}, nil
+}
+func (s *stubNativeDriver) OpenSession(_ context.Context, req runtime.OpenSessionRequest) (*runtime.ActiveSessionSnapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sid := req.SessionID
+	if sid == "" {
+		sid = "native-created-1"
+	}
+	s.cfg = protocol.SessionConfigState{
+		PermissionMode:  "default",
+		CurrentModel:    "gpt-6.2-sol",
+		AvailableModels: []protocol.ModelOption{{ID: "gpt-6.2-sol", Name: "GPT-6.2-Sol"}},
+		RuntimeActive:   true,
+	}
+	if req.Patch.PermissionMode != nil {
+		s.cfg.PermissionMode = *req.Patch.PermissionMode
+	}
+	return &runtime.ActiveSessionSnapshot{SessionID: sid, Config: s.cfg}, nil
+}
+func (s *stubNativeDriver) UpdateConfig(_ context.Context, _ string, patch runtime.ConfigPatch, _ config.CLIPolicy) (*protocol.SessionConfigState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if patch.PermissionMode != nil {
+		s.cfg.PermissionMode = *patch.PermissionMode
+	}
+	if patch.Model != nil {
+		s.cfg.CurrentModel = *patch.Model
+	}
+	cp := s.cfg
+	return &cp, nil
+}
+func (s *stubNativeDriver) SendPrompt(_ context.Context, _ string, text string, _ *runtime.ConfigPatch, _ config.CLIPolicy) error {
+	s.mu.Lock()
+	s.prompts = append(s.prompts, text)
+	s.mu.Unlock()
+	return nil
+}
+func (s *stubNativeDriver) RespondInteraction(_ context.Context, _ string, _ runtime.InteractionResponse) error {
+	return nil
+}
+func (s *stubNativeDriver) CancelTurn(_ context.Context, _ string) error   { return nil }
+func (s *stubNativeDriver) CloseSession(_ context.Context, _ string) error   { return nil }
+func (s *stubNativeDriver) EvictIdleProcess(_ context.Context, _ time.Duration) {}
+func (s *stubNativeDriver) Shutdown(_ context.Context) error                 { return nil }
+
+func TestWatcherNativeRuntimeAndTakeoverStickiness(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexDir := filepath.Join(t.TempDir(), "codex-sessions")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sf := filepath.Join(codexDir, "rollout-native-1.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session_meta","payload":{"session_id":"native-1","cwd":"` + projDir + `"}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"world"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(sf, []byte(fixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mt := &mockTmux{
+		panes: []tmux.PaneInfo{{
+			PaneID:         "%7",
+			SessionName:    "work",
+			CurrentCommand: "codex",
+			CurrentPath:    projDir,
+			BoundSessionID: "native-1",
+		}},
+	}
+	cfg := &config.Config{
+		MachineID:    "m-nat",
+		MachineName:  "nat-box",
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"codex"},
+		CLIPolicies: map[string]config.CLIPolicy{
+			"codex": {AllowFullAccess: true},
+		},
+	}
+	rec := &eventRecorder{}
+	mgr := NewManager(cfg, st, mt, []adapters.AgentAdapter{codex.New(codexDir, "codex")}, rec.emit)
+
+	drv := &stubNativeDriver{agent: "codex"}
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{
+		OnSessionUpdated: func(ctx context.Context, agentType, sessionID string) {
+			mgr.NotifySessionStateChanged(ctx, agentType, sessionID)
+		},
+	})
+	defer rtMgr.Shutdown(context.Background())
+	mgr.SetRuntime(rtMgr)
+
+	ctx := context.Background()
+	mgr.InitBaseline(ctx)
+
+	// Initially bound to local_tmux %7 -> SetSessionConfig must reject until taken over.
+	list, err := mgr.ListSessions(ctx)
+	if err != nil || len(list) != 1 || list[0].ControlMode != "local_tmux" || list[0].PaneID != "%7" {
+		t.Fatalf("expected initial local_tmux binding, got %+v err=%v", list, err)
+	}
+	full := "full-access"
+	if _, rpcErr := mgr.SetSessionConfig(ctx, "codex", "native-1", projDir, runtime.ConfigPatch{PermissionMode: &full}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST before native takeover, got %+v", rpcErr)
+	}
+
+	// Explicit TakeoverNative switches to control_mode="native" and persists stickiness across rescans!
+	summary, rpcErr := mgr.TakeoverNative(ctx, "codex", "native-1", projDir)
+	if rpcErr != nil || summary.ControlMode != "native" || summary.PaneID != "" {
+		t.Fatalf("TakeoverNative unexpected: sum=%+v err=%+v", summary, rpcErr)
+	}
+
+	// Rescan while %7 is STILL alive -> must remain native, NEVER revert to local_tmux!
+	mgr.scanAll(ctx, false)
+	list2, _ := mgr.ListSessions(ctx)
+	if len(list2) != 1 || list2[0].ControlMode != "native" || list2[0].PaneID != "" {
+		t.Fatalf("expected native takeover stickiness across rescans, got %+v", list2)
+	}
+
+	// Now SetSessionConfig & SendPrompt route cleanly to native driver (not tmux).
+	if _, rpcErr := mgr.SetSessionConfig(ctx, "codex", "native-1", projDir, runtime.ConfigPatch{PermissionMode: &full}); rpcErr != nil {
+		t.Fatalf("SetSessionConfig after takeover failed: %+v", rpcErr)
+	}
+	if rpcErr := mgr.SendPrompt(ctx, "codex", "native-1", "do native work", runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt native failed: %+v", rpcErr)
+	}
+	if len(mt.sentPrompt) != 0 || len(drv.prompts) != 1 || drv.prompts[0] != "do native work" {
+		t.Fatalf("expected prompt routed to native driver instead of tmux: tmux=%+v native=%+v", mt.sentPrompt, drv.prompts)
+	}
+
+	// Simulate waiting_input interaction -> SessionSummary must surface status="waiting_input" & count=1.
+	drv.cb.OnInteractionRequested(runtime.SessionKey{AgentType: "codex", SessionID: "native-1"}, protocol.PendingInteraction{
+		InteractionID: "int-w1",
+		Kind:          "approval",
+		Title:         "Run go test",
+	})
+	list3, _ := mgr.ListSessions(ctx)
+	if len(list3) != 1 || list3[0].Status != "waiting_input" || list3[0].PendingInteractionCount != 1 {
+		t.Fatalf("expected waiting_input overlay in summary, got %+v", list3)
+	}
 }
 
 

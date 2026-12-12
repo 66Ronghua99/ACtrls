@@ -19,6 +19,7 @@ import (
 	"github.com/cory/actrls/internal/agent/config"
 	"github.com/cory/actrls/internal/agent/files"
 	"github.com/cory/actrls/internal/agent/guard"
+	"github.com/cory/actrls/internal/agent/runtime"
 	agentstore "github.com/cory/actrls/internal/agent/store"
 	"github.com/cory/actrls/internal/agent/tmux"
 	"github.com/cory/actrls/internal/crypto"
@@ -33,7 +34,7 @@ type mockPromptCall struct {
 	SessionID string
 	Text      string
 	PermMode  string
-	UseTmux   bool
+	Model     string
 }
 
 type mockCreateCall struct {
@@ -41,7 +42,7 @@ type mockCreateCall struct {
 	ProjectPath string
 	Text        string
 	PermMode    string
-	UseTmux     bool
+	Model       string
 }
 
 type mockAbortCall struct {
@@ -49,20 +50,33 @@ type mockAbortCall struct {
 	SessionID string
 }
 
-type mockClosePaneCall struct {
+type mockConfigCall struct {
 	AgentType string
 	SessionID string
-	PaneID    string
+	Patch     runtime.ConfigPatch
+}
+
+type mockRespondCall struct {
+	AgentType string
+	SessionID string
+	Resp      runtime.InteractionResponse
+}
+
+type mockTakeoverCall struct {
+	AgentType string
+	SessionID string
 }
 
 type mockSessionProvider struct {
-	mu         sync.Mutex
-	sessions   []protocol.SessionSummary
-	messages   map[string][]protocol.ContentMessage
-	prompts    []mockPromptCall
-	creates    []mockCreateCall
-	aborts     []mockAbortCall
-	closePanes []mockClosePaneCall
+	mu        sync.Mutex
+	sessions  []protocol.SessionSummary
+	messages  map[string][]protocol.ContentMessage
+	prompts   []mockPromptCall
+	creates   []mockCreateCall
+	aborts    []mockAbortCall
+	configs   []mockConfigCall
+	responds  []mockRespondCall
+	takeovers []mockTakeoverCall
 }
 
 func (m *mockSessionProvider) ListSessions(_ context.Context) ([]protocol.SessionSummary, error) {
@@ -83,28 +97,68 @@ func (m *mockSessionProvider) ReadMessages(_ context.Context, agentType, session
 	return out, nil
 }
 
-func (m *mockSessionProvider) SendPrompt(_ context.Context, agentType, sessionID, text, permMode string, useTmux bool) *protocol.RPCError {
+func (m *mockSessionProvider) GetCLICatalog(_ context.Context, agentType string) (*protocol.CLICatalog, *protocol.RPCError) {
+	return &protocol.CLICatalog{
+		AgentType:       agentType,
+		NativeSupported: true,
+		AllowFullAccess: true,
+		Models:          []protocol.ModelOption{{ID: "gpt-6.2-sol", Name: "GPT-6.2-Sol"}},
+	}, nil
+}
+
+func (m *mockSessionProvider) GetSessionLiveState(_ context.Context, agentType, sessionID string) (*protocol.SessionLiveState, *protocol.RPCError) {
+	return &protocol.SessionLiveState{
+		AgentType: agentType,
+		SessionID: sessionID,
+		Status:    "idle",
+		Config: protocol.SessionConfigState{
+			PermissionMode:  "default",
+			AllowFullAccess: true,
+			AvailableModels: []protocol.ModelOption{{ID: "gpt-6.2-sol", Name: "GPT-6.2-Sol"}},
+			RuntimeActive:   true,
+		},
+		PendingInteractions: []protocol.PendingInteraction{},
+	}, nil
+}
+
+func (m *mockSessionProvider) SendPrompt(_ context.Context, agentType, sessionID, text string, patch runtime.ConfigPatch) *protocol.RPCError {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	perm := ""
+	if patch.PermissionMode != nil {
+		perm = *patch.PermissionMode
+	}
+	model := ""
+	if patch.Model != nil {
+		model = *patch.Model
+	}
 	m.prompts = append(m.prompts, mockPromptCall{
 		AgentType: agentType,
 		SessionID: sessionID,
 		Text:      text,
-		PermMode:  permMode,
-		UseTmux:   useTmux,
+		PermMode:  perm,
+		Model:     model,
 	})
 	return nil
 }
 
-func (m *mockSessionProvider) CreateSession(_ context.Context, agentType, projectPath, text, permMode string, useTmux bool) (*protocol.SessionSummary, *protocol.RPCError) {
+func (m *mockSessionProvider) CreateSession(_ context.Context, agentType, projectPath, text string, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	perm := ""
+	if patch.PermissionMode != nil {
+		perm = *patch.PermissionMode
+	}
+	model := ""
+	if patch.Model != nil {
+		model = *patch.Model
+	}
 	m.creates = append(m.creates, mockCreateCall{
 		AgentType:   agentType,
 		ProjectPath: projectPath,
 		Text:        text,
-		PermMode:    permMode,
-		UseTmux:     useTmux,
+		PermMode:    perm,
+		Model:       model,
 	})
 	return &protocol.SessionSummary{
 		AgentType:   agentType,
@@ -112,7 +166,43 @@ func (m *mockSessionProvider) CreateSession(_ context.Context, agentType, projec
 		SessionID:   "sess-created-1",
 		Title:       "New session",
 		Status:      "running",
+		ControlMode: "native",
 	}, nil
+}
+
+func (m *mockSessionProvider) SetSessionConfig(_ context.Context, agentType, sessionID, _ string, patch runtime.ConfigPatch) (*protocol.SessionConfigState, *protocol.RPCError) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.configs = append(m.configs, mockConfigCall{AgentType: agentType, SessionID: sessionID, Patch: patch})
+	pm := "default"
+	if patch.PermissionMode != nil {
+		pm = *patch.PermissionMode
+	}
+	model := ""
+	if patch.Model != nil {
+		model = *patch.Model
+	}
+	return &protocol.SessionConfigState{
+		PermissionMode:  pm,
+		AllowFullAccess: true,
+		CurrentModel:    model,
+		AvailableModels: []protocol.ModelOption{},
+		RuntimeActive:   true,
+	}, nil
+}
+
+func (m *mockSessionProvider) RespondInteraction(_ context.Context, agentType, sessionID string, resp runtime.InteractionResponse) *protocol.RPCError {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.responds = append(m.responds, mockRespondCall{AgentType: agentType, SessionID: sessionID, Resp: resp})
+	return nil
+}
+
+func (m *mockSessionProvider) TakeoverNative(_ context.Context, agentType, sessionID, _ string) (*protocol.SessionSummary, *protocol.RPCError) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.takeovers = append(m.takeovers, mockTakeoverCall{AgentType: agentType, SessionID: sessionID})
+	return &protocol.SessionSummary{AgentType: agentType, SessionID: sessionID, ControlMode: "native", Status: "idle"}, nil
 }
 
 func (m *mockSessionProvider) AbortSession(_ context.Context, agentType, sessionID string) *protocol.RPCError {
@@ -121,17 +211,6 @@ func (m *mockSessionProvider) AbortSession(_ context.Context, agentType, session
 	m.aborts = append(m.aborts, mockAbortCall{
 		AgentType: agentType,
 		SessionID: sessionID,
-	})
-	return nil
-}
-
-func (m *mockSessionProvider) CloseManagedTmuxPane(_ context.Context, agentType, sessionID, paneID string) *protocol.RPCError {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.closePanes = append(m.closePanes, mockClosePaneCall{
-		AgentType: agentType,
-		SessionID: sessionID,
-		PaneID:    paneID,
 	})
 	return nil
 }
@@ -1035,35 +1114,83 @@ func TestDispatchCanonicalPayloadTamperPolicyAndTmuxScope(t *testing.T) {
 		t.Fatalf("expected ERR_PATH_FORBIDDEN for list_dirs /etc, got %+v", rpcErr)
 	}
 
-	// 9. list_sessions_summary exposes tmux_available and allow_managed_tmux
+	// 9. list_sessions_summary exposes tmux_available
 	mockTmux.available = true
 	listRes, rpcErr := tc.dispatch(context.Background(), protocol.ActionListSessions, json.RawMessage(`{}`))
 	if rpcErr != nil {
 		t.Fatalf("list_sessions_summary failed: %+v", rpcErr)
 	}
 	listMap, ok := listRes.(map[string]any)
-	if !ok || listMap["tmux_available"] != true || listMap["allow_managed_tmux"] != true {
-		t.Fatalf("expected tmux_available=true and allow_managed_tmux=true, got %+v", listRes)
+	if !ok || listMap["tmux_available"] != true {
+		t.Fatalf("expected tmux_available=true, got %+v", listRes)
 	}
 
-	// 10. tmux_close_pane requires valid Ed25519 signature and dispatches to SessionProvider
-	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionTmuxClosePane, json.RawMessage(`{"agent":"codex","session_id":"s1","pane_id":"%12"}`)); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
-		t.Fatalf("expected unsigned tmux_close_pane rejected with ERR_INVALID_SIGNATURE, got %+v", rpcErr)
+	// 10. Read RPCs: get_cli_catalog and get_session_live_state
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionGetCLICatalog, json.RawMessage(`{"agent":"codex"}`)); rpcErr != nil {
+		t.Fatalf("get_cli_catalog failed: %+v", rpcErr)
 	}
-	closeEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-cp-1", protocol.ActionTmuxClosePane, "n-cp-1", map[string]string{
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionGetSessionLiveState, json.RawMessage(`{"agent":"codex","session_id":"s1"}`)); rpcErr != nil {
+		t.Fatalf("get_session_live_state failed: %+v", rpcErr)
+	}
+
+	// 11. Signed write RPCs: set_session_config, respond_interaction, takeover_native require Ed25519 signature
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionSetSessionConfig, json.RawMessage(`{"agent":"codex","session_id":"s1","permission_mode":"full-access"}`)); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected unsigned set_session_config rejected, got %+v", rpcErr)
+	}
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionRespondInteraction, json.RawMessage(`{"agent":"codex","session_id":"s1","interaction_id":"i1","decision":"accept"}`)); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected unsigned respond_interaction rejected, got %+v", rpcErr)
+	}
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionTakeoverNative, json.RawMessage(`{"agent":"codex","session_id":"s1"}`)); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected unsigned takeover_native rejected, got %+v", rpcErr)
+	}
+
+	// full-access is disabled on codex in this test config -> must be rejected with ERR_PATH_FORBIDDEN!
+	cfgFullEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-cfg-full", protocol.ActionSetSessionConfig, "n-cfg-full", map[string]any{
+		"agent":           "codex",
+		"session_id":      "s1",
+		"permission_mode": "full-access",
+	})
+	rawCfgFull, _ := json.Marshal(cfgFullEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionSetSessionConfig, rawCfgFull); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected full-access set_session_config rejected when allow_full_access=false, got %+v", rpcErr)
+	}
+
+	cfgEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-cfg-1", protocol.ActionSetSessionConfig, "n-cfg-1", map[string]any{
+		"agent":           "codex",
+		"session_id":      "s1",
+		"permission_mode": "default",
+		"model":           "gpt-6.2-sol",
+	})
+	rawCfg, _ := json.Marshal(cfgEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionSetSessionConfig, rawCfg); rpcErr != nil {
+		t.Fatalf("expected signed set_session_config to succeed, got %+v", rpcErr)
+	}
+
+	respEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-resp-1", protocol.ActionRespondInteraction, "n-resp-1", map[string]any{
+		"agent":          "codex",
+		"session_id":     "s1",
+		"interaction_id": "int-1",
+		"decision":       "accept",
+	})
+	rawResp, _ := json.Marshal(respEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionRespondInteraction, rawResp); rpcErr != nil {
+		t.Fatalf("expected signed respond_interaction to succeed, got %+v", rpcErr)
+	}
+
+	takeEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-takeover-1", protocol.ActionTakeoverNative, "n-takeover-1", map[string]any{
 		"agent":      "codex",
 		"session_id": "s1",
-		"pane_id":    "%12",
 	})
-	rawClose, _ := json.Marshal(closeEnv)
-	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionTmuxClosePane, rawClose); rpcErr != nil {
-		t.Fatalf("expected signed tmux_close_pane to succeed, got %+v", rpcErr)
+	rawTake, _ := json.Marshal(takeEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionTakeoverNative, rawTake); rpcErr != nil {
+		t.Fatalf("expected signed takeover_native to succeed, got %+v", rpcErr)
 	}
+
 	mockSP.mu.Lock()
-	gotClose := len(mockSP.closePanes) == 1 && mockSP.closePanes[0].PaneID == "%12"
+	okAll := len(mockSP.configs) == 1 && len(mockSP.responds) == 1 && len(mockSP.takeovers) == 1
 	mockSP.mu.Unlock()
-	if !gotClose {
-		t.Fatalf("expected CloseManagedTmuxPane recorded for %%12, got %+v", mockSP.closePanes)
+	if !okAll {
+		t.Fatalf("expected config/respond/takeover recorded, got configs=%d responds=%d takeovers=%d", len(mockSP.configs), len(mockSP.responds), len(mockSP.takeovers))
 	}
 }
 

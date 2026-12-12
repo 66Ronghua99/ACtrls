@@ -442,16 +442,11 @@ export function DesktopWorkbench({
           projectName: live.project_name || live.project_id,
           projectPath: live.project_path,
         };
-        const sessionMachine = machines.find((m) => m.machine_id === live.machine_id);
-        const canLaunchManagedTmux = Boolean(
-          sessionMachine?.tmux_available && sessionMachine?.allow_managed_tmux !== false
-        );
         return (
           <SessionChatView
             client={client}
             vault={vault}
             session={live}
-            canLaunchManagedTmux={canLaunchManagedTmux}
             pinnedSessions={pinnedSessions}
             embeddedInTab
             onBack={() => setWb((prev) => closeWorkbenchTab(prev, pane.id, tab.id))}

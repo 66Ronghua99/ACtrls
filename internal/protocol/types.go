@@ -38,23 +38,27 @@ const (
 )
 
 const (
-	ActionSendPrompt     = "send_prompt"
-	ActionCreateSession  = "create_session"
-	ActionAbortSession   = "abort_session"
-	ActionTmuxSendKeys   = "tmux_send_keys"
-	ActionTmuxClosePane  = "tmux_close_pane"
-	ActionSetMachineMode = "set_machine_mode"
+	ActionSendPrompt         = "send_prompt"
+	ActionCreateSession      = "create_session"
+	ActionAbortSession       = "abort_session"
+	ActionTmuxSendKeys       = "tmux_send_keys"
+	ActionSetMachineMode     = "set_machine_mode"
+	ActionSetSessionConfig   = "set_session_config"
+	ActionRespondInteraction = "respond_interaction"
+	ActionTakeoverNative     = "takeover_native"
 
-	ActionListSessions = "list_sessions_summary"
-	ActionReadMessages = "read_messages"
-	ActionMarkRead     = "mark_read"
-	ActionSetWatch     = "set_watch"
-	ActionSetPin       = "set_pin"
-	ActionGitDiff      = "git_diff"
-	ActionFileTree     = "file_tree"
-	ActionFileRead     = "file_read"
-	ActionListDirs     = "list_dirs"
-	ActionTmuxTail     = "tmux_tail"
+	ActionListSessions       = "list_sessions_summary"
+	ActionReadMessages       = "read_messages"
+	ActionMarkRead           = "mark_read"
+	ActionSetWatch           = "set_watch"
+	ActionSetPin             = "set_pin"
+	ActionGitDiff            = "git_diff"
+	ActionFileTree           = "file_tree"
+	ActionFileRead           = "file_read"
+	ActionListDirs           = "list_dirs"
+	ActionTmuxTail           = "tmux_tail"
+	ActionGetCLICatalog      = "get_cli_catalog"
+	ActionGetSessionLiveState = "get_session_live_state"
 )
 
 type RPCError struct {
@@ -107,28 +111,142 @@ type MachineInfo struct {
 }
 
 type SessionSummary struct {
-	MachineID       string `json:"machine_id"`
-	AgentType       string `json:"agent_type"`
-	ProjectID       string `json:"project_id"`
-	ProjectName     string `json:"project_name"`
-	ProjectPath     string `json:"project_path"`
-	IsGitRepo       bool   `json:"is_git_repo"`
-	SessionID       string `json:"session_id"`
-	Title           string `json:"title"`
-	Status          string `json:"status"`
-	ControlMode     string `json:"control_mode"`
-	PaneID          string `json:"pane_id,omitempty"`
-	LastContentSeq  int64  `json:"last_content_seq"`
-	LastReadSeq     int64  `json:"last_read_seq"`
-	LastUserSeq     int64  `json:"last_user_seq,omitempty"`
-	ContentHash     string `json:"content_hash,omitempty"`
-	HasUnread       bool   `json:"has_unread"`
-	Watched         bool   `json:"watched"`
-	Pinned          bool   `json:"pinned,omitempty"`
-	IsAutomated     bool   `json:"is_automated,omitempty"`
-	LastCompletedAt int64  `json:"last_completed_at,omitempty"`
-	RunningSince    int64  `json:"running_since,omitempty"`
-	Preview         string `json:"preview,omitempty"`
+	MachineID               string `json:"machine_id"`
+	AgentType               string `json:"agent_type"`
+	ProjectID               string `json:"project_id"`
+	ProjectName             string `json:"project_name"`
+	ProjectPath             string `json:"project_path"`
+	IsGitRepo               bool   `json:"is_git_repo"`
+	SessionID               string `json:"session_id"`
+	Title                   string `json:"title"`
+	Status                  string `json:"status"`
+	ControlMode             string `json:"control_mode"`
+	PaneID                  string `json:"pane_id,omitempty"`
+	PermissionMode          string `json:"permission_mode,omitempty"`
+	Model                   string `json:"model,omitempty"`
+	Effort                  string `json:"effort,omitempty"`
+	AgentMode               string `json:"agent_mode,omitempty"`
+	PendingInteractionCount int    `json:"pending_interaction_count,omitempty"`
+	LastContentSeq          int64  `json:"last_content_seq"`
+	LastReadSeq             int64  `json:"last_read_seq"`
+	LastUserSeq             int64  `json:"last_user_seq,omitempty"`
+	ContentHash             string `json:"content_hash,omitempty"`
+	HasUnread               bool   `json:"has_unread"`
+	Watched                 bool   `json:"watched"`
+	Pinned                  bool   `json:"pinned,omitempty"`
+	IsAutomated             bool   `json:"is_automated,omitempty"`
+	LastCompletedAt         int64  `json:"last_completed_at,omitempty"`
+	RunningSince            int64  `json:"running_since,omitempty"`
+	Preview                 string `json:"preview,omitempty"`
+}
+
+type ModelOption struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	SupportedEfforts []string `json:"supported_efforts,omitempty"`
+	DefaultEffort    string   `json:"default_effort,omitempty"`
+	IsDefault        bool     `json:"is_default,omitempty"`
+}
+
+type ModeOption struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+type CLICatalog struct {
+	AgentType         string        `json:"agent_type"`
+	NativeSupported   bool          `json:"native_supported"`
+	AllowFullAccess   bool          `json:"allow_full_access"`
+	DefaultPermission string        `json:"default_permission"`
+	DefaultModel      string        `json:"default_model,omitempty"`
+	DefaultEffort     string        `json:"default_effort,omitempty"`
+	Models            []ModelOption `json:"models"`
+	Efforts           []string      `json:"efforts,omitempty"`
+	Modes             []ModeOption  `json:"modes,omitempty"`
+	Diagnostic        string        `json:"diagnostic,omitempty"`
+}
+
+type SessionConfigState struct {
+	PermissionMode      string        `json:"permission_mode"`
+	AllowFullAccess     bool          `json:"allow_full_access"`
+	CurrentModel        string        `json:"current_model,omitempty"`
+	AvailableModels     []ModelOption `json:"available_models"`
+	CurrentEffort       string        `json:"current_effort,omitempty"`
+	AvailableEfforts    []string      `json:"available_efforts,omitempty"`
+	CurrentAgentMode    string        `json:"current_agent_mode,omitempty"`
+	AvailableAgentModes []ModeOption  `json:"available_agent_modes,omitempty"`
+	RuntimeActive       bool          `json:"runtime_active"`
+}
+
+type InteractionOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Style       string `json:"style,omitempty"` // "primary" | "secondary" | "danger"
+}
+
+type InteractionQuestion struct {
+	ID              string              `json:"id"`
+	Header          string              `json:"header,omitempty"`
+	Prompt          string              `json:"prompt"`
+	MultiSelect     bool                `json:"multi_select,omitempty"`
+	AllowCustomText bool                `json:"allow_custom_text,omitempty"`
+	Options         []InteractionOption `json:"options"`
+}
+
+type PendingInteraction struct {
+	InteractionID string                `json:"interaction_id"`
+	MachineID     string                `json:"machine_id"`
+	AgentType     string                `json:"agent_type"`
+	SessionID     string                `json:"session_id"`
+	Kind          string                `json:"kind"` // "approval" | "question"
+	Title         string                `json:"title"`
+	Summary       string                `json:"summary,omitempty"`
+	Detail        string                `json:"detail,omitempty"`
+	Options       []InteractionOption   `json:"options,omitempty"`
+	Questions     []InteractionQuestion `json:"questions,omitempty"`
+	CreatedAt     int64                 `json:"created_at"`
+}
+
+type LiveActivity struct {
+	Phase     string `json:"phase"` // "thinking" | "tool" | "streaming" | "waiting_input" | "idle"
+	Label     string `json:"label"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+type SessionLiveState struct {
+	AgentType           string               `json:"agent_type"`
+	SessionID           string               `json:"session_id"`
+	Status              string               `json:"status"`
+	Config              SessionConfigState   `json:"config"`
+	Activity            *LiveActivity        `json:"activity,omitempty"`
+	StreamingMarkdown   string               `json:"streaming_markdown,omitempty"`
+	PendingInteractions []PendingInteraction `json:"pending_interactions"`
+}
+
+type InteractionRequestedEvent struct {
+	PendingInteraction
+	MachineName  string `json:"machine_name,omitempty"`
+	ProjectName  string `json:"project_name,omitempty"`
+	SessionTitle string `json:"session_title,omitempty"`
+	Notify       bool   `json:"notify,omitempty"`
+}
+
+type InteractionResolvedEvent struct {
+	MachineID     string `json:"machine_id"`
+	AgentType     string `json:"agent_type"`
+	SessionID     string `json:"session_id"`
+	InteractionID string `json:"interaction_id"`
+}
+
+type SessionLiveUpdateEvent struct {
+	MachineID         string        `json:"machine_id"`
+	AgentType         string        `json:"agent_type"`
+	SessionID         string        `json:"session_id"`
+	Activity          *LiveActivity `json:"activity,omitempty"`
+	StreamingMarkdown string        `json:"streaming_markdown,omitempty"`
+	ResetStream       bool          `json:"reset_stream,omitempty"`
 }
 
 type ContentMessage struct {
@@ -191,7 +309,14 @@ type GitDiffResponse struct {
 // and therefore requires an Owner Ed25519 signature verified by agent-server.
 func IsControlWriteAction(action string) bool {
 	switch action {
-	case ActionSendPrompt, ActionCreateSession, ActionAbortSession, ActionTmuxSendKeys, ActionTmuxClosePane, ActionSetMachineMode:
+	case ActionSendPrompt,
+		ActionCreateSession,
+		ActionAbortSession,
+		ActionTmuxSendKeys,
+		ActionSetMachineMode,
+		ActionSetSessionConfig,
+		ActionRespondInteraction,
+		ActionTakeoverNative:
 		return true
 	default:
 		return false

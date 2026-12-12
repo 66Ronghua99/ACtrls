@@ -49,7 +49,6 @@ export interface MachineInfo {
   online: boolean;
   last_seen_at: number;
   tmux_available?: boolean;
-  allow_managed_tmux?: boolean;
 }
 
 export interface SessionSummary {
@@ -62,8 +61,13 @@ export interface SessionSummary {
   session_id: string;
   title: string;
   status: "idle" | "running" | "waiting_input" | "error";
-  control_mode: "managed" | "local_tmux" | "managed_tmux" | "local_readonly";
+  control_mode: "native" | "managed" | "local_tmux" | "local_readonly";
   pane_id?: string;
+  permission_mode?: "default" | "full-access" | string;
+  model?: string;
+  effort?: string;
+  agent_mode?: string;
+  pending_interaction_count?: number;
   last_content_seq: number;
   last_read_seq: number;
   last_user_seq?: number;
@@ -75,6 +79,114 @@ export interface SessionSummary {
   last_completed_at?: number;
   running_since?: number;
   preview?: string;
+}
+
+export interface ModelOption {
+  id: string;
+  name: string;
+  supported_efforts?: string[];
+  default_effort?: string;
+  is_default?: boolean;
+}
+
+export interface ModeOption {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface CLICatalog {
+  agent_type: string;
+  native_supported: boolean;
+  allow_full_access: boolean;
+  default_permission: "default" | "full-access" | string;
+  default_model?: string;
+  default_effort?: string;
+  models: ModelOption[];
+  efforts?: string[];
+  modes?: ModeOption[];
+  diagnostic?: string;
+}
+
+export interface SessionConfigState {
+  permission_mode: "default" | "full-access" | string;
+  allow_full_access: boolean;
+  current_model?: string;
+  available_models: ModelOption[];
+  current_effort?: string;
+  available_efforts?: string[];
+  current_agent_mode?: string;
+  available_agent_modes?: ModeOption[];
+  runtime_active: boolean;
+}
+
+export interface InteractionOption {
+  id: string;
+  label: string;
+  description?: string;
+  style?: "primary" | "secondary" | "danger";
+}
+
+export interface InteractionQuestion {
+  id: string;
+  header?: string;
+  prompt: string;
+  multi_select?: boolean;
+  allow_custom_text?: boolean;
+  options: InteractionOption[];
+}
+
+export interface PendingInteraction {
+  interaction_id: string;
+  machine_id: string;
+  agent_type: string;
+  session_id: string;
+  kind: "approval" | "question";
+  title: string;
+  summary?: string;
+  detail?: string;
+  options?: InteractionOption[];
+  questions?: InteractionQuestion[];
+  created_at: number;
+}
+
+export interface LiveActivity {
+  phase: "thinking" | "tool" | "streaming" | "waiting_input" | "idle";
+  label: string;
+  updated_at: number;
+}
+
+export interface SessionLiveState {
+  agent_type: string;
+  session_id: string;
+  status: "idle" | "running" | "waiting_input" | "error";
+  config: SessionConfigState;
+  activity?: LiveActivity;
+  streaming_markdown?: string;
+  pending_interactions: PendingInteraction[];
+}
+
+export interface InteractionRequestedEvent extends PendingInteraction {
+  machine_name?: string;
+  project_name?: string;
+  session_title?: string;
+  notify?: boolean;
+}
+
+export interface InteractionResolvedEvent {
+  machine_id: string;
+  agent_type: string;
+  session_id: string;
+  interaction_id: string;
+}
+
+export interface SessionLiveUpdateEvent {
+  machine_id: string;
+  agent_type: string;
+  session_id: string;
+  activity?: LiveActivity;
+  streaming_markdown?: string;
+  reset_stream?: boolean;
 }
 
 export interface ContentMessage {

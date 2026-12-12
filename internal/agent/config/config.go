@@ -25,88 +25,40 @@ const (
 	ModeControl  = "control"
 	ModeReadOnly = "readonly"
 
-	DefaultManagedTmuxSession    = "actrls-managed"
-	DefaultTmuxIdleReapSec       = 86400 // 24 hours
-	DefaultMaxManagedTmuxWindows = 8
+	DefaultRuntimeIdleEvictSec = 1800 // 30 minutes
 
 	maxEnrollResponseBytes = 1 << 20 // 1 MiB
 )
 
 type CLIPolicy struct {
-	DefaultPermission string `yaml:"default_permission"` // "default" | "workspace-write" | "full-access"
-	AllowFullAccess   bool   `yaml:"allow_full_access"`
-	BinaryPath        string `yaml:"binary_path,omitempty"`
+	DefaultPermission    string   `yaml:"default_permission"` // "default" | "workspace-write" | "full-access"
+	AllowFullAccess      bool     `yaml:"allow_full_access"`
+	BinaryPath           string   `yaml:"binary_path,omitempty"`
+	AllowedModels        []string `yaml:"allowed_models,omitempty"`
+	DisableNativeRuntime bool     `yaml:"disable_native_runtime,omitempty"`
 }
 
 type Config struct {
-	HubURL           string               `yaml:"hub_url"`
-	MachineID        string               `yaml:"machine_id"`
-	MachineName      string               `yaml:"machine_name"`
-	OwnerPubKey      string               `yaml:"owner_pubkey"`
-	Mode             string               `yaml:"mode"`
-	AllowedRoots     []string             `yaml:"allowed_roots"`
-	EnabledCLIs      []string             `yaml:"enabled_clis"`
-	CLIPolicies      map[string]CLIPolicy `yaml:"cli_policies"`
-	IdleThresholdSec      int      `yaml:"idle_threshold_sec"`
-	GraceWindowSec        int      `yaml:"grace_window_sec"`
-	SecretDenyGlobs       []string `yaml:"secret_deny_globs"`
-	AllowManagedTmux      *bool    `yaml:"allow_managed_tmux,omitempty"`
-	ManagedTmuxSession    string   `yaml:"managed_tmux_session,omitempty"`
-	TmuxIdleReapSec       int      `yaml:"tmux_idle_reap_sec,omitempty"`
-	MaxManagedTmuxWindows int      `yaml:"max_managed_tmux_windows,omitempty"`
+	HubURL              string               `yaml:"hub_url"`
+	MachineID           string               `yaml:"machine_id"`
+	MachineName         string               `yaml:"machine_name"`
+	OwnerPubKey         string               `yaml:"owner_pubkey"`
+	Mode                string               `yaml:"mode"`
+	AllowedRoots        []string             `yaml:"allowed_roots"`
+	EnabledCLIs         []string             `yaml:"enabled_clis"`
+	CLIPolicies         map[string]CLIPolicy `yaml:"cli_policies"`
+	IdleThresholdSec    int                  `yaml:"idle_threshold_sec"`
+	GraceWindowSec      int                  `yaml:"grace_window_sec"`
+	SecretDenyGlobs     []string             `yaml:"secret_deny_globs"`
+	RuntimeIdleEvictSec int                  `yaml:"runtime_idle_evict_sec,omitempty"`
 }
 
-// IsManagedTmuxAllowed reports whether ACtrls-managed tmux window spawning is enabled.
-// Defaults to true when omitted from config.yaml.
-func (c *Config) IsManagedTmuxAllowed() bool {
-	if c == nil {
-		return false
+// EffectiveRuntimeIdleEvictSec returns the configured native runtime idle eviction TTL or the 30-minute default.
+func (c *Config) EffectiveRuntimeIdleEvictSec() int {
+	if c == nil || c.RuntimeIdleEvictSec <= 0 {
+		return DefaultRuntimeIdleEvictSec
 	}
-	if c.AllowManagedTmux == nil {
-		return true
-	}
-	return *c.AllowManagedTmux
-}
-
-// EffectiveManagedTmuxSession returns the configured dedicated tmux session name or default.
-func (c *Config) EffectiveManagedTmuxSession() string {
-	if c == nil || strings.TrimSpace(c.ManagedTmuxSession) == "" {
-		return DefaultManagedTmuxSession
-	}
-	return strings.TrimSpace(c.ManagedTmuxSession)
-}
-
-// EffectiveTmuxIdleReapSec returns the configured idle TTL in seconds or the 24h default.
-func (c *Config) EffectiveTmuxIdleReapSec() int {
-	if c == nil || c.TmuxIdleReapSec <= 0 {
-		return DefaultTmuxIdleReapSec
-	}
-	return c.TmuxIdleReapSec
-}
-
-// EffectiveMaxManagedTmuxWindows returns the configured managed tmux window cap or default.
-func (c *Config) EffectiveMaxManagedTmuxWindows() int {
-	if c == nil || c.MaxManagedTmuxWindows <= 0 {
-		return DefaultMaxManagedTmuxWindows
-	}
-	return c.MaxManagedTmuxWindows
-}
-
-// ValidateTmuxSessionName ensures a tmux session name is safe (ASCII alnum, '-', '_', no leading '-').
-func ValidateTmuxSessionName(name string) error {
-	if len(name) == 0 || len(name) > 64 {
-		return fmt.Errorf("invalid managed_tmux_session %q: length must be 1..64", name)
-	}
-	if name[0] == '-' {
-		return fmt.Errorf("invalid managed_tmux_session %q: must not start with '-'", name)
-	}
-	for i := 0; i < len(name); i++ {
-		ch := name[i]
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
-			return fmt.Errorf("invalid managed_tmux_session %q: forbidden character %q", name, ch)
-		}
-	}
-	return nil
+	return c.RuntimeIdleEvictSec
 }
 
 func DefaultAllowedRoots() []string {
@@ -350,23 +302,8 @@ func validateAndApplyDefaults(cfg *Config) error {
 	if cfg.GraceWindowSec <= 0 {
 		cfg.GraceWindowSec = 25
 	}
-	if cfg.AllowManagedTmux == nil {
-		v := true
-		cfg.AllowManagedTmux = &v
-	}
-	if strings.TrimSpace(cfg.ManagedTmuxSession) == "" {
-		cfg.ManagedTmuxSession = DefaultManagedTmuxSession
-	} else {
-		cfg.ManagedTmuxSession = strings.TrimSpace(cfg.ManagedTmuxSession)
-	}
-	if err := ValidateTmuxSessionName(cfg.ManagedTmuxSession); err != nil {
-		return err
-	}
-	if cfg.TmuxIdleReapSec <= 0 {
-		cfg.TmuxIdleReapSec = DefaultTmuxIdleReapSec
-	}
-	if cfg.MaxManagedTmuxWindows <= 0 {
-		cfg.MaxManagedTmuxWindows = DefaultMaxManagedTmuxWindows
+	if cfg.RuntimeIdleEvictSec <= 0 {
+		cfg.RuntimeIdleEvictSec = DefaultRuntimeIdleEvictSec
 	}
 	if len(cfg.AllowedRoots) == 0 {
 		cfg.AllowedRoots = DefaultAllowedRoots()

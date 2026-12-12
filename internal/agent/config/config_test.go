@@ -473,11 +473,33 @@ func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
 	}
 }
 
-func TestManagedTmuxConfigDefaultsAndValidation(t *testing.T) {
+func TestLegacyManagedTmuxYAMLKeysToleratedOnLoad(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	legacyYAML := "hub_url: https://hub.example.com\nmachine_id: m_legacy\nallow_managed_tmux: true\nmanaged_tmux_session: actrls-managed\ntmux_idle_reap_sec: 86400\nmax_managed_tmux_windows: 8\n"
+	if err := os.WriteFile(cfgPath, []byte(legacyYAML), 0o600); err != nil {
+		t.Fatalf("write legacy yaml: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load legacy yaml: %v", err)
+	}
+	if loaded.MachineID != "m_legacy" || loaded.EffectiveRuntimeIdleEvictSec() != DefaultRuntimeIdleEvictSec {
+		t.Fatalf("unexpected loaded legacy config: %+v", loaded)
+	}
+}
+
+func TestRuntimeIdleEvictAndModelAllowlistConfig(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	if err := Save(cfgPath, &Config{
 		HubURL:    "https://hub.example.com",
-		MachineID: "m_tmux_cfg",
+		MachineID: "m_rt_cfg",
+		CLIPolicies: map[string]CLIPolicy{
+			"codex": {
+				DefaultPermission: "workspace-write",
+				AllowFullAccess:   true,
+				AllowedModels:     []string{"gpt-6.2-sol", "gpt-6.2-astra"},
+			},
+		},
 	}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
@@ -485,35 +507,21 @@ func TestManagedTmuxConfigDefaultsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if !loaded.IsManagedTmuxAllowed() ||
-		loaded.EffectiveManagedTmuxSession() != DefaultManagedTmuxSession ||
-		loaded.EffectiveTmuxIdleReapSec() != DefaultTmuxIdleReapSec ||
-		loaded.EffectiveMaxManagedTmuxWindows() != DefaultMaxManagedTmuxWindows {
-		t.Fatalf("unexpected managed tmux defaults: %+v", loaded)
+	if loaded.EffectiveRuntimeIdleEvictSec() != DefaultRuntimeIdleEvictSec {
+		t.Fatalf("EffectiveRuntimeIdleEvictSec() = %d, want %d", loaded.EffectiveRuntimeIdleEvictSec(), DefaultRuntimeIdleEvictSec)
 	}
-
-	// Explicit allow_managed_tmux: false must persist and return false.
-	falseVal := false
-	loaded.AllowManagedTmux = &falseVal
+	if len(loaded.CLIPolicies["codex"].AllowedModels) != 2 {
+		t.Fatalf("unexpected AllowedModels: %+v", loaded.CLIPolicies["codex"].AllowedModels)
+	}
+	loaded.RuntimeIdleEvictSec = 600
 	if err := Save(cfgPath, loaded); err != nil {
-		t.Fatalf("Save allow_managed_tmux=false: %v", err)
+		t.Fatalf("Save custom TTL: %v", err)
 	}
 	reloaded, err := Load(cfgPath)
 	if err != nil {
-		t.Fatalf("Load allow_managed_tmux=false: %v", err)
+		t.Fatalf("Load custom TTL: %v", err)
 	}
-	if reloaded.IsManagedTmuxAllowed() {
-		t.Fatalf("expected IsManagedTmuxAllowed() == false")
-	}
-
-	// Unsafe managed_tmux_session names must be rejected.
-	for _, bad := range []string{"-flag", "bad:session", "bad.session", "space name"} {
-		if err := Save(cfgPath, &Config{
-			HubURL:             "https://hub.example.com",
-			MachineID:          "m_bad",
-			ManagedTmuxSession: bad,
-		}); err == nil {
-			t.Fatalf("expected invalid managed_tmux_session %q rejected", bad)
-		}
+	if reloaded.EffectiveRuntimeIdleEvictSec() != 600 {
+		t.Fatalf("EffectiveRuntimeIdleEvictSec() = %d, want 600", reloaded.EffectiveRuntimeIdleEvictSec())
 	}
 }

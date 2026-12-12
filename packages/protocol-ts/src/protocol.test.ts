@@ -712,6 +712,42 @@ describe("ACtrlsClient", () => {
     expect(stores.get("snapshots")?.has("latest")).toBe(false);
   });
 
+  it("delivers WebSocket event frames to subscribeEvent listeners independently", async () => {
+    const created: { onmessage: ((ev: { data: string }) => void) | null; close: () => void }[] = [];
+    class FakeWebSocket {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        created.push(this);
+      }
+      close() {}
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+
+    const client = new ACtrlsClient("https://hub.example.com");
+    const received: unknown[] = [];
+    const unsub = client.subscribeEvent((frame) => received.push(frame));
+    const disconnect = client.connectWS(() => {});
+
+    created[0].onmessage?.({
+      data: JSON.stringify({
+        type: "event",
+        action: "session.interaction_requested",
+        machine_id: "m-1",
+        payload: { interaction_id: "int-1", kind: "approval", title: "Run tests" },
+      }),
+    });
+    expect(received).toHaveLength(1);
+    unsub();
+    created[0].onmessage?.({
+      data: JSON.stringify({ type: "event", action: "session.live_update" }),
+    });
+    expect(received).toHaveLength(1);
+    disconnect();
+  });
+
   it("gracefully no-ops snapshot cache methods when indexedDB is unavailable", async () => {
     const client = new ACtrlsClient();
     await expect(client.loadCachedSnapshot()).resolves.toBeNull();

@@ -57,21 +57,6 @@ type AgentAdapter interface {
 	RunNewSession(ctx context.Context, projectPath, prompt string, opts PromptOptions) (*exec.Cmd, error)
 }
 
-// InteractiveLaunchSpec describes an interactive CLI invocation executed directly
-// inside an ACtrls-managed tmux window (direct exec argv, never via a shell).
-type InteractiveLaunchSpec struct {
-	Binary               string
-	Args                 []string
-	NeedsPromptInjection bool
-}
-
-// InteractiveAdapter is optionally implemented by adapters that support launching
-// an interactive CLI session inside a managed tmux window.
-type InteractiveAdapter interface {
-	InteractiveNewSessionSpec(projectPath, prompt string, opts PromptOptions) (InteractiveLaunchSpec, error)
-	InteractiveResumeSpec(rec SessionRecord, prompt string, opts PromptOptions) (InteractiveLaunchSpec, error)
-}
-
 // WatchDirFilter is optionally implemented by adapters to prune irrelevant
 // subdirectories (e.g., steps/scratch/cache) from fsnotify directory watching.
 type WatchDirFilter interface {

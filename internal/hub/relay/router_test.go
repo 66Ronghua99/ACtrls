@@ -1112,3 +1112,52 @@ func TestAgentWSPreAuthReadLimitRejectsOversizedFrame(t *testing.T) {
 		t.Fatalf("expected server to reject oversized pre-auth /ws/agent frame")
 	}
 }
+
+func TestInteractionRequestedTriggersOfflinePushWithoutPersistence(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "interact-box")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	defer agentConn.CloseNow()
+
+	payload, _ := json.Marshal(protocol.InteractionRequestedEvent{
+		PendingInteraction: protocol.PendingInteraction{
+			InteractionID: "int-1",
+			MachineID:     machineID,
+			AgentType:     "codex",
+			SessionID:     "sess-1",
+			Kind:          "approval",
+			Title:         "Run command",
+			Summary:       "go test ./...",
+			CreatedAt:     time.Now().Unix(),
+		},
+		MachineName:  "interact-box",
+		ProjectName:  "ACtrls",
+		SessionTitle: "Fix tests",
+		Notify:       true,
+	})
+	frameBytes, _ := json.Marshal(protocol.WireFrame{
+		Type:      protocol.FrameTypeEvent,
+		Action:    "session.interaction_requested",
+		MachineID: machineID,
+		Payload:   payload,
+	})
+	if err := agentConn.Write(ctx, websocket.MessageText, frameBytes); err != nil {
+		t.Fatalf("write interaction event: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && env.pushHits.Load() == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if env.pushHits.Load() != 1 {
+		t.Fatalf("expected 1 offline push for interaction_requested, got %d", env.pushHits.Load())
+	}
+}
