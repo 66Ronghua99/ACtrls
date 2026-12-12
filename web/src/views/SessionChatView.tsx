@@ -42,7 +42,6 @@ import {
 } from "../components/InteractionCard.js";
 import { formatRelativeTime, sessionCompositeKey } from "./sorting.js";
 
-const QUICK_CHIPS = ["继续", "运行测试并汇报", "总结刚才的改动"];
 const TMUX_QUICK_KEYS = ["y", "n", "Enter", "C-c"] as const;
 const BOTTOM_STICKY_PX = 100;
 
@@ -1143,21 +1142,6 @@ export function SessionChatView({
             onUpdateConfig={(patch) => void updateSessionConfig(patch)}
             onTakeoverNative={() => void takeoverNative()}
           />
-
-          {/* Quick instruction chips */}
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-            {QUICK_CHIPS.map((chip) => (
-              <button
-                key={chip}
-                type="button"
-                disabled={sending || pendingInteractions.length > 0}
-                onClick={() => void sendPrompt(chip)}
-                className="shrink-0 rounded-full border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] disabled:opacity-40 px-3 py-1 text-xs text-zinc-300 transition"
-              >
-                {chip}
-              </button>
-            ))}
-          </div>
 
           <div className="flex items-end gap-2">
             <textarea
