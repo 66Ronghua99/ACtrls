@@ -151,6 +151,7 @@ func runServe(args []string) {
 		agy.New(os.Getenv("ACTRLS_AGY_BRAIN_DIR"), ""),
 	}
 	mgr := watcher.NewManager(cfg, st, tb, adapterList, tc.EmitEvent)
+	mgr.SetAuditFunc(g.RecordAudit)
 	tc.SetSessionProvider(mgr)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

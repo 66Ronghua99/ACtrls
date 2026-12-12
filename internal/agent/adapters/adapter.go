@@ -57,6 +57,21 @@ type AgentAdapter interface {
 	RunNewSession(ctx context.Context, projectPath, prompt string, opts PromptOptions) (*exec.Cmd, error)
 }
 
+// InteractiveLaunchSpec describes an interactive CLI invocation executed directly
+// inside an ACtrls-managed tmux window (direct exec argv, never via a shell).
+type InteractiveLaunchSpec struct {
+	Binary               string
+	Args                 []string
+	NeedsPromptInjection bool
+}
+
+// InteractiveAdapter is optionally implemented by adapters that support launching
+// an interactive CLI session inside a managed tmux window.
+type InteractiveAdapter interface {
+	InteractiveNewSessionSpec(projectPath, prompt string, opts PromptOptions) (InteractiveLaunchSpec, error)
+	InteractiveResumeSpec(rec SessionRecord, prompt string, opts PromptOptions) (InteractiveLaunchSpec, error)
+}
+
 type activeRun struct {
 	cmd       *exec.Cmd
 	pid       int
@@ -306,6 +321,20 @@ func TruncatePreview(s string, maxRunes int) string {
 		return s
 	}
 	return string(runes[:maxRunes]) + "..."
+}
+
+// IsProjectPathAllowed reports whether path is an absolute path inside at least
+// one allowed root and does not traverse any built-in sensitive system or
+// credential directory.
+func IsProjectPathAllowed(path string, roots []string) bool {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return false
+	}
+	if !IsUnderAnyRoot(trimmed, roots) {
+		return false
+	}
+	return !config.IsSensitivePath(trimmed)
 }
 
 func IsUnderAnyRoot(path string, roots []string) bool {

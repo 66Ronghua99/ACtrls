@@ -30,6 +30,7 @@ import {
   filterPinnedSessions,
   groupProjectsForMachine,
   sessionCompositeKey,
+  splitProjectsByActivity,
 } from "../views/sorting.js";
 import { projectExpandKey } from "../views/workspaceState.js";
 import type {
@@ -228,7 +229,10 @@ export function DesktopWorkbench({
 
   const availableProjects = useMemo<ActiveProjectContext[]>(() => {
     if (!activeMachineId) return [];
-    return groupProjectsForMachine(sessions, activeMachineId, 1).map((g) => ({
+    const groups = groupProjectsForMachine(sessions, activeMachineId, 1);
+    const { active } = splitProjectsByActivity(groups);
+    const source = active.length > 0 ? active : groups;
+    return source.map((g) => ({
       machineId: g.machineId,
       projectId: g.projectId,
       projectName: g.projectName,
@@ -436,11 +440,16 @@ export function DesktopWorkbench({
           projectName: live.project_name || live.project_id,
           projectPath: live.project_path,
         };
+        const sessionMachine = machines.find((m) => m.machine_id === live.machine_id);
+        const canLaunchManagedTmux = Boolean(
+          sessionMachine?.tmux_available && sessionMachine?.allow_managed_tmux !== false
+        );
         return (
           <SessionChatView
             client={client}
             vault={vault}
             session={live}
+            canLaunchManagedTmux={canLaunchManagedTmux}
             pinnedSessions={pinnedSessions}
             embeddedInTab
             onBack={() => setWb((prev) => closeWorkbenchTab(prev, pane.id, tab.id))}

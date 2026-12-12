@@ -16,16 +16,20 @@ import (
 
 // SessionState tracks per-session content, user, read cursors, and watch/pin/origin flags.
 type SessionState struct {
-	AgentType       string
-	SessionID       string
-	LastContentSeq  int64
-	LastContentHash string
-	LastUserSeq     int64
-	LastReadSeq     int64
-	Watched         bool
-	Pinned          bool
-	EverRemote      bool
-	LastOrigin      string // "local" | "remote"
+	AgentType               string
+	SessionID               string
+	LastContentSeq          int64
+	LastContentHash         string
+	LastUserSeq             int64
+	LastReadSeq             int64
+	Watched                 bool
+	Pinned                  bool
+	EverRemote              bool
+	CreatedRemotely         bool
+	LastOrigin              string // "local" | "remote"
+	ManagedPaneID           string
+	ManagedPaneCreatedAt    int64
+	ManagedPaneLastActiveAt int64
 }
 
 // HasUnread reports whether there is assistant content newer than the last read cursor.
@@ -105,7 +109,11 @@ CREATE TABLE IF NOT EXISTS session_state (
 	watched INTEGER NOT NULL DEFAULT 0,
 	pinned INTEGER NOT NULL DEFAULT 0,
 	ever_remote INTEGER NOT NULL DEFAULT 0,
+	created_remotely INTEGER NOT NULL DEFAULT 0,
 	last_origin TEXT NOT NULL DEFAULT 'local',
+	managed_pane_id TEXT NOT NULL DEFAULT '',
+	managed_pane_created_at INTEGER NOT NULL DEFAULT 0,
+	managed_pane_last_active_at INTEGER NOT NULL DEFAULT 0,
 	updated_at INTEGER NOT NULL,
 	PRIMARY KEY (agent_type, session_id)
 );`
@@ -159,6 +167,26 @@ func migrateSessionStateColumns(db *sql.DB) error {
 			return err
 		}
 	}
+	if !cols["created_remotely"] {
+		if _, err := db.Exec(`ALTER TABLE session_state ADD COLUMN created_remotely INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if !cols["managed_pane_id"] {
+		if _, err := db.Exec(`ALTER TABLE session_state ADD COLUMN managed_pane_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !cols["managed_pane_created_at"] {
+		if _, err := db.Exec(`ALTER TABLE session_state ADD COLUMN managed_pane_created_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if !cols["managed_pane_last_active_at"] {
+		if _, err := db.Exec(`ALTER TABLE session_state ADD COLUMN managed_pane_last_active_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -173,12 +201,12 @@ type rowScanner interface {
 
 func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, error) {
 	var st SessionState
-	var watched, pinned, everRemote int
+	var watched, pinned, everRemote, createdRemotely int
 	err := q.QueryRow(
-		`SELECT agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq, watched, pinned, ever_remote, last_origin
+		`SELECT agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq, watched, pinned, ever_remote, created_remotely, last_origin, managed_pane_id, managed_pane_created_at, managed_pane_last_active_at
 		 FROM session_state WHERE agent_type = ? AND session_id = ?`,
 		agentType, sessionID,
-	).Scan(&st.AgentType, &st.SessionID, &st.LastContentSeq, &st.LastContentHash, &st.LastUserSeq, &st.LastReadSeq, &watched, &pinned, &everRemote, &st.LastOrigin)
+	).Scan(&st.AgentType, &st.SessionID, &st.LastContentSeq, &st.LastContentHash, &st.LastUserSeq, &st.LastReadSeq, &watched, &pinned, &everRemote, &createdRemotely, &st.LastOrigin, &st.ManagedPaneID, &st.ManagedPaneCreatedAt, &st.ManagedPaneLastActiveAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -188,6 +216,7 @@ func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, 
 	st.Watched = watched != 0
 	st.Pinned = pinned != 0
 	st.EverRemote = everRemote != 0
+	st.CreatedRemotely = createdRemotely != 0
 	return &st, nil
 }
 
@@ -378,4 +407,141 @@ func (s *StateStore) MarkRemoteOrigin(agentType, sessionID string, remote bool) 
 		agentType, sessionID, origin, everRemote, time.Now().Unix(),
 	)
 	return err
+}
+
+// MarkCreatedRemotely latches created_remotely=1 and ever_remote=1 for a session spawned via CreateSession.
+func (s *StateStore) MarkCreatedRemotely(agentType, sessionID string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO session_state (agent_type, session_id, last_origin, ever_remote, created_remotely, updated_at)
+		 VALUES (?, ?, 'remote', 1, 1, ?)
+		 ON CONFLICT(agent_type, session_id) DO UPDATE SET
+			last_origin = 'remote',
+			ever_remote = 1,
+			created_remotely = 1,
+			updated_at = excluded.updated_at`,
+		agentType, sessionID, time.Now().Unix(),
+	)
+	return err
+}
+
+// SetManagedPane binds an ACtrls-owned tmux pane ID to (agentType, sessionID) and records creation/activity timestamps.
+// It atomically clears any stale row that previously held the same paneID (e.g. after a tmux server restart).
+func (s *StateStore) SetManagedPane(agentType, sessionID, paneID string, nowUnix int64) error {
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
+	}
+	paneID = strings.TrimSpace(paneID)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if paneID != "" {
+		if _, err := tx.Exec(
+			`UPDATE session_state
+			 SET managed_pane_id = '',
+			     managed_pane_created_at = 0,
+			     managed_pane_last_active_at = 0,
+			     updated_at = ?
+			 WHERE managed_pane_id = ? AND NOT (agent_type = ? AND session_id = ?)`,
+			nowUnix, paneID, agentType, sessionID,
+		); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO session_state (agent_type, session_id, last_origin, ever_remote, managed_pane_id, managed_pane_created_at, managed_pane_last_active_at, updated_at)
+		 VALUES (?, ?, 'remote', 1, ?, ?, ?, ?)
+		 ON CONFLICT(agent_type, session_id) DO UPDATE SET
+			last_origin = 'remote',
+			ever_remote = 1,
+			managed_pane_id = excluded.managed_pane_id,
+			managed_pane_created_at = excluded.managed_pane_created_at,
+			managed_pane_last_active_at = excluded.managed_pane_last_active_at,
+			updated_at = excluded.updated_at`,
+		agentType, sessionID, paneID, nowUnix, nowUnix, nowUnix,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// TouchManagedPaneActivity updates managed_pane_last_active_at monotonically for an existing managed pane binding.
+func (s *StateStore) TouchManagedPaneActivity(agentType, sessionID string, nowUnix int64) error {
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
+	}
+	_, err := s.db.Exec(
+		`UPDATE session_state
+		 SET managed_pane_last_active_at = MAX(managed_pane_last_active_at, ?),
+		     updated_at = ?
+		 WHERE agent_type = ? AND session_id = ? AND managed_pane_id != ''`,
+		nowUnix, nowUnix, agentType, sessionID,
+	)
+	return err
+}
+
+// ClearManagedPane clears any ACtrls-owned tmux pane binding for (agentType, sessionID).
+func (s *StateStore) ClearManagedPane(agentType, sessionID string) error {
+	_, err := s.db.Exec(
+		`UPDATE session_state
+		 SET managed_pane_id = '',
+		     managed_pane_created_at = 0,
+		     managed_pane_last_active_at = 0,
+		     updated_at = ?
+		 WHERE agent_type = ? AND session_id = ?`,
+		time.Now().Unix(), agentType, sessionID,
+	)
+	return err
+}
+
+// ClearManagedPaneIfMatch clears managed_pane_id only if it still matches expectedPaneID,
+// preventing a delayed reaper/close from clobbering a newly re-spawned pane for the same session.
+func (s *StateStore) ClearManagedPaneIfMatch(agentType, sessionID, expectedPaneID string) error {
+	_, err := s.db.Exec(
+		`UPDATE session_state
+		 SET managed_pane_id = '',
+		     managed_pane_created_at = 0,
+		     managed_pane_last_active_at = 0,
+		     updated_at = ?
+		 WHERE agent_type = ? AND session_id = ? AND managed_pane_id = ?`,
+		time.Now().Unix(), agentType, sessionID, strings.TrimSpace(expectedPaneID),
+	)
+	return err
+}
+
+// ListManagedPanes returns all persisted session states that currently hold a non-empty managed_pane_id.
+func (s *StateStore) ListManagedPanes() ([]SessionState, error) {
+	rows, err := s.db.Query(
+		`SELECT agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq, watched, pinned, ever_remote, created_remotely, last_origin, managed_pane_id, managed_pane_created_at, managed_pane_last_active_at
+		 FROM session_state WHERE managed_pane_id != ''`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SessionState
+	for rows.Next() {
+		var st SessionState
+		var watched, pinned, everRemote, createdRemotely int
+		if err := rows.Scan(
+			&st.AgentType, &st.SessionID, &st.LastContentSeq, &st.LastContentHash,
+			&st.LastUserSeq, &st.LastReadSeq, &watched, &pinned, &everRemote,
+			&createdRemotely, &st.LastOrigin, &st.ManagedPaneID,
+			&st.ManagedPaneCreatedAt, &st.ManagedPaneLastActiveAt,
+		); err != nil {
+			return nil, err
+		}
+		st.Watched = watched != 0
+		st.Pinned = pinned != 0
+		st.EverRemote = everRemote != 0
+		st.CreatedRemotely = createdRemotely != 0
+		out = append(out, st)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

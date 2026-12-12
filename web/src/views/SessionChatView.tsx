@@ -34,6 +34,7 @@ interface Props {
   client: ACtrlsClient;
   vault: VaultKeyManager;
   session: SessionSummary;
+  canLaunchManagedTmux?: boolean;
   pinnedSessions: SessionSummary[];
   embeddedInTab?: boolean;
   onBack: () => void;
@@ -50,6 +51,7 @@ export function SessionChatView({
   client,
   vault,
   session,
+  canLaunchManagedTmux = false,
   pinnedSessions,
   embeddedInTab = false,
   onBack,
@@ -78,11 +80,16 @@ export function SessionChatView({
   const [showDiff, setShowDiff] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
 
-  const hasTmux = session.control_mode === "local_tmux" && Boolean(session.pane_id);
+  const isManagedTmux = session.control_mode === "managed_tmux" && Boolean(session.pane_id);
+  const hasTmux =
+    (session.control_mode === "local_tmux" || session.control_mode === "managed_tmux") &&
+    Boolean(session.pane_id);
+  const [useTmux, setUseTmux] = useState(false);
   const [showTmux, setShowTmux] = useState(false);
   const [tmuxTail, setTmuxTail] = useState("");
   const [tmuxLoading, setTmuxLoading] = useState(false);
   const [tmuxBusyKey, setTmuxBusyKey] = useState<string | null>(null);
+  const [closingTmux, setClosingTmux] = useState(false);
 
   // Smart scroll tracking: instant jump on initial load, smooth follow only when near bottom.
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -94,6 +101,7 @@ export function SessionChatView({
   const lastMarkedRef = useRef<string>("");
   const markInFlightRef = useRef<string>("");
   const reqSeqRef = useRef(0);
+  const tmuxReqSeqRef = useRef(0);
   const onSessionChangedRef = useRef(onSessionChanged);
   onSessionChangedRef.current = onSessionChanged;
 
@@ -167,6 +175,10 @@ export function SessionChatView({
     setErr("");
     setShowJumpLatest(false);
     setMenuOpen(false);
+    setUseTmux(false);
+    setShowTmux(false);
+    setTmuxTail("");
+    tmuxReqSeqRef.current += 1;
     initialScrolledKeyRef.current = "";
     isNearBottomRef.current = true;
     lastMarkedRef.current = "";
@@ -255,29 +267,42 @@ export function SessionChatView({
 
   const loadTmuxTail = useCallback(async () => {
     if (!session.pane_id) return;
+    const reqId = ++tmuxReqSeqRef.current;
     setTmuxLoading(true);
     try {
       const resp = await client.rpc<{ output: string }>(session.machine_id, "tmux_tail", {
         pane_id: session.pane_id,
         lines: 20,
       });
+      if (reqId !== tmuxReqSeqRef.current) return;
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {
         setTmuxTail(resp.payload?.output ?? "");
       }
     } catch (e) {
+      if (reqId !== tmuxReqSeqRef.current) return;
       setErr(e instanceof Error ? e.message : "Failed to fetch tmux tail");
     } finally {
-      setTmuxLoading(false);
+      if (reqId === tmuxReqSeqRef.current) {
+        setTmuxLoading(false);
+      }
     }
   }, [client, session.machine_id, session.pane_id]);
 
   useEffect(() => {
-    if (showTmux && hasTmux) {
+    if (!hasTmux) {
+      if (showTmux) setShowTmux(false);
+      if (tmuxTail) setTmuxTail("");
+      return;
+    }
+    if (showTmux) {
       void loadTmuxTail();
     }
-  }, [showTmux, hasTmux, loadTmuxTail]);
+    if (useTmux) {
+      setUseTmux(false);
+    }
+  }, [showTmux, hasTmux, useTmux, tmuxTail, loadTmuxTail]);
 
   const toggleWatch = async () => {
     setWatchBusy(true);
@@ -329,6 +354,35 @@ export function SessionChatView({
     }
   };
 
+  const closeManagedTmux = async () => {
+    if (!isManagedTmux || !session.pane_id) return;
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+    setClosingTmux(true);
+    setErr("");
+    try {
+      const signed = await vault.signWriteEnvelope(session.machine_id, "tmux_close_pane", {
+        agent: session.agent_type,
+        session_id: session.session_id,
+        pane_id: session.pane_id,
+      });
+      const resp = await client.rpc(session.machine_id, "tmux_close_pane", signed);
+      if (resp.error) {
+        setErr(`${resp.error.code}: ${resp.error.message}`);
+      } else {
+        setShowTmux(false);
+        setTmuxTail("");
+        onSessionChanged();
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Failed to close managed tmux pane");
+    } finally {
+      setClosingTmux(false);
+    }
+  };
+
   const sendPrompt = async (textToSend: string) => {
     const trimmed = textToSend.trim();
     if (!trimmed) return;
@@ -339,18 +393,23 @@ export function SessionChatView({
     setSending(true);
     setErr("");
     try {
-      const signed = await vault.signWriteEnvelope(session.machine_id, "send_prompt", {
+      const payload: Record<string, unknown> = {
         agent: session.agent_type,
         session_id: session.session_id,
         project_path: session.project_path,
         text: trimmed,
         permission_mode: permMode,
-      });
+      };
+      if (!hasTmux && useTmux && canLaunchManagedTmux) {
+        payload.use_tmux = true;
+      }
+      const signed = await vault.signWriteEnvelope(session.machine_id, "send_prompt", payload);
       const resp = await client.rpc(session.machine_id, "send_prompt", signed);
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {
         setInput("");
+        setUseTmux(false);
         isNearBottomRef.current = true;
         onSessionChanged();
         void loadMessages();
@@ -492,18 +551,24 @@ export function SessionChatView({
               <button
                 type="button"
                 onClick={() => setShowTmux((v) => !v)}
-                title="Toggle tmux pane"
-                aria-label="tmux"
-                className={`h-7 inline-flex items-center gap-1 rounded-lg border text-[11px] font-mono transition ${
-                  embeddedInTab ? "w-7 justify-center px-0" : "px-2"
-                } ${
+                title={
+                  isManagedTmux
+                    ? `ACtrls managed tmux ${session.pane_id} (idle 24h auto-reap)`
+                    : `Local tmux ${session.pane_id}`
+                }
+                aria-label={isManagedTmux ? `managed tmux ${session.pane_id}` : `tmux ${session.pane_id}`}
+                className={`h-7 inline-flex items-center gap-1 rounded-lg border px-2 text-[11px] font-mono transition ${
                   showTmux
                     ? "border-amber-500/30 bg-amber-950/30 text-amber-200"
-                    : "border-white/[0.07] text-zinc-300 hover:bg-white/[0.05]"
+                    : isManagedTmux
+                      ? "border-amber-500/20 text-amber-200/90 hover:bg-amber-950/20"
+                      : "border-white/[0.07] text-zinc-300 hover:bg-white/[0.05]"
                 }`}
               >
-                <Terminal className="h-3.5 w-3.5" />
-                {!embeddedInTab && <span>tmux</span>}
+                <Terminal className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {isManagedTmux ? `managed ${session.pane_id}` : `tmux ${session.pane_id}`}
+                </span>
               </button>
             )}
             <div
@@ -624,9 +689,26 @@ export function SessionChatView({
               >
                 <span className="flex items-center gap-2">
                   <Terminal className="h-3.5 w-3.5 text-zinc-400" />
-                  <span>tmux pane</span>
+                  <span>{isManagedTmux ? `managed ${session.pane_id}` : `tmux ${session.pane_id}`}</span>
                 </span>
                 <span className="text-zinc-500">{showTmux ? "Hide" : "Show"}</span>
+              </button>
+            )}
+            {isManagedTmux && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={closingTmux}
+                onClick={() => {
+                  setMenuOpen(false);
+                  void closeManagedTmux();
+                }}
+                className="w-full min-h-10 flex items-center justify-between rounded-lg px-2.5 py-2 text-rose-300 hover:bg-rose-950/40 disabled:opacity-50"
+              >
+                <span className="flex items-center gap-2">
+                  <Terminal className="h-3.5 w-3.5 text-rose-400" />
+                  <span>{closingTmux ? "关闭中..." : "关闭 tmux"}</span>
+                </span>
               </button>
             )}
             <div className="px-2.5 py-2 space-y-1.5 border-t border-white/[0.06]">
@@ -673,14 +755,14 @@ export function SessionChatView({
         <section className="shrink-0 border-b border-white/[0.06] bg-[#0D0F14] px-3 py-2.5 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] font-mono text-amber-300">
-              tmux {session.pane_id} (last 20 lines)
+              {isManagedTmux ? "managed tmux" : "tmux"} {session.pane_id} (last 20 lines)
             </span>
             <div className="flex flex-wrap items-center gap-1.5">
               {TMUX_QUICK_KEYS.map((key) => (
                 <button
                   key={key}
                   type="button"
-                  disabled={tmuxBusyKey !== null}
+                  disabled={tmuxBusyKey !== null || closingTmux}
                   onClick={() => void sendTmuxKey(key)}
                   className="rounded border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] disabled:opacity-50 px-2 py-0.5 text-[11px] font-mono text-zinc-200"
                 >
@@ -689,12 +771,22 @@ export function SessionChatView({
               ))}
               <button
                 type="button"
-                disabled={tmuxLoading}
+                disabled={tmuxLoading || closingTmux}
                 onClick={() => void loadTmuxTail()}
                 className="rounded border border-white/[0.08] px-2 py-0.5 text-[11px] text-zinc-400 hover:text-zinc-100 disabled:opacity-50"
               >
                 {tmuxLoading ? "..." : "Refresh"}
               </button>
+              {isManagedTmux && (
+                <button
+                  type="button"
+                  disabled={closingTmux}
+                  onClick={() => void closeManagedTmux()}
+                  className="rounded border border-rose-500/30 bg-rose-950/30 hover:bg-rose-900/40 disabled:opacity-50 px-2 py-0.5 text-[11px] text-rose-200 transition"
+                >
+                  {closingTmux ? "关闭中..." : "关闭 tmux"}
+                </button>
+              )}
             </div>
           </div>
           <pre className="max-h-44 overflow-auto rounded-lg border border-white/[0.06] bg-[#090A0D] p-2.5 font-mono text-[11px] leading-4 text-zinc-300 whitespace-pre-wrap break-all">
@@ -794,19 +886,38 @@ export function SessionChatView({
             </div>
           )}
 
-          {/* Single-row horizontally scrollable quick chips */}
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-            {QUICK_CHIPS.map((chip) => (
+          {/* Single-row horizontally scrollable quick chips + opt-in managed tmux toggle */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar min-w-0">
+              {QUICK_CHIPS.map((chip) => (
+                <button
+                  key={chip}
+                  type="button"
+                  disabled={sending}
+                  onClick={() => void sendPrompt(chip)}
+                  className="shrink-0 rounded-full border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] disabled:opacity-40 px-3 py-1.5 text-xs text-zinc-300 transition"
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
+            {session.control_mode === "managed" && canLaunchManagedTmux && (
               <button
-                key={chip}
                 type="button"
                 disabled={sending}
-                onClick={() => void sendPrompt(chip)}
-                className="shrink-0 rounded-full border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] disabled:opacity-40 px-3 py-1.5 text-xs text-zinc-300 transition"
+                aria-pressed={useTmux}
+                onClick={() => setUseTmux((v) => !v)}
+                title="在托管 tmux 窗口中启动本次会话（闲置 24h 自动关闭）"
+                className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-[11px] font-mono transition ${
+                  useTmux
+                    ? "border-amber-500/40 bg-amber-950/35 text-amber-200"
+                    : "border-white/[0.08] bg-[#111318] text-zinc-400 hover:text-zinc-200"
+                }`}
               >
-                {chip}
+                <Terminal className="h-3 w-3" />
+                <span>tmux</span>
               </button>
-            ))}
+            )}
           </div>
 
           <div className="flex items-end gap-2">

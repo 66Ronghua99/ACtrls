@@ -42,6 +42,7 @@ const (
 	ActionCreateSession  = "create_session"
 	ActionAbortSession   = "abort_session"
 	ActionTmuxSendKeys   = "tmux_send_keys"
+	ActionTmuxClosePane  = "tmux_close_pane"
 	ActionSetMachineMode = "set_machine_mode"
 
 	ActionListSessions = "list_sessions_summary"
@@ -52,6 +53,7 @@ const (
 	ActionGitDiff      = "git_diff"
 	ActionFileTree     = "file_tree"
 	ActionFileRead     = "file_read"
+	ActionListDirs     = "list_dirs"
 	ActionTmuxTail     = "tmux_tail"
 )
 
@@ -155,6 +157,21 @@ type FileTreeEntry struct {
 	Size  int64  `json:"size,omitempty"`
 }
 
+type DirEntry struct {
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	IsGitRepo bool   `json:"is_git_repo"`
+}
+
+type DirListResponse struct {
+	CurrentPath  string     `json:"current_path"`
+	ParentPath   string     `json:"parent_path"`
+	HomePath     string     `json:"home_path"`
+	AllowedRoots []string   `json:"allowed_roots"`
+	Entries      []DirEntry `json:"entries"`
+	Truncated    bool       `json:"truncated,omitempty"`
+}
+
 type FileContentResponse struct {
 	Path      string `json:"path"`
 	Content   string `json:"content"`
@@ -172,7 +189,7 @@ type GitDiffResponse struct {
 // and therefore requires an Owner Ed25519 signature verified by agent-server.
 func IsControlWriteAction(action string) bool {
 	switch action {
-	case ActionSendPrompt, ActionCreateSession, ActionAbortSession, ActionTmuxSendKeys, ActionSetMachineMode:
+	case ActionSendPrompt, ActionCreateSession, ActionAbortSession, ActionTmuxSendKeys, ActionTmuxClosePane, ActionSetMachineMode:
 		return true
 	default:
 		return false

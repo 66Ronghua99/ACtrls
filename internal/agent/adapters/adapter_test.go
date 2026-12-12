@@ -466,6 +466,48 @@ func TestIsUnderAnyRoot(t *testing.T) {
 	}
 }
 
+func TestIsProjectPathAllowed(t *testing.T) {
+	base := t.TempDir()
+	proj := filepath.Join(base, "my-project")
+	sshDir := filepath.Join(base, ".ssh")
+	gcloudDir := filepath.Join(base, ".config", "gcloud")
+	for _, d := range []string{proj, sshDir, gcloudDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	linkToSSH := filepath.Join(base, "link-ssh")
+	if err := os.Symlink(sshDir, linkToSSH); err != nil {
+		t.Fatalf("symlink ssh: %v", err)
+	}
+	danglingEtc := filepath.Join(base, "dangling-etc")
+	if err := os.Symlink("/etc/does-not-exist", danglingEtc); err != nil {
+		t.Fatalf("symlink dangling etc: %v", err)
+	}
+
+	roots := []string{"/"}
+	if !IsProjectPathAllowed(proj, roots) {
+		t.Fatalf("expected %s allowed under '/'", proj)
+	}
+	for _, blocked := range []string{
+		".",
+		"relative/proj",
+		sshDir,
+		filepath.Join(base, ".SSH"),
+		gcloudDir,
+		filepath.Join(base, ".codex"),
+		filepath.Join(base, ".claude"),
+		linkToSSH,
+		danglingEtc,
+		"/etc",
+		"/root",
+	} {
+		if IsProjectPathAllowed(blocked, roots) {
+			t.Fatalf("expected IsProjectPathAllowed(%q, ['/']) == false", blocked)
+		}
+	}
+}
+
 func TestReadLineCapped(t *testing.T) {
 	input := "short1\n" +
 		strings.Repeat("x", 100) + "\n" +

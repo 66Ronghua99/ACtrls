@@ -36,6 +36,7 @@ const (
 
 // TmuxController abstracts tmux pane inspection and bounded key injection (implemented by *tmux.Bridge).
 type TmuxController interface {
+	Available() bool
 	ListPanes(ctx context.Context) ([]tmux.PaneInfo, error)
 	CaptureTail(ctx context.Context, paneID string, lines int) (string, error)
 	SendQuickKey(ctx context.Context, paneID, key string) error
@@ -45,9 +46,10 @@ type TmuxController interface {
 type SessionProvider interface {
 	ListSessions(ctx context.Context) ([]protocol.SessionSummary, error)
 	ReadMessages(ctx context.Context, agentType, sessionID string, beforeSeq int64, limit int) ([]protocol.ContentMessage, error)
-	SendPrompt(ctx context.Context, agentType, sessionID, text, permMode string) *protocol.RPCError
-	CreateSession(ctx context.Context, agentType, projectPath, text, permMode string) (*protocol.SessionSummary, *protocol.RPCError)
+	SendPrompt(ctx context.Context, agentType, sessionID, text, permMode string, useTmux bool) *protocol.RPCError
+	CreateSession(ctx context.Context, agentType, projectPath, text, permMode string, useTmux bool) (*protocol.SessionSummary, *protocol.RPCError)
 	AbortSession(ctx context.Context, agentType, sessionID string) *protocol.RPCError
+	CloseManagedTmuxPane(ctx context.Context, agentType, sessionID, paneID string) *protocol.RPCError
 }
 
 type activeConn struct {
@@ -389,9 +391,16 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 		if tc.guard != nil {
 			mode = tc.guard.Mode()
 		}
+		tmuxAvailable := tc.tmux != nil && tc.tmux.Available()
+		allowManagedTmux := tc.cfg != nil && tc.cfg.IsManagedTmuxAllowed()
 		sp := tc.sessionProvider()
 		if sp == nil {
-			return map[string]any{"mode": mode, "sessions": []protocol.SessionSummary{}}, nil
+			return map[string]any{
+				"mode":               mode,
+				"sessions":           []protocol.SessionSummary{},
+				"tmux_available":     tmuxAvailable,
+				"allow_managed_tmux": allowManagedTmux,
+			}, nil
 		}
 		list, err := sp.ListSessions(ctx)
 		if err != nil {
@@ -400,7 +409,12 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 		if list == nil {
 			list = []protocol.SessionSummary{}
 		}
-		return map[string]any{"mode": mode, "sessions": list}, nil
+		return map[string]any{
+			"mode":               mode,
+			"sessions":           list,
+			"tmux_available":     tmuxAvailable,
+			"allow_managed_tmux": allowManagedTmux,
+		}, nil
 
 	case protocol.ActionReadMessages:
 		var p struct {
@@ -543,6 +557,21 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 		}
 		return tc.files.ReadFile(p.ProjectPath, p.Path)
 
+	case protocol.ActionListDirs:
+		var p struct {
+			Path       string `json:"path"`
+			ShowHidden bool   `json:"show_hidden"`
+		}
+		if len(bytes.TrimSpace(rawPayload)) > 0 {
+			if err := json.Unmarshal(rawPayload, &p); err != nil {
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_dirs"}
+			}
+		}
+		if tc.files == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}
+		}
+		return tc.files.ListDirs(p.Path, p.ShowHidden)
+
 	case protocol.ActionGitDiff:
 		var p struct {
 			ProjectPath string `json:"project_path"`
@@ -655,6 +684,36 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		}
 		return map[string]any{"ok": true}, nil
 
+	case protocol.ActionTmuxClosePane:
+		var p struct {
+			Agent     string `json:"agent"`
+			SessionID string `json:"session_id"`
+			PaneID    string `json:"pane_id"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid tmux_close_pane"}
+		}
+		p.Agent = strings.TrimSpace(p.Agent)
+		p.SessionID = strings.TrimSpace(p.SessionID)
+		p.PaneID = strings.TrimSpace(p.PaneID)
+		if p.Agent == "" || p.SessionID == "" || p.PaneID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and pane_id are required"}
+		}
+		if err := tmux.ValidatePaneID(p.PaneID); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+		}
+		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
+			return nil, rpcErr
+		}
+		sp := tc.sessionProvider()
+		if sp == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
+		}
+		if rpcErr := sp.CloseManagedTmuxPane(ctx, p.Agent, p.SessionID, p.PaneID); rpcErr != nil {
+			return nil, rpcErr
+		}
+		return map[string]any{"ok": true}, nil
+
 	case protocol.ActionSendPrompt:
 		var p struct {
 			Agent          string `json:"agent"`
@@ -662,6 +721,7 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 			ProjectPath    string `json:"project_path"`
 			Text           string `json:"text"`
 			PermissionMode string `json:"permission_mode"`
+			UseTmux        bool   `json:"use_tmux"`
 		}
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid send_prompt"}
@@ -686,7 +746,7 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		if tc.state != nil {
 			_ = tc.state.MarkRemoteOrigin(p.Agent, p.SessionID, true)
 		}
-		if rpcErr := sp.SendPrompt(ctx, p.Agent, p.SessionID, p.Text, p.PermissionMode); rpcErr != nil {
+		if rpcErr := sp.SendPrompt(ctx, p.Agent, p.SessionID, p.Text, p.PermissionMode, p.UseTmux); rpcErr != nil {
 			return nil, rpcErr
 		}
 		return map[string]any{"ok": true}, nil
@@ -697,6 +757,7 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 			ProjectPath    string `json:"project_path"`
 			Text           string `json:"text"`
 			PermissionMode string `json:"permission_mode"`
+			UseTmux        bool   `json:"use_tmux"`
 		}
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid create_session"}
@@ -717,7 +778,7 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		if sp == nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
 		}
-		sess, rpcErr := sp.CreateSession(ctx, p.Agent, p.ProjectPath, p.Text, p.PermissionMode)
+		sess, rpcErr := sp.CreateSession(ctx, p.Agent, p.ProjectPath, p.Text, p.PermissionMode, p.UseTmux)
 		if rpcErr != nil {
 			return nil, rpcErr
 		}

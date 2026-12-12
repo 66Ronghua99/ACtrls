@@ -48,6 +48,8 @@ export interface MachineInfo {
   mode?: "control" | "readonly";
   online: boolean;
   last_seen_at: number;
+  tmux_available?: boolean;
+  allow_managed_tmux?: boolean;
 }
 
 export interface SessionSummary {
@@ -60,7 +62,7 @@ export interface SessionSummary {
   session_id: string;
   title: string;
   status: "idle" | "running" | "waiting_input" | "error";
-  control_mode: "managed" | "local_tmux" | "local_readonly";
+  control_mode: "managed" | "local_tmux" | "managed_tmux" | "local_readonly";
   pane_id?: string;
   last_content_seq: number;
   last_read_seq: number;
@@ -99,6 +101,21 @@ export interface FileTreeEntry {
   path: string;
   is_dir: boolean;
   size?: number;
+}
+
+export interface DirEntry {
+  name: string;
+  path: string;
+  is_git_repo: boolean;
+}
+
+export interface DirListResponse {
+  current_path: string;
+  parent_path: string;
+  home_path: string;
+  allowed_roots: string[];
+  entries: DirEntry[];
+  truncated?: boolean;
 }
 
 export interface FileContentResponse {

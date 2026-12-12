@@ -824,6 +824,7 @@ func isKnownAction(action string) bool {
 		protocol.ActionCreateSession,
 		protocol.ActionAbortSession,
 		protocol.ActionTmuxSendKeys,
+		protocol.ActionTmuxClosePane,
 		protocol.ActionSetMachineMode,
 		protocol.ActionListSessions,
 		protocol.ActionReadMessages,
@@ -833,6 +834,7 @@ func isKnownAction(action string) bool {
 		protocol.ActionGitDiff,
 		protocol.ActionFileTree,
 		protocol.ActionFileRead,
+		protocol.ActionListDirs,
 		protocol.ActionTmuxTail:
 		return true
 	default:

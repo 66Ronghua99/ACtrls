@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  Clock,
   Folder,
   Pin,
   Plus,
@@ -17,6 +18,8 @@ import {
   recencyTimestamp,
   sessionCompositeKey,
   shortenPath,
+  splitProjectsByActivity,
+  type ProjectGroup,
 } from "./sorting.js";
 import { projectExpandKey } from "./workspaceState.js";
 import { AgentBadge, AgentDot, StatusDot } from "../components/AgentBadge.js";
@@ -54,6 +57,7 @@ export function WorkspaceView({
   onOpenNewSession,
 }: Props) {
   const [machineMenuOpen, setMachineMenuOpen] = useState(false);
+  const [showInactiveProjects, setShowInactiveProjects] = useState(false);
 
   const activeMachine = useMemo(() => {
     if (machines.length === 0) return null;
@@ -70,6 +74,170 @@ export function WorkspaceView({
     if (!activeMachine) return [];
     return groupProjectsForMachine(sessions, activeMachine.machine_id, 5);
   }, [sessions, activeMachine]);
+
+  const { active: activeProjects, inactive: inactiveProjects } = useMemo(
+    () => splitProjectsByActivity(projectGroups),
+    [projectGroups]
+  );
+
+  const renderProjectCard = (group: ProjectGroup, archivedSection: boolean) => {
+    const expKey = projectExpandKey(group.machineId, group.projectId);
+    const isExpanded = Boolean(expandedProjectIds[expKey]);
+    const rel = formatRelativeTime(group.latestActivityAt);
+    const totalCount = group.humanSessions.length;
+    const shownRecent = archivedSection ? group.recentSessions : group.recentActiveSessions;
+    const autoOnly = totalCount === 0 && group.automatedSessions.length > 0;
+
+    return (
+      <div
+        key={expKey}
+        className={`rounded-xl border border-white/[0.06] bg-[#111318] overflow-hidden ${
+          archivedSection ? "opacity-75" : ""
+        }`}
+      >
+        {/* Project Header Row */}
+        <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+          <button
+            type="button"
+            onClick={() => onToggleExpandProject(group.machineId, group.projectId)}
+            aria-expanded={isExpanded}
+            className="flex-1 min-w-0 flex items-center gap-2.5 text-left py-0.5"
+          >
+            <span className="text-zinc-500 shrink-0">
+              {isExpanded ? (
+                <ChevronDown className="h-4 w-4" />
+              ) : (
+                <ChevronRight className="h-4 w-4" />
+              )}
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span className="text-[13.5px] font-semibold tracking-tight text-zinc-100 truncate">
+                  {group.projectName}
+                </span>
+                <span className="flex items-center gap-1 shrink-0">
+                  {group.agents.map((ag) => (
+                    <AgentDot key={ag} agent={ag} />
+                  ))}
+                </span>
+                {group.waitingCount > 0 && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                )}
+                {group.runningCount > 0 && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse shrink-0" />
+                )}
+                {group.unreadCount > 0 && (
+                  <span className="tabular-nums text-[10.5px] font-medium text-emerald-400 shrink-0">
+                    {group.unreadCount} unread
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 text-[11px] text-zinc-500">
+                <span className="font-mono truncate">{shortenPath(group.projectPath)}</span>
+                {rel && (
+                  <>
+                    <span className="text-zinc-700">·</span>
+                    <span className="tabular-nums shrink-0">{rel}</span>
+                  </>
+                )}
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenProjectHistory(group.machineId, group.projectId)}
+            className="shrink-0 rounded-lg border border-white/[0.06] bg-white/[0.02] hover:bg-white/[0.06] px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:text-zinc-100 transition tabular-nums"
+          >
+            {autoOnly ? `Auto (${group.automatedSessions.length})` : `All (${totalCount})`} →
+          </button>
+        </div>
+
+        {/* Inline Expanded Recent Sessions (hairline-divided, strictly 2-line rhythm, all agents time-first) */}
+        {isExpanded && (
+          <div className="border-t border-white/[0.05] divide-y divide-white/[0.04] bg-[#0D0F14]/60">
+            {shownRecent.length === 0 ? (
+              <div className="px-4 py-3 text-xs text-zinc-500 flex items-center justify-between gap-2">
+                <span>No recent human sessions in this project.</span>
+                {group.automatedSessions.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenProjectHistory(group.machineId, group.projectId)}
+                    className="text-zinc-300 hover:text-white underline"
+                  >
+                    View {group.automatedSessions.length} automated
+                  </button>
+                )}
+              </div>
+            ) : (
+              shownRecent.map((s) => {
+                const sKey = sessionCompositeKey(s);
+                const isSelected = activeSessionKey === sKey;
+                const sRel = formatRelativeTime(recencyTimestamp(s));
+                return (
+                  <div
+                    key={sKey}
+                    className={`relative flex items-center transition ${
+                      isSelected ? "bg-[#171A21]" : "hover:bg-[#171A21]/70"
+                    }`}
+                  >
+                    {isSelected && (
+                      <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-zinc-200" />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onSelectSession(s)}
+                      className="flex-1 min-w-0 text-left px-3.5 py-2.5 space-y-1"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <AgentBadge agent={s.agent_type} compact />
+                        <span className="text-[13px] font-medium text-zinc-100 truncate flex-1">
+                          {s.title || s.session_id}
+                        </span>
+                        {sRel && (
+                          <span className="text-[11px] tabular-nums text-zinc-500 shrink-0">
+                            {sRel}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 min-w-0 pl-0.5">
+                        <StatusDot session={s} />
+                        <span className="text-xs text-zinc-400 truncate">
+                          {s.preview || "No assistant reply yet"}
+                        </span>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onTogglePin(s)}
+                      title={s.pinned ? "Unpin session" : "Pin session"}
+                      aria-label={s.pinned ? "Unpin session" : "Pin session"}
+                      className={`mr-1.5 rounded-lg p-2.5 transition shrink-0 ${
+                        s.pinned
+                          ? "text-zinc-100 bg-white/[0.08]"
+                          : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      <Pin className={`h-3.5 w-3.5 ${s.pinned ? "fill-current" : ""}`} />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+            {group.humanSessions.length > shownRecent.length && (
+              <button
+                type="button"
+                onClick={() => onOpenProjectHistory(group.machineId, group.projectId)}
+                className="w-full px-3.5 py-2 text-left text-[11px] font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.03] transition"
+              >
+                View all {group.humanSessions.length} sessions in {group.projectName} →
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const unreadByMachine = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -242,164 +410,48 @@ export function WorkspaceView({
           </p>
         </div>
       ) : (
-        <div className="space-y-2.5">
-          {projectGroups.map((group) => {
-            const expKey = projectExpandKey(group.machineId, group.projectId);
-            const isExpanded = Boolean(expandedProjectIds[expKey]);
-            const rel = formatRelativeTime(group.latestActivityAt);
-            const totalCount = group.humanSessions.length;
-            const autoOnly = totalCount === 0 && group.automatedSessions.length > 0;
+        <div className="space-y-3">
+          {activeProjects.length === 0 ? (
+            <div className="rounded-xl border border-white/[0.06] bg-[#111318] px-6 py-8 text-center space-y-1.5">
+              <p className="text-sm font-medium text-zinc-300">No active projects in the last 30 days</p>
+              <p className="text-xs text-zinc-500">
+                Start a new session or expand older projects below.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {activeProjects.map((group) => renderProjectCard(group, false))}
+            </div>
+          )}
 
-            return (
-              <div
-                key={expKey}
-                className="rounded-xl border border-white/[0.06] bg-[#111318] overflow-hidden"
+          {inactiveProjects.length > 0 && (
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowInactiveProjects((v) => !v)}
+                aria-expanded={showInactiveProjects}
+                className="w-full flex items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-[#111318]/70 hover:bg-[#171A21] px-3.5 py-2.5 text-xs text-zinc-400 hover:text-zinc-200 transition"
               >
-                {/* Project Header Row */}
-                <div className="flex items-center justify-between gap-2 px-3 py-2.5">
-                  <button
-                    type="button"
-                    onClick={() => onToggleExpandProject(group.machineId, group.projectId)}
-                    aria-expanded={isExpanded}
-                    className="flex-1 min-w-0 flex items-center gap-2.5 text-left py-0.5"
-                  >
-                    <span className="text-zinc-500 shrink-0">
-                      {isExpanded ? (
-                        <ChevronDown className="h-4 w-4" />
-                      ) : (
-                        <ChevronRight className="h-4 w-4" />
-                      )}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[13.5px] font-semibold tracking-tight text-zinc-100 truncate">
-                          {group.projectName}
-                        </span>
-                        <span className="flex items-center gap-1 shrink-0">
-                          {group.agents.map((ag) => (
-                            <AgentDot key={ag} agent={ag} />
-                          ))}
-                        </span>
-                        {group.waitingCount > 0 && (
-                          <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
-                        )}
-                        {group.runningCount > 0 && (
-                          <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse shrink-0" />
-                        )}
-                        {group.unreadCount > 0 && (
-                          <span className="tabular-nums text-[10.5px] font-medium text-emerald-400 shrink-0">
-                            {group.unreadCount} unread
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2 text-[11px] text-zinc-500">
-                        <span className="font-mono truncate">{shortenPath(group.projectPath)}</span>
-                        {rel && (
-                          <>
-                            <span className="text-zinc-700">·</span>
-                            <span className="tabular-nums shrink-0">{rel}</span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => onOpenProjectHistory(group.machineId, group.projectId)}
-                    className="shrink-0 rounded-lg border border-white/[0.06] bg-white/[0.02] hover:bg-white/[0.06] px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:text-zinc-100 transition tabular-nums"
-                  >
-                    {autoOnly ? `Auto (${group.automatedSessions.length})` : `All (${totalCount})`} →
-                  </button>
+                <span className="inline-flex items-center gap-2">
+                  {showInactiveProjects ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  )}
+                  <Clock className="h-3.5 w-3.5" />
+                  <span>Inactive &gt;30 days</span>
+                </span>
+                <span className="tabular-nums text-[11px] text-zinc-500">
+                  {inactiveProjects.length}
+                </span>
+              </button>
+              {showInactiveProjects && (
+                <div className="space-y-2.5">
+                  {inactiveProjects.map((group) => renderProjectCard(group, true))}
                 </div>
-
-                {/* Inline Expanded Recent Sessions (hairline-divided, strictly 2-line rhythm, all agents time-first) */}
-                {isExpanded && (
-                  <div className="border-t border-white/[0.05] divide-y divide-white/[0.04] bg-[#0D0F14]/60">
-                    {group.recentSessions.length === 0 ? (
-                      <div className="px-4 py-3 text-xs text-zinc-500 flex items-center justify-between gap-2">
-                        <span>No recent human sessions in this project.</span>
-                        {group.automatedSessions.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenProjectHistory(group.machineId, group.projectId)}
-                            className="text-zinc-300 hover:text-white underline"
-                          >
-                            View {group.automatedSessions.length} automated
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      group.recentSessions.map((s) => {
-                        const sKey = sessionCompositeKey(s);
-                        const isSelected = activeSessionKey === sKey;
-                        const sRel = formatRelativeTime(recencyTimestamp(s));
-                        return (
-                          <div
-                            key={sKey}
-                            className={`relative flex items-center transition ${
-                              isSelected ? "bg-[#171A21]" : "hover:bg-[#171A21]/70"
-                            }`}
-                          >
-                            {isSelected && (
-                              <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-zinc-200" />
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => onSelectSession(s)}
-                              className="flex-1 min-w-0 text-left px-3.5 py-2.5 space-y-1"
-                            >
-                              {/* Line 1: Agent micro-badge + Title + Relative time */}
-                              <div className="flex items-center gap-2 min-w-0">
-                                <AgentBadge agent={s.agent_type} compact />
-                                <span className="text-[13px] font-medium text-zinc-100 truncate flex-1">
-                                  {s.title || s.session_id}
-                                </span>
-                                {sRel && (
-                                  <span className="text-[11px] tabular-nums text-zinc-500 shrink-0">
-                                    {sRel}
-                                  </span>
-                                )}
-                              </div>
-                              {/* Line 2: 1-line preview + status dot */}
-                              <div className="flex items-center gap-2 min-w-0 pl-0.5">
-                                <StatusDot session={s} />
-                                <span className="text-xs text-zinc-400 truncate">
-                                  {s.preview || "No assistant reply yet"}
-                                </span>
-                              </div>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onTogglePin(s)}
-                              title={s.pinned ? "Unpin session" : "Pin session"}
-                              aria-label={s.pinned ? "Unpin session" : "Pin session"}
-                              className={`mr-1.5 rounded-lg p-2.5 transition shrink-0 ${
-                                s.pinned
-                                  ? "text-zinc-100 bg-white/[0.08]"
-                                  : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]"
-                              }`}
-                            >
-                              <Pin className={`h-3.5 w-3.5 ${s.pinned ? "fill-current" : ""}`} />
-                            </button>
-                          </div>
-                        );
-                      })
-                    )}
-                    {group.humanSessions.length > group.recentSessions.length && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenProjectHistory(group.machineId, group.projectId)}
-                        className="w-full px-3.5 py-2 text-left text-[11px] font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.03] transition"
-                      >
-                        View all {group.humanSessions.length} sessions in {group.projectName} →
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

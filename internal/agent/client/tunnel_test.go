@@ -33,6 +33,7 @@ type mockPromptCall struct {
 	SessionID string
 	Text      string
 	PermMode  string
+	UseTmux   bool
 }
 
 type mockCreateCall struct {
@@ -40,6 +41,7 @@ type mockCreateCall struct {
 	ProjectPath string
 	Text        string
 	PermMode    string
+	UseTmux     bool
 }
 
 type mockAbortCall struct {
@@ -47,13 +49,20 @@ type mockAbortCall struct {
 	SessionID string
 }
 
+type mockClosePaneCall struct {
+	AgentType string
+	SessionID string
+	PaneID    string
+}
+
 type mockSessionProvider struct {
-	mu       sync.Mutex
-	sessions []protocol.SessionSummary
-	messages map[string][]protocol.ContentMessage
-	prompts  []mockPromptCall
-	creates  []mockCreateCall
-	aborts   []mockAbortCall
+	mu         sync.Mutex
+	sessions   []protocol.SessionSummary
+	messages   map[string][]protocol.ContentMessage
+	prompts    []mockPromptCall
+	creates    []mockCreateCall
+	aborts     []mockAbortCall
+	closePanes []mockClosePaneCall
 }
 
 func (m *mockSessionProvider) ListSessions(_ context.Context) ([]protocol.SessionSummary, error) {
@@ -74,7 +83,7 @@ func (m *mockSessionProvider) ReadMessages(_ context.Context, agentType, session
 	return out, nil
 }
 
-func (m *mockSessionProvider) SendPrompt(_ context.Context, agentType, sessionID, text, permMode string) *protocol.RPCError {
+func (m *mockSessionProvider) SendPrompt(_ context.Context, agentType, sessionID, text, permMode string, useTmux bool) *protocol.RPCError {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.prompts = append(m.prompts, mockPromptCall{
@@ -82,11 +91,12 @@ func (m *mockSessionProvider) SendPrompt(_ context.Context, agentType, sessionID
 		SessionID: sessionID,
 		Text:      text,
 		PermMode:  permMode,
+		UseTmux:   useTmux,
 	})
 	return nil
 }
 
-func (m *mockSessionProvider) CreateSession(_ context.Context, agentType, projectPath, text, permMode string) (*protocol.SessionSummary, *protocol.RPCError) {
+func (m *mockSessionProvider) CreateSession(_ context.Context, agentType, projectPath, text, permMode string, useTmux bool) (*protocol.SessionSummary, *protocol.RPCError) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.creates = append(m.creates, mockCreateCall{
@@ -94,6 +104,7 @@ func (m *mockSessionProvider) CreateSession(_ context.Context, agentType, projec
 		ProjectPath: projectPath,
 		Text:        text,
 		PermMode:    permMode,
+		UseTmux:     useTmux,
 	})
 	return &protocol.SessionSummary{
 		AgentType:   agentType,
@@ -110,6 +121,17 @@ func (m *mockSessionProvider) AbortSession(_ context.Context, agentType, session
 	m.aborts = append(m.aborts, mockAbortCall{
 		AgentType: agentType,
 		SessionID: sessionID,
+	})
+	return nil
+}
+
+func (m *mockSessionProvider) CloseManagedTmuxPane(_ context.Context, agentType, sessionID, paneID string) *protocol.RPCError {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closePanes = append(m.closePanes, mockClosePaneCall{
+		AgentType: agentType,
+		SessionID: sessionID,
+		PaneID:    paneID,
 	})
 	return nil
 }
@@ -773,11 +795,16 @@ func TestDispatchValidationAndActionMismatch(t *testing.T) {
 
 type mockTmuxController struct {
 	mu           sync.Mutex
+	available    bool
 	panes        []tmux.PaneInfo
 	tailCalls    []string
 	keyCalls     []string
 	tailOutput   string
 	captureError error
+}
+
+func (m *mockTmuxController) Available() bool {
+	return m.available
 }
 
 func (m *mockTmuxController) ListPanes(_ context.Context) ([]tmux.PaneInfo, error) {
@@ -990,6 +1017,53 @@ func TestDispatchCanonicalPayloadTamperPolicyAndTmuxScope(t *testing.T) {
 	}
 	if len(mockTmux.keyCalls) != 1 || mockTmux.keyCalls[0] != "%1:y" {
 		t.Fatalf("expected SendQuickKey called only for %%1:y, got %v", mockTmux.keyCalls)
+	}
+
+	// 8. list_dirs read-only RPC dispatches cleanly through files.Service
+	resDirs, rpcErr := tc.dispatch(context.Background(), protocol.ActionListDirs, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("expected list_dirs to succeed, got %+v", rpcErr)
+	}
+	dirResp, ok := resDirs.(*protocol.DirListResponse)
+	if !ok || dirResp == nil {
+		t.Fatalf("unexpected list_dirs response type: %T (%+v)", resDirs, resDirs)
+	}
+	if len(dirResp.Entries) != 1 || dirResp.Entries[0].Name != "proj" {
+		t.Fatalf("expected proj entry from list_dirs, got %+v", dirResp.Entries)
+	}
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionListDirs, json.RawMessage(`{"path":"/etc"}`)); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for list_dirs /etc, got %+v", rpcErr)
+	}
+
+	// 9. list_sessions_summary exposes tmux_available and allow_managed_tmux
+	mockTmux.available = true
+	listRes, rpcErr := tc.dispatch(context.Background(), protocol.ActionListSessions, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("list_sessions_summary failed: %+v", rpcErr)
+	}
+	listMap, ok := listRes.(map[string]any)
+	if !ok || listMap["tmux_available"] != true || listMap["allow_managed_tmux"] != true {
+		t.Fatalf("expected tmux_available=true and allow_managed_tmux=true, got %+v", listRes)
+	}
+
+	// 10. tmux_close_pane requires valid Ed25519 signature and dispatches to SessionProvider
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionTmuxClosePane, json.RawMessage(`{"agent":"codex","session_id":"s1","pane_id":"%12"}`)); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected unsigned tmux_close_pane rejected with ERR_INVALID_SIGNATURE, got %+v", rpcErr)
+	}
+	closeEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-cp-1", protocol.ActionTmuxClosePane, "n-cp-1", map[string]string{
+		"agent":      "codex",
+		"session_id": "s1",
+		"pane_id":    "%12",
+	})
+	rawClose, _ := json.Marshal(closeEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionTmuxClosePane, rawClose); rpcErr != nil {
+		t.Fatalf("expected signed tmux_close_pane to succeed, got %+v", rpcErr)
+	}
+	mockSP.mu.Lock()
+	gotClose := len(mockSP.closePanes) == 1 && mockSP.closePanes[0].PaneID == "%12"
+	mockSP.mu.Unlock()
+	if !gotClose {
+		t.Fatalf("expected CloseManagedTmuxPane recorded for %%12, got %+v", mockSP.closePanes)
 	}
 }
 

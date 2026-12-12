@@ -63,12 +63,32 @@ func (r *eventRecorder) reset() {
 	r.mu.Unlock()
 }
 
+type mockSpawnCall struct {
+	SessionName string
+	WindowName  string
+	WorkDir     string
+	Bin         string
+	Args        []string
+	PaneID      string
+}
+
 type mockTmux struct {
-	mu         sync.Mutex
-	panes      []tmux.PaneInfo
-	listCalls  int
-	sentPrompt []string
-	sentKeys   []string
+	mu          sync.Mutex
+	unavailable bool
+	panes       []tmux.PaneInfo
+	listCalls   int
+	sentPrompt  []string
+	sentKeys    []string
+	spawns      []mockSpawnCall
+	killed      []string
+	tailOutput  string
+	nextPaneNum int
+}
+
+func (m *mockTmux) Available() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.unavailable
 }
 
 func (m *mockTmux) setPanes(panes []tmux.PaneInfo) {
@@ -100,6 +120,60 @@ func (m *mockTmux) SendQuickKey(_ context.Context, paneID, key string) error {
 	m.mu.Lock()
 	m.sentKeys = append(m.sentKeys, paneID+":"+key)
 	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockTmux) CaptureTail(_ context.Context, _ string, _ int) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.tailOutput != "" {
+		return m.tailOutput, nil
+	}
+	return "ready>\n", nil
+}
+
+func (m *mockTmux) SpawnWindow(_ context.Context, sessionName, windowName, workDir, bin string, args []string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextPaneNum++
+	paneID := "%" + string(rune('0'+m.nextPaneNum%10))
+	if m.nextPaneNum >= 10 {
+		paneID = "%1" + string(rune('0'+m.nextPaneNum%10))
+	}
+	argsCopy := append([]string(nil), args...)
+	m.spawns = append(m.spawns, mockSpawnCall{
+		SessionName: sessionName,
+		WindowName:  windowName,
+		WorkDir:     workDir,
+		Bin:         bin,
+		Args:        argsCopy,
+		PaneID:      paneID,
+	})
+	m.panes = append(m.panes, tmux.PaneInfo{
+		PaneID:         paneID,
+		SessionName:    sessionName,
+		CurrentCommand: filepath.Base(bin),
+		CurrentPath:    workDir,
+		Attached:       false,
+		ClientIdleSec:  999999,
+		BoundSessionID: tmux.ExtractSessionIDFromArgs(strings.Join(append([]string{bin}, argsCopy...), " ")),
+	})
+	return paneID, nil
+}
+
+func (m *mockTmux) KillWindow(_ context.Context, expectedSession, paneID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, p := range m.panes {
+		if p.PaneID == paneID {
+			if p.SessionName != expectedSession {
+				return os.ErrPermission
+			}
+			m.panes = append(m.panes[:i], m.panes[i+1:]...)
+			m.killed = append(m.killed, expectedSession+":"+paneID)
+			return nil
+		}
+	}
 	return nil
 }
 
@@ -546,7 +620,7 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 
 	// SendPrompt with a short-lived RPC context that cancels right after SendPrompt returns.
 	rpcCtx, rpcCancel := context.WithCancel(context.Background())
-	if rpcErr := mgr.SendPrompt(rpcCtx, "codex", "r1", "continue work", ""); rpcErr != nil {
+	if rpcErr := mgr.SendPrompt(rpcCtx, "codex", "r1", "continue work", "", false); rpcErr != nil {
 		t.Fatalf("SendPrompt failed: %v", rpcErr)
 	}
 	rpcCancel()
@@ -559,7 +633,7 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 	}
 
 	// Second SendPrompt while running must fail with ErrSessionBusy.
-	busyErr := mgr.SendPrompt(context.Background(), "codex", "r1", "concurrent prompt", "")
+	busyErr := mgr.SendPrompt(context.Background(), "codex", "r1", "concurrent prompt", "", false)
 	if busyErr == nil || busyErr.Code != protocol.ErrSessionBusy {
 		t.Fatalf("expected ErrSessionBusy, got %+v", busyErr)
 	}
@@ -574,7 +648,7 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 
 	// Disallowed project root must be rejected even if cached.
 	cfg.AllowedRoots = []string{t.TempDir()}
-	forbidErr := mgr.SendPrompt(context.Background(), "codex", "r1", "blocked", "")
+	forbidErr := mgr.SendPrompt(context.Background(), "codex", "r1", "blocked", "", false)
 	if forbidErr == nil || forbidErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ErrPathForbidden for project outside allowed_roots, got %+v", forbidErr)
 	}
@@ -676,7 +750,7 @@ func TestWatcherStartNestedFSNotifyLiveAppendAndCleanShutdown(t *testing.T) {
 	}, "fsnotify detection of append inside newly created nested subdir")
 
 	// Start a managed background run so shutdown verifies AbortAll cleans up child processes.
-	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "s-new", "long task", ""); rpcErr != nil {
+	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "s-new", "long task", "", false); rpcErr != nil {
 		t.Fatalf("SendPrompt during Start: %v", rpcErr)
 	}
 	runKey := mgr.runs.Key("codex", "s-new")
@@ -737,7 +811,7 @@ func TestWatcherPrunesDisappearedSessionsAndTmuxRouting(t *testing.T) {
 	}
 
 	// SendPrompt and AbortSession route through TmuxBridge for local_tmux sessions.
-	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "t1", "run tests", ""); rpcErr != nil {
+	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "t1", "run tests", "", false); rpcErr != nil {
 		t.Fatalf("tmux SendPrompt: %v", rpcErr)
 	}
 	if rpcErr := mgr.AbortSession(context.Background(), "codex", "t1"); rpcErr != nil {
@@ -791,13 +865,13 @@ func TestWatcherCreateSessionUsesLifecycleContext(t *testing.T) {
 	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
 
 	// Reject disallowed root.
-	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", t.TempDir(), "hello", ""); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", t.TempDir(), "hello", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ErrPathForbidden, got %+v", rpcErr)
 	}
 
 	// CreateSession with short-lived RPC ctx must keep running after RPC ctx cancels.
 	rpcCtx, rpcCancel := context.WithCancel(context.Background())
-	summary, rpcErr := mgr.CreateSession(rpcCtx, "codex", projDir, "start task", "")
+	summary, rpcErr := mgr.CreateSession(rpcCtx, "codex", projDir, "start task", "", false)
 	if rpcErr != nil {
 		t.Fatalf("CreateSession failed: %v", rpcErr)
 	}
@@ -911,7 +985,7 @@ func TestWatcherStaleTmuxPaneTOCTOU(t *testing.T) {
 	}})
 
 	// 2. SendPrompt MUST NOT paste into zsh; must fall back cleanly to managed RunFollowUp.
-	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "st1", "rm -rf /not-for-shell", ""); rpcErr != nil {
+	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "st1", "rm -rf /not-for-shell", "", false); rpcErr != nil {
 		t.Fatalf("SendPrompt fallback to managed failed: %+v", rpcErr)
 	}
 	mt.mu.Lock()
@@ -951,7 +1025,7 @@ func TestWatcherStaleTmuxPaneTOCTOU(t *testing.T) {
 		Attached:       true,
 		ClientIdleSec:  2,
 	}})
-	forbidErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked", "")
+	forbidErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked", "", false)
 	if forbidErr == nil || forbidErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ErrPathForbidden when live tmux pane path is disallowed, got %+v", forbidErr)
 	}
@@ -964,7 +1038,7 @@ func TestWatcherStaleTmuxPaneTOCTOU(t *testing.T) {
 	mgr.sessions[runKey] = cs
 	mgr.mu.Unlock()
 
-	emptyPathErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked empty path", "")
+	emptyPathErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked empty path", "", false)
 	if emptyPathErr == nil || emptyPathErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ErrPathForbidden for empty ProjectPath, got %+v", emptyPathErr)
 	}
@@ -1014,7 +1088,7 @@ func TestWatcherSendPromptCancelsActiveGraceTimer(t *testing.T) {
 
 	// SendPrompt must cancel the active grace timer immediately.
 	start := time.Now()
-	if rpcErr := mgr.SendPrompt(ctx, "codex", "gc1", "follow up", ""); rpcErr != nil {
+	if rpcErr := mgr.SendPrompt(ctx, "codex", "gc1", "follow up", "", false); rpcErr != nil {
 		t.Fatalf("SendPrompt failed: %+v", rpcErr)
 	}
 	mgr.graceWG.Wait()
@@ -1184,11 +1258,11 @@ func TestWatcherCreateSessionConcurrentAndRemoteOriginCorrelation(t *testing.T) 
 		mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
 		defer mgr.runs.AbortAll()
 
-		s1, err1 := mgr.CreateSession(context.Background(), "codex", projDir, "task 1", "")
+		s1, err1 := mgr.CreateSession(context.Background(), "codex", projDir, "task 1", "", false)
 		if err1 != nil {
 			t.Fatalf("first CreateSession failed: %+v", err1)
 		}
-		s2, err2 := mgr.CreateSession(context.Background(), "codex", projDir, "task 2", "")
+		s2, err2 := mgr.CreateSession(context.Background(), "codex", projDir, "task 2", "", false)
 		if err2 != nil {
 			t.Fatalf("second concurrent CreateSession failed: %+v", err2)
 		}
@@ -1251,7 +1325,7 @@ func TestWatcherCreateSessionConcurrentAndRemoteOriginCorrelation(t *testing.T) 
 
 		mgr.InitBaseline(context.Background())
 
-		if _, rpcErr := mgr.CreateSession(context.Background(), "codex", projDir, "build feature", ""); rpcErr != nil {
+		if _, rpcErr := mgr.CreateSession(context.Background(), "codex", projDir, "build feature", "", false); rpcErr != nil {
 			t.Fatalf("CreateSession failed: %+v", rpcErr)
 		}
 
@@ -1394,7 +1468,7 @@ func TestWatcherPreStartRunSurvivesAndShutdownSendsGracefulSIGINT(t *testing.T) 
 	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
 
 	// Launch a managed run BEFORE Start(ctx) is invoked.
-	summary, rpcErr := mgr.CreateSession(context.Background(), "codex", projDir, "pre-start run", "")
+	summary, rpcErr := mgr.CreateSession(context.Background(), "codex", projDir, "pre-start run", "", false)
 	if rpcErr != nil {
 		t.Fatalf("pre-Start CreateSession failed: %+v", rpcErr)
 	}
@@ -1548,6 +1622,204 @@ func TestWatcherAutomatedSuppressionEverRemoteExemptionAndPinned(t *testing.T) {
 		t.Fatalf("expected exactly 1 turn_completed (only for remote-exec-1), got %d", got)
 	}
 }
+
+func TestWatcherTmuxPaneDoesNotHijackOtherOrRemoteSessions(t *testing.T) {
+	sessDir := t.TempDir()
+	projDir := t.TempDir()
+	outLog := filepath.Join(t.TempDir(), "followup.log")
+
+	// Fake CLI binary that logs follow-up invocations so we verify SendPrompt uses managed CLI instead of tmux.
+	fakeCLI := filepath.Join(t.TempDir(), "codex")
+	script := "#!/bin/sh\necho \"$*\" >> " + outLog + "\n"
+	if err := os.WriteFile(fakeCLI, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	oldPath := filepath.Join(sessDir, "rollout-old.jsonl")
+	newPath := filepath.Join(sessDir, "rollout-new.jsonl")
+	remotePath := filepath.Join(sessDir, "rollout-remote.jsonl")
+
+	writeCodex := func(p, id, text string, mtime time.Time) {
+		content := `{"type":"session_meta","payload":{"session_id":"` + id + `","cwd":"` + projDir + `"}}` + "\n" +
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}` + "\n" +
+			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"` + text + `"}]}}` + "\n"
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(p, mtime, mtime)
+	}
+
+	now := time.Now()
+	writeCodex(oldPath, "sess-old", "old reply", now.Add(-2*time.Hour))
+	writeCodex(newPath, "sess-local-newest", "local reply", now.Add(-10*time.Minute))
+	writeCodex(remotePath, "sess-remote-created", "option 1 or 2", now)
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.MarkCreatedRemotely("codex", "sess-remote-created"); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		MachineID:        "m1",
+		MachineName:      "mac-mini",
+		AllowedRoots:     []string{projDir},
+		EnabledCLIs:      []string{"codex"},
+		IdleThresholdSec: 120,
+		GraceWindowSec:   1,
+	}
+
+	// Case 1: Pane %2 explicitly bound to sess-old (like `agy --conversation=c5e92523`).
+	mt := &mockTmux{}
+	mt.setPanes([]tmux.PaneInfo{{
+		PaneID:         "%2",
+		SessionName:    "ac",
+		CurrentCommand: "codex",
+		CurrentPath:    projDir,
+		Attached:       true,
+		ClientIdleSec:  5,
+		BoundSessionID: "sess-old",
+	}})
+
+	mgr := NewManager(cfg, st, mt, []adapters.AgentAdapter{codex.New(sessDir, fakeCLI)}, nil)
+	mgr.scanAll(context.Background(), true)
+
+	list, err := mgr.ListSessions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]protocol.SessionSummary, len(list))
+	for _, s := range list {
+		byID[s.SessionID] = s
+	}
+	if byID["sess-old"].ControlMode != "local_tmux" || byID["sess-old"].PaneID != "%2" {
+		t.Fatalf("explicitly bound sess-old must attach to %%2, got %+v", byID["sess-old"])
+	}
+	if byID["sess-remote-created"].ControlMode != "managed" || byID["sess-remote-created"].PaneID != "" {
+		t.Fatalf("remote-created session must stay managed, got %+v", byID["sess-remote-created"])
+	}
+	if byID["sess-local-newest"].ControlMode != "managed" || byID["sess-local-newest"].PaneID != "" {
+		t.Fatalf("other local session must NOT share pane %%2, got %+v", byID["sess-local-newest"])
+	}
+
+	// Sending a prompt to sess-remote-created MUST use managed CLI, NEVER tmux pane %2!
+	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "sess-remote-created", "按照方案一", "", false); rpcErr != nil {
+		t.Fatalf("SendPrompt to sess-remote-created failed: %+v", rpcErr)
+	}
+	waitForCondition(t, 3*time.Second, func() bool {
+		b, err := os.ReadFile(outLog)
+		return err == nil && strings.Contains(string(b), "sess-remote-created")
+	}, "managed RunFollowUp to execute for sess-remote-created")
+
+	mt.mu.Lock()
+	gotPrompts := append([]string(nil), mt.sentPrompt...)
+	mt.mu.Unlock()
+	if len(gotPrompts) != 0 {
+		t.Fatalf("expected 0 tmux prompts injected into %%2, got %v", gotPrompts)
+	}
+
+	// Case 2: Unbound pane %9 (BoundSessionID == "") binds 1-to-1 ONLY to sess-local-newest,
+	// NEVER to sess-remote-created or sess-old.
+	mt.setPanes([]tmux.PaneInfo{{
+		PaneID:         "%9",
+		SessionName:    "dev",
+		CurrentCommand: "codex",
+		CurrentPath:    projDir,
+		Attached:       true,
+		ClientIdleSec:  5,
+	}})
+	mgr.scanAll(context.Background(), false)
+	list2, err := mgr.ListSessions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID2 := make(map[string]protocol.SessionSummary, len(list2))
+	for _, s := range list2 {
+		byID2[s.SessionID] = s
+	}
+	if byID2["sess-local-newest"].ControlMode != "local_tmux" || byID2["sess-local-newest"].PaneID != "%9" {
+		t.Fatalf("unbound pane %%9 should bind to newest local session, got %+v", byID2["sess-local-newest"])
+	}
+	if byID2["sess-remote-created"].ControlMode != "managed" || byID2["sess-remote-created"].PaneID != "" {
+		t.Fatalf("remote-created session must NEVER be hijacked by unbound pane, got %+v", byID2["sess-remote-created"])
+	}
+	if byID2["sess-old"].ControlMode != "managed" || byID2["sess-old"].PaneID != "" {
+		t.Fatalf("older local session must NOT share pane %%9, got %+v", byID2["sess-old"])
+	}
+}
+
+func TestWatcherCreateSessionValidatesDirectoryAndSensitivePath(t *testing.T) {
+	base := t.TempDir()
+	projDir := filepath.Join(base, "real-proj")
+	sshDir := filepath.Join(base, ".ssh")
+	for _, d := range []string{projDir, sshDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkToSSH := filepath.Join(base, "ssh-link")
+	if err := os.Symlink(sshDir, linkToSSH); err != nil {
+		t.Fatal(err)
+	}
+	linkToProj := filepath.Join(base, "proj-link")
+	if err := os.Symlink(projDir, linkToProj); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(base, "notes.txt")
+	if err := os.WriteFile(filePath, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m_root_create",
+		AllowedRoots: config.DefaultAllowedRoots(),
+		EnabledCLIs:  []string{"codex"},
+	}
+	ad := codex.New(t.TempDir(), "true")
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{ad}, nil)
+
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", ".", "hi", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for relative path, got %+v", rpcErr)
+	}
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", sshDir, "hi", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for .ssh, got %+v", rpcErr)
+	}
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", linkToSSH, "hi", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for symlink to .ssh, got %+v", rpcErr)
+	}
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", filePath, "hi", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for non-dir file, got %+v", rpcErr)
+	}
+	if _, rpcErr := mgr.CreateSession(context.Background(), "codex", filepath.Join(base, "missing-dir"), "hi", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrNotFound {
+		t.Fatalf("expected ERR_NOT_FOUND for missing dir, got %+v", rpcErr)
+	}
+
+	// Symlink to allowed project directory canonicalizes ProjectPath and sets RunningSince.
+	realProj, err := filepath.EvalSymlinks(projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, rpcErr := mgr.CreateSession(context.Background(), "codex", linkToProj, "hello", "", false)
+	if rpcErr != nil {
+		t.Fatalf("CreateSession(linkToProj) failed: %+v", rpcErr)
+	}
+	if summary.ProjectPath != realProj {
+		t.Fatalf("expected canonical ProjectPath=%q, got %q", realProj, summary.ProjectPath)
+	}
+	if summary.RunningSince <= 0 {
+		t.Fatalf("expected RunningSince > 0 on pending CreateSession summary, got %d", summary.RunningSince)
+	}
+}
+
 
 
 

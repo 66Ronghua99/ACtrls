@@ -246,11 +246,12 @@ func (g *Guard) ValidateCLIAndPath(agentType, projectPath string) *protocol.RPCE
 }
 
 func (g *Guard) IsPathAllowed(target string) bool {
-	if len(g.allowedRoots) == 0 || strings.TrimSpace(target) == "" {
+	trimmed := strings.TrimSpace(target)
+	if len(g.allowedRoots) == 0 || trimmed == "" || !filepath.IsAbs(trimmed) {
 		return false
 	}
-	abs, err := filepath.Abs(target)
-	if err != nil {
+	abs := filepath.Clean(trimmed)
+	if config.IsSensitivePath(abs) {
 		return false
 	}
 	resolved, err := filepath.EvalSymlinks(abs)
@@ -258,6 +259,9 @@ func (g *Guard) IsPathAllowed(target string) bool {
 		return false
 	}
 	resolved = filepath.Clean(resolved)
+	if config.IsSensitivePath(resolved) {
+		return false
+	}
 	for _, root := range g.allowedRoots {
 		if isWithinRoot(resolved, root) {
 			return true

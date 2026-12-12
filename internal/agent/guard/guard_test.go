@@ -550,3 +550,51 @@ func TestWallClockNonceExpiryWithFutureSkew(t *testing.T) {
 		t.Fatalf("expected nonce pruned at t0+126s and new command accepted, got %v", rpcErr)
 	}
 }
+
+func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
+	ownerPub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+
+	base := t.TempDir()
+	projDir := filepath.Join(base, "work", "repo")
+	sshDir := filepath.Join(base, ".ssh")
+	actrlDir := filepath.Join(base, ".actrl")
+	for _, d := range []string{projDir, sshDir, actrlDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	linkToSSH := filepath.Join(base, "work", "ssh-link")
+	if err := os.Symlink(sshDir, linkToSSH); err != nil {
+		t.Fatalf("symlink to .ssh: %v", err)
+	}
+
+	g, err := New(&config.Config{
+		MachineID:    "m_root",
+		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+		Mode:         config.ModeControl,
+		AllowedRoots: config.DefaultAllowedRoots(),
+		EnabledCLIs:  []string{"codex"},
+	}, "")
+	if err != nil {
+		t.Fatalf("New guard: %v", err)
+	}
+
+	if !g.IsPathAllowed(projDir) {
+		t.Fatalf("expected normal directory %s allowed under '/'", projDir)
+	}
+	if rpcErr := g.ValidateCLIAndPath("codex", projDir); rpcErr != nil {
+		t.Fatalf("expected ValidateCLIAndPath to allow %s, got %v", projDir, rpcErr)
+	}
+
+	for _, blocked := range []string{sshDir, actrlDir, linkToSSH, "/etc"} {
+		if g.IsPathAllowed(blocked) {
+			t.Fatalf("expected sensitive path %q to be blocked under '/'", blocked)
+		}
+		if rpcErr := g.ValidateCLIAndPath("codex", blocked); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected ERR_PATH_FORBIDDEN for %q, got %v", blocked, rpcErr)
+		}
+	}
+}

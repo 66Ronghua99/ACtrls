@@ -17,7 +17,10 @@ import (
 	"github.com/cory/actrls/internal/protocol"
 )
 
-var _ adapters.AgentAdapter = (*Adapter)(nil)
+var (
+	_ adapters.AgentAdapter       = (*Adapter)(nil)
+	_ adapters.InteractiveAdapter = (*Adapter)(nil)
+)
 
 type Adapter struct {
 	baseDir string
@@ -104,7 +107,7 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 			return nil, err
 		}
 		row := byID[id]
-		if !adapters.IsUnderAnyRoot(row.WorkDir, allowedRoots) {
+		if !adapters.IsProjectPathAllowed(row.WorkDir, allowedRoots) {
 			continue
 		}
 
@@ -444,4 +447,46 @@ func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string,
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = projectPath
 	return cmd, nil
+}
+
+func (a *Adapter) InteractiveNewSessionSpec(projectPath, prompt string, opts adapters.PromptOptions) (adapters.InteractiveLaunchSpec, error) {
+	if strings.TrimSpace(projectPath) == "" {
+		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("kimi-code: project path is required")
+	}
+	if strings.ContainsRune(prompt, 0) {
+		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("kimi-code: prompt must not contain NUL byte")
+	}
+	bin := a.binary
+	if opts.Policy.BinaryPath != "" {
+		bin = opts.Policy.BinaryPath
+	}
+	args := append([]string(nil), a.permArgs(opts)...)
+	return adapters.InteractiveLaunchSpec{
+		Binary:               bin,
+		Args:                 args,
+		NeedsPromptInjection: true,
+	}, nil
+}
+
+func (a *Adapter) InteractiveResumeSpec(rec adapters.SessionRecord, prompt string, opts adapters.PromptOptions) (adapters.InteractiveLaunchSpec, error) {
+	if err := validateSessionID(rec.SessionID); err != nil {
+		return adapters.InteractiveLaunchSpec{}, err
+	}
+	if strings.TrimSpace(rec.ProjectPath) == "" {
+		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("kimi-code: project path is required")
+	}
+	if strings.ContainsRune(prompt, 0) {
+		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("kimi-code: prompt must not contain NUL byte")
+	}
+	bin := a.binary
+	if opts.Policy.BinaryPath != "" {
+		bin = opts.Policy.BinaryPath
+	}
+	args := []string{"-S", rec.SessionID}
+	args = append(args, a.permArgs(opts)...)
+	return adapters.InteractiveLaunchSpec{
+		Binary:               bin,
+		Args:                 args,
+		NeedsPromptInjection: true,
+	}, nil
 }

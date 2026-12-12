@@ -383,3 +383,137 @@ func TestLoadMachineKeyFailsOnMissingAndLoadsExisting(t *testing.T) {
 		t.Fatalf("expected LoadMachineKey to reject corrupt key file")
 	}
 }
+
+func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := Save(cfgPath, &Config{
+		HubURL:      "https://hub.example.com",
+		MachineID:   "m_roots",
+		MachineName: "box",
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	wantDefault := DefaultAllowedRoots()
+	if len(loaded.AllowedRoots) != len(wantDefault) || loaded.AllowedRoots[0] != wantDefault[0] {
+		t.Fatalf("expected default AllowedRoots %v, got %v", wantDefault, loaded.AllowedRoots)
+	}
+
+	// Explicit AllowedRoots must be preserved.
+	customRoot := filepath.Join(t.TempDir(), "custom")
+	cfgCustomPath := filepath.Join(t.TempDir(), "custom.yaml")
+	if err := Save(cfgCustomPath, &Config{
+		HubURL:       "https://hub.example.com",
+		MachineID:    "m_custom",
+		MachineName:  "box",
+		AllowedRoots: []string{customRoot},
+	}); err != nil {
+		t.Fatalf("Save custom: %v", err)
+	}
+	loadedCustom, err := Load(cfgCustomPath)
+	if err != nil {
+		t.Fatalf("Load custom: %v", err)
+	}
+	if len(loadedCustom.AllowedRoots) != 1 || loadedCustom.AllowedRoots[0] != customRoot {
+		t.Fatalf("expected explicit AllowedRoots [%s], got %v", customRoot, loadedCustom.AllowedRoots)
+	}
+
+	// Sensitive directory names and paths (including case-insensitivity and symlinks).
+	base := t.TempDir()
+	sshDir := filepath.Join(base, ".ssh")
+	normalDir := filepath.Join(base, "my-app")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir .ssh: %v", err)
+	}
+	if err := os.MkdirAll(normalDir, 0o755); err != nil {
+		t.Fatalf("mkdir my-app: %v", err)
+	}
+	linkToSSH := filepath.Join(base, "innocent-link")
+	if err := os.Symlink(sshDir, linkToSSH); err != nil {
+		t.Fatalf("symlink to .ssh: %v", err)
+	}
+
+	for _, p := range []string{
+		sshDir,
+		filepath.Join(sshDir, "keys"),
+		filepath.Join(base, ".SSH"),
+		filepath.Join(base, ".gnupg"),
+		filepath.Join(base, ".aws"),
+		filepath.Join(base, ".kube"),
+		filepath.Join(base, ".actrl"),
+		linkToSSH,
+		filepath.Join(linkToSSH, "nonexistent"),
+		"/etc",
+		"/etc/hosts",
+		"/private/etc/hosts",
+		"/proc/1",
+		"/sys/kernel",
+		"/dev/null",
+		"/var/db",
+		"/private/var/db/dslocal",
+	} {
+		if !IsSensitivePath(p) {
+			t.Fatalf("expected IsSensitivePath(%q) == true", p)
+		}
+	}
+
+	for _, p := range []string{
+		"/",
+		base,
+		normalDir,
+		filepath.Join(base, "etcetera"),
+		filepath.Join(base, ".config"),
+	} {
+		if IsSensitivePath(p) {
+			t.Fatalf("expected IsSensitivePath(%q) == false", p)
+		}
+	}
+}
+
+func TestManagedTmuxConfigDefaultsAndValidation(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := Save(cfgPath, &Config{
+		HubURL:    "https://hub.example.com",
+		MachineID: "m_tmux_cfg",
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !loaded.IsManagedTmuxAllowed() ||
+		loaded.EffectiveManagedTmuxSession() != DefaultManagedTmuxSession ||
+		loaded.EffectiveTmuxIdleReapSec() != DefaultTmuxIdleReapSec ||
+		loaded.EffectiveMaxManagedTmuxWindows() != DefaultMaxManagedTmuxWindows {
+		t.Fatalf("unexpected managed tmux defaults: %+v", loaded)
+	}
+
+	// Explicit allow_managed_tmux: false must persist and return false.
+	falseVal := false
+	loaded.AllowManagedTmux = &falseVal
+	if err := Save(cfgPath, loaded); err != nil {
+		t.Fatalf("Save allow_managed_tmux=false: %v", err)
+	}
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load allow_managed_tmux=false: %v", err)
+	}
+	if reloaded.IsManagedTmuxAllowed() {
+		t.Fatalf("expected IsManagedTmuxAllowed() == false")
+	}
+
+	// Unsafe managed_tmux_session names must be rejected.
+	for _, bad := range []string{"-flag", "bad:session", "bad.session", "space name"} {
+		if err := Save(cfgPath, &Config{
+			HubURL:             "https://hub.example.com",
+			MachineID:          "m_bad",
+			ManagedTmuxSession: bad,
+		}); err == nil {
+			t.Fatalf("expected invalid managed_tmux_session %q rejected", bad)
+		}
+	}
+}

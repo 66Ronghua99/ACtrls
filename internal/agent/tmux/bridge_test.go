@@ -248,3 +248,123 @@ esac
 		t.Fatalf("expected delete-buffer cleanup for %s, got %q", bufName, lines[1])
 	}
 }
+
+func TestExtractSessionIDFromArgsAndResolvePaneSessionIDs(t *testing.T) {
+	cases := []struct {
+		args string
+		want string
+	}{
+		{"agy --dangerously-skip-permissions --conversation=c5e92523-2a88-4ff8-aefd-65641b3350ea", "c5e92523-2a88-4ff8-aefd-65641b3350ea"},
+		{"/usr/local/bin/agy --resume conv-42 -p=hello", "conv-42"},
+		{"omp -p --mode=json -r omp-sess-1 -- hello", "omp-sess-1"},
+		{"kimi -S kimi-abc -p=hi", "kimi-abc"},
+		{"codex exec --sandbox workspace-write resume -- codex-s99 fix", "codex-s99"},
+		{"codex --sandbox workspace-write -- resume codex-spoofed", ""},
+		{"agy -i=please --conversation=c5e92523-2a88-4ff8-aefd-65641b3350ea", ""},
+		{"agy --conversation=c5e92523-2a88-4ff8-aefd-65641b3350ea -i=resume other-id", "c5e92523-2a88-4ff8-aefd-65641b3350ea"},
+		{"agy --dangerously-skip-permissions", ""},
+		{"cp -r src dst", "src"}, // Note: filtered out by matchesPaneCommand in resolvePaneSessionIDs!
+	}
+	for _, tc := range cases {
+		if got := ExtractSessionIDFromArgs(tc.args); got != tc.want {
+			t.Fatalf("ExtractSessionIDFromArgs(%q) = %q, want %q", tc.args, got, tc.want)
+		}
+	}
+
+	rawPanes := "%2\tac\tagy\t/Users/cory/codes/ACtrls\t1\t63142\n%0\tresearch\tagy\t/Users/cory/codes/ResearchNoter\t1\t77936\n"
+	panes := parsePaneList(rawPanes, map[string]int64{"ac": 1, "research": 2})
+	if len(panes) != 2 || panes[0].PanePID != 63142 || panes[1].PanePID != 77936 {
+		t.Fatalf("unexpected parsed panes: %+v", panes)
+	}
+
+	procs := parseProcessTable(`
+63142 1 -zsh
+20431 63142 agy --dangerously-skip-permissions --conversation=c5e92523-2a88-4ff8-aefd-65641b3350ea
+77936 1 -zsh
+78222 77936 agy --dangerously-skip-permissions
+79999 78222 cp -r src dst
+`)
+	resolvePaneSessionIDs(panes, procs)
+	if panes[0].BoundSessionID != "c5e92523-2a88-4ff8-aefd-65641b3350ea" {
+		t.Fatalf("pane %%2 expected bound session c5e92523..., got %q", panes[0].BoundSessionID)
+	}
+	if panes[1].BoundSessionID != "" {
+		t.Fatalf("pane %%0 must ignore child cp -r and remain unbound, got %q", panes[1].BoundSessionID)
+	}
+}
+
+func TestSpawnWindowAndKillWindowOwnershipGuards(t *testing.T) {
+	logPath := installFakeTmux(t, `
+echo "$*" >> "$LOG"
+case "$1" in
+  has-session)
+    exit 1
+    ;;
+  new-session)
+    echo "%14"
+    ;;
+  display-message)
+    if [ "$4" = "%14" ]; then
+      echo "actrls-managed"
+    else
+      echo "user-personal"
+    fi
+    ;;
+  kill-window)
+    exit 0
+    ;;
+esac
+`)
+
+	b := NewBridge()
+	ctx := context.Background()
+
+	// Rejects unsafe session names, relative workDir, and NUL bytes.
+	if _, err := b.SpawnWindow(ctx, "bad:name", "win", "/tmp", "codex", nil); err == nil {
+		t.Fatalf("expected SpawnWindow to reject bad session name")
+	}
+	if _, err := b.SpawnWindow(ctx, "actrls-managed", "win", "relative/dir", "codex", nil); err == nil {
+		t.Fatalf("expected SpawnWindow to reject relative workDir")
+	}
+	if _, err := b.SpawnWindow(ctx, "actrls-managed", "win", "/tmp", "codex", []string{"bad\x00arg"}); err == nil {
+		t.Fatalf("expected SpawnWindow to reject NUL byte arg")
+	}
+
+	// Valid spawn creates detached session and returns pane ID.
+	paneID, err := b.SpawnWindow(ctx, "actrls-managed", "agy/my repo", "/tmp/repo", "agy", []string{"-i=hello"})
+	if err != nil || paneID != "%14" {
+		t.Fatalf("SpawnWindow unexpected: paneID=%q err=%v", paneID, err)
+	}
+	// Empty args uses `env -- <bin>` so tmux never falls back to `/bin/sh -c`.
+	if _, err := b.SpawnWindow(ctx, "actrls-managed", "kimi-repo", "/tmp/repo", "/opt/my path/kimi", nil); err != nil {
+		t.Fatalf("SpawnWindow empty args failed: %v", err)
+	}
+
+	// KillWindow REFUSES to kill pane %9 belonging to user-personal session!
+	if err := b.KillWindow(ctx, "actrls-managed", "%9"); err == nil || !strings.Contains(err.Error(), "refusing to kill") {
+		t.Fatalf("expected KillWindow refusal for user-personal pane, got %v", err)
+	}
+
+	// KillWindow succeeds for pane %14 belonging to actrls-managed session.
+	if err := b.KillWindow(ctx, "actrls-managed", "%14"); err != nil {
+		t.Fatalf("KillWindow(%s) failed: %v", paneID, err)
+	}
+
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read tmux log: %v", err)
+	}
+	logStr := string(logBytes)
+	if !strings.Contains(logStr, "new-session -d -P -F #{pane_id} -s actrls-managed -c /tmp/repo -n agy-my-repo -- agy -i=hello") {
+		t.Fatalf("unexpected new-session argv in log:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "-- env -- /opt/my path/kimi") {
+		t.Fatalf("expected empty-args SpawnWindow to wrap binary with env --, got:\n%s", logStr)
+	}
+	if strings.Contains(logStr, "kill-window -t %9") {
+		t.Fatalf("kill-window must NEVER be invoked on personal pane %%9:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "kill-window -t %14") {
+		t.Fatalf("expected kill-window -t %%14 in log:\n%s", logStr)
+	}
+}

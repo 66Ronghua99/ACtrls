@@ -27,7 +27,10 @@ const (
 	runningStaleWindow = 5 * time.Minute
 )
 
-var _ adapters.AgentAdapter = (*Adapter)(nil)
+var (
+	_ adapters.AgentAdapter       = (*Adapter)(nil)
+	_ adapters.InteractiveAdapter = (*Adapter)(nil)
+)
 
 type Adapter struct {
 	brainRoot string
@@ -226,7 +229,7 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 				rec.Status = "running"
 			}
 		}
-		if strings.TrimSpace(rec.ProjectPath) == "" || !adapters.IsUnderAnyRoot(rec.ProjectPath, allowedRoots) {
+		if strings.TrimSpace(rec.ProjectPath) == "" || !adapters.IsProjectPathAllowed(rec.ProjectPath, allowedRoots) {
 			continue
 		}
 		out = append(out, *rec)
@@ -414,6 +417,47 @@ func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string,
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = projectPath
 	return cmd, nil
+}
+
+func (a *Adapter) InteractiveNewSessionSpec(projectPath, prompt string, opts adapters.PromptOptions) (adapters.InteractiveLaunchSpec, error) {
+	if strings.TrimSpace(projectPath) == "" {
+		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("project path is required")
+	}
+	if strings.ContainsRune(prompt, 0) {
+		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("prompt must not contain NUL byte")
+	}
+	bin := a.binary
+	if p := strings.TrimSpace(opts.Policy.BinaryPath); p != "" {
+		bin = p
+	}
+	args := append(a.buildPermissionArgs(opts), "-i="+prompt)
+	return adapters.InteractiveLaunchSpec{
+		Binary:               bin,
+		Args:                 args,
+		NeedsPromptInjection: false,
+	}, nil
+}
+
+func (a *Adapter) InteractiveResumeSpec(rec adapters.SessionRecord, prompt string, opts adapters.PromptOptions) (adapters.InteractiveLaunchSpec, error) {
+	if err := validateSessionID(rec.SessionID); err != nil {
+		return adapters.InteractiveLaunchSpec{}, err
+	}
+	if strings.TrimSpace(rec.ProjectPath) == "" {
+		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("project path is required")
+	}
+	if strings.ContainsRune(prompt, 0) {
+		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("prompt must not contain NUL byte")
+	}
+	bin := a.binary
+	if p := strings.TrimSpace(opts.Policy.BinaryPath); p != "" {
+		bin = p
+	}
+	args := append(a.buildPermissionArgs(opts), "--conversation="+rec.SessionID, "-i="+prompt)
+	return adapters.InteractiveLaunchSpec{
+		Binary:               bin,
+		Args:                 args,
+		NeedsPromptInjection: false,
+	}, nil
 }
 
 func validateSessionID(id string) error {

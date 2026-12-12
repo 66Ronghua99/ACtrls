@@ -25,6 +25,10 @@ const (
 	ModeControl  = "control"
 	ModeReadOnly = "readonly"
 
+	DefaultManagedTmuxSession    = "actrls-managed"
+	DefaultTmuxIdleReapSec       = 86400 // 24 hours
+	DefaultMaxManagedTmuxWindows = 8
+
 	maxEnrollResponseBytes = 1 << 20 // 1 MiB
 )
 
@@ -43,9 +47,240 @@ type Config struct {
 	AllowedRoots     []string             `yaml:"allowed_roots"`
 	EnabledCLIs      []string             `yaml:"enabled_clis"`
 	CLIPolicies      map[string]CLIPolicy `yaml:"cli_policies"`
-	IdleThresholdSec int                  `yaml:"idle_threshold_sec"`
-	GraceWindowSec   int                  `yaml:"grace_window_sec"`
-	SecretDenyGlobs  []string             `yaml:"secret_deny_globs"`
+	IdleThresholdSec      int      `yaml:"idle_threshold_sec"`
+	GraceWindowSec        int      `yaml:"grace_window_sec"`
+	SecretDenyGlobs       []string `yaml:"secret_deny_globs"`
+	AllowManagedTmux      *bool    `yaml:"allow_managed_tmux,omitempty"`
+	ManagedTmuxSession    string   `yaml:"managed_tmux_session,omitempty"`
+	TmuxIdleReapSec       int      `yaml:"tmux_idle_reap_sec,omitempty"`
+	MaxManagedTmuxWindows int      `yaml:"max_managed_tmux_windows,omitempty"`
+}
+
+// IsManagedTmuxAllowed reports whether ACtrls-managed tmux window spawning is enabled.
+// Defaults to true when omitted from config.yaml.
+func (c *Config) IsManagedTmuxAllowed() bool {
+	if c == nil {
+		return false
+	}
+	if c.AllowManagedTmux == nil {
+		return true
+	}
+	return *c.AllowManagedTmux
+}
+
+// EffectiveManagedTmuxSession returns the configured dedicated tmux session name or default.
+func (c *Config) EffectiveManagedTmuxSession() string {
+	if c == nil || strings.TrimSpace(c.ManagedTmuxSession) == "" {
+		return DefaultManagedTmuxSession
+	}
+	return strings.TrimSpace(c.ManagedTmuxSession)
+}
+
+// EffectiveTmuxIdleReapSec returns the configured idle TTL in seconds or the 24h default.
+func (c *Config) EffectiveTmuxIdleReapSec() int {
+	if c == nil || c.TmuxIdleReapSec <= 0 {
+		return DefaultTmuxIdleReapSec
+	}
+	return c.TmuxIdleReapSec
+}
+
+// EffectiveMaxManagedTmuxWindows returns the configured managed tmux window cap or default.
+func (c *Config) EffectiveMaxManagedTmuxWindows() int {
+	if c == nil || c.MaxManagedTmuxWindows <= 0 {
+		return DefaultMaxManagedTmuxWindows
+	}
+	return c.MaxManagedTmuxWindows
+}
+
+// ValidateTmuxSessionName ensures a tmux session name is safe (ASCII alnum, '-', '_', no leading '-').
+func ValidateTmuxSessionName(name string) error {
+	if len(name) == 0 || len(name) > 64 {
+		return fmt.Errorf("invalid managed_tmux_session %q: length must be 1..64", name)
+	}
+	if name[0] == '-' {
+		return fmt.Errorf("invalid managed_tmux_session %q: must not start with '-'", name)
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+			return fmt.Errorf("invalid managed_tmux_session %q: forbidden character %q", name, ch)
+		}
+	}
+	return nil
+}
+
+func DefaultAllowedRoots() []string {
+	return []string{string(filepath.Separator)}
+}
+
+var defaultDeniedDirNames = map[string]bool{
+	".ssh":       true,
+	".gnupg":     true,
+	".aws":       true,
+	".kube":      true,
+	".actrl":     true,
+	".docker":    true,
+	".azure":     true,
+	".claude":    true,
+	".codex":     true,
+	".gemini":    true,
+	".omp":       true,
+	".kimi-code": true,
+}
+
+var defaultDeniedDirNameList = []string{
+	".ssh",
+	".gnupg",
+	".aws",
+	".kube",
+	".actrl",
+	".docker",
+	".azure",
+	".claude",
+	".codex",
+	".gemini",
+	".omp",
+	".kimi-code",
+}
+
+var defaultDeniedPathPrefixes = []string{
+	"/etc",
+	"/private/etc",
+	"/proc",
+	"/sys",
+	"/dev",
+	"/var/db",
+	"/private/var/db",
+	"/root",
+	"/private/var/root",
+}
+
+var defaultDeniedSubpaths = []string{
+	"/.config/gh",
+	"/.config/gcloud",
+	"/library/keychains",
+}
+
+// DefaultDeniedDirNames returns a defensive copy of built-in sensitive
+// directory names that must never be exposed in file viewers, git diffs,
+// directory listings, or project sessions.
+func DefaultDeniedDirNames() []string {
+	out := make([]string, len(defaultDeniedDirNameList))
+	copy(out, defaultDeniedDirNameList)
+	return out
+}
+
+// DefaultDeniedSubpaths returns built-in multi-segment sensitive directory
+// subpaths (without leading slash) for pathspec exclusions.
+func DefaultDeniedSubpaths() []string {
+	return []string{
+		".config/gh",
+		".config/gcloud",
+		"library/keychains",
+	}
+}
+
+// IsSensitiveDirName reports whether a single directory name is a built-in
+// sensitive credential or daemon config directory that must never be exposed.
+func IsSensitiveDirName(name string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(name))
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return false
+	}
+	return defaultDeniedDirNames[trimmed]
+}
+
+// IsSensitivePath reports whether path (checked as both its cleaned/absolute
+// form and its symlink-resolved form, including dangling symlinks) traverses
+// any built-in sensitive credential directory or system prefix.
+func IsSensitivePath(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return false
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return true
+	}
+	abs = filepath.Clean(abs)
+	if isSensitiveCleanPath(abs) {
+		return true
+	}
+	if resolved, ok := resolvePathWithDeepestAncestor(abs, 0); ok && resolved != abs {
+		if isSensitiveCleanPath(resolved) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSensitiveCleanPath(cleanAbs string) bool {
+	slash := filepath.ToSlash(cleanAbs)
+	lowerSlash := strings.ToLower(slash)
+	for _, prefix := range defaultDeniedPathPrefixes {
+		if lowerSlash == prefix || strings.HasPrefix(lowerSlash, prefix+"/") {
+			return true
+		}
+	}
+	for _, sub := range defaultDeniedSubpaths {
+		if strings.HasSuffix(lowerSlash, sub) || strings.Contains(lowerSlash, sub+"/") {
+			return true
+		}
+	}
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if IsSensitiveDirName(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+const maxDanglingSymlinkHops = 16
+
+func resolvePathWithDeepestAncestor(cleanAbs string, depth int) (string, bool) {
+	if depth > maxDanglingSymlinkHops {
+		return cleanAbs, false
+	}
+	if eval, err := filepath.EvalSymlinks(cleanAbs); err == nil {
+		return filepath.Clean(eval), true
+	}
+	cur := cleanAbs
+	var tail []string
+	for {
+		if info, err := os.Lstat(cur); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, readErr := os.Readlink(cur)
+			if readErr == nil && strings.TrimSpace(linkTarget) != "" {
+				next := linkTarget
+				if !filepath.IsAbs(next) {
+					next = filepath.Join(filepath.Dir(cur), next)
+				}
+				parts := make([]string, 0, len(tail)+1)
+				parts = append(parts, filepath.Clean(next))
+				for i := len(tail) - 1; i >= 0; i-- {
+					parts = append(parts, tail[i])
+				}
+				rejoined := filepath.Clean(filepath.Join(parts...))
+				return resolvePathWithDeepestAncestor(rejoined, depth+1)
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleanAbs, true
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if eval, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, eval)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), true
+		}
+	}
 }
 
 func DefaultSecretDenyGlobs() []string {
@@ -53,6 +288,9 @@ func DefaultSecretDenyGlobs() []string {
 		".env*", "*.pem", "*.key", "*.p12", "*.pfx",
 		"id_rsa*", "id_ed25519*",
 		".npmrc", ".netrc", "credentials", "credentials.json",
+		"credentials.toml", "*credentials*.json",
+		".git-credentials", ".pypirc", ".vault-token", ".claude.json",
+		".zsh_history", ".bash_history", ".sh_history",
 	}
 }
 
@@ -111,6 +349,27 @@ func validateAndApplyDefaults(cfg *Config) error {
 	}
 	if cfg.GraceWindowSec <= 0 {
 		cfg.GraceWindowSec = 25
+	}
+	if cfg.AllowManagedTmux == nil {
+		v := true
+		cfg.AllowManagedTmux = &v
+	}
+	if strings.TrimSpace(cfg.ManagedTmuxSession) == "" {
+		cfg.ManagedTmuxSession = DefaultManagedTmuxSession
+	} else {
+		cfg.ManagedTmuxSession = strings.TrimSpace(cfg.ManagedTmuxSession)
+	}
+	if err := ValidateTmuxSessionName(cfg.ManagedTmuxSession); err != nil {
+		return err
+	}
+	if cfg.TmuxIdleReapSec <= 0 {
+		cfg.TmuxIdleReapSec = DefaultTmuxIdleReapSec
+	}
+	if cfg.MaxManagedTmuxWindows <= 0 {
+		cfg.MaxManagedTmuxWindows = DefaultMaxManagedTmuxWindows
+	}
+	if len(cfg.AllowedRoots) == 0 {
+		cfg.AllowedRoots = DefaultAllowedRoots()
 	}
 	if len(cfg.SecretDenyGlobs) == 0 {
 		cfg.SecretDenyGlobs = DefaultSecretDenyGlobs()
@@ -330,8 +589,7 @@ func Enroll(ctx context.Context, opts EnrollOptions) (*Config, error) {
 
 	roots := opts.AllowedRoots
 	if len(roots) == 0 {
-		home, _ := os.UserHomeDir()
-		roots = []string{filepath.Join(home, "codes")}
+		roots = DefaultAllowedRoots()
 	}
 	clis := opts.EnabledCLIs
 	if len(clis) == 0 {

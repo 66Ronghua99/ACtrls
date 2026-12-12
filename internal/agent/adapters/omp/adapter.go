@@ -18,7 +18,10 @@ import (
 	"github.com/cory/actrls/internal/protocol"
 )
 
-var _ adapters.AgentAdapter = (*Adapter)(nil)
+var (
+	_ adapters.AgentAdapter       = (*Adapter)(nil)
+	_ adapters.InteractiveAdapter = (*Adapter)(nil)
+)
 
 type Adapter struct {
 	sessionsRoot string
@@ -67,7 +70,7 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 		if perr != nil || rec == nil || strings.TrimSpace(rec.SessionID) == "" {
 			return nil
 		}
-		if !adapters.IsUnderAnyRoot(rec.ProjectPath, allowedRoots) {
+		if !adapters.IsProjectPathAllowed(rec.ProjectPath, allowedRoots) {
 			return nil
 		}
 		out = append(out, *rec)
@@ -299,4 +302,45 @@ func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string,
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = projectPath
 	return cmd, nil
+}
+
+func (a *Adapter) InteractiveNewSessionSpec(projectPath, prompt string, opts adapters.PromptOptions) (adapters.InteractiveLaunchSpec, error) {
+	if strings.TrimSpace(projectPath) == "" {
+		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("omp: project path is required")
+	}
+	if strings.ContainsRune(prompt, 0) {
+		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("omp: prompt must not contain NUL byte")
+	}
+	bin := a.binary
+	if opts.Policy.BinaryPath != "" {
+		bin = opts.Policy.BinaryPath
+	}
+	args := []string{"--approval-mode=" + a.approvalMode(opts), "--cwd=" + projectPath}
+	return adapters.InteractiveLaunchSpec{
+		Binary:               bin,
+		Args:                 args,
+		NeedsPromptInjection: true,
+	}, nil
+}
+
+func (a *Adapter) InteractiveResumeSpec(rec adapters.SessionRecord, prompt string, opts adapters.PromptOptions) (adapters.InteractiveLaunchSpec, error) {
+	if err := validateSessionID(rec.SessionID); err != nil {
+		return adapters.InteractiveLaunchSpec{}, err
+	}
+	if strings.TrimSpace(rec.ProjectPath) == "" {
+		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("omp: project path is required")
+	}
+	if strings.ContainsRune(prompt, 0) {
+		return adapters.InteractiveLaunchSpec{}, fmt.Errorf("omp: prompt must not contain NUL byte")
+	}
+	bin := a.binary
+	if opts.Policy.BinaryPath != "" {
+		bin = opts.Policy.BinaryPath
+	}
+	args := []string{"--approval-mode=" + a.approvalMode(opts), "--cwd=" + rec.ProjectPath, "-r", rec.SessionID}
+	return adapters.InteractiveLaunchSpec{
+		Binary:               bin,
+		Args:                 args,
+		NeedsPromptInjection: true,
+	}, nil
 }

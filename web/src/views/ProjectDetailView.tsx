@@ -1,9 +1,10 @@
-import React, { useMemo } from "react";
-import { ArrowLeft, Bot, Pin, Plus } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { ArrowLeft, Bot, Clock, Pin, Plus } from "lucide-react";
 import type { MachineInfo, SessionSummary } from "@actrls/protocol";
 import {
   filterProjectSessions,
   formatRelativeTime,
+  isSessionActiveInWindow,
   recencyTimestamp,
   sessionCompositeKey,
   shortenPath,
@@ -41,6 +42,12 @@ export function ProjectDetailView({
   onTogglePin,
   onOpenNewSession,
 }: Props) {
+  const [showInactive, setShowInactive] = useState(false);
+
+  useEffect(() => {
+    setShowInactive(false);
+  }, [machineId, projectId]);
+
   const projectAll = useMemo(
     () => sessions.filter((s) => s.machine_id === machineId && s.project_id === projectId),
     [sessions, machineId, projectId]
@@ -51,13 +58,50 @@ export function ProjectDetailView({
     [projectAll]
   );
 
+  const nowSec = useMemo(
+    () => Math.floor(Date.now() / 1000),
+    // Refresh timestamp snapshot whenever sessions or active filters change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sessions, machineId, projectId, agentFilter, showAutomated, showInactive]
+  );
+
+  const scopedForActivity = useMemo(
+    () => (showAutomated ? projectAll : projectAll.filter((s) => !s.is_automated)),
+    [projectAll, showAutomated]
+  );
+
+  const totalActiveCount = useMemo(
+    () => scopedForActivity.filter((s) => isSessionActiveInWindow(s, nowSec)).length,
+    [scopedForActivity, nowSec]
+  );
+
+  const totalInactiveCount = scopedForActivity.length - totalActiveCount;
+  const effectiveShowInactive = showInactive || (totalActiveCount === 0 && totalInactiveCount > 0);
+
   const availableAgents = useMemo(() => {
-    const source = showAutomated ? projectAll : projectAll.filter((s) => !s.is_automated);
+    const source = effectiveShowInactive
+      ? scopedForActivity
+      : scopedForActivity.filter((s) => isSessionActiveInWindow(s, nowSec));
     return Array.from(new Set(source.map((s) => s.agent_type))).sort();
-  }, [projectAll, showAutomated]);
+  }, [scopedForActivity, effectiveShowInactive, nowSec]);
 
   const effectiveAgentFilter =
     agentFilter === "all" || availableAgents.includes(agentFilter) ? agentFilter : "all";
+
+  const scopedForAgent = useMemo(
+    () =>
+      effectiveAgentFilter === "all"
+        ? scopedForActivity
+        : scopedForActivity.filter((s) => s.agent_type === effectiveAgentFilter),
+    [scopedForActivity, effectiveAgentFilter]
+  );
+
+  const activeCount = useMemo(
+    () => scopedForAgent.filter((s) => isSessionActiveInWindow(s, nowSec)).length,
+    [scopedForAgent, nowSec]
+  );
+
+  const inactiveCount = scopedForAgent.length - activeCount;
 
   const visibleSessions = useMemo(
     () =>
@@ -66,8 +110,10 @@ export function ProjectDetailView({
         projectId,
         agentFilter: effectiveAgentFilter,
         showAutomated,
+        showInactive: effectiveShowInactive,
+        nowSec,
       }),
-    [sessions, machineId, projectId, effectiveAgentFilter, showAutomated]
+    [sessions, machineId, projectId, effectiveAgentFilter, showAutomated, effectiveShowInactive, nowSec]
   );
 
   const meta = projectAll[0];
@@ -147,21 +193,38 @@ export function ProjectDetailView({
             ))}
           </div>
 
-          {automatedCount > 0 && (
-            <button
-              type="button"
-              onClick={onToggleShowAutomated}
-              aria-pressed={showAutomated}
-              className={`shrink-0 min-h-9 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition tabular-nums ${
-                showAutomated
-                  ? "border-white/[0.18] bg-white/[0.09] text-zinc-100"
-                  : "border-white/[0.07] text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              <Bot className="h-3.5 w-3.5" />
-              <span>Auto ({automatedCount})</span>
-            </button>
-          )}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {inactiveCount > 0 && activeCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowInactive((v) => !v)}
+                aria-pressed={showInactive}
+                className={`shrink-0 min-h-9 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition tabular-nums ${
+                  showInactive
+                    ? "border-white/[0.18] bg-white/[0.09] text-zinc-100"
+                    : "border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Clock className="h-3.5 w-3.5" />
+                <span>&gt;30d ({inactiveCount})</span>
+              </button>
+            )}
+            {automatedCount > 0 && (
+              <button
+                type="button"
+                onClick={onToggleShowAutomated}
+                aria-pressed={showAutomated}
+                className={`shrink-0 min-h-9 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition tabular-nums ${
+                  showAutomated
+                    ? "border-white/[0.18] bg-white/[0.09] text-zinc-100"
+                    : "border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Bot className="h-3.5 w-3.5" />
+                <span>Auto ({automatedCount})</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -170,15 +233,26 @@ export function ProjectDetailView({
         {visibleSessions.length === 0 ? (
           <div className="rounded-xl border border-white/[0.06] bg-[#111318] px-6 py-10 text-center space-y-2">
             <p className="text-sm font-medium text-zinc-300">No matching sessions</p>
-            {automatedCount > 0 && !showAutomated && (
-              <button
-                type="button"
-                onClick={onToggleShowAutomated}
-                className="text-xs text-zinc-400 hover:text-zinc-100 underline"
-              >
-                Show {automatedCount} automated / subagent sessions
-              </button>
-            )}
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              {inactiveCount > 0 && !effectiveShowInactive && (
+                <button
+                  type="button"
+                  onClick={() => setShowInactive(true)}
+                  className="text-xs text-zinc-400 hover:text-zinc-100 underline"
+                >
+                  Show {inactiveCount} sessions older than 30 days
+                </button>
+              )}
+              {automatedCount > 0 && !showAutomated && (
+                <button
+                  type="button"
+                  onClick={onToggleShowAutomated}
+                  className="text-xs text-zinc-400 hover:text-zinc-100 underline"
+                >
+                  Show {automatedCount} automated / subagent sessions
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div className="rounded-xl border border-white/[0.06] bg-[#111318] divide-y divide-white/[0.05] overflow-hidden">

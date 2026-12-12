@@ -255,7 +255,12 @@ export class ACtrlsClient {
   }
 
   async streamSessions(
-    onMachineChunk: (machineId: string, mode: string, sessions: SessionSummary[]) => void,
+    onMachineChunk: (
+      machineId: string,
+      mode: string,
+      sessions: SessionSummary[],
+      caps?: { tmux_available?: boolean; allow_managed_tmux?: boolean }
+    ) => void,
     signal?: AbortSignal
   ): Promise<void> {
     const resp = await this.fetchWithAuth(`${this.baseURL}/api/machines/sessions/stream`, {
@@ -273,13 +278,22 @@ export class ACtrlsClient {
       try {
         const chunk = JSON.parse(line) as {
           machine_id?: string;
-          data?: { mode?: string; sessions?: SessionSummary[] };
+          data?: {
+            mode?: string;
+            sessions?: SessionSummary[];
+            tmux_available?: boolean;
+            allow_managed_tmux?: boolean;
+          };
         };
         if (chunk.machine_id && Array.isArray(chunk.data?.sessions)) {
           onMachineChunk(
             chunk.machine_id,
             chunk.data.mode ?? "control",
-            chunk.data.sessions
+            chunk.data.sessions,
+            {
+              tmux_available: chunk.data.tmux_available,
+              allow_managed_tmux: chunk.data.allow_managed_tmux,
+            }
           );
         }
       } catch {

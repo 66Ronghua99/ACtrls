@@ -90,6 +90,9 @@ export function App() {
   const sessionsRef = useRef<Record<string, SessionSummary[]>>({});
   sessionsRef.current = sessionsByMachine;
 
+  const machinesRef = useRef<MachineInfo[]>([]);
+  machinesRef.current = machines;
+
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef<Record<string, number>>({});
   const prevMainViewKeyRef = useRef<string>("");
@@ -160,7 +163,19 @@ export function App() {
       const ms = await client.listMachines(abortCtrl.signal);
       if (abortCtrl.signal.aborted || epoch !== refreshEpochRef.current) return;
 
-      let latestMachines = ms;
+      // Preserve runtime capabilities (mode, tmux_available, allow_managed_tmux)
+      // from previous machine chunks while streaming fresh summaries so toggles never flicker off.
+      const prevByID = new Map(machinesRef.current.map((m) => [m.machine_id, m]));
+      let latestMachines = ms.map((m) => {
+        const prev = prevByID.get(m.machine_id);
+        if (!prev || !m.online) return m;
+        return {
+          ...m,
+          mode: m.mode ?? prev.mode,
+          tmux_available: m.tmux_available ?? prev.tmux_available,
+          allow_managed_tmux: m.allow_managed_tmux ?? prev.allow_managed_tmux,
+        };
+      });
       const nextSessions: Record<string, SessionSummary[]> = { ...sessionsRef.current };
       const validIds = new Set(ms.map((m) => m.machine_id));
       for (const id of Object.keys(nextSessions)) {
@@ -169,14 +184,21 @@ export function App() {
         }
       }
 
-      setMachines(ms);
+      setMachines(latestMachines);
       setSessionsByMachine(nextSessions);
 
-      await client.streamSessions((machineId, mode, list) => {
+      await client.streamSessions((machineId, mode, list, caps) => {
         if (abortCtrl.signal.aborted || epoch !== refreshEpochRef.current) return;
         const normalizedMode = mode === "readonly" ? "readonly" : "control";
         latestMachines = latestMachines.map((m) =>
-          m.machine_id === machineId ? { ...m, mode: normalizedMode } : m
+          m.machine_id === machineId
+            ? {
+                ...m,
+                mode: normalizedMode,
+                tmux_available: caps?.tmux_available,
+                allow_managed_tmux: caps?.allow_managed_tmux,
+              }
+            : m
         );
         nextSessions[machineId] = list;
         setMachines(latestMachines);
@@ -609,6 +631,12 @@ export function App() {
                 client={client}
                 vault={vault}
                 session={syncedActiveSession}
+                canLaunchManagedTmux={Boolean(
+                  machines.find((m) => m.machine_id === syncedActiveSession.machine_id)
+                    ?.tmux_available &&
+                    machines.find((m) => m.machine_id === syncedActiveSession.machine_id)
+                      ?.allow_managed_tmux !== false
+                )}
                 pinnedSessions={pinnedSessions}
                 onBack={handleBackFromSession}
                 onSelectSession={(s) => handleSelectSession(s, nav.returnTo)}

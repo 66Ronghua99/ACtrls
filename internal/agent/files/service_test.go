@@ -541,3 +541,239 @@ func TestGitDiffSecurityBoundaries(t *testing.T) {
 		t.Fatalf("expected GitDiff on credentials dir blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
 	}
 }
+
+func TestListDirsSecurityAndMetadata(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+
+	for _, sub := range []string{
+		"beta",
+		"Alpha/.git",
+		".hidden-dir",
+		".ssh",
+		".actrl",
+		"credentials",
+		".envdir",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", sub, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "plain.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatalf("write plain.txt: %v", err)
+	}
+	// Symlinks: escape outside root, secret target, dangling, and benign internal dir.
+	if err := os.Symlink(outside, filepath.Join(root, "escape-link")); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, ".ssh"), filepath.Join(root, "ssh-link")); err != nil {
+		t.Fatalf("symlink ssh-link: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, "missing"), filepath.Join(root, "dangling-link")); err != nil {
+		t.Fatalf("symlink dangling: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, "beta"), filepath.Join(root, "beta-link")); err != nil {
+		t.Fatalf("symlink beta-link: %v", err)
+	}
+
+	svc := newTestService(t, root)
+	rootReal, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("EvalSymlinks root: %v", err)
+	}
+
+	// 1. Default empty path falls back to allowed root when $HOME is outside allowed roots.
+	resp, rpcErr := svc.ListDirs("", false)
+	if rpcErr != nil {
+		t.Fatalf("ListDirs empty path: %v", rpcErr)
+	}
+	if resp.CurrentPath != rootReal {
+		t.Fatalf("CurrentPath = %q, want %q", resp.CurrentPath, rootReal)
+	}
+	if resp.ParentPath != "" {
+		t.Fatalf("expected empty ParentPath at allowed root boundary, got %q", resp.ParentPath)
+	}
+
+	wantNames := []string{"Alpha", "beta", "beta-link"}
+	if len(resp.Entries) != len(wantNames) {
+		t.Fatalf("unexpected entries (showHidden=false): %+v", resp.Entries)
+	}
+	for i, want := range wantNames {
+		if resp.Entries[i].Name != want {
+			t.Fatalf("entry[%d] name=%q, want %q", i, resp.Entries[i].Name, want)
+		}
+	}
+	if !resp.Entries[0].IsGitRepo || resp.Entries[1].IsGitRepo {
+		t.Fatalf("unexpected IsGitRepo flags: %+v", resp.Entries)
+	}
+
+	// 2. showHidden=true reveals .hidden-dir, but STILL excludes .ssh, .actrl, .envdir, credentials, escape-link, ssh-link.
+	respHidden, rpcErr := svc.ListDirs(root, true)
+	if rpcErr != nil {
+		t.Fatalf("ListDirs showHidden=true: %v", rpcErr)
+	}
+	names := make(map[string]bool, len(respHidden.Entries))
+	for _, e := range respHidden.Entries {
+		names[e.Name] = true
+	}
+	if !names[".hidden-dir"] {
+		t.Fatalf("expected .hidden-dir visible when showHidden=true, got %+v", respHidden.Entries)
+	}
+	for _, forbidden := range []string{".ssh", ".actrl", ".envdir", "credentials", "escape-link", "ssh-link", "dangling-link", "plain.txt"} {
+		if names[forbidden] {
+			t.Fatalf("expected %q excluded from ListDirs, got %+v", forbidden, respHidden.Entries)
+		}
+	}
+
+	// 3. Navigating into child reports ParentPath pointing back to rootReal.
+	subResp, rpcErr := svc.ListDirs(filepath.Join(root, "Alpha"), false)
+	if rpcErr != nil {
+		t.Fatalf("ListDirs Alpha: %v", rpcErr)
+	}
+	if subResp.ParentPath != rootReal {
+		t.Fatalf("expected ParentPath=%q, got %q", rootReal, subResp.ParentPath)
+	}
+
+	// 4. Direct access to sensitive/secret/outside/non-dir/relative/missing paths rejected.
+	for _, forbidden := range []string{
+		outside,
+		filepath.Join(root, ".ssh"),
+		filepath.Join(root, ".actrl"),
+		filepath.Join(root, "credentials"),
+		filepath.Join(root, ".envdir"),
+		filepath.Join(root, "escape-link"),
+		filepath.Join(root, "ssh-link"),
+	} {
+		if _, rpcErr := svc.ListDirs(forbidden, true); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected ERR_PATH_FORBIDDEN for %q, got %v", forbidden, rpcErr)
+		}
+	}
+	if _, rpcErr := svc.ListDirs("relative/path", false); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for relative path, got %v", rpcErr)
+	}
+	if _, rpcErr := svc.ListDirs(filepath.Join(root, "plain.txt"), false); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for file path, got %v", rpcErr)
+	}
+	if _, rpcErr := svc.ListDirs(filepath.Join(root, "does-not-exist"), false); rpcErr == nil || rpcErr.Code != protocol.ErrNotFound {
+		t.Fatalf("expected ERR_NOT_FOUND for missing dir, got %v", rpcErr)
+	}
+
+	// 5. File viewer (ListTree, ReadFile, GitDiff) rejects "/" and relative project paths.
+	rootSvc := newTestService(t, "/")
+	if _, rpcErr := rootSvc.ListTree("/", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ListTree('/') blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+	}
+	if _, rpcErr := rootSvc.ListTree("relative/proj", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ListTree(relative) rejected with ERR_BAD_REQUEST, got %v", rpcErr)
+	}
+	// ListDirs('/') is allowed and omits sensitive system dirs (/etc, /dev, /proc, /sys).
+	if fsRootResp, rpcErr := rootSvc.ListDirs("/", false); rpcErr != nil {
+		t.Fatalf("expected ListDirs('/') allowed under '/', got %v", rpcErr)
+	} else {
+		for _, e := range fsRootResp.Entries {
+			if e.Name == "etc" || e.Name == "dev" || e.Name == "proc" || e.Name == "sys" {
+				t.Fatalf("ListDirs('/') leaked sensitive system dir %q", e.Name)
+			}
+		}
+	}
+	// Pre-symlink sensitive name inside project (symlink named .ssh -> benign dir) blocked by resolveSafePath.
+	benignDir := filepath.Join(root, "Alpha")
+	if err := os.WriteFile(filepath.Join(benignDir, "ok.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatalf("write ok.txt: %v", err)
+	}
+	sshAlias := filepath.Join(benignDir, ".ssh")
+	if err := os.Symlink(filepath.Join(root, "beta"), sshAlias); err != nil {
+		t.Fatalf("symlink .ssh alias: %v", err)
+	}
+	if _, rpcErr := svc.ListTree(benignDir, ".ssh", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected symlink named .ssh blocked in ListTree, got %v", rpcErr)
+	}
+
+	// 6. Tilde expansion in ListDirs works and still blocks sensitive targets like ~/.ssh.
+	fakeHome := filepath.Join(root, "fakehome")
+	if err := os.MkdirAll(filepath.Join(fakeHome, "work"), 0o755); err != nil {
+		t.Fatalf("mkdir fakehome/work: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".ssh"), 0o700); err != nil {
+		t.Fatalf("mkdir fakehome/.ssh: %v", err)
+	}
+	t.Setenv("HOME", fakeHome)
+	tildeResp, rpcErr := svc.ListDirs("~/work", false)
+	if rpcErr != nil || !strings.HasSuffix(tildeResp.CurrentPath, filepath.Join("fakehome", "work")) {
+		t.Fatalf("expected ListDirs('~/work') to resolve fakehome/work, got %+v err=%v", tildeResp, rpcErr)
+	}
+	if _, rpcErr := svc.ListDirs("~/.ssh", true); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ListDirs('~/.ssh') blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+	}
+	if _, rpcErr := svc.ListDirs("~/work/../.ssh", true); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ListDirs('~/work/../.ssh') blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+	}
+}
+
+func TestListDirsTruncationAndGitDiffExcludesSensitiveDirs(t *testing.T) {
+	root := t.TempDir()
+	manyDir := filepath.Join(root, "many")
+	if err := os.MkdirAll(manyDir, 0o755); err != nil {
+		t.Fatalf("mkdir many: %v", err)
+	}
+	for i := 0; i < MaxDirListEntries+5; i++ {
+		sub := filepath.Join(manyDir, "dir-"+string(rune('a'+(i/26)%26))+string(rune('a'+i%26))+"-"+strings.Repeat("x", i/676))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatalf("mkdir sub %d: %v", i, err)
+		}
+	}
+	svc := newTestService(t, root)
+	resp, rpcErr := svc.ListDirs(manyDir, false)
+	if rpcErr != nil {
+		t.Fatalf("ListDirs many: %v", rpcErr)
+	}
+	if !resp.Truncated || len(resp.Entries) != MaxDirListEntries {
+		t.Fatalf("expected truncated=%v len=%d, got truncated=%v len=%d", true, MaxDirListEntries, resp.Truncated, len(resp.Entries))
+	}
+
+	if _, err := exec.LookPath("git"); err != nil {
+		return
+	}
+	repo := filepath.Join(root, "dotrepo")
+	for _, d := range []string{".ssh", ".kube", ".actrl", ".config/gh"} {
+		if err := os.MkdirAll(filepath.Join(repo, d), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	_ = os.WriteFile(filepath.Join(repo, "readme.txt"), []byte("v1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, ".ssh", "config"), []byte("Host old\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, ".kube", "config"), []byte("token: old-kube\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, ".actrl", "config.yaml"), []byte("machine_id: old\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, ".config", "gh", "hosts.yml"), []byte("oauth_token: old-gh\n"), 0o600)
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	_ = os.WriteFile(filepath.Join(repo, "readme.txt"), []byte("v2\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, ".ssh", "config"), []byte("Host SECRET_SSH_HOST\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, ".kube", "config"), []byte("token: SECRET_KUBE_TOKEN\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, ".actrl", "config.yaml"), []byte("machine_id: SECRET_ACTRL\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, ".config", "gh", "hosts.yml"), []byte("oauth_token: SECRET_GH_TOKEN\n"), 0o600)
+
+	diff, rpcErr := svc.GitDiff(context.Background(), repo)
+	if rpcErr != nil {
+		t.Fatalf("GitDiff(repo): %v", rpcErr)
+	}
+	if !strings.Contains(diff.UnifiedDiff, "+v2") {
+		t.Fatalf("expected normal file diff present, got %+v", diff)
+	}
+	for _, secret := range []string{".ssh", "SECRET_SSH_HOST", ".kube", "SECRET_KUBE_TOKEN", ".actrl", "SECRET_ACTRL", "hosts.yml", "SECRET_GH_TOKEN"} {
+		if strings.Contains(diff.StatusShort, secret) || strings.Contains(diff.DiffStat, secret) || strings.Contains(diff.UnifiedDiff, secret) {
+			t.Fatalf("GitDiff leaked sensitive directory content %q: %+v", secret, diff)
+		}
+	}
+}

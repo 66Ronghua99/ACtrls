@@ -1,5 +1,8 @@
 import type { SessionSummary } from "@actrls/protocol";
 
+export const ACTIVE_WINDOW_DAYS = 30;
+export const ACTIVE_WINDOW_SEC = ACTIVE_WINDOW_DAYS * 24 * 60 * 60;
+
 export function sessionCompositeKey(
   s: Pick<SessionSummary, "machine_id" | "agent_type" | "session_id">
 ): string {
@@ -7,7 +10,28 @@ export function sessionCompositeKey(
 }
 
 export function recencyTimestamp(s: SessionSummary): number {
-  return s.last_completed_at ?? s.running_since ?? 0;
+  return Math.max(s.last_completed_at ?? 0, s.running_since ?? 0);
+}
+
+/**
+ * Returns true if the session should appear in the default active lists:
+ * pinned, running, waiting_input, unread, or active within the last 30 days.
+ */
+export function isSessionActiveInWindow(
+  s: SessionSummary,
+  nowSec = Math.floor(Date.now() / 1000),
+  windowSec = ACTIVE_WINDOW_SEC
+): boolean {
+  if (
+    s.pinned ||
+    s.status === "running" ||
+    s.status === "waiting_input" ||
+    s.has_unread
+  ) {
+    return true;
+  }
+  const ts = recencyTimestamp(s);
+  return ts > 0 && nowSec - ts <= windowSec;
 }
 
 function priorityRank(s: SessionSummary): number {
@@ -64,9 +88,13 @@ export interface ProjectGroup {
   projectPath: string;
   isGitRepo: boolean;
   humanSessions: SessionSummary[];
+  activeHumanSessions: SessionSummary[];
+  inactiveHumanCount: number;
   automatedSessions: SessionSummary[];
   allSessions: SessionSummary[];
   recentSessions: SessionSummary[]; // up to 5 non-automated sessions sorted strictly by recency
+  recentActiveSessions: SessionSummary[]; // up to 5 active non-automated sessions
+  isInactive: boolean; // true when project has no sessions active within the 30-day window
   agents: string[];
   unreadCount: number;
   runningCount: number;
@@ -77,7 +105,9 @@ export interface ProjectGroup {
 export function groupProjectsForMachine(
   sessions: SessionSummary[],
   machineId: string,
-  recentLimit = 5
+  recentLimit = 5,
+  nowSec = Math.floor(Date.now() / 1000),
+  windowSec = ACTIVE_WINDOW_SEC
 ): ProjectGroup[] {
   const byProject = new Map<string, SessionSummary[]>();
   for (const s of sessions) {
@@ -90,11 +120,16 @@ export function groupProjectsForMachine(
   const groups: ProjectGroup[] = [];
   for (const [projectId, list] of byProject.entries()) {
     const human = sortSessionsByRecency(list.filter((s) => !s.is_automated));
+    const activeHuman = human.filter((s) => isSessionActiveInWindow(s, nowSec, windowSec));
     const automated = sortSessionsByRecency(list.filter((s) => Boolean(s.is_automated)));
     const all = sortSessionsByRecency(list);
     const rep = human[0] ?? all[0];
     const agentSource = human.length > 0 ? human : all;
     const agents = Array.from(new Set(agentSource.map((s) => s.agent_type))).sort();
+    const isInactive =
+      human.length > 0
+        ? activeHuman.length === 0
+        : !automated.some((s) => isSessionActiveInWindow(s, nowSec, windowSec));
 
     groups.push({
       machineId,
@@ -103,9 +138,13 @@ export function groupProjectsForMachine(
       projectPath: rep.project_path,
       isGitRepo: list.some((s) => s.is_git_repo),
       humanSessions: human,
+      activeHumanSessions: activeHuman,
+      inactiveHumanCount: human.length - activeHuman.length,
       automatedSessions: automated,
       allSessions: all,
       recentSessions: human.slice(0, recentLimit),
+      recentActiveSessions: activeHuman.slice(0, recentLimit),
+      isInactive,
       agents,
       unreadCount: human.filter((s) => s.has_unread).length,
       runningCount: human.filter((s) => s.status === "running").length,
@@ -126,6 +165,22 @@ export function groupProjectsForMachine(
   });
 }
 
+export function splitProjectsByActivity(groups: ProjectGroup[]): {
+  active: ProjectGroup[];
+  inactive: ProjectGroup[];
+} {
+  const active: ProjectGroup[] = [];
+  const inactive: ProjectGroup[] = [];
+  for (const g of groups) {
+    if (g.isInactive) {
+      inactive.push(g);
+    } else {
+      active.push(g);
+    }
+  }
+  return { active, inactive };
+}
+
 export function filterProjectSessions(
   sessions: SessionSummary[],
   opts: {
@@ -133,13 +188,21 @@ export function filterProjectSessions(
     projectId: string;
     agentFilter: string;
     showAutomated: boolean;
+    showInactive?: boolean;
+    nowSec?: number;
+    activeWindowSec?: number;
   }
 ): SessionSummary[] {
+  const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
+  const windowSec = opts.activeWindowSec ?? ACTIVE_WINDOW_SEC;
   const filtered = sessions.filter((s) => {
     if (s.machine_id !== opts.machineId || s.project_id !== opts.projectId) {
       return false;
     }
     if (!opts.showAutomated && s.is_automated) {
+      return false;
+    }
+    if (opts.showInactive === false && !isSessionActiveInWindow(s, nowSec, windowSec)) {
       return false;
     }
     if (opts.agentFilter !== "all" && s.agent_type !== opts.agentFilter) {

@@ -25,11 +25,16 @@ import (
 )
 
 const (
-	maxWatchDepth          = 4
-	maxWatchedDirs         = 512
-	fsDebounceInterval     = 250 * time.Millisecond
-	fallbackScanInterval   = 5 * time.Second
-	pendingCreateExitGrace = 2 * time.Minute
+	maxWatchDepth             = 4
+	maxWatchedDirs            = 512
+	fsDebounceInterval        = 250 * time.Millisecond
+	fallbackScanInterval      = 5 * time.Second
+	pendingCreateExitGrace    = 2 * time.Minute
+	pendingTmuxCreateGrace    = 10 * time.Minute
+	defaultTmuxReaperInterval = 5 * time.Minute
+	defaultTmuxReapKillGrace  = 2 * time.Second
+	defaultPromptReadyTimeout = 5 * time.Second
+	defaultPromptReadyPoll    = 200 * time.Millisecond
 )
 
 var (
@@ -41,20 +46,26 @@ var (
 // to the Hub over the outbound tunnel.
 type EventSink func(ctx context.Context, action string, payload any) error
 
-// TmuxBridge abstracts local tmux inspection and bounded prompt/key injection.
+// TmuxBridge abstracts local tmux inspection, bounded prompt/key injection,
+// and managed window lifecycle (implemented by *tmux.Bridge).
 type TmuxBridge interface {
+	Available() bool
 	ListPanes(ctx context.Context) ([]tmux.PaneInfo, error)
 	SendPrompt(ctx context.Context, paneID, text string) error
 	SendQuickKey(ctx context.Context, paneID, key string) error
+	CaptureTail(ctx context.Context, paneID string, lines int) (string, error)
+	SpawnWindow(ctx context.Context, sessionName, windowName, workDir, bin string, args []string) (string, error)
+	KillWindow(ctx context.Context, expectedSession, paneID string) error
 }
 
 type cachedSession struct {
 	rec                adapters.SessionRecord
 	paneID             string
 	pane               *tmux.PaneInfo
-	mode               string // "managed" | "local_tmux" | "local_readonly"
+	mode               string // "managed" | "local_tmux" | "managed_tmux" | "local_readonly"
 	hasUnread          bool
 	effectiveAutomated bool
+	createdRemotely    bool
 	evaluatedSeq       int64
 }
 
@@ -68,6 +79,8 @@ type pendingCreate struct {
 	projectPath      string
 	pendingID        string
 	runKey           string
+	managedPaneID    string
+	isTmux           bool
 	createdAt        time.Time
 	exitedAt         time.Time
 	knownIDs         map[string]struct{}
@@ -84,12 +97,22 @@ type Manager struct {
 	adapters map[string]adapters.AgentAdapter
 	emit     EventSink
 
-	sampleDesktopIdle func(ctx context.Context) (int64, bool)
-	debounceInterval  time.Duration
-	fallbackInterval  time.Duration
+	sampleDesktopIdle  func(ctx context.Context) (int64, bool)
+	auditFn            func(action, status, detail string)
+	nowFunc            func() time.Time
+	debounceInterval   time.Duration
+	fallbackInterval   time.Duration
+	reaperInterval     time.Duration
+	reapKillGrace      time.Duration
+	promptReadyTimeout time.Duration
+	promptReadyPoll    time.Duration
 
-	scanMu    sync.Mutex
-	baselined bool
+	spawnMu       sync.Mutex
+	tmuxOpsMu     sync.Mutex
+	tmuxBusy      map[string]bool
+	reaperRunning bool
+	scanMu        sync.Mutex
+	baselined     bool
 
 	mu       sync.RWMutex
 	sessions map[string]cachedSession // key: agent:sessionID
@@ -146,14 +169,43 @@ func NewManager(
 		runs:              adapters.NewRunManager(),
 		adapters:          amap,
 		emit:              emit,
-		sampleDesktopIdle: presence.SampleDesktopIdleSec,
-		debounceInterval:  fsDebounceInterval,
-		fallbackInterval:  fallbackScanInterval,
-		sessions:          make(map[string]cachedSession),
-		baseCtx:           baseCtx,
-		baseCancel:        baseCancel,
-		graces:            make(map[string]*activeGrace),
+		sampleDesktopIdle:  presence.SampleDesktopIdleSec,
+		debounceInterval:   fsDebounceInterval,
+		fallbackInterval:   fallbackScanInterval,
+		reaperInterval:     defaultTmuxReaperInterval,
+		reapKillGrace:      defaultTmuxReapKillGrace,
+		promptReadyTimeout: defaultPromptReadyTimeout,
+		promptReadyPoll:    defaultPromptReadyPoll,
+		tmuxBusy:           make(map[string]bool),
+		sessions:           make(map[string]cachedSession),
+		baseCtx:            baseCtx,
+		baseCancel:         baseCancel,
+		graces:             make(map[string]*activeGrace),
 	}
+}
+
+// SetAuditFunc registers an optional audit logger (e.g. ControlGuard.RecordAudit)
+// for recording managed tmux lifecycle events (reap, LRU eviction, manual close).
+func (m *Manager) SetAuditFunc(fn func(action, status, detail string)) {
+	m.lifeMu.Lock()
+	m.auditFn = fn
+	m.lifeMu.Unlock()
+}
+
+func (m *Manager) recordAudit(action, status, detail string) {
+	m.lifeMu.Lock()
+	fn := m.auditFn
+	m.lifeMu.Unlock()
+	if fn != nil {
+		fn(action, status, detail)
+	}
+}
+
+func (m *Manager) now() time.Time {
+	if m.nowFunc != nil {
+		return m.nowFunc()
+	}
+	return time.Now()
 }
 
 // InitBaseline runs the initial session discovery baseline once (if not already run)
@@ -220,6 +272,13 @@ func (m *Manager) Start(ctx context.Context) error {
 	ticker := time.NewTicker(fallbackInterval)
 	defer ticker.Stop()
 
+	reaperInterval := m.reaperInterval
+	if reaperInterval <= 0 {
+		reaperInterval = defaultTmuxReaperInterval
+	}
+	reaperTicker := time.NewTicker(reaperInterval)
+	defer reaperTicker.Stop()
+
 	var debounceTimer *time.Timer
 	var debounceC <-chan time.Time
 	defer func() {
@@ -252,6 +311,8 @@ func (m *Manager) Start(ctx context.Context) error {
 				syncWatchTrees(fw, roots, watched)
 			}
 			m.scanAll(runCtx, false)
+		case <-reaperTicker.C:
+			m.triggerAsyncReap(runCtx)
 		case <-debounceC:
 			debounceTimer = nil
 			debounceC = nil
@@ -463,6 +524,17 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 		}
 		succeededAdapters[a.Name()] = true
 
+		type preparedRec struct {
+			rec                adapters.SessionRecord
+			key                string
+			everRemote         bool
+			createdRemotely    bool
+			managedPaneID      string
+			effectiveAutomated bool
+		}
+
+		managedSession := m.cfg.EffectiveManagedTmuxSession()
+		prepared := make([]preparedRec, 0, len(recs))
 		for _, rec := range recs {
 			if ctx.Err() != nil {
 				return
@@ -474,32 +546,157 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			_, hadPrevBefore := m.sessions[key]
 			m.mu.RUnlock()
 
-			if !initialBaseline && !hadPrevBefore && m.correlatePendingCreate(rec) {
-				_ = m.state.MarkRemoteOrigin(rec.AgentType, rec.SessionID, true)
+			if !initialBaseline && !hadPrevBefore {
+				if matched, managedPaneID := m.correlatePendingCreate(rec); matched {
+					if m.state != nil {
+						_ = m.state.MarkCreatedRemotely(rec.AgentType, rec.SessionID)
+						if managedPaneID != "" {
+							_ = m.state.SetManagedPane(rec.AgentType, rec.SessionID, managedPaneID, m.now().Unix())
+						}
+					}
+				}
 			}
 
-			var everRemote bool
-			if existingSt, getErr := m.state.Get(rec.AgentType, rec.SessionID); getErr == nil && existingSt != nil {
-				everRemote = existingSt.EverRemote
+			var everRemote, createdRemotely bool
+			var managedPaneID string
+			if m.state != nil {
+				if existingSt, getErr := m.state.Get(rec.AgentType, rec.SessionID); getErr == nil && existingSt != nil {
+					everRemote = existingSt.EverRemote
+					createdRemotely = existingSt.CreatedRemotely
+					managedPaneID = existingSt.ManagedPaneID
+				}
 			}
 			effectiveAutomated := rec.IsAutomated && !everRemote
 			if m.isSessionRunning(rec.AgentType, rec.SessionID) {
 				rec.Status = "running"
 				effectiveAutomated = false
 			}
+			prepared = append(prepared, preparedRec{
+				rec:                rec,
+				key:                key,
+				everRemote:         everRemote,
+				createdRemotely:    createdRemotely,
+				managedPaneID:      managedPaneID,
+				effectiveAutomated: effectiveAutomated,
+			})
+		}
 
-			var matchedPane *tmux.PaneInfo
+		// Exclusive 1-to-1 tmux pane binding for this adapter:
+		// Pass 0: persisted managed_pane_id in state.db binds directly to its ACtrls-owned pane in managedSession.
+		// Pass 1: panes with an explicit BoundSessionID (e.g. --conversation=<id>) match ONLY that exact session.
+		// Pass 2: unbound personal panes outside managedSession match at most ONE eligible non-remote, non-automated
+		// local session (the most recently updated one in that project), preventing cross-session hijacking.
+		paneBySession := make(map[string]*tmux.PaneInfo)
+		modeBySession := make(map[string]string)
+		usedPane := make(map[string]bool)
+
+		paneByID := make(map[string]*tmux.PaneInfo, len(panes))
+		for i := range panes {
+			paneByID[panes[i].PaneID] = &panes[i]
+		}
+
+		for _, item := range prepared {
+			if item.managedPaneID == "" {
+				continue
+			}
+			p, ok := paneByID[item.managedPaneID]
+			if ok &&
+				p.SessionName == managedSession &&
+				p.CurrentCommand == a.BinaryName() &&
+				(p.BoundSessionID == "" || p.BoundSessionID == item.rec.SessionID) &&
+				strings.TrimSpace(p.CurrentPath) != "" &&
+				adapters.IsProjectPathAllowed(p.CurrentPath, m.cfg.AllowedRoots) &&
+				item.rec.ProjectPath != "" &&
+				samePath(p.CurrentPath, item.rec.ProjectPath) {
+				usedPane[p.PaneID] = true
+				paneCopy := *p
+				paneBySession[item.key] = &paneCopy
+				modeBySession[item.key] = "managed_tmux"
+			} else if !m.isPendingManagedPane(item.managedPaneID) && !m.isTmuxOpBusy(item.key) {
+				if m.state != nil {
+					_ = m.state.ClearManagedPaneIfMatch(item.rec.AgentType, item.rec.SessionID, item.managedPaneID)
+				}
+			}
+		}
+
+		for i := range panes {
+			p := &panes[i]
+			if usedPane[p.PaneID] ||
+				p.CurrentCommand != a.BinaryName() ||
+				strings.TrimSpace(p.CurrentPath) == "" ||
+				!adapters.IsProjectPathAllowed(p.CurrentPath, m.cfg.AllowedRoots) {
+				continue
+			}
+			if p.BoundSessionID != "" {
+				usedPane[p.PaneID] = true
+				for _, item := range prepared {
+					if _, alreadyBound := paneBySession[item.key]; alreadyBound {
+						continue
+					}
+					if item.rec.SessionID == p.BoundSessionID &&
+						item.rec.ProjectPath != "" &&
+						samePath(p.CurrentPath, item.rec.ProjectPath) {
+						paneCopy := *p
+						paneBySession[item.key] = &paneCopy
+						if p.SessionName == managedSession {
+							modeBySession[item.key] = "managed_tmux"
+							if m.state != nil && item.managedPaneID != p.PaneID {
+								_ = m.state.SetManagedPane(item.rec.AgentType, item.rec.SessionID, p.PaneID, m.now().Unix())
+							}
+						} else {
+							modeBySession[item.key] = "local_tmux"
+						}
+						break
+					}
+				}
+			}
+		}
+		for i := range panes {
+			p := &panes[i]
+			if usedPane[p.PaneID] ||
+				p.SessionName == managedSession ||
+				p.BoundSessionID != "" ||
+				p.CurrentCommand != a.BinaryName() ||
+				strings.TrimSpace(p.CurrentPath) == "" ||
+				!adapters.IsProjectPathAllowed(p.CurrentPath, m.cfg.AllowedRoots) {
+				continue
+			}
+			bestIdx := -1
+			for idx, item := range prepared {
+				if _, alreadyBound := paneBySession[item.key]; alreadyBound {
+					continue
+				}
+				if item.effectiveAutomated || item.createdRemotely || m.isSessionRunning(item.rec.AgentType, item.rec.SessionID) {
+					continue
+				}
+				if item.rec.ProjectPath == "" || !samePath(p.CurrentPath, item.rec.ProjectPath) {
+					continue
+				}
+				if bestIdx < 0 || item.rec.UpdatedAt > prepared[bestIdx].rec.UpdatedAt {
+					bestIdx = idx
+				}
+			}
+			if bestIdx >= 0 {
+				usedPane[p.PaneID] = true
+				paneCopy := *p
+				paneBySession[prepared[bestIdx].key] = &paneCopy
+				modeBySession[prepared[bestIdx].key] = "local_tmux"
+			}
+		}
+
+		for _, item := range prepared {
+			if ctx.Err() != nil {
+				return
+			}
+			rec := item.rec
+			key := item.key
+			effectiveAutomated := item.effectiveAutomated
+			matchedPane := paneBySession[key]
 			mode := "managed"
-			for i := range panes {
-				p := &panes[i]
-				if p.CurrentCommand == a.BinaryName() &&
-					rec.ProjectPath != "" &&
-					samePath(p.CurrentPath, rec.ProjectPath) &&
-					adapters.IsUnderAnyRoot(p.CurrentPath, m.cfg.AllowedRoots) {
-					paneCopy := *p
-					matchedPane = &paneCopy
+			if matchedPane != nil {
+				mode = modeBySession[key]
+				if mode == "" {
 					mode = "local_tmux"
-					break
 				}
 			}
 
@@ -511,6 +708,9 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			)
 			if err != nil {
 				continue
+			}
+			if mode == "managed_tmux" && (hasNewContent || rec.Status == "running") && m.state != nil {
+				_ = m.state.TouchManagedPaneActivity(rec.AgentType, rec.SessionID, m.now().Unix())
 			}
 
 			hasUnread := st.HasUnread() && !effectiveAutomated
@@ -540,6 +740,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				pane:               matchedPane,
 				hasUnread:          hasUnread,
 				effectiveAutomated: effectiveAutomated,
+				createdRemotely:    item.createdRemotely,
 				evaluatedSeq:       evaluatedSeq,
 			}
 			if matchedPane != nil {
@@ -551,7 +752,8 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			if !initialBaseline {
 				statusChanged := !hadPrev || prev.rec.Status != rec.Status
 				unreadChanged := hadPrev && prev.hasUnread != hasUnread
-				if hasNewContent || statusChanged || unreadChanged {
+				modeChanged := hadPrev && (prev.mode != mode || prev.paneID != cs.paneID)
+				if hasNewContent || statusChanged || unreadChanged || modeChanged {
 					m.emitSessionUpdated(ctx, cs, &st)
 				}
 				if shouldEvaluateTurn {
@@ -814,6 +1016,7 @@ func (m *Manager) verifyLiveTmuxPane(ctx context.Context, adapter adapters.Agent
 	if err != nil {
 		return false, false
 	}
+	managedSession := m.cfg.EffectiveManagedTmuxSession()
 	for _, p := range panes {
 		if p.PaneID != cs.paneID {
 			continue
@@ -821,10 +1024,29 @@ func (m *Manager) verifyLiveTmuxPane(ctx context.Context, adapter adapters.Agent
 		if p.CurrentCommand != adapter.BinaryName() {
 			return false, false
 		}
-		if strings.TrimSpace(p.CurrentPath) == "" || !adapters.IsUnderAnyRoot(p.CurrentPath, m.cfg.AllowedRoots) {
+		if strings.TrimSpace(p.CurrentPath) == "" || !adapters.IsProjectPathAllowed(p.CurrentPath, m.cfg.AllowedRoots) {
 			return false, true
 		}
 		if !samePath(p.CurrentPath, cs.rec.ProjectPath) {
+			return false, false
+		}
+		if p.BoundSessionID != "" && p.BoundSessionID != cs.rec.SessionID {
+			return false, false
+		}
+		if cs.mode == "managed_tmux" {
+			if p.SessionName != managedSession {
+				return false, false
+			}
+			if m.state != nil {
+				st, stErr := m.state.Get(cs.rec.AgentType, cs.rec.SessionID)
+				if stErr != nil || st == nil || st.ManagedPaneID != cs.paneID {
+					return false, false
+				}
+			}
+			return true, false
+		}
+		// local_tmux: never allow an unbound personal pane to hijack a remotely created session.
+		if p.BoundSessionID == "" && cs.createdRemotely {
 			return false, false
 		}
 		return true, false
@@ -855,8 +1077,8 @@ func (m *Manager) markPendingCreateExited(target *pendingCreate) {
 	m.pendingMu.Unlock()
 }
 
-func (m *Manager) correlatePendingCreate(rec adapters.SessionRecord) bool {
-	now := time.Now()
+func (m *Manager) correlatePendingCreate(rec adapters.SessionRecord) (bool, string) {
+	now := m.now()
 	m.pendingMu.Lock()
 	defer m.pendingMu.Unlock()
 	for _, pc := range m.pendingCreates {
@@ -872,20 +1094,30 @@ func (m *Manager) correlatePendingCreate(rec adapters.SessionRecord) bool {
 		if _, known := pc.knownIDs[rec.SessionID]; known {
 			continue
 		}
-		if !pc.exitedAt.IsZero() && now.Sub(pc.exitedAt) > pendingCreateExitGrace {
+		if pc.isTmux {
+			if now.Sub(pc.createdAt) > pendingTmuxCreateGrace {
+				continue
+			}
+		} else if !pc.exitedAt.IsZero() && now.Sub(pc.exitedAt) > pendingCreateExitGrace {
 			continue
 		}
 		pc.claimedSessionID = rec.SessionID
-		return true
+		return true, pc.managedPaneID
 	}
-	return false
+	return false, ""
 }
 
 func (m *Manager) prunePendingCreates() {
-	now := time.Now()
+	now := m.now()
 	m.pendingMu.Lock()
 	kept := m.pendingCreates[:0]
 	for _, pc := range m.pendingCreates {
+		if pc.isTmux {
+			if pc.claimedSessionID == "" && now.Sub(pc.createdAt) <= pendingTmuxCreateGrace {
+				kept = append(kept, pc)
+			}
+			continue
+		}
 		if pc.exitedAt.IsZero() {
 			kept = append(kept, pc)
 			continue
@@ -1058,7 +1290,7 @@ func (m *Manager) ReadMessages(ctx context.Context, agentType, sessionID string,
 	if !ok {
 		return []protocol.ContentMessage{}, nil
 	}
-	if strings.TrimSpace(cs.rec.ProjectPath) == "" || !adapters.IsUnderAnyRoot(cs.rec.ProjectPath, m.cfg.AllowedRoots) {
+	if strings.TrimSpace(cs.rec.ProjectPath) == "" || !adapters.IsProjectPathAllowed(cs.rec.ProjectPath, m.cfg.AllowedRoots) {
 		return nil, fmt.Errorf("session project path outside allowed roots")
 	}
 	if strings.TrimSpace(cs.rec.FilePath) == "" {
@@ -1101,7 +1333,7 @@ func (m *Manager) ReadMessages(ctx context.Context, agentType, sessionID string,
 	return out, nil
 }
 
-func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text, permMode string) *protocol.RPCError {
+func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text, permMode string, useTmux bool) *protocol.RPCError {
 	adapter, ok := m.adapters[agentType]
 	if !ok {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
@@ -1113,27 +1345,54 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text, pe
 	if !ok {
 		return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "session not found"}
 	}
-	if strings.TrimSpace(cs.rec.ProjectPath) == "" || !adapters.IsUnderAnyRoot(cs.rec.ProjectPath, m.cfg.AllowedRoots) {
+	if strings.TrimSpace(cs.rec.ProjectPath) == "" || !adapters.IsProjectPathAllowed(cs.rec.ProjectPath, m.cfg.AllowedRoots) {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "session project path outside allowed_roots"}
 	}
 	if cs.rec.Status == "running" || m.isSessionRunning(agentType, sessionID) {
 		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
 	}
-	if cs.mode == "local_tmux" && cs.paneID != "" && m.tmux != nil {
-		matched, forbidden := m.verifyLiveTmuxPane(ctx, adapter, cs)
-		if forbidden {
-			m.clearStaleTmuxPane(key, cs.paneID)
-			return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "tmux pane working directory outside allowed_roots"}
+	if (cs.mode == "local_tmux" || cs.mode == "managed_tmux") && cs.paneID != "" && m.tmux != nil {
+		if !m.tryAcquireTmuxOp(key) {
+			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session tmux operation already in progress"}
 		}
-		if matched {
-			m.cancelGraceTimer(key)
-			if err := m.tmux.SendPrompt(ctx, cs.paneID, text); err != nil {
-				return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		defer m.releaseTmuxOp(key)
+
+		// Re-read fresh cached session state under lock after acquiring per-session tmux op guard.
+		m.mu.RLock()
+		if latest, okLatest := m.sessions[key]; okLatest {
+			cs = latest
+		}
+		m.mu.RUnlock()
+
+		if (cs.mode == "local_tmux" || cs.mode == "managed_tmux") && cs.paneID != "" {
+			matched, forbidden := m.verifyLiveTmuxPane(ctx, adapter, cs)
+			if forbidden {
+				m.clearStaleTmuxPane(key, cs.paneID)
+				if cs.mode == "managed_tmux" && m.state != nil {
+					_ = m.state.ClearManagedPaneIfMatch(agentType, sessionID, cs.paneID)
+				}
+				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "tmux pane working directory outside allowed_roots"}
 			}
-			return nil
+			if matched {
+				m.cancelGraceTimer(key)
+				if err := m.tmux.SendPrompt(ctx, cs.paneID, text); err != nil {
+					return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+				}
+				if cs.mode == "managed_tmux" && m.state != nil {
+					_ = m.state.TouchManagedPaneActivity(agentType, sessionID, m.now().Unix())
+				}
+				return nil
+			}
+			// Pane exited CLI or no longer matches; fall back cleanly.
+			m.clearStaleTmuxPane(key, cs.paneID)
+			if cs.mode == "managed_tmux" && m.state != nil {
+				_ = m.state.ClearManagedPaneIfMatch(agentType, sessionID, cs.paneID)
+			}
 		}
-		// Pane exited CLI or no longer matches; fall back cleanly to managed execution.
-		m.clearStaleTmuxPane(key, cs.paneID)
+	}
+
+	if useTmux {
+		return m.promoteSessionToManagedTmux(ctx, adapter, cs, text, permMode)
 	}
 
 	runCtx, ok := m.managedRunContext()
@@ -1177,7 +1436,7 @@ func (m *Manager) markSessionRunning(ctx context.Context, key string) {
 	}
 }
 
-func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, text, permMode string) (*protocol.SessionSummary, *protocol.RPCError) {
+func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, text, permMode string, useTmux bool) (*protocol.SessionSummary, *protocol.RPCError) {
 	adapter, ok := m.adapters[agentType]
 	if !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
@@ -1186,15 +1445,49 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 	if projectPath == "" {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path is required"}
 	}
-	if !adapters.IsUnderAnyRoot(projectPath, m.cfg.AllowedRoots) {
+	if !filepath.IsAbs(projectPath) {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path must be absolute"}
+	}
+	if !adapters.IsProjectPathAllowed(projectPath, m.cfg.AllowedRoots) {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project path outside allowed_roots"}
+	}
+	canonicalPath, evalErr := filepath.EvalSymlinks(filepath.Clean(projectPath))
+	if evalErr != nil {
+		if errors.Is(evalErr, os.ErrNotExist) {
+			return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "project directory not found"}
+		}
+		if errors.Is(evalErr, os.ErrPermission) {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project directory permission denied"}
+		}
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: evalErr.Error()}
+	}
+	canonicalPath = filepath.Clean(canonicalPath)
+	if !adapters.IsProjectPathAllowed(canonicalPath, m.cfg.AllowedRoots) {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project path outside allowed_roots"}
+	}
+	info, statErr := os.Stat(canonicalPath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "project directory not found"}
+		}
+		if errors.Is(statErr, os.ErrPermission) {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project directory permission denied"}
+		}
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: statErr.Error()}
+	}
+	if !info.IsDir() {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path must be a directory"}
+	}
+
+	if useTmux {
+		return m.createManagedTmuxSession(ctx, adapter, canonicalPath, text, permMode)
 	}
 
 	runCtx, ok := m.managedRunContext()
 	if !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session watcher is shutting down"}
 	}
-	cmd, err := adapter.RunNewSession(runCtx, projectPath, text, adapters.PromptOptions{
+	cmd, err := adapter.RunNewSession(runCtx, canonicalPath, text, adapters.PromptOptions{
 		PermissionMode: permMode,
 		Policy:         m.cfg.CLIPolicies[agentType],
 	})
@@ -1213,12 +1506,13 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 
 	pendingID := "pending-" + uuid.NewString()
 	runKey := m.runs.Key(agentType, pendingID)
+	now := time.Now()
 	pc := &pendingCreate{
 		agentType:   agentType,
-		projectPath: filepath.Clean(projectPath),
+		projectPath: canonicalPath,
 		pendingID:   pendingID,
 		runKey:      runKey,
-		createdAt:   time.Now(),
+		createdAt:   now,
 		knownIDs:    knownIDs,
 	}
 	m.registerPendingCreate(pc)
@@ -1234,16 +1528,17 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 		return nil, rpcErr
 	}
 	return &protocol.SessionSummary{
-		MachineID:   m.cfg.MachineID,
-		AgentType:   agentType,
-		ProjectID:   projectID(projectPath),
-		ProjectName: projectName(projectPath),
-		ProjectPath: projectPath,
-		IsGitRepo:   isGitRepo(projectPath),
-		SessionID:   pendingID,
-		Title:       adapters.TruncatePreview(text, 60),
-		Status:      "running",
-		ControlMode: "managed",
+		MachineID:    m.cfg.MachineID,
+		AgentType:    agentType,
+		ProjectID:    projectID(canonicalPath),
+		ProjectName:  projectName(canonicalPath),
+		ProjectPath:  canonicalPath,
+		IsGitRepo:    isGitRepo(canonicalPath),
+		SessionID:    pendingID,
+		Title:        adapters.TruncatePreview(text, 60),
+		Status:       "running",
+		ControlMode:  "managed",
+		RunningSince: now.Unix(),
 	}, nil
 }
 
@@ -1255,14 +1550,31 @@ func (m *Manager) AbortSession(ctx context.Context, agentType, sessionID string)
 	if pendingKey := m.pendingRunKeyForSession(agentType, sessionID); pendingKey != "" && m.runs.IsRunning(pendingKey) {
 		return m.runs.Abort(pendingKey)
 	}
+	if pendingPaneID := m.pendingManagedPaneForSession(agentType, sessionID); pendingPaneID != "" && m.tmux != nil {
+		managedSession := m.cfg.EffectiveManagedTmuxSession()
+		panes, err := m.tmux.ListPanes(ctx)
+		if err == nil {
+			for _, p := range panes {
+				if p.PaneID == pendingPaneID && p.SessionName == managedSession {
+					if err := m.tmux.SendQuickKey(ctx, pendingPaneID, "C-c"); err != nil {
+						return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+					}
+					return nil
+				}
+			}
+		}
+	}
 	m.mu.RLock()
 	cs, ok := m.sessions[key]
 	m.mu.RUnlock()
-	if ok && cs.mode == "local_tmux" && cs.paneID != "" && m.tmux != nil {
+	if ok && (cs.mode == "local_tmux" || cs.mode == "managed_tmux") && cs.paneID != "" && m.tmux != nil {
 		adapter := m.adapters[agentType]
 		matched, _ := m.verifyLiveTmuxPane(ctx, adapter, cs)
 		if !matched {
 			m.clearStaleTmuxPane(key, cs.paneID)
+			if cs.mode == "managed_tmux" && m.state != nil {
+				_ = m.state.ClearManagedPaneIfMatch(agentType, sessionID, cs.paneID)
+			}
 			return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "no running task to abort"}
 		}
 		if err := m.tmux.SendQuickKey(ctx, cs.paneID, "C-c"); err != nil {
