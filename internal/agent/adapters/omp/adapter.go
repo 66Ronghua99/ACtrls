@@ -18,14 +18,18 @@ import (
 	"github.com/cory/actrls/internal/protocol"
 )
 
+const runningStaleWindow = 5 * time.Minute
+
 var (
 	_ adapters.AgentAdapter       = (*Adapter)(nil)
 	_ adapters.InteractiveAdapter = (*Adapter)(nil)
+	_ adapters.WatchDirFilter     = (*Adapter)(nil)
 )
 
 type Adapter struct {
 	sessionsRoot string
 	binary       string
+	nowFunc      func() time.Time
 }
 
 func New(sessionsRoot, binary string) *Adapter {
@@ -43,6 +47,11 @@ func New(sessionsRoot, binary string) *Adapter {
 func (a *Adapter) Name() string        { return "omp" }
 func (a *Adapter) BinaryName() string  { return filepath.Base(a.binary) }
 func (a *Adapter) WatchRoots() []string { return []string{a.sessionsRoot} }
+
+func (a *Adapter) ShouldWatchDir(_, dir string) bool {
+	base := filepath.Base(filepath.Clean(dir))
+	return base != ".git" && base != "node_modules"
+}
 
 func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapters.SessionRecord, error) {
 	if err := ctx.Err(); err != nil {
@@ -101,12 +110,13 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	var seq int64
+	hasOpenTurn := false
 	for {
 		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
 		if !oversized && len(rawLine) > 0 {
 			line := strings.TrimSpace(string(rawLine))
 			if line != "" {
-				parseOMPLine(line, rec, &seq)
+				parseOMPLine(line, rec, &seq, &hasOpenTurn)
 			}
 		}
 		if readErr != nil {
@@ -116,10 +126,19 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 			return rec, readErr
 		}
 	}
+	now := time.Now()
+	if a.nowFunc != nil {
+		now = a.nowFunc()
+	}
+	if hasOpenTurn && !rec.IsAutomated && info != nil && now.Sub(info.ModTime()) <= runningStaleWindow {
+		rec.Status = "running"
+	} else {
+		rec.Status = "idle"
+	}
 	return rec, nil
 }
 
-func parseOMPLine(line string, rec *adapters.SessionRecord, seq *int64) {
+func parseOMPLine(line string, rec *adapters.SessionRecord, seq *int64, hasOpenTurn *bool) {
 	var row struct {
 		Type      string          `json:"type"`
 		ID        string          `json:"id"`
@@ -146,16 +165,34 @@ func parseOMPLine(line string, rec *adapters.SessionRecord, seq *int64) {
 		}
 	case "message":
 		var msg struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
+			Role       string          `json:"role"`
+			StopReason string          `json:"stopReason"`
+			Content    json.RawMessage `json:"content"`
 		}
 		if json.Unmarshal(row.Message, &msg) != nil {
 			return
 		}
-		if msg.Role != "user" && msg.Role != "assistant" {
+		if msg.Role == "toolResult" || msg.Role == "bashExecution" {
+			*hasOpenTurn = true
 			return // strips toolResult, bashExecution, system, etc.
 		}
-		text := extractTextBlocks(msg.Content, msg.Role == "user")
+		if msg.Role != "user" && msg.Role != "assistant" {
+			return // strips system, etc.
+		}
+		text, hasToolCall := inspectOMPContent(msg.Content, msg.Role == "user")
+		if msg.Role == "assistant" {
+			stopReason := strings.ToLower(strings.TrimSpace(msg.StopReason))
+			switch stopReason {
+			case "tooluse", "tool_use":
+				*hasOpenTurn = true
+			case "stop", "end_turn", "aborted", "error", "length":
+				*hasOpenTurn = false
+			default:
+				*hasOpenTurn = hasToolCall || text == ""
+			}
+		} else if text != "" {
+			*hasOpenTurn = true
+		}
 		if text == "" {
 			return
 		}
@@ -213,32 +250,36 @@ func isInjectedOMPUserBlock(text string) bool {
 	return false
 }
 
-func extractTextBlocks(raw json.RawMessage, filterUserInjections bool) string {
+func inspectOMPContent(raw json.RawMessage, filterUserInjections bool) (string, bool) {
 	var str string
 	if json.Unmarshal(raw, &str) == nil {
 		str = strings.TrimSpace(str)
 		if filterUserInjections && isInjectedOMPUserBlock(str) {
-			return ""
+			return "", false
 		}
-		return str
+		return str, false
 	}
 	var blocks []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	}
 	if json.Unmarshal(raw, &blocks) != nil {
-		return ""
+		return "", false
 	}
 	var parts []string
+	hasToolCall := false
 	for _, b := range blocks {
-		if b.Type == "text" {
+		switch b.Type {
+		case "text":
 			t := strings.TrimSpace(b.Text)
 			if t != "" && (!filterUserInjections || !isInjectedOMPUserBlock(t)) {
 				parts = append(parts, t)
 			}
+		case "toolCall", "tool_use":
+			hasToolCall = true
 		}
 	}
-	return strings.TrimSpace(strings.Join(parts, "\n\n"))
+	return strings.TrimSpace(strings.Join(parts, "\n\n")), hasToolCall
 }
 
 func (a *Adapter) approvalMode(opts adapters.PromptOptions) string {

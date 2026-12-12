@@ -52,6 +52,10 @@ type SessionProvider interface {
 	CloseManagedTmuxPane(ctx context.Context, agentType, sessionID, paneID string) *protocol.RPCError
 }
 
+type stateChangeNotifier interface {
+	NotifySessionStateChanged(ctx context.Context, agentType, sessionID string) bool
+}
+
 type activeConn struct {
 	conn    *websocket.Conn
 	ctx     context.Context
@@ -464,6 +468,9 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 		if err := tc.state.MarkRead(p.Agent, p.SessionID, p.Seq); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 		}
+		if notifier, ok := tc.sessionProvider().(stateChangeNotifier); ok {
+			notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
+		}
 		return map[string]any{"ok": true}, nil
 
 	case protocol.ActionSetWatch:
@@ -485,6 +492,9 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 		}
 		if err := tc.state.SetWatched(p.Agent, p.SessionID, p.Watched); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		}
+		if notifier, ok := tc.sessionProvider().(stateChangeNotifier); ok {
+			notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
 		}
 		return map[string]any{"ok": true}, nil
 
@@ -508,11 +518,17 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 		if err := tc.state.SetPinned(p.Agent, p.SessionID, p.Pinned); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 		}
-		_ = tc.EmitEvent(ctx, "session.updated", map[string]any{
-			"agent_type": p.Agent,
-			"session_id": p.SessionID,
-			"pinned":     p.Pinned,
-		})
+		emitted := false
+		if notifier, ok := tc.sessionProvider().(stateChangeNotifier); ok {
+			emitted = notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
+		}
+		if !emitted {
+			_ = tc.EmitEvent(ctx, "session.updated", map[string]any{
+				"agent_type": p.Agent,
+				"session_id": p.SessionID,
+				"pinned":     p.Pinned,
+			})
+		}
 		return map[string]any{"ok": true}, nil
 
 	case protocol.ActionFileTree:

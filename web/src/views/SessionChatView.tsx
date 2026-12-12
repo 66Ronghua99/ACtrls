@@ -42,6 +42,7 @@ interface Props {
   onTogglePin: (s: SessionSummary) => void;
   onRequestUnlock: () => void;
   onSessionChanged: () => void;
+  syncGeneration?: number;
   onOpenFileLinkTab?: (link: ParsedFileLink) => void;
   onOpenFilesPanel?: () => void;
   onOpenDiffTab?: () => void;
@@ -59,6 +60,7 @@ export function SessionChatView({
   onTogglePin,
   onRequestUnlock,
   onSessionChanged,
+  syncGeneration = 0,
   onOpenFileLinkTab,
   onOpenFilesPanel,
   onOpenDiffTab,
@@ -101,6 +103,8 @@ export function SessionChatView({
   const lastMarkedRef = useRef<string>("");
   const markInFlightRef = useRef<string>("");
   const reqSeqRef = useRef(0);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unmountedRef = useRef(false);
   const tmuxReqSeqRef = useRef(0);
   const onSessionChangedRef = useRef(onSessionChanged);
   onSessionChangedRef.current = onSessionChanged;
@@ -140,36 +144,73 @@ export function SessionChatView({
     setShowJumpLatest(!nearBottom && el.scrollHeight > el.clientHeight + BOTTOM_STICKY_PX);
   }, []);
 
-  const loadMessages = useCallback(async () => {
-    const reqId = ++reqSeqRef.current;
-    try {
-      const resp = await client.rpc<{ messages: ContentMessage[] }>(
-        session.machine_id,
-        "read_messages",
-        {
-          agent: session.agent_type,
-          session_id: session.session_id,
-          before_seq: 0,
-          limit: 80,
-        }
-      );
-      if (reqId !== reqSeqRef.current) return;
-      if (resp.error) {
-        setErr(`${resp.error.code}: ${resp.error.message}`);
-        return;
-      }
-      setMessageState({ key: sessionKey, list: resp.payload?.messages ?? [] });
-    } catch (e) {
-      if (reqId !== reqSeqRef.current) return;
-      setErr(e instanceof Error ? e.message : "Failed to load messages");
-    } finally {
-      if (reqId === reqSeqRef.current) {
-        setLoadingMessages(false);
-      }
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
     }
-  }, [client, session.agent_type, session.machine_id, session.session_id, sessionKey]);
+  }, []);
 
   useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      clearRetryTimer();
+    };
+  }, [clearRetryTimer]);
+
+  const loadMessages = useCallback(
+    async (isRetry = false) => {
+      clearRetryTimer();
+      const reqId = ++reqSeqRef.current;
+      try {
+        const resp = await client.rpc<{ messages: ContentMessage[] }>(
+          session.machine_id,
+          "read_messages",
+          {
+            agent: session.agent_type,
+            session_id: session.session_id,
+            before_seq: 0,
+            limit: 80,
+          }
+        );
+        if (unmountedRef.current || reqId !== reqSeqRef.current) return;
+        if (resp.error) {
+          setErr(`${resp.error.code}: ${resp.error.message}`);
+          if (!isRetry && resp.error.code !== "ERR_UNAUTHORIZED" && resp.error.code !== "ERR_PATH_FORBIDDEN") {
+            retryTimerRef.current = setTimeout(() => {
+              retryTimerRef.current = null;
+              if (!unmountedRef.current && reqId === reqSeqRef.current) {
+                void loadMessages(true);
+              }
+            }, 1500);
+          }
+          return;
+        }
+        setErr("");
+        setMessageState({ key: sessionKey, list: resp.payload?.messages ?? [] });
+      } catch (e) {
+        if (unmountedRef.current || reqId !== reqSeqRef.current) return;
+        setErr(e instanceof Error ? e.message : "Failed to load messages");
+        if (!isRetry) {
+          retryTimerRef.current = setTimeout(() => {
+            retryTimerRef.current = null;
+            if (!unmountedRef.current && reqId === reqSeqRef.current) {
+              void loadMessages(true);
+            }
+          }, 1500);
+        }
+      } finally {
+        if (!unmountedRef.current && reqId === reqSeqRef.current) {
+          setLoadingMessages(false);
+        }
+      }
+    },
+    [clearRetryTimer, client, session.agent_type, session.machine_id, session.session_id, sessionKey]
+  );
+
+  useEffect(() => {
+    clearRetryTimer();
     setMessageState({ key: sessionKey, list: [] });
     setLoadingMessages(true);
     setErr("");
@@ -183,11 +224,23 @@ export function SessionChatView({
     isNearBottomRef.current = true;
     lastMarkedRef.current = "";
     markInFlightRef.current = "";
-  }, [sessionKey]);
+    return () => {
+      clearRetryTimer();
+    };
+  }, [clearRetryTimer, sessionKey]);
 
   useEffect(() => {
     void loadMessages();
-  }, [loadMessages, session.last_content_seq]);
+  }, [
+    loadMessages,
+    session.last_content_seq,
+    session.last_user_seq,
+    session.content_hash,
+    session.status,
+    session.last_completed_at,
+    session.preview,
+    syncGeneration,
+  ]);
 
   // Auto-scroll to bottom on initial load (instant) and on new messages (only if near bottom).
   useLayoutEffect(() => {
@@ -219,7 +272,7 @@ export function SessionChatView({
     const targetSeq = Math.min(last.seq, session.last_content_seq);
     if (targetSeq <= 0) return;
 
-    const markKey = `${sessionKey}:${targetSeq}`;
+    const markKey = `${sessionKey}:${targetSeq}:${session.content_hash ?? ""}`;
     if (lastMarkedRef.current === markKey || markInFlightRef.current === markKey) {
       return;
     }
@@ -258,6 +311,7 @@ export function SessionChatView({
     client,
     messageState,
     session.agent_type,
+    session.content_hash,
     session.has_unread,
     session.last_content_seq,
     session.machine_id,

@@ -66,6 +66,8 @@ export interface SessionSummary {
   pane_id?: string;
   last_content_seq: number;
   last_read_seq: number;
+  last_user_seq?: number;
+  content_hash?: string;
   has_unread: boolean;
   watched: boolean;
   pinned?: boolean;

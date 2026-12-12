@@ -402,3 +402,32 @@ VALUES ('codex', 'legacy-remote', 4, 4, 1, 'remote', 100),
 		t.Fatalf("expected 0 managed panes after ClearManagedPaneIfMatch, got %+v err=%v", rowsAfter, err)
 	}
 }
+
+func TestSameSeqContentGrowthReMarksUnread(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Initial assistant chunk at seq=2 arrives and user reads it.
+	s1, changed, err := st.SyncSessionBaselineOrUpdate("kimi-code", "k1", 2, "First paragraph.", 1, false)
+	if err != nil || !changed || !s1.HasUnread() || s1.LastContentSeq != 2 {
+		t.Fatalf("initial chunk unexpected: s=%+v changed=%v err=%v", s1, changed, err)
+	}
+	if err := st.MarkRead("kimi-code", "k1", 2); err != nil {
+		t.Fatalf("MarkRead: %v", err)
+	}
+
+	// Identical text at seq=2 must NOT re-trigger unread.
+	sDup, changed, err := st.SyncSessionBaselineOrUpdate("kimi-code", "k1", 2, "First paragraph.", 1, false)
+	if err != nil || changed || sDup.HasUnread() {
+		t.Fatalf("identical content at same seq must not re-mark unread: s=%+v changed=%v err=%v", sDup, changed, err)
+	}
+
+	// Coalesced final paragraph appended to the same seq=2 mutates contentHash -> must emit update and mark unread.
+	s2, changed, err := st.SyncSessionBaselineOrUpdate("kimi-code", "k1", 2, "First paragraph.\n\nFinal summary.", 1, false)
+	if err != nil || !changed || !s2.HasUnread() || s2.LastContentSeq != 2 || s2.LastContentHash == s1.LastContentHash {
+		t.Fatalf("same-seq content growth must trigger update and unread: s=%+v changed=%v err=%v", s2, changed, err)
+	}
+}

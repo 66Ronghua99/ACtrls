@@ -321,11 +321,12 @@ export class ACtrlsClient {
     }
   }
 
-  connectWS(onEvent: (frame: WireFrame) => void): () => void {
+  connectWS(onEvent: (frame: WireFrame) => void, onReconnect?: () => void): () => void {
     let closed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let retryMs = 1000;
+    let hasConnectedOnce = false;
 
     const clearReconnectTimer = () => {
       if (reconnectTimer !== null) {
@@ -351,6 +352,10 @@ export class ACtrlsClient {
           return;
         }
         retryMs = 1000;
+        if (hasConnectedOnce) {
+          onReconnect?.();
+        }
+        hasConnectedOnce = true;
       };
 
       socket.onmessage = (ev) => {

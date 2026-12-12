@@ -424,3 +424,39 @@ func containsArg(args []string, target string) bool {
 	}
 	return false
 }
+
+func TestKimiRunningIdleAndWatchDirFilter(t *testing.T) {
+	base := t.TempDir()
+	wirePath := filepath.Join(base, "wire.jsonl")
+	writeFile(t, wirePath, strings.Join([]string{
+		`{"type":"turn.prompt","time":1700000001,"input":[{"type":"text","text":"Audit files"}]}`,
+		`{"type":"context.append_loop_event","time":1700000002,"event":{"type":"content.part","stepUuid":"step-1","part":{"type":"text","text":"Scanning..."}}}`,
+		`{"type":"context.append_loop_event","time":1700000003,"event":{"type":"tool.call","stepUuid":"step-1","toolCallId":"tc-1"}}`,
+	}, "\n")+"\n")
+
+	a := New(base, "kimi")
+	recRun, err := a.ParseSessionFile(wirePath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile running: %v", err)
+	}
+	if recRun.Status != "running" {
+		t.Fatalf("expected running during active tool call, got %q", recRun.Status)
+	}
+
+	appendFile(t, wirePath, `{"type":"context.append_loop_event","time":1700000004,"event":{"type":"content.part","stepUuid":"step-1","part":{"type":"text","text":"Audit complete."}}}`+"\n"+
+		`{"type":"turn.end","time":1700000005}`+"\n")
+	recIdle, err := a.ParseSessionFile(wirePath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile idle: %v", err)
+	}
+	if recIdle.Status != "idle" {
+		t.Fatalf("expected idle after turn.end, got %q", recIdle.Status)
+	}
+
+	if !a.ShouldWatchDir(base, base) || !a.ShouldWatchDir(base, filepath.Join(base, "sessions")) {
+		t.Fatalf("expected base and sessions dirs to be watched")
+	}
+	if a.ShouldWatchDir(base, filepath.Join(base, "bin")) || a.ShouldWatchDir(base, filepath.Join(base, "cache")) {
+		t.Fatalf("expected bin/cache dirs under baseDir to be pruned")
+	}
+}

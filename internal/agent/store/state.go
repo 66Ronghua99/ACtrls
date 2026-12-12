@@ -304,10 +304,19 @@ func (s *StateStore) SyncSessionBaselineOrUpdate(
 
 	// Strict "No Change = No Update": advance content cursor only on new, non-empty Markdown
 	// that either differs from the previous content or follows a new user turn.
+	// Also detect in-place content growth at the same seq (e.g. kimi-code coalescing multiple
+	// content.part chunks under one stepUuid) so newly appended final paragraphs are never dropped.
 	hasNewAssistant := false
 	if trimmed != "" && latestAssistantSeq > cur.LastContentSeq && (contentHash != cur.LastContentHash || latestUserSeq > prevUserSeq || cur.LastUserSeq > prevContentSeq) {
 		cur.LastContentSeq = latestAssistantSeq
 		cur.LastContentHash = contentHash
+		hasNewAssistant = true
+		dirty = true
+	} else if trimmed != "" && latestAssistantSeq == cur.LastContentSeq && cur.LastContentSeq > 0 && contentHash != cur.LastContentHash {
+		cur.LastContentHash = contentHash
+		if cur.LastReadSeq >= cur.LastContentSeq {
+			cur.LastReadSeq = cur.LastContentSeq - 1
+		}
 		hasNewAssistant = true
 		dirty = true
 	}

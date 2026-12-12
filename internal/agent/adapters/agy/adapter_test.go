@@ -401,3 +401,41 @@ INSERT INTO conversation_summaries VALUES
 		t.Fatalf("expected nested subagent to be IsAutomated=true and status=idle, got %+v", sub)
 	}
 }
+
+func TestAgyWatchDirFilterAndExtraWatchFiles(t *testing.T) {
+	base := t.TempDir()
+	brainRoot := filepath.Join(base, "brain")
+	a := New(brainRoot, "agy")
+
+	allowed := []string{
+		brainRoot,
+		filepath.Join(brainRoot, "conv-1"),
+		filepath.Join(brainRoot, "conv-1", ".system_generated"),
+		filepath.Join(brainRoot, "conv-1", ".system_generated", "logs"),
+	}
+	for _, d := range allowed {
+		if !a.ShouldWatchDir(brainRoot, d) {
+			t.Fatalf("expected ShouldWatchDir(%q) = true", d)
+		}
+	}
+
+	blocked := []string{
+		filepath.Join(brainRoot, "conv-1", "scratch"),
+		filepath.Join(brainRoot, "conv-1", ".system_generated", "steps"),
+		filepath.Join(brainRoot, "conv-1", ".system_generated", "steps", "12"),
+		filepath.Join(brainRoot, "conv-1", ".system_generated", "tasks"),
+		filepath.Join(brainRoot, ".hidden"),
+	}
+	for _, d := range blocked {
+		if a.ShouldWatchDir(brainRoot, d) {
+			t.Fatalf("expected ShouldWatchDir(%q) = false", d)
+		}
+	}
+
+	extra := a.ExtraWatchFiles()
+	wantDB := filepath.Join(base, "conversation_summaries.db")
+	wantWAL := wantDB + "-wal"
+	if !slices.Contains(extra, wantDB) || !slices.Contains(extra, wantWAL) {
+		t.Fatalf("expected ExtraWatchFiles to include %q and %q, got %v", wantDB, wantWAL, extra)
+	}
+}

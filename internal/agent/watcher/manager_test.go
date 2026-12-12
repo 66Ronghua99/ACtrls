@@ -2,6 +2,7 @@ package watcher
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -12,12 +13,15 @@ import (
 	"time"
 
 	"github.com/cory/actrls/internal/agent/adapters"
+	"github.com/cory/actrls/internal/agent/adapters/agy"
 	"github.com/cory/actrls/internal/agent/adapters/codex"
+	"github.com/cory/actrls/internal/agent/adapters/kimi"
 	"github.com/cory/actrls/internal/agent/config"
 	"github.com/cory/actrls/internal/agent/store"
 	"github.com/cory/actrls/internal/agent/tmux"
 	"github.com/cory/actrls/internal/protocol"
 	"github.com/fsnotify/fsnotify"
+	_ "modernc.org/sqlite"
 )
 
 type recordedEvent struct {
@@ -1818,6 +1822,167 @@ func TestWatcherCreateSessionValidatesDirectoryAndSensitivePath(t *testing.T) {
 	if summary.RunningSince <= 0 {
 		t.Fatalf("expected RunningSince > 0 on pending CreateSession summary, got %d", summary.RunningSince)
 	}
+}
+
+func TestWatcherAgyExtraDBWatchAndKimiSameStepAppendAndMarkReadNotify(t *testing.T) {
+	base := t.TempDir()
+	projDir := filepath.Join(base, "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Setup agy brain dir + conversation_summaries.db in parent dir + noisy steps/ dir.
+	agyParent := filepath.Join(base, "agy-home")
+	brainRoot := filepath.Join(agyParent, "brain")
+	logsDir := filepath.Join(brainRoot, "conv-1", ".system_generated", "logs")
+	stepsDir := filepath.Join(brainRoot, "conv-1", ".system_generated", "steps", "1")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stepsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tp := filepath.Join(logsDir, "transcript.jsonl")
+	if err := os.WriteFile(tp, []byte(`{"type":"USER_INPUT","content":"Check status","created_at":"2026-12-12T10:00:00Z"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(agyParent, "conversation_summaries.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`
+		PRAGMA journal_mode=WAL;
+		CREATE TABLE conversation_summaries (
+			conversation_id TEXT PRIMARY KEY,
+			title TEXT NOT NULL DEFAULT '',
+			workspace_uris TEXT NOT NULL DEFAULT '[]',
+			status TEXT NOT NULL DEFAULT '',
+			parent_conversation_id TEXT NOT NULL DEFAULT '',
+			nesting_depth INTEGER NOT NULL DEFAULT 0,
+			last_modified_time TEXT NOT NULL DEFAULT ''
+		);
+		INSERT INTO conversation_summaries VALUES
+			('conv-1', 'Status Test', '["file://` + filepath.ToSlash(projDir) + `"]', 'CASCADE_RUN_STATUS_IDLE', '', 0, '2026-12-12 10:00:00+00:00');
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Setup kimi session dir.
+	kimiBase := filepath.Join(base, "kimi-home")
+	kimiSessDir := filepath.Join(kimiBase, "sessions", "wd1", "s1")
+	kimiWireDir := filepath.Join(kimiSessDir, "agents", "main")
+	if err := os.MkdirAll(kimiWireDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kimiBase, "session_index.jsonl"),
+		[]byte(`{"sessionId":"k-1","workDir":"`+projDir+`","sessionDir":"`+kimiSessDir+`"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	kimiWire := filepath.Join(kimiWireDir, "wire.jsonl")
+	if err := os.WriteFile(kimiWire, []byte(
+		`{"type":"turn.prompt","time":1700000001,"input":[{"type":"text","text":"Hi kimi"}]}`+"\n"+
+			`{"type":"context.append_loop_event","time":1700000002,"event":{"type":"content.part","stepUuid":"step-1","part":{"type":"text","text":"Part one."}}}`+"\n"+
+			`{"type":"turn.end","time":1700000003}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(base, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	rec := &eventRecorder{}
+	cfg := &config.Config{
+		MachineID:        "m1",
+		MachineName:      "mac",
+		AllowedRoots:     []string{projDir},
+		EnabledCLIs:      []string{"agy", "kimi-code"},
+		IdleThresholdSec: 120,
+		GraceWindowSec:   1,
+	}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{
+		agy.New(brainRoot, "agy"),
+		kimi.New(kimiBase, "kimi"),
+	}, rec.emit)
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+	mgr.debounceInterval = 60 * time.Millisecond
+	mgr.fallbackInterval = 15 * time.Second // force fsnotify, never wait for fallback ticker
+
+	// Verify stepsDir is pruned by shouldWatchDir.
+	if mgr.shouldWatchDir(filepath.Clean(stepsDir)) {
+		t.Fatalf("expected agy steps dir %q to be pruned from watch tree", stepsDir)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	startDone := make(chan error, 1)
+	go func() { startDone <- mgr.Start(ctx) }()
+	defer func() {
+		cancel()
+		<-startDone
+	}()
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		_, okAgy := mgr.getCachedSession("agy:conv-1")
+		_, okKimi := mgr.getCachedSession("kimi-code:k-1")
+		return okAgy && okKimi
+	}, "initial agy and kimi baseline discovery")
+
+	// 1. Update conversation_summaries.db status IDLE -> RUNNING (without touching transcript.jsonl).
+	if _, err := db.Exec(`UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING', last_modified_time = ? WHERE conversation_id = 'conv-1'`,
+		time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 3*time.Second, func() bool {
+		for _, ev := range rec.snapshot() {
+			if ev.action == "session.updated" {
+				if sum, ok := ev.payload.(protocol.SessionSummary); ok && sum.AgentType == "agy" && sum.SessionID == "conv-1" && sum.Status == "running" {
+					return true
+				}
+			}
+		}
+		return false
+	}, "fsnotify detection of agy conversation_summaries.db status=running")
+
+	// 2. Append second chunk to kimi-code with SAME stepUuid -> must emit session.updated with new ContentHash and HasUnread=true.
+	appendLine(t, kimiWire, `{"type":"context.append_loop_event","time":1700000004,"event":{"type":"content.part","stepUuid":"step-1","part":{"type":"text","text":"Final paragraph."}}}`)
+	var kimiHash string
+	waitForCondition(t, 3*time.Second, func() bool {
+		for _, ev := range rec.snapshot() {
+			if ev.action == "session.updated" {
+				if sum, ok := ev.payload.(protocol.SessionSummary); ok && sum.AgentType == "kimi-code" && sum.SessionID == "k-1" && sum.HasUnread && strings.Contains(sum.Preview, "Final paragraph.") {
+					kimiHash = sum.ContentHash
+					return true
+				}
+			}
+		}
+		return false
+	}, "kimi-code same-step append emitting session.updated with HasUnread=true")
+	if kimiHash == "" {
+		t.Fatalf("expected non-empty ContentHash in SessionSummary")
+	}
+
+	// 3. MarkRead + NotifySessionStateChanged must emit session.updated with HasUnread=false.
+	rec.reset()
+	if err := st.MarkRead("kimi-code", "k-1", 2); err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.NotifySessionStateChanged(ctx, "kimi-code", "k-1") {
+		t.Fatalf("expected NotifySessionStateChanged to return true for cached session")
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		for _, ev := range rec.snapshot() {
+			if ev.action == "session.updated" {
+				if sum, ok := ev.payload.(protocol.SessionSummary); ok && sum.AgentType == "kimi-code" && sum.SessionID == "k-1" && !sum.HasUnread {
+					return true
+				}
+			}
+		}
+		return false
+	}, "NotifySessionStateChanged emitting session.updated with HasUnread=false")
 }
 
 

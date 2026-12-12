@@ -81,6 +81,7 @@ interface Props {
   onRequestUnlock: () => void;
   onLogout: () => void;
   onSessionChanged: () => void;
+  syncGeneration?: number;
   externalOpenSession?: SessionSummary | null;
   onConsumeExternalOpenSession?: () => void;
 }
@@ -114,6 +115,7 @@ export function DesktopWorkbench({
   onRequestUnlock,
   onLogout,
   onSessionChanged,
+  syncGeneration = 0,
   externalOpenSession,
   onConsumeExternalOpenSession,
 }: Props) {
@@ -457,6 +459,7 @@ export function DesktopWorkbench({
             onTogglePin={onTogglePin}
             onRequestUnlock={onRequestUnlock}
             onSessionChanged={onSessionChanged}
+            syncGeneration={syncGeneration}
             onOpenFileLinkTab={(link: ParsedFileLink) =>
               openFileInWorkbench(projCtx, link.path, "side", {
                 start: link.startLine,

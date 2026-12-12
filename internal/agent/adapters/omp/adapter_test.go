@@ -338,3 +338,38 @@ func writeFile(t *testing.T, path, content string) {
 		t.Fatalf("WriteFile(%s): %v", path, err)
 	}
 }
+
+func TestOMPRunningAndIdleStatusDetection(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "s-status.jsonl")
+	writeFile(t, fpath, strings.Join([]string{
+		`{"type":"session","id":"omp-run","cwd":"/tmp/app"}`,
+		`{"type":"message","message":{"role":"user","content":"Run checks"}}`,
+		`{"type":"message","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"Checking files..."},{"type":"toolCall","name":"bash"}]}}`,
+	}, "\n")+"\n")
+
+	a := New(dir, "omp")
+	recRunning, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile running: %v", err)
+	}
+	if recRunning.Status != "running" {
+		t.Fatalf("expected status=running during toolUse, got %q", recRunning.Status)
+	}
+
+	// Append final assistant reply without tool calls -> immediately idle.
+	f, err := os.OpenFile(fpath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	_, _ = f.WriteString(`{"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"All checks passed."}]}}` + "\n")
+	_ = f.Close()
+
+	recIdle, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile idle: %v", err)
+	}
+	if recIdle.Status != "idle" {
+		t.Fatalf("expected status=idle after final assistant reply, got %q", recIdle.Status)
+	}
+}

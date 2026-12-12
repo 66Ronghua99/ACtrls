@@ -120,6 +120,8 @@ type SessionSummary struct {
 	PaneID          string `json:"pane_id,omitempty"`
 	LastContentSeq  int64  `json:"last_content_seq"`
 	LastReadSeq     int64  `json:"last_read_seq"`
+	LastUserSeq     int64  `json:"last_user_seq,omitempty"`
+	ContentHash     string `json:"content_hash,omitempty"`
 	HasUnread       bool   `json:"has_unread"`
 	Watched         bool   `json:"watched"`
 	Pinned          bool   `json:"pinned,omitempty"`

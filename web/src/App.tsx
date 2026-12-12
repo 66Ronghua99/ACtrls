@@ -61,6 +61,20 @@ function useIsDesktop(): boolean {
   return isDesktop;
 }
 
+function isFullSessionSummary(v: unknown): v is SessionSummary {
+  if (!v || typeof v !== "object") return false;
+  const o = v as Record<string, unknown>;
+  return (
+    typeof o.session_id === "string" &&
+    o.session_id.length > 0 &&
+    typeof o.agent_type === "string" &&
+    o.agent_type.length > 0 &&
+    typeof o.project_id === "string" &&
+    typeof o.status === "string" &&
+    typeof o.last_content_seq === "number"
+  );
+}
+
 export function App() {
   const client = useMemo(() => new ACtrlsClient(), []);
   const vault = useMemo(() => new VaultKeyManager(), []);
@@ -86,6 +100,7 @@ export function App() {
   const [sessionsByMachine, setSessionsByMachine] = useState<Record<string, SessionSummary[]>>({});
   const [fallbackActiveSession, setFallbackActiveSession] = useState<SessionSummary | null>(null);
   const [bannerErr, setBannerErr] = useState("");
+  const [syncGeneration, setSyncGeneration] = useState(0);
 
   const sessionsRef = useRef<Record<string, SessionSummary[]>>({});
   sessionsRef.current = sessionsByMachine;
@@ -245,6 +260,94 @@ export function App() {
     }, 250);
   }, [refreshAll]);
 
+  const applySessionUpdatedEvent = useCallback(
+    (frameMachineId: string | undefined, payload: unknown): boolean => {
+      if (isFullSessionSummary(payload)) {
+        const targetMachineId = payload.machine_id || frameMachineId;
+        if (!targetMachineId) return false;
+        const normalized: SessionSummary = { ...payload, machine_id: targetMachineId };
+        setSessionsByMachine((prev) => {
+          const list = prev[targetMachineId] ?? [];
+          const idx = list.findIndex(
+            (item) =>
+              item.agent_type === normalized.agent_type &&
+              item.session_id === normalized.session_id
+          );
+          const nextList =
+            idx >= 0
+              ? list.map((item, i) => (i === idx ? normalized : item))
+              : [normalized, ...list];
+          return { ...prev, [targetMachineId]: nextList };
+        });
+        return true;
+      }
+      if (payload && typeof payload === "object" && frameMachineId) {
+        const patch = payload as {
+          agent_type?: unknown;
+          session_id?: unknown;
+          pinned?: unknown;
+        };
+        if (
+          typeof patch.agent_type === "string" &&
+          typeof patch.session_id === "string" &&
+          typeof patch.pinned === "boolean"
+        ) {
+          const currentList = sessionsRef.current[frameMachineId];
+          const exists = Boolean(
+            currentList?.some(
+              (item) =>
+                item.agent_type === patch.agent_type &&
+                item.session_id === patch.session_id
+            )
+          );
+          if (!exists) return false;
+          setSessionsByMachine((prev) => {
+            const list = prev[frameMachineId];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [frameMachineId]: list.map((item) =>
+                item.agent_type === patch.agent_type &&
+                item.session_id === patch.session_id
+                  ? { ...item, pinned: patch.pinned as boolean }
+                  : item
+              ),
+            };
+          });
+          return true;
+        }
+      }
+      return false;
+    },
+    []
+  );
+
+  const applyMachineStatusEvent = useCallback(
+    (frameMachineId: string | undefined, payload: unknown): boolean => {
+      if (!payload || typeof payload !== "object") return false;
+      const p = payload as { machine_id?: unknown; online?: unknown; mode?: unknown };
+      const targetId =
+        typeof p.machine_id === "string" && p.machine_id ? p.machine_id : frameMachineId;
+      if (!targetId) return false;
+      const hasOnline = typeof p.online === "boolean";
+      const hasMode = p.mode === "control" || p.mode === "readonly";
+      if (!hasOnline && !hasMode) return false;
+      setMachines((prev) =>
+        prev.map((m) =>
+          m.machine_id === targetId
+            ? {
+                ...m,
+                ...(hasOnline ? { online: p.online as boolean } : {}),
+                ...(hasMode ? { mode: p.mode as "control" | "readonly" } : {}),
+              }
+            : m
+        )
+      );
+      return hasOnline && p.online === true;
+    },
+    []
+  );
+
   const handleSessionChanged = useCallback(() => {
     void refreshAll();
   }, [refreshAll]);
@@ -323,16 +426,77 @@ export function App() {
       }
     })();
 
-    const disconnect = client.connectWS((frame) => {
-      if (frame.type === "event") {
+    const triggerFullResync = () => {
+      if (cancelled) return;
+      setSyncGeneration((n) => n + 1);
+      void refreshAll();
+    };
+
+    const disconnect = client.connectWS(
+      (frame) => {
+        if (frame.type !== "event") return;
+        if (frame.action === "session.updated") {
+          if (applySessionUpdatedEvent(frame.machine_id, frame.payload)) {
+            return;
+          }
+        } else if (frame.action === "machine.status") {
+          const cameOnline = applyMachineStatusEvent(frame.machine_id, frame.payload);
+          if (!cameOnline) {
+            return;
+          }
+        } else if (frame.action === "session.turn_completed") {
+          // session.updated already delivered the state transition; only fallback-refresh
+          // if the session is not yet present locally.
+          const p = frame.payload as { agent_type?: string; session_id?: string } | undefined;
+          const mid = frame.machine_id;
+          if (
+            mid &&
+            p?.agent_type &&
+            p?.session_id &&
+            (sessionsRef.current[mid] ?? []).some(
+              (s) => s.agent_type === p.agent_type && s.session_id === p.session_id
+            )
+          ) {
+            return;
+          }
+        }
         scheduleRefresh();
+      },
+      triggerFullResync
+    );
+
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        triggerFullResync();
       }
-    });
+    };
+    const onOnline = () => {
+      triggerFullResync();
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", onOnline);
+    }
+
+    const reconcileTimer = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        void refreshAll();
+      }
+    }, 30_000);
 
     return () => {
       cancelled = true;
       refreshEpochRef.current += 1;
       disconnect();
+      clearInterval(reconcileTimer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", onOnline);
+      }
       if (debounceTimerRef.current !== null) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
@@ -340,7 +504,14 @@ export function App() {
       refreshQueuedEpochRef.current = null;
       streamAbortRef.current?.abort();
     };
-  }, [authMeta, client, refreshAll, scheduleRefresh]);
+  }, [
+    authMeta,
+    client,
+    refreshAll,
+    scheduleRefresh,
+    applySessionUpdatedEvent,
+    applyMachineStatusEvent,
+  ]);
 
   const allSessions = useMemo(
     () => Object.values(sessionsByMachine).flat(),
@@ -564,6 +735,7 @@ export function App() {
           onRequestUnlock={() => setShowUnlock(true)}
           onLogout={() => void handleLogout()}
           onSessionChanged={handleSessionChanged}
+          syncGeneration={syncGeneration}
           externalOpenSession={createdSessionForDesktop}
           onConsumeExternalOpenSession={() => setCreatedSessionForDesktop(null)}
         />
@@ -643,6 +815,7 @@ export function App() {
                 onTogglePin={(s) => void handleTogglePin(s)}
                 onRequestUnlock={() => setShowUnlock(true)}
                 onSessionChanged={handleSessionChanged}
+                syncGeneration={syncGeneration}
               />
             </div>
           ) : (

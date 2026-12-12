@@ -645,6 +645,44 @@ describe("ACtrlsClient", () => {
     disconnect2();
   });
 
+  it("invokes onReconnect callback only after a WebSocket reconnect, not on initial connect", async () => {
+    vi.useFakeTimers();
+
+    const created: FakeWebSocket[] = [];
+    class FakeWebSocket {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(public url: string) {
+        created.push(this);
+      }
+      close() {}
+    }
+
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ status: "refreshed" }), { status: 200 })
+    );
+
+    const onReconnect = vi.fn();
+    const client = new ACtrlsClient("https://hub.example.com");
+    const disconnect = client.connectWS(() => {}, onReconnect);
+
+    expect(created).toHaveLength(1);
+    created[0].onopen?.();
+    expect(onReconnect).not.toHaveBeenCalled();
+
+    created[0].onclose?.();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(created).toHaveLength(2);
+
+    created[1].onopen?.();
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+    disconnect();
+  });
+
   it("saves, loads, and clears cached snapshot in actrls_cache_v1 IndexedDB", async () => {
     const stores = new Map<string, Map<string, unknown>>();
     vi.stubGlobal("indexedDB", makeFakeIDB(stores));

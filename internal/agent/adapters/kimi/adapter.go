@@ -17,14 +17,18 @@ import (
 	"github.com/cory/actrls/internal/protocol"
 )
 
+const runningStaleWindow = 5 * time.Minute
+
 var (
 	_ adapters.AgentAdapter       = (*Adapter)(nil)
 	_ adapters.InteractiveAdapter = (*Adapter)(nil)
+	_ adapters.WatchDirFilter     = (*Adapter)(nil)
 )
 
 type Adapter struct {
 	baseDir string
 	binary  string
+	nowFunc func() time.Time
 }
 
 func New(baseDir, binary string) *Adapter {
@@ -47,6 +51,25 @@ func New(baseDir, binary string) *Adapter {
 func (a *Adapter) Name() string        { return "kimi-code" }
 func (a *Adapter) BinaryName() string  { return filepath.Base(a.binary) }
 func (a *Adapter) WatchRoots() []string { return []string{filepath.Join(a.baseDir, "sessions"), a.baseDir} }
+
+// ShouldWatchDir keeps fsnotify focused on baseDir (session_index.jsonl) and
+// sessions/<wd>/<sess>/agents/main, skipping bin/, cache/, and other noisy dirs.
+func (a *Adapter) ShouldWatchDir(root, dir string) bool {
+	cleanDir := filepath.Clean(dir)
+	cleanRoot := filepath.Clean(root)
+	if cleanRoot == a.baseDir {
+		if cleanDir == a.baseDir {
+			return true
+		}
+		rel, err := filepath.Rel(a.baseDir, cleanDir)
+		if err != nil {
+			return false
+		}
+		return rel == "sessions" || strings.HasPrefix(rel, "sessions"+string(filepath.Separator))
+	}
+	base := filepath.Base(cleanDir)
+	return base != ".git" && base != "node_modules" && base != "cache" && base != "bin"
+}
 
 type indexRow struct {
 	SessionID  string `json:"sessionId"`
@@ -174,12 +197,22 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 			return rec, readErr
 		}
 	}
+	now := time.Now()
+	if a.nowFunc != nil {
+		now = a.nowFunc()
+	}
+	if state.hasOpenTurn && !rec.IsAutomated && info != nil && now.Sub(info.ModTime()) <= runningStaleWindow {
+		rec.Status = "running"
+	} else {
+		rec.Status = "idle"
+	}
 	return rec, nil
 }
 
 type kimiParseState struct {
 	lastTurnPrompt   string
 	lastLoopStepUUID string
+	hasOpenTurn      bool
 }
 
 func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *kimiParseState) {
@@ -203,24 +236,34 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 		}
 		state.lastLoopStepUUID = ""
 		state.lastTurnPrompt = text
+		state.hasOpenTurn = true
 		appendKimiMessage(rec, seq, "user", text, ts)
+
+	case "turn.end", "turn.complete", "turn.aborted", "turn.error":
+		state.hasOpenTurn = false
 
 	case "context.append_message":
 		var msg struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
+			Role      string            `json:"role"`
+			Content   json.RawMessage   `json:"content"`
+			ToolCalls []json.RawMessage `json:"toolCalls"`
 		}
 		if json.Unmarshal(row.Message, &msg) != nil {
 			return
 		}
-		if msg.Role != "user" && msg.Role != "assistant" {
+		if msg.Role == "tool" {
+			state.hasOpenTurn = true
 			return // strips tool, system, etc.
+		}
+		if msg.Role != "user" && msg.Role != "assistant" {
+			return // strips system, etc.
 		}
 		if msg.Role == "user" {
 			text := extractKimiUserText(msg.Content)
 			if text == "" {
 				return
 			}
+			state.hasOpenTurn = true
 			if state.lastTurnPrompt != "" && text == state.lastTurnPrompt {
 				state.lastTurnPrompt = ""
 				return // avoid duplicating prompt already emitted by turn.prompt
@@ -231,6 +274,11 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 			return
 		}
 		text := extractKimiText(msg.Content)
+		if len(msg.ToolCalls) > 0 || text == "" {
+			state.hasOpenTurn = true
+		} else {
+			state.hasOpenTurn = false
+		}
 		if text == "" {
 			return
 		}
@@ -246,26 +294,35 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 				Text string `json:"text"`
 			} `json:"part"`
 		}
-		if json.Unmarshal(row.Event, &ev) != nil || ev.Type != "content.part" {
+		if json.Unmarshal(row.Event, &ev) != nil {
 			return
 		}
-		if ev.Part.Type != "text" {
-			return // strips think / thinking blocks
-		}
-		text := strings.TrimSpace(ev.Part.Text)
-		if text == "" {
+		switch ev.Type {
+		case "turn.end", "turn.complete", "turn.aborted", "turn.error":
+			state.hasOpenTurn = false
 			return
-		}
-		state.lastTurnPrompt = ""
-		if ev.StepUUID != "" && ev.StepUUID == state.lastLoopStepUUID && len(rec.Messages) > 0 && rec.Messages[len(rec.Messages)-1].Role == "assistant" {
-			last := &rec.Messages[len(rec.Messages)-1]
-			last.Markdown = strings.TrimSpace(last.Markdown + "\n\n" + text)
-			last.Timestamp = ts
-			rec.LatestAssistantMarkdown = last.Markdown
+		case "tool.call", "tool.result", "step.start":
+			state.hasOpenTurn = true
 			return
+		case "content.part":
+			if ev.Part.Type != "text" {
+				return // strips think / thinking blocks
+			}
+			text := strings.TrimSpace(ev.Part.Text)
+			if text == "" {
+				return
+			}
+			state.lastTurnPrompt = ""
+			if ev.StepUUID != "" && ev.StepUUID == state.lastLoopStepUUID && len(rec.Messages) > 0 && rec.Messages[len(rec.Messages)-1].Role == "assistant" {
+				last := &rec.Messages[len(rec.Messages)-1]
+				last.Markdown = strings.TrimSpace(last.Markdown + "\n\n" + text)
+				last.Timestamp = ts
+				rec.LatestAssistantMarkdown = last.Markdown
+				return
+			}
+			state.lastLoopStepUUID = ev.StepUUID
+			appendKimiMessage(rec, seq, "assistant", text, ts)
 		}
-		state.lastLoopStepUUID = ev.StepUUID
-		appendKimiMessage(rec, seq, "assistant", text, ts)
 	}
 }
 

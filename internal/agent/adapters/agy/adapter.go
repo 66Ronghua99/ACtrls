@@ -28,8 +28,10 @@ const (
 )
 
 var (
-	_ adapters.AgentAdapter       = (*Adapter)(nil)
-	_ adapters.InteractiveAdapter = (*Adapter)(nil)
+	_ adapters.AgentAdapter            = (*Adapter)(nil)
+	_ adapters.InteractiveAdapter      = (*Adapter)(nil)
+	_ adapters.WatchDirFilter          = (*Adapter)(nil)
+	_ adapters.ExtraWatchFilesProvider = (*Adapter)(nil)
 )
 
 type Adapter struct {
@@ -53,6 +55,42 @@ func New(brainRoot, binary string) *Adapter {
 func (a *Adapter) Name() string         { return "agy" }
 func (a *Adapter) BinaryName() string   { return filepath.Base(a.binary) }
 func (a *Adapter) WatchRoots() []string { return []string{a.brainRoot} }
+
+// ShouldWatchDir prunes agy's high-churn steps/, scratch/, and artifact subdirectories
+// so fsnotify only watches paths that can contain <conv-id>/.system_generated/logs/transcript.jsonl.
+func (a *Adapter) ShouldWatchDir(root, dir string) bool {
+	if filepath.Clean(root) != a.brainRoot {
+		return true
+	}
+	rel, err := filepath.Rel(a.brainRoot, filepath.Clean(dir))
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	switch len(parts) {
+	case 1:
+		return parts[0] != "" && !strings.HasPrefix(parts[0], ".")
+	case 2:
+		return parts[1] == ".system_generated"
+	case 3:
+		return parts[1] == ".system_generated" && parts[2] == "logs"
+	default:
+		return false
+	}
+}
+
+// ExtraWatchFiles returns conversation_summaries.db and its WAL file so status
+// transitions (RUNNING <-> IDLE) trigger immediate fsnotify scans without expanding WatchRoots.
+func (a *Adapter) ExtraWatchFiles() []string {
+	dbPath := filepath.Join(filepath.Dir(a.brainRoot), "conversation_summaries.db")
+	return []string{dbPath, dbPath + "-wal"}
+}
 
 type summaryMeta struct {
 	Title        string
@@ -223,9 +261,13 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 			if meta.UpdatedAt > rec.UpdatedAt {
 				rec.UpdatedAt = meta.UpdatedAt
 			}
+			latestMod := info.ModTime()
+			if meta.UpdatedAt > latestMod.Unix() {
+				latestMod = time.Unix(meta.UpdatedAt, 0)
+			}
 			if !rec.IsAutomated &&
 				strings.Contains(strings.ToUpper(meta.Status), "RUNNING") &&
-				now.Sub(info.ModTime()) <= runningStaleWindow {
+				now.Sub(latestMod) <= runningStaleWindow {
 				rec.Status = "running"
 			}
 		}

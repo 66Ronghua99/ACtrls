@@ -72,6 +72,19 @@ type InteractiveAdapter interface {
 	InteractiveResumeSpec(rec SessionRecord, prompt string, opts PromptOptions) (InteractiveLaunchSpec, error)
 }
 
+// WatchDirFilter is optionally implemented by adapters to prune irrelevant
+// subdirectories (e.g., steps/scratch/cache) from fsnotify directory watching.
+type WatchDirFilter interface {
+	ShouldWatchDir(root, dir string) bool
+}
+
+// ExtraWatchFilesProvider is optionally implemented by adapters whose status or
+// index files live outside their transcript WatchRoots (e.g., agy's
+// conversation_summaries.db and its SQLite WAL file).
+type ExtraWatchFilesProvider interface {
+	ExtraWatchFiles() []string
+}
+
 type activeRun struct {
 	cmd       *exec.Cmd
 	pid       int
