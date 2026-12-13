@@ -83,6 +83,11 @@ type pendingCreate struct {
 	claimedSessionID string
 }
 
+type staleRunningSuppression struct {
+	untilUnix int64
+	status    string // "idle" | "error"
+}
+
 // Manager discovers CLI agent sessions, watches transcript roots, correlates local tmux panes,
 // tracks server-aware unread/presence state, and coordinates native interactive & fallback runs.
 type Manager struct {
@@ -105,8 +110,9 @@ type Manager struct {
 	scanMu    sync.Mutex
 	baselined bool
 
-	mu       sync.RWMutex
-	sessions map[string]cachedSession // key: agent:sessionID
+	mu           sync.RWMutex
+	sessions     map[string]cachedSession // key: agent:sessionID
+	staleRunning map[string]staleRunningSuppression
 
 	pendingMu      sync.Mutex
 	pendingCreates []*pendingCreate
@@ -165,6 +171,7 @@ func NewManager(
 		fallbackInterval:  fallbackScanInterval,
 		tmuxBusy:          make(map[string]bool),
 		sessions:          make(map[string]cachedSession),
+		staleRunning:      make(map[string]staleRunningSuppression),
 		baseCtx:           baseCtx,
 		baseCancel:        baseCancel,
 		graces:            make(map[string]*activeGrace),
@@ -197,6 +204,29 @@ func (m *Manager) LookupSessionMeta(agentType, sessionID string) (string, string
 	return projectName(cs.rec.ProjectPath), cs.rec.Title
 }
 
+func (m *Manager) suppressStaleRunningLocked(key string, updatedAt int64, status string) {
+	if m.staleRunning == nil {
+		m.staleRunning = make(map[string]staleRunningSuppression)
+	}
+	until := m.now().Unix()
+	if updatedAt > until {
+		until = updatedAt
+	}
+	if status == "" {
+		status = "idle"
+	}
+	m.staleRunning[key] = staleRunningSuppression{
+		untilUnix: until,
+		status:    status,
+	}
+}
+
+func (m *Manager) clearStaleRunning(key string) {
+	m.mu.Lock()
+	delete(m.staleRunning, key)
+	m.mu.Unlock()
+}
+
 // MarkNativeTurnFailed resets a cached session's status to "error" when a native turn/process fails
 // before the transcript on disk reflects completion.
 func (m *Manager) MarkNativeTurnFailed(ctx context.Context, agentType, sessionID string) {
@@ -204,12 +234,15 @@ func (m *Manager) MarkNativeTurnFailed(ctx context.Context, agentType, sessionID
 	var emitCS cachedSession
 	var found bool
 	m.mu.Lock()
+	var updatedAt int64
 	if cur, ok := m.sessions[key]; ok {
+		updatedAt = cur.rec.UpdatedAt
 		cur.rec.Status = "error"
 		m.sessions[key] = cur
 		emitCS = cur
 		found = true
 	}
+	m.suppressStaleRunningLocked(key, updatedAt, "error")
 	m.mu.Unlock()
 	if found {
 		m.emitSessionUpdated(ctx, emitCS, nil)
@@ -795,9 +828,34 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				}
 			}
 			effectiveAutomated := rec.IsAutomated && !everRemote
-			if m.isSessionRunning(rec.AgentType, rec.SessionID) {
+			var ov runtime.SessionOverlay
+			var hasOverlay bool
+			if rt := m.runtimeMgr(); rt != nil {
+				ov, hasOverlay = rt.OverlaySummary(rec.AgentType, rec.SessionID)
+			}
+			switch {
+			case hasOverlay:
+				if ov.Status != "" {
+					rec.Status = ov.Status
+				}
+				if ov.Status == "running" || ov.Status == "waiting_input" {
+					effectiveAutomated = false
+					m.clearStaleRunning(key)
+				}
+			case m.isSessionRunning(rec.AgentType, rec.SessionID):
 				rec.Status = "running"
 				effectiveAutomated = false
+				m.clearStaleRunning(key)
+			default:
+				m.mu.Lock()
+				if sup, suppressed := m.staleRunning[key]; suppressed {
+					if rec.Status != "running" || rec.UpdatedAt > sup.untilUnix {
+						delete(m.staleRunning, key)
+					} else {
+						rec.Status = sup.status
+					}
+				}
+				m.mu.Unlock()
 			}
 			prepared = append(prepared, preparedRec{
 				rec:                  rec,
@@ -980,6 +1038,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			continue
 		}
 		delete(m.sessions, key)
+		delete(m.staleRunning, key)
 		prunedKeys = append(prunedKeys, key)
 	}
 	m.mu.Unlock()
@@ -1400,7 +1459,9 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		if ov, ok := rt.OverlaySummary(cs.rec.AgentType, cs.rec.SessionID); ok {
 			if ov.Status != "" {
 				status = ov.Status
-				effectiveAutomated = false
+				if ov.Status == "running" || ov.Status == "waiting_input" {
+					effectiveAutomated = false
+				}
 			}
 			if ov.PermissionMode != "" {
 				permMode = ov.PermissionMode
@@ -1476,12 +1537,20 @@ func (m *Manager) NotifySessionStateChanged(ctx context.Context, agentType, sess
 	if st != nil && !st.HasUnread() {
 		m.cancelGraceTimer(key)
 	}
+	var overlay runtime.SessionOverlay
+	var hasOverlay bool
+	if rt := m.runtimeMgr(); rt != nil {
+		overlay, hasOverlay = rt.OverlaySummary(agentType, sessionID)
+	}
 	var emitCS cachedSession
 	var found bool
 	m.mu.Lock()
 	if cur, ok := m.sessions[key]; ok {
 		if st != nil {
 			cur.hasUnread = st.HasUnread() && !cur.effectiveAutomated
+		}
+		if hasOverlay && overlay.Status != "" {
+			cur.rec.Status = overlay.Status
 		}
 		m.sessions[key] = cur
 		emitCS = cur
@@ -1648,7 +1717,11 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 		}, nil
 	}
 	openIfInactive := cs.mode != "local_tmux"
-	return rt.GetSessionLiveState(ctx, agentType, sessionID, cs.rec.ProjectPath, openIfInactive)
+	live, rpcErr := rt.GetSessionLiveState(ctx, agentType, sessionID, cs.rec.ProjectPath, openIfInactive)
+	if rpcErr == nil && live != nil && live.Config.RuntimeActive && live.Status != "" && live.Status != cs.rec.Status {
+		m.NotifySessionStateChanged(ctx, agentType, sessionID)
+	}
+	return live, rpcErr
 }
 
 func (m *Manager) SetSessionConfig(ctx context.Context, agentType, sessionID, projectPath string, patch runtime.ConfigPatch) (*protocol.SessionConfigState, *protocol.RPCError) {
@@ -1769,10 +1842,22 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 	if strings.TrimSpace(cs.rec.ProjectPath) == "" || !adapters.IsProjectPathAllowed(cs.rec.ProjectPath, m.cfg.AllowedRoots) {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "session project path outside allowed_roots"}
 	}
-	if rt := m.runtimeMgr(); rt != nil && rt.IsSessionWaitingInput(agentType, sessionID) {
-		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is waiting for interaction response; answer or abort first"}
+	rt := m.runtimeMgr()
+	hasActiveRuntime := false
+	if rt != nil {
+		if ov, ok := rt.OverlaySummary(agentType, sessionID); ok {
+			hasActiveRuntime = true
+			if ov.Status == "waiting_input" || ov.PendingInteractionCount > 0 {
+				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is waiting for interaction response; answer or abort first"}
+			}
+			if ov.Status == "running" {
+				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
+			}
+		} else if rt.IsSessionWaitingInput(agentType, sessionID) {
+			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is waiting for interaction response; answer or abort first"}
+		}
 	}
-	if cs.rec.Status == "running" || m.isSessionRunning(agentType, sessionID) {
+	if (!hasActiveRuntime && cs.rec.Status == "running") || m.isSessionRunning(agentType, sessionID) {
 		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
 	}
 	if cs.mode == "local_tmux" && cs.paneID != "" && m.tmux != nil {
@@ -1798,6 +1883,7 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 				if err := m.tmux.SendPrompt(ctx, cs.paneID, text); err != nil {
 					return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 				}
+				m.clearStaleRunning(key)
 				return nil
 			}
 			m.clearStaleTmuxPane(key, cs.paneID)
@@ -1807,7 +1893,11 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 	// Primary path: persistent native interactive runtime (ACP / Codex app-server).
 	if rt := m.runtimeMgr(); rt != nil && rt.HasNativeDriver(agentType) {
 		m.cancelGraceTimer(key)
-		return rt.SendPrompt(ctx, agentType, sessionID, cs.rec.ProjectPath, text, patch)
+		if rpcErr := rt.SendPrompt(ctx, agentType, sessionID, cs.rec.ProjectPath, text, patch); rpcErr != nil {
+			return rpcErr
+		}
+		m.clearStaleRunning(key)
+		return nil
 	}
 
 	// Fallback path: legacy one-shot CLI execution when native runtime is unavailable/disabled.
@@ -1836,6 +1926,7 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 		return rpcErr
 	}
 
+	m.clearStaleRunning(key)
 	m.markSessionRunning(runCtx, key)
 	return nil
 }
@@ -2019,14 +2110,31 @@ func (m *Manager) AbortSession(ctx context.Context, agentType, sessionID string)
 	if ok && cs.mode == "local_tmux" && cs.paneID != "" && m.tmux != nil {
 		adapter := m.adapters[agentType]
 		matched, _ := m.verifyLiveTmuxPane(ctx, adapter, cs)
-		if !matched {
-			m.clearStaleTmuxPane(key, cs.paneID)
-			return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "no running task to abort"}
+		if matched {
+			if err := m.tmux.SendQuickKey(ctx, cs.paneID, "C-c"); err != nil {
+				return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+			}
+			return nil
 		}
-		if err := m.tmux.SendQuickKey(ctx, cs.paneID, "C-c"); err != nil {
-			return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		m.clearStaleTmuxPane(key, cs.paneID)
+	}
+	if ok && cs.rec.Status == "running" {
+		var emitCS cachedSession
+		var cleared bool
+		m.mu.Lock()
+		if cur, exists := m.sessions[key]; exists && cur.rec.Status == "running" {
+			m.suppressStaleRunningLocked(key, cur.rec.UpdatedAt, "idle")
+			cur.rec.Status = "idle"
+			m.sessions[key] = cur
+			emitCS = cur
+			cleared = true
 		}
-		return nil
+		m.mu.Unlock()
+		if cleared {
+			m.emitSessionUpdated(ctx, emitCS, nil)
+			m.recordAudit("abort_stale_running", "ok", fmt.Sprintf("agent=%s session=%s", agentType, sessionID))
+			return nil
+		}
 	}
 	return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "no running task to abort"}
 }

@@ -34,7 +34,7 @@ type ManagerCallbacks struct {
 // SessionOverlay supplies live runtime state to SessionSummary construction.
 type SessionOverlay struct {
 	RuntimeActive           bool
-	Status                  string // "" if idle/unmodified
+	Status                  string // authoritative status ("idle" | "running" | "waiting_input" | "error")
 	PermissionMode          string
 	Model                   string
 	Effort                  string
@@ -939,11 +939,11 @@ func (m *Manager) OverlaySummary(agentType, sessionID string) (SessionOverlay, b
 	if !ok {
 		return SessionOverlay{}, false
 	}
-	status := ""
+	status := ms.status
 	if len(ms.pending) > 0 {
 		status = "waiting_input"
-	} else if ms.status == "running" || ms.status == "error" {
-		status = ms.status
+	} else if status == "" {
+		status = "idle"
 	}
 	return SessionOverlay{
 		RuntimeActive:           true,

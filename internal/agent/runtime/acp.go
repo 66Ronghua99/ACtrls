@@ -684,13 +684,15 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID, text string, _ *C
 		callErr := conn.Call(d.baseCtx, "session/prompt", params, &promptRes)
 
 		d.mu.Lock()
+		isCurrent := false
 		if cur, exists := d.sessions[sessionID]; exists && cur.turnID == turnID {
 			cur.activeTurn = false
+			isCurrent = true
 		}
 		cb := d.cb
 		d.mu.Unlock()
 
-		if cb.OnTurnFinished != nil {
+		if isCurrent && cb.OnTurnFinished != nil {
 			cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, turnID, callErr)
 		}
 	}()
@@ -718,14 +720,20 @@ func (d *ACPDriver) RespondInteraction(_ context.Context, _ string, resp Interac
 func (d *ACPDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	d.mu.Lock()
 	conn := d.conn
+	meta := d.sessions[sessionID]
+	hasActiveTurn := meta != nil && meta.activeTurn
 	for id, pr := range d.pending {
 		if pr.sessionID == sessionID {
 			delete(d.pending, id)
 			close(pr.ch)
 		}
 	}
+	cb := d.cb
 	d.mu.Unlock()
-	if conn == nil {
+	if conn == nil || !hasActiveTurn {
+		if cb.OnTurnFinished != nil {
+			cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, "", nil)
+		}
 		return nil
 	}
 	// ACP session/cancel is a notification.

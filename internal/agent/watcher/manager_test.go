@@ -3,6 +3,7 @@ package watcher
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -2106,6 +2107,163 @@ func TestWatcherNativeRuntimeAndTakeoverStickiness(t *testing.T) {
 	list3, _ := mgr.ListSessions(ctx)
 	if len(list3) != 1 || list3[0].Status != "waiting_input" || list3[0].PendingInteractionCount != 1 {
 		t.Fatalf("expected waiting_input overlay in summary, got %+v", list3)
+	}
+}
+
+func TestWatcherStaleDiskRunningReconciledByRuntimeAndAbort(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexDir := filepath.Join(t.TempDir(), "codex-sessions")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Unclosed task_started makes codex adapter report disk status="running" within stale window.
+	sf := filepath.Join(codexDir, "rollout-stale-1.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session_meta","payload":{"session_id":"stale-1","cwd":"` + projDir + `"}}`,
+		`{"type":"event_msg","payload":{"type":"task_started"}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"stuck task"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(sf, []byte(fixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m-stale",
+		MachineName:  "stale-box",
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"codex"},
+		CLIPolicies: map[string]config.CLIPolicy{
+			"codex": {AllowFullAccess: true},
+		},
+	}
+	rec := &eventRecorder{}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(codexDir, "codex")}, rec.emit)
+
+	drv := &stubNativeDriver{agent: "codex"}
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{
+		OnSessionUpdated: func(ctx context.Context, agentType, sessionID string) {
+			mgr.NotifySessionStateChanged(ctx, agentType, sessionID)
+		},
+		OnTurnFinished: func(ctx context.Context, agentType, sessionID string, turnErr error) {
+			if turnErr != nil {
+				mgr.MarkNativeTurnFailed(ctx, agentType, sessionID)
+			}
+			mgr.TriggerScan(ctx)
+		},
+	})
+	defer rtMgr.Shutdown(context.Background())
+	mgr.SetRuntime(rtMgr)
+
+	ctx := context.Background()
+	mgr.InitBaseline(ctx)
+
+	// 1. Before native runtime opens the session, disk heuristic shows "running".
+	list0, _ := mgr.ListSessions(ctx)
+	if len(list0) != 1 || list0[0].Status != "running" {
+		t.Fatalf("expected initial disk heuristic status=running, got %+v", list0)
+	}
+
+	// 2. AbortSession on stale disk "running" with no live process must clear it instead of failing with ERR_NOT_FOUND.
+	if rpcErr := mgr.AbortSession(ctx, "codex", "stale-1"); rpcErr != nil {
+		t.Fatalf("expected AbortSession to clear stale running state, got %+v", rpcErr)
+	}
+	mgr.scanAll(ctx, false)
+	list1, _ := mgr.ListSessions(ctx)
+	if len(list1) != 1 || list1[0].Status != "idle" {
+		t.Fatalf("expected status=idle to persist across rescan after stale abort, got %+v", list1)
+	}
+
+	// 3. SendPrompt must succeed now that stale running is cleared, and when turn finishes,
+	// authoritative native runtime status="idle" must override stale disk "running" on rescan!
+	if rpcErr := mgr.SendPrompt(ctx, "codex", "stale-1", "next prompt", runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt after stale abort failed: %+v", rpcErr)
+	}
+	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "stale-1"}, "t1", nil)
+	mgr.scanAll(ctx, false)
+	list2, _ := mgr.ListSessions(ctx)
+	if len(list2) != 1 || list2[0].Status != "idle" {
+		t.Fatalf("expected authoritative runtime idle to override stale disk running, got %+v", list2)
+	}
+	if rpcErr := mgr.SendPrompt(ctx, "codex", "stale-1", "follow up", runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt while runtime idle (despite stale disk running) failed: %+v", rpcErr)
+	}
+
+	// 4. Native process exit/crash removes session from runtime; MarkNativeTurnFailed + TriggerScan
+	// must keep status="error" rather than reverting to stale disk "running".
+	drv.cb.OnProcessExited("codex", []string{"stale-1"}, errors.New("acp exited"))
+	list3, _ := mgr.ListSessions(ctx)
+	if len(list3) != 1 || list3[0].Status != "error" {
+		t.Fatalf("expected status=error after process crash despite stale disk running, got %+v", list3)
+	}
+	if rpcErr := mgr.SendPrompt(ctx, "codex", "stale-1", "recover after crash", runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt after process crash failed: %+v", rpcErr)
+	}
+}
+
+func TestWatcherGetSessionLiveStateReconcilesStaleDiskRunning(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexDir := filepath.Join(t.TempDir(), "codex-sessions")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sf := filepath.Join(codexDir, "rollout-stale-2.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session_meta","payload":{"session_id":"stale-2","cwd":"` + projDir + `"}}`,
+		`{"type":"event_msg","payload":{"type":"task_started"}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"stuck task 2"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(sf, []byte(fixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m-stale-2",
+		MachineName:  "stale-box-2",
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"codex"},
+	}
+	rec := &eventRecorder{}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(codexDir, "codex")}, rec.emit)
+	drv := &stubNativeDriver{agent: "codex"}
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{
+		OnSessionUpdated: func(ctx context.Context, agentType, sessionID string) {
+			mgr.NotifySessionStateChanged(ctx, agentType, sessionID)
+		},
+	})
+	defer rtMgr.Shutdown(context.Background())
+	mgr.SetRuntime(rtMgr)
+
+	ctx := context.Background()
+	mgr.InitBaseline(ctx)
+
+	// Opening live state lazily opens the native runtime session (idle) and reconciles stale disk running.
+	live, rpcErr := mgr.GetSessionLiveState(ctx, "codex", "stale-2")
+	if rpcErr != nil || live.Status != "idle" || !live.Config.RuntimeActive {
+		t.Fatalf("unexpected live state: %+v err=%+v", live, rpcErr)
+	}
+	list, _ := mgr.ListSessions(ctx)
+	if len(list) != 1 || list[0].Status != "idle" {
+		t.Fatalf("expected status=idle after GetSessionLiveState opened idle runtime, got %+v", list)
 	}
 }
 

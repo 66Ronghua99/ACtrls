@@ -6,8 +6,8 @@ ACtrls is an open-source, self-hosted remote control plane for managing CLI codi
 
 ACtrls consists of three decoupled parts in one monorepo:
 
-- **`cmd/hub` & `internal/hub` (Go)**: Single-binary public **Pure Relay Hub** (exposing only HTTPS/WSS on port `443`). Handles single-owner authentication (Passkey/WebAuthn, Password + TOTP, recovery codes), per-machine Ed25519 challenge-response enrollment, streaming fan-out over outbound machine WSS tunnels, and pluggable offline push notifications. **Zero session transcripts, project names, or file contents are persisted on Hub disk.**
-- **`cmd/agent-server` & `internal/agent` (Go)**: Lightweight per-machine daemon connecting outbound to the Hub. Implements `ControlGuard` (independent Ed25519 write-signature verification, replay protection, read-only kill switch, CLI/path allowlists, local audit log), pluggable `AgentAdapter` plugins, `TmuxBridge`, server-aware idle/unread detection (`~/.actrl/state.db`), and read-only Project File Tree + Git Diff services.
+- **`cmd/hub` & `internal/hub` (Go)**: Single-binary public **Pure Relay Hub** (exposing only HTTPS/WSS on port `443`). Handles single-owner authentication (Password + TOTP, recovery codes, device revocation), per-machine Ed25519 challenge-response enrollment, streaming fan-out over outbound machine WSS tunnels, and pluggable offline push notifications (`ntfy`, `bark`, `webhook`). **Zero session transcripts, project names, or file contents are persisted on Hub disk.**
+- **`cmd/agent-server` & `internal/agent` (Go)**: Lightweight per-machine daemon connecting outbound to the Hub. Implements `ControlGuard` (independent Ed25519 write-signature verification, replay protection, read-only kill switch, CLI/path allowlists, local audit log), native interactive `runtime` drivers (ACP stdio JSON-RPC for `agy`/`omp`/`kimi-code` and `codex app-server --stdio`), pluggable `AgentAdapter` plugins, `TmuxBridge`, server-aware idle/unread detection (`~/.actrl/state.db`), and read-only Project File Tree + Git Diff services.
 - **`packages/protocol-ts` & `web/` (TypeScript + React + Tailwind)**: Shared wire protocol / Web Crypto signing package (designed for reuse by a future React Native Android client) and a responsive Web UI embedded into the Hub binary via `go:embed`.
 
 ## 2. Hard Security & Design Invariants
@@ -15,7 +15,7 @@ ACtrls consists of three decoupled parts in one monorepo:
 Never violate these invariants when adding features or fixing bugs:
 
 1. **Pure Relay Hub**: Never persist session lists, Markdown transcripts, project names, or file contents in Hub storage. Transient notification summaries must stay strictly in memory and be discarded after dispatch.
-2. **Independent Write-Command Verification**: All control-plane write RPCs (`send_prompt`, `create_session`, `abort_session`, `tmux_send_keys`, `set_machine_mode`) MUST be signed by the Owner's Ed25519 key on the client and verified locally by `agent-server`'s `ControlGuard` (including timestamp skew and replay nonce checks). Hub authentication alone is never sufficient to execute writes.
+2. **Independent Write-Command Verification**: All control-plane write RPCs (`send_prompt`, `create_session`, `abort_session`, `set_session_config`, `respond_interaction`, `takeover_native`, `tmux_send_keys`, `set_machine_mode`) MUST be signed by the Owner's Ed25519 key on the client and verified locally by `agent-server`'s `ControlGuard` (including timestamp skew and replay nonce checks). Hub authentication alone is never sufficient to execute writes.
 3. **Read-Only File Viewer Guards**: File browsing and reading (`internal/agent/files`) must remain strictly read-only, resolve symlinks (`filepath.EvalSymlinks`) before checking project + workspace allowlists, block secret filenames (`.env*`, `*.pem`, `*.key`, `id_rsa*`, etc.), enforce the 1 MB size cap, and reject binary files.
 4. **Content-Only Sync**: `AgentAdapter` implementations must strip `reasoning`, `tool_use`, `tool_result`, and system messages locally on `agent-server`. `last_content_seq` increments only on genuinely new, non-empty assistant Markdown `content`.
 5. **No Generic Shell RPC**: Never expose an arbitrary command-execution endpoint on `agent-server`.
@@ -82,7 +82,46 @@ codex review --uncommitted \
 4. Re-run tests and re-run `codex review` until no blocking issues remain.
 5. Do not silence warnings or bypass review findings without documenting a concrete technical justification.
 
-## 6. Contributing a New CLI Adapter
+## 6. Remote Self-Hosting & Safe Hot-Update Workflow (`agent-server`)
+
+Coding agents frequently develop and debug ACtrls remotely from inside an ACtrls ACP / Codex session. Because native runtime CLIs (`agy acp`, `omp acp`, `kimi acp`, `codex app-server --stdio`) run as child process groups of `agent-server`, **never directly kill or synchronously restart `agent-server` from inside a remote session**—shutting down `agent-server` runs `rtMgr.Shutdown()`, which terminates its child ACP process group and will disconnect the machine before a naive shell restart command can launch the new binary.
+
+### Installing the Persistent OS Service
+
+Always run `agent-server` under an OS service manager so crash recovery and restarts happen outside the ACP process tree:
+
+```bash
+# macOS (~/Library/LaunchAgents/com.actrls.agent.plist, KeepAlive=true)
+# Linux (~/.config/systemd/user/actrls-agent.service, Restart=always)
+./scripts/install-agent-service.sh
+```
+
+- The installer captures the login shell's full `PATH` so `launchd` / `systemd` can locate `agy`, `codex`, `omp`, `kimi`, `tmux`, and `go`.
+- Use `--no-start` when migrating from a manually started `agent-server` that is your current parent process, then hand over with `./scripts/update-agent.sh`.
+
+### Safe Hot-Update & Detached Restart
+
+After modifying Go code and passing `go test -race ./...`, rebuild and restart `agent-server` **only** via:
+
+```bash
+# Builds to a temp file, smoke-tests `serve -h`, backs up `.bak`, atomically swaps
+# bin/agent-server, and schedules an independent OS-managed delayed restart.
+./scripts/update-agent.sh
+
+# Optional flags:
+#   --delay <sec>   Wait before restarting so the current ACP turn can finish replying (default: 3)
+#   --no-build      Restart using the existing bin/agent-server binary
+#   --install       Auto-install the launchd/systemd unit if missing
+```
+
+Key safety guarantees of `scripts/update-agent.sh`:
+
+1. **Atomic binary replacement**: Never overwrite a running binary in-place; build to `bin/agent-server.new.<pid>`, verify `serve -h`, save `bin/agent-server.bak`, then `mv -f`.
+2. **Process-group isolation**: On macOS, restart runs via a transient PID-1 `launchd` job (`gui/<uid>/com.actrls.agent.restart`) calling `launchctl kickstart -k`; on Linux, via `systemd-run --user` (or `setsid`). Stopping the old `agent-server` never kills the updater.
+3. **Health check & auto-rollback**: After restart, the detached updater checks that the new PID remains stably alive across consecutive checks; if startup fails, it atomically restores `bin/agent-server.bak` and restarts the previous binary automatically.
+4. **Logs**: Inspect `~/.actrl/logs/update-agent.log` and `~/.actrl/logs/agent-server.log` (or `journalctl --user -u actrls-agent` on Linux) after reconnecting.
+
+## 7. Contributing a New CLI Adapter
 
 To add support for a new coding agent CLI:
 

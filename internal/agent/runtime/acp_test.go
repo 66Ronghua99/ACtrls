@@ -368,3 +368,33 @@ func TestACPDriverDynamicConfigApprovalsAndFullAccess(t *testing.T) {
 		t.Fatalf("expected allow_once auto-approval in full-access (not persistent allow_always), got %q", joined2)
 	}
 }
+
+func TestACPDriverCancelTurnWithoutActiveConnNotifiesTurnFinished(t *testing.T) {
+	drv := NewACPDriver(ACPDriverOptions{
+		AgentType:     "agy",
+		DefaultBinary: "agy",
+	})
+	defer drv.Shutdown(context.Background())
+
+	doneCh := make(chan SessionKey, 1)
+	drv.SetCallbacks(DriverCallbacks{
+		OnTurnFinished: func(key SessionKey, _ string, err error) {
+			if err != nil {
+				t.Errorf("unexpected error in OnTurnFinished: %v", err)
+			}
+			doneCh <- key
+		},
+	})
+
+	if err := drv.CancelTurn(context.Background(), "orphan-session"); err != nil {
+		t.Fatalf("CancelTurn returned error: %v", err)
+	}
+	select {
+	case key := <-doneCh:
+		if key.AgentType != "agy" || key.SessionID != "orphan-session" {
+			t.Fatalf("unexpected key: %+v", key)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected OnTurnFinished when CancelTurn called with no active connection")
+	}
+}
