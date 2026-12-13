@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/cory/actrls/internal/agent/config"
 	"github.com/cory/actrls/internal/protocol"
@@ -39,6 +40,7 @@ type acpSessionMeta struct {
 	config         protocol.SessionConfigState
 	configIDs      map[string]string // category -> configOption ID
 	hasConfigOpts  bool
+	commands       []protocol.SlashCommand
 	activeTurn     bool
 	turnID         string
 }
@@ -47,18 +49,20 @@ type acpSessionMeta struct {
 type ACPDriver struct {
 	opts ACPDriverOptions
 
-	connStartMu sync.Mutex
-	mu          sync.Mutex
-	cb          DriverCallbacks
-	conn        *jsonrpcConn
-	connBin     string
-	lastUsedAt  time.Time
-	sessions    map[string]*acpSessionMeta
-	pending     map[string]*acpPendingReq
-	catalog     *protocol.CLICatalog
-	promptCaps  *protocol.PromptCapabilities
-	baseCtx     context.Context
-	cancel      context.CancelFunc
+	connStartMu     sync.Mutex
+	mu              sync.Mutex
+	cb              DriverCallbacks
+	conn            *jsonrpcConn
+	connBin         string
+	lastUsedAt      time.Time
+	sessions        map[string]*acpSessionMeta
+	sessionCommands map[string][]protocol.SlashCommand
+	cachedCommands  []protocol.SlashCommand
+	pending         map[string]*acpPendingReq
+	catalog         *protocol.CLICatalog
+	promptCaps      *protocol.PromptCapabilities
+	baseCtx         context.Context
+	cancel          context.CancelFunc
 }
 
 func NewACPDriver(opts ACPDriverOptions) *ACPDriver {
@@ -73,11 +77,12 @@ func NewACPDriver(opts ACPDriverOptions) *ACPDriver {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ACPDriver{
-		opts:     opts,
-		sessions: make(map[string]*acpSessionMeta),
-		pending:  make(map[string]*acpPendingReq),
-		baseCtx:  ctx,
-		cancel:   cancel,
+		opts:            opts,
+		sessions:        make(map[string]*acpSessionMeta),
+		sessionCommands: make(map[string][]protocol.SlashCommand),
+		pending:         make(map[string]*acpPendingReq),
+		baseCtx:         ctx,
+		cancel:          cancel,
 	}
 }
 
@@ -255,6 +260,7 @@ func (d *ACPDriver) handleConnExit(exited *jsonrpcConn, err error) {
 		sids = append(sids, sid)
 	}
 	d.sessions = make(map[string]*acpSessionMeta)
+	d.sessionCommands = make(map[string][]protocol.SlashCommand)
 	for id, pr := range d.pending {
 		close(pr.ch)
 		delete(d.pending, id)
@@ -281,10 +287,12 @@ func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 }
 
 // ListCatalog discovers available models/efforts/modes for this ACP CLI without creating stray sessions.
-func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy) (*protocol.CLICatalog, error) {
+func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, _ string) (*protocol.CLICatalog, error) {
 	d.mu.Lock()
+	cachedCmds := d.bestCachedCommandsLocked()
 	if d.catalog != nil && len(d.catalog.Models) > 0 {
 		cp := *d.catalog
+		cp.Commands = cloneSlashCommands(cachedCmds)
 		d.mu.Unlock()
 		return &cp, nil
 	}
@@ -293,6 +301,7 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy) (*
 			cat := catalogFromSessionConfig(d.opts.AgentType, meta.config)
 			d.catalog = cat
 			cp := *cat
+			cp.Commands = cloneSlashCommands(cachedCmds)
 			d.mu.Unlock()
 			return &cp, nil
 		}
@@ -304,8 +313,10 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy) (*
 		if cat, err := d.probeAgyModelsCLI(ctx, policy); err == nil && len(cat.Models) > 0 {
 			d.mu.Lock()
 			d.catalog = cat
+			cp := *cat
+			cp.Commands = cloneSlashCommands(d.bestCachedCommandsLocked())
 			d.mu.Unlock()
-			return cat, nil
+			return &cp, nil
 		}
 	}
 
@@ -336,17 +347,24 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy) (*
 				cfg.PromptCapabilities = d.promptCapabilitiesCopy()
 				cat := catalogFromSessionConfig(d.opts.AgentType, cfg)
 				d.mu.Lock()
+				delete(d.sessionCommands, first.SessionID)
 				d.catalog = cat
+				cp := *cat
+				cp.Commands = cloneSlashCommands(d.bestCachedCommandsLocked())
 				d.mu.Unlock()
-				return cat, nil
+				return &cp, nil
 			}
 		}
 	}
 
+	d.mu.Lock()
+	fallbackCmds := cloneSlashCommands(d.bestCachedCommandsLocked())
+	d.mu.Unlock()
 	return &protocol.CLICatalog{
 		AgentType:          d.opts.AgentType,
 		NativeSupported:    true,
 		Models:             []protocol.ModelOption{},
+		Commands:           fallbackCmds,
 		PromptCapabilities: d.promptCapabilitiesCopy(),
 	}, nil
 }
@@ -570,6 +588,11 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 	}
 
 	d.mu.Lock()
+	initialCmds := cloneSlashCommands(d.sessionCommands[sid])
+	if len(initialCmds) == 0 {
+		initialCmds = cloneSlashCommands(d.cachedCommands)
+	}
+	meta.commands = initialCmds
 	d.sessions[sid] = meta
 	if len(cfg.AvailableModels) > 0 {
 		d.catalog = catalogFromSessionConfig(d.opts.AgentType, cfg)
@@ -583,9 +606,16 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 		}
 	}
 
+	d.mu.Lock()
+	if cur, ok := d.sessions[sid]; ok && len(cur.commands) > 0 {
+		initialCmds = cloneSlashCommands(cur.commands)
+	}
+	d.mu.Unlock()
+
 	return &ActiveSessionSnapshot{
 		SessionID: sid,
 		Config:    cfg,
+		Commands:  initialCmds,
 		Running:   false,
 	}, nil
 }
@@ -874,6 +904,7 @@ func (d *ACPDriver) CloseSession(ctx context.Context, sessionID string) error {
 	d.mu.Lock()
 	conn := d.conn
 	delete(d.sessions, sessionID)
+	delete(d.sessionCommands, sessionID)
 	for id, pr := range d.pending {
 		if pr.sessionID == sessionID {
 			delete(d.pending, id)
@@ -910,9 +941,138 @@ func (d *ACPDriver) Shutdown(ctx context.Context) error {
 		close(pr.ch)
 	}
 	d.sessions = make(map[string]*acpSessionMeta)
+	d.sessionCommands = make(map[string][]protocol.SlashCommand)
 	d.mu.Unlock()
 	if conn != nil {
 		return conn.Close(ctx)
+	}
+	return nil
+}
+
+type acpAvailableCommand struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Input       *struct {
+		Hint string `json:"hint"`
+	} `json:"input"`
+}
+
+const (
+	maxSlashCommands  = 256
+	maxSlashDescRunes = 240
+	maxSlashHintRunes = 120
+	maxSlashNameRunes = 128
+)
+
+var agyBuiltinCommands = map[string]bool{
+	"goal":     true,
+	"compact":  true,
+	"schedule": true,
+	"browser":  true,
+	"plan":     true,
+	"grill-me": true,
+	"teamwork": true,
+	"learn":    true,
+	"boost":    true,
+	"swarm":    true,
+	"help":     true,
+	"status":   true,
+	"usage":    true,
+	"context":  true,
+	"clear":    true,
+	"mcp":      true,
+	"tasks":    true,
+	"tools":    true,
+	"review":   true,
+	"init":     true,
+}
+
+func cloneSlashCommands(cmds []protocol.SlashCommand) []protocol.SlashCommand {
+	if len(cmds) == 0 {
+		return nil
+	}
+	out := make([]protocol.SlashCommand, len(cmds))
+	copy(out, cmds)
+	return out
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
+}
+
+func isValidSlashCommandName(name string) bool {
+	if name == "" || len([]rune(name)) > maxSlashNameRunes {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func classifyACPSlashCommandKind(agentType, name string) string {
+	if strings.HasPrefix(name, "skill:") {
+		return "skill"
+	}
+	if agentType == "agy" {
+		if agyBuiltinCommands[strings.ToLower(name)] {
+			return "command"
+		}
+		return "skill"
+	}
+	return "command"
+}
+
+func parseACPAvailableCommands(agentType string, raw []acpAvailableCommand) []protocol.SlashCommand {
+	if len(raw) == 0 {
+		return []protocol.SlashCommand{}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]protocol.SlashCommand, 0, min(len(raw), maxSlashCommands))
+	for _, item := range raw {
+		if len(out) >= maxSlashCommands {
+			break
+		}
+		name := strings.TrimPrefix(strings.TrimSpace(item.Name), "/")
+		if !isValidSlashCommandName(name) {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		hint := ""
+		if item.Input != nil {
+			hint = truncateRunes(item.Input.Hint, maxSlashHintRunes)
+		}
+		out = append(out, protocol.SlashCommand{
+			Name:        name,
+			Description: truncateRunes(item.Description, maxSlashDescRunes),
+			InputHint:   hint,
+			Kind:        classifyACPSlashCommandKind(agentType, name),
+		})
+	}
+	return out
+}
+
+func (d *ACPDriver) bestCachedCommandsLocked() []protocol.SlashCommand {
+	if len(d.cachedCommands) > 0 {
+		return d.cachedCommands
+	}
+	for _, meta := range d.sessions {
+		if len(meta.commands) > 0 {
+			return meta.commands
+		}
 	}
 	return nil
 }
@@ -931,11 +1091,12 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"content"`
-			Title         string            `json:"title"`
-			Kind          string            `json:"kind"`
-			Status        string            `json:"status"`
-			CurrentModeID string            `json:"currentModeId"`
-			ConfigOptions []acpConfigOption `json:"configOptions"`
+			Title             string                `json:"title"`
+			Kind              string                `json:"kind"`
+			Status            string                `json:"status"`
+			CurrentModeID     string                `json:"currentModeId"`
+			ConfigOptions     []acpConfigOption     `json:"configOptions"`
+			AvailableCommands []acpAvailableCommand `json:"availableCommands"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(params, &payload) != nil || payload.SessionID == "" {
@@ -992,6 +1153,29 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 				return
 			}
 			d.mu.Unlock()
+		}
+	case "available_commands_update":
+		cmds := parseACPAvailableCommands(d.opts.AgentType, payload.Update.AvailableCommands)
+		d.mu.Lock()
+		if len(d.sessionCommands) >= 64 {
+			for sid := range d.sessionCommands {
+				if _, active := d.sessions[sid]; !active {
+					delete(d.sessionCommands, sid)
+				}
+			}
+		}
+		d.sessionCommands[payload.SessionID] = cmds
+		if len(cmds) > 0 {
+			d.cachedCommands = cmds
+		}
+		shouldEmit := false
+		if m, exists := d.sessions[payload.SessionID]; exists {
+			m.commands = cmds
+			shouldEmit = true
+		}
+		d.mu.Unlock()
+		if shouldEmit && cb.OnCommandsChanged != nil {
+			cb.OnCommandsChanged(key, cloneSlashCommands(cmds))
 		}
 	}
 }

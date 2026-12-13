@@ -1958,7 +1958,7 @@ type stubNativeDriver struct {
 func (s *stubNativeDriver) AgentType() string                    { return s.agent }
 func (s *stubNativeDriver) Available(_ config.CLIPolicy) bool    { return true }
 func (s *stubNativeDriver) SetCallbacks(cb runtime.DriverCallbacks) { s.mu.Lock(); s.cb = cb; s.mu.Unlock() }
-func (s *stubNativeDriver) ListCatalog(_ context.Context, _ config.CLIPolicy) (*protocol.CLICatalog, error) {
+func (s *stubNativeDriver) ListCatalog(_ context.Context, _ config.CLIPolicy, _ string) (*protocol.CLICatalog, error) {
 	return &protocol.CLICatalog{
 		AgentType:       s.agent,
 		NativeSupported: true,

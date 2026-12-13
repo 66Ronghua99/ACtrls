@@ -99,12 +99,17 @@ func (m *mockSessionProvider) ReadMessages(_ context.Context, agentType, session
 	return out, nil
 }
 
-func (m *mockSessionProvider) GetCLICatalog(_ context.Context, agentType string) (*protocol.CLICatalog, *protocol.RPCError) {
+func (m *mockSessionProvider) GetCLICatalog(_ context.Context, agentType, projectPath string) (*protocol.CLICatalog, *protocol.RPCError) {
+	cmds := []protocol.SlashCommand{{Name: "compact", Kind: "command"}}
+	if projectPath != "" {
+		cmds = append(cmds, protocol.SlashCommand{Name: "proj-skill", Description: projectPath, Kind: "skill"})
+	}
 	return &protocol.CLICatalog{
 		AgentType:       agentType,
 		NativeSupported: true,
 		AllowFullAccess: true,
 		Models:          []protocol.ModelOption{{ID: "gpt-6.2-sol", Name: "GPT-6.2-Sol"}},
+		Commands:        cmds,
 	}, nil
 }
 
@@ -1129,9 +1134,20 @@ func TestDispatchCanonicalPayloadTamperPolicyAndTmuxScope(t *testing.T) {
 		t.Fatalf("expected tmux_available=true, got %+v", listRes)
 	}
 
-	// 10. Read RPCs: get_cli_catalog and get_session_live_state
+	// 10. Read RPCs: get_cli_catalog (including project_path guard) and get_session_live_state
 	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionGetCLICatalog, json.RawMessage(`{"agent":"codex"}`)); rpcErr != nil {
 		t.Fatalf("get_cli_catalog failed: %+v", rpcErr)
+	}
+	allowedCatalogPayload, _ := json.Marshal(map[string]string{"agent": "codex", "project_path": allowedProj})
+	catRes, rpcErr := tc.dispatch(context.Background(), protocol.ActionGetCLICatalog, allowedCatalogPayload)
+	if rpcErr != nil {
+		t.Fatalf("get_cli_catalog with allowed project_path failed: %+v", rpcErr)
+	}
+	if catObj, ok := catRes.(*protocol.CLICatalog); !ok || len(catObj.Commands) != 2 {
+		t.Fatalf("expected project-scoped commands in catalog, got %+v", catRes)
+	}
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionGetCLICatalog, json.RawMessage(`{"agent":"codex","project_path":"/etc"}`)); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for get_cli_catalog outside allowed_roots, got %+v", rpcErr)
 	}
 	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionGetSessionLiveState, json.RawMessage(`{"agent":"codex","session_id":"s1"}`)); rpcErr != nil {
 		t.Fatalf("get_session_live_state failed: %+v", rpcErr)

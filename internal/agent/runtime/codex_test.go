@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"sync"
@@ -79,6 +80,93 @@ func TestHelperCodexAppServer(t *testing.T) {
 					},
 				},
 			})
+		case "skills/list":
+			var p struct {
+				CWDs []string `json:"cwds"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			cwd := "/tmp"
+			if len(p.CWDs) > 0 && p.CWDs[0] != "" {
+				cwd = p.CWDs[0]
+			}
+			skills := []map[string]any{
+				{
+					"name":        "brainstorming",
+					"description": "Design before coding",
+					"path":        cwd + "/skills/brainstorming/SKILL.md",
+					"enabled":     true,
+				},
+				{
+					"name":        "disabled-skill",
+					"description": "Should be ignored",
+					"path":        cwd + "/skills/disabled/SKILL.md",
+					"enabled":     false,
+				},
+			}
+			if cwd == "/proj-b" {
+				skills = append(skills, map[string]any{
+					"name":        "proj-b-only",
+					"description": "Project B helper",
+					"path":        "/proj-b/skills/proj-b-only/SKILL.md",
+					"enabled":     true,
+					"interface":   map[string]any{"shortDescription": "Short B desc"},
+				})
+			}
+			write(map[string]any{
+				"id": json.RawMessage(env.ID),
+				"result": map[string]any{
+					"data": []map[string]any{{"cwd": cwd, "skills": skills}},
+				},
+			})
+		case "thread/compact/start":
+			var p struct {
+				ThreadID string `json:"threadId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			write(map[string]any{"id": json.RawMessage(env.ID), "result": map[string]any{}})
+			go func() {
+				write(map[string]any{
+					"method": "item/started",
+					"params": map[string]any{"threadId": p.ThreadID, "item": map[string]any{"type": "contextCompaction"}},
+				})
+				write(map[string]any{
+					"method": "item/agentMessage/delta",
+					"params": map[string]any{"threadId": p.ThreadID, "turnId": "compact-turn", "delta": "compacted:" + p.ThreadID},
+				})
+				write(map[string]any{
+					"method": "turn/completed",
+					"params": map[string]any{"threadId": p.ThreadID, "turn": map[string]any{"id": "compact-turn", "status": "completed"}},
+				})
+			}()
+		case "review/start":
+			var p struct {
+				ThreadID string         `json:"threadId"`
+				Delivery string         `json:"delivery"`
+				Target   map[string]any `json:"target"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			write(map[string]any{
+				"id": json.RawMessage(env.ID),
+				"result": map[string]any{
+					"reviewThreadId": p.ThreadID,
+					"turn":           map[string]any{"id": "review-turn"},
+				},
+			})
+			targetJSON, _ := json.Marshal(p.Target)
+			go func() {
+				write(map[string]any{
+					"method": "item/started",
+					"params": map[string]any{"threadId": p.ThreadID, "item": map[string]any{"type": "enteredReviewMode"}},
+				})
+				write(map[string]any{
+					"method": "item/agentMessage/delta",
+					"params": map[string]any{"threadId": p.ThreadID, "turnId": "review-turn", "delta": "review:" + p.Delivery + ":" + string(targetJSON)},
+				})
+				write(map[string]any{
+					"method": "turn/completed",
+					"params": map[string]any{"threadId": p.ThreadID, "turn": map[string]any{"id": "review-turn", "status": "completed"}},
+				})
+			}()
 		case "thread/start", "thread/resume":
 			tid := "codex-thread-1"
 			var p struct {
@@ -115,7 +203,10 @@ func TestHelperCodexAppServer(t *testing.T) {
 				Model          string `json:"model"`
 				Effort         string `json:"effort"`
 				Input          []struct {
+					Type string `json:"type"`
 					Text string `json:"text"`
+					Name string `json:"name"`
+					Path string `json:"path"`
 				} `json:"input"`
 			}
 			_ = json.Unmarshal(env.Params, &p)
@@ -124,10 +215,27 @@ func TestHelperCodexAppServer(t *testing.T) {
 				"result": map[string]any{"turn": map[string]any{"id": "turn-1"}},
 			})
 			text := ""
-			if len(p.Input) > 0 {
-				text = p.Input[0].Text
+			var skillEcho []string
+			for _, item := range p.Input {
+				if item.Type == "text" && text == "" {
+					text = item.Text
+				}
+				if item.Type == "skill" {
+					skillEcho = append(skillEcho, item.Name+"="+item.Path)
+				}
 			}
 			go func() {
+				if len(skillEcho) > 0 {
+					write(map[string]any{
+						"method": "item/agentMessage/delta",
+						"params": map[string]any{"threadId": p.ThreadID, "turnId": "turn-1", "delta": "text=" + text + " skills=" + strings.Join(skillEcho, ",")},
+					})
+					write(map[string]any{
+						"method": "turn/completed",
+						"params": map[string]any{"threadId": p.ThreadID, "turn": map[string]any{"id": "turn-1", "status": "completed"}},
+					})
+					return
+				}
 				if strings.Contains(text, "ask_cmd") {
 					write(map[string]any{
 						"id":     101,
@@ -229,8 +337,8 @@ func TestCodexDriverCatalogConfigApprovalsAndUserInput(t *testing.T) {
 	defer cancel()
 	policy := config.CLIPolicy{AllowFullAccess: true}
 
-	// 1. Catalog discovery via model/list.
-	cat, err := drv.ListCatalog(ctx, policy)
+	// 1. Catalog discovery via model/list + skills/list.
+	cat, err := drv.ListCatalog(ctx, policy, "/tmp")
 	if err != nil {
 		t.Fatalf("ListCatalog: %v", err)
 	}
@@ -331,18 +439,169 @@ func TestCodexBuildInputItemsMultimodal(t *testing.T) {
 			{RelPath: "src/x.go", AbsPath: "/repo/src/x.go", StartLine: 5, EndLine: 8, Mode: "embedded", Content: "func x() {}"},
 			{RelPath: "src/huge.go", AbsPath: "/repo/src/huge.go", Mode: "link"},
 		},
+	}, []codexSkillEntry{{Name: "brainstorming", Path: "/repo/skills/brainstorming/SKILL.md"}})
+	if len(items) != 5 {
+		t.Fatalf("expected 5 Codex input items, got %d: %+v", len(items), items)
+	}
+	if items[0]["type"] != "text" || items[1]["type"] != "skill" || items[1]["name"] != "brainstorming" || items[1]["path"] != "/repo/skills/brainstorming/SKILL.md" {
+		t.Fatalf("unexpected text/skill items: %+v", items[:2])
+	}
+	if items[2]["type"] != "image" || items[2]["url"] != "data:image/jpeg;base64,/9j/4AAQ" {
+		t.Fatalf("unexpected image item: %+v", items[2])
+	}
+	embeddedText, _ := items[3]["text"].(string)
+	if items[3]["type"] != "text" || !strings.Contains(embeddedText, `path="src/x.go" lines="5-8"`) || !strings.Contains(embeddedText, "func x() {}") {
+		t.Fatalf("unexpected embedded file item: %+v", items[3])
+	}
+	if items[4]["type"] != "mention" || items[4]["name"] != "src/huge.go" || items[4]["path"] != "/repo/src/huge.go" {
+		t.Fatalf("unexpected mention item: %+v", items[4])
+	}
+}
+
+func TestCodexSlashCommandsAndSkills(t *testing.T) {
+	drv := NewCodexDriver(CodexDriverOptions{
+		DefaultBinary: os.Args[0],
+		Args:          []string{"-test.run=^TestHelperCodexAppServer$"},
+		ExtraEnv:      []string{"GO_WANT_CODEX_HELPER=1"},
 	})
-	if len(items) != 4 {
-		t.Fatalf("expected 4 Codex input items, got %d: %+v", len(items), items)
+	defer drv.Shutdown(context.Background())
+
+	var mu sync.Mutex
+	var deltas []string
+	var activities []string
+	doneCh := make(chan error, 8)
+	drv.SetCallbacks(DriverCallbacks{
+		OnContentDelta: func(_ SessionKey, _ string, delta string) {
+			mu.Lock()
+			deltas = append(deltas, delta)
+			mu.Unlock()
+		},
+		OnActivity: func(_ SessionKey, act protocol.LiveActivity) {
+			mu.Lock()
+			activities = append(activities, act.Label)
+			mu.Unlock()
+		},
+		OnTurnFinished: func(_ SessionKey, _ string, err error) {
+			doneCh <- err
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	policy := config.CLIPolicy{AllowFullAccess: true}
+
+	// 1. Project-scoped skills in ListCatalog (ignores disabled skills, prefers shortDescription).
+	catB, err := drv.ListCatalog(ctx, policy, "/proj-b")
+	if err != nil {
+		t.Fatalf("ListCatalog /proj-b: %v", err)
 	}
-	if items[0]["type"] != "text" || items[1]["type"] != "image" || items[1]["url"] != "data:image/jpeg;base64,/9j/4AAQ" {
-		t.Fatalf("unexpected text/image items: %+v", items[:2])
+	var names []string
+	for _, c := range catB.Commands {
+		names = append(names, c.Kind+":"+c.Name)
 	}
-	embeddedText, _ := items[2]["text"].(string)
-	if items[2]["type"] != "text" || !strings.Contains(embeddedText, `path="src/x.go" lines="5-8"`) || !strings.Contains(embeddedText, "func x() {}") {
-		t.Fatalf("unexpected embedded file item: %+v", items[2])
+	joined := strings.Join(names, ",")
+	if !strings.Contains(joined, "command:compact") || !strings.Contains(joined, "command:review") ||
+		!strings.Contains(joined, "skill:brainstorming") || !strings.Contains(joined, "skill:proj-b-only") ||
+		strings.Contains(joined, "disabled-skill") {
+		t.Fatalf("unexpected codex catalog commands: %+v", catB.Commands)
 	}
-	if items[3]["type"] != "mention" || items[3]["name"] != "src/huge.go" || items[3]["path"] != "/repo/src/huge.go" {
-		t.Fatalf("unexpected mention item: %+v", items[3])
+
+	// 2. OpenSession includes built-in commands + project skills.
+	snap, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "codex",
+		ProjectPath: "/proj-b",
+		CreateNew:   true,
+		Policy:      policy,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	if len(snap.Commands) != 4 {
+		t.Fatalf("expected 4 commands on snapshot, got %+v", snap.Commands)
+	}
+
+	// 3. /compact rejects extra args or attachments with ERR_BAD_REQUEST.
+	if err := drv.SendPrompt(ctx, snap.SessionID, PromptInput{Text: "/compact focus"}, nil, policy); err == nil {
+		t.Fatalf("expected /compact with args to fail")
+	} else {
+		var rpcErr *protocol.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("expected ERR_BAD_REQUEST for /compact args, got %v", err)
+		}
+	}
+	if err := drv.SendPrompt(ctx, snap.SessionID, PromptInput{
+		Text:   "/compact",
+		Images: []ResolvedImage{{MIMEType: "image/png", DataBase64: "abc"}},
+	}, nil, policy); err == nil {
+		t.Fatalf("expected /compact with image attachment to fail")
+	}
+
+	// 4. /compact calls thread/compact/start and maps contextCompaction activity.
+	if err := drv.SendPrompt(ctx, snap.SessionID, PromptInput{Text: "/compact"}, nil, policy); err != nil {
+		t.Fatalf("SendPrompt /compact: %v", err)
+	}
+	if err := <-doneCh; err != nil {
+		t.Fatalf("/compact turn failed: %v", err)
+	}
+	mu.Lock()
+	compactOut := strings.Join(deltas, "")
+	deltas = nil
+	actJoined := strings.Join(activities, "|")
+	activities = nil
+	mu.Unlock()
+	if !strings.Contains(compactOut, "compacted:"+snap.SessionID) || !strings.Contains(actJoined, "Compacting context...") {
+		t.Fatalf("unexpected /compact result: out=%q activities=%q", compactOut, actJoined)
+	}
+
+	// 5. /review rejects attachments, invokes review/start for default and custom args.
+	if err := drv.SendPrompt(ctx, snap.SessionID, PromptInput{
+		Text:  "/review",
+		Files: []ResolvedFile{{RelPath: "a.go", AbsPath: "/proj-b/a.go", Mode: "link"}},
+	}, nil, policy); err == nil {
+		t.Fatalf("expected /review with attachments to fail")
+	}
+	if err := drv.SendPrompt(ctx, snap.SessionID, PromptInput{Text: "/review"}, nil, policy); err != nil {
+		t.Fatalf("SendPrompt /review: %v", err)
+	}
+	if err := <-doneCh; err != nil {
+		t.Fatalf("/review turn failed: %v", err)
+	}
+	mu.Lock()
+	revDefault := strings.Join(deltas, "")
+	deltas = nil
+	mu.Unlock()
+	if !strings.Contains(revDefault, `"type":"uncommittedChanges"`) {
+		t.Fatalf("expected uncommittedChanges review target, got %q", revDefault)
+	}
+
+	if err := drv.SendPrompt(ctx, snap.SessionID, PromptInput{Text: "/review check auth"}, nil, policy); err != nil {
+		t.Fatalf("SendPrompt /review custom: %v", err)
+	}
+	if err := <-doneCh; err != nil {
+		t.Fatalf("/review custom turn failed: %v", err)
+	}
+	mu.Lock()
+	revCustom := strings.Join(deltas, "")
+	deltas = nil
+	mu.Unlock()
+	if !strings.Contains(revCustom, `"type":"custom"`) || !strings.Contains(revCustom, `"instructions":"check auth"`) {
+		t.Fatalf("expected custom review target, got %q", revCustom)
+	}
+
+	// 6. Leading /<skill> rewrites to $<skill> and attaches server-resolved SkillUserInput.
+	if err := drv.SendPrompt(ctx, snap.SessionID, PromptInput{Text: "/brainstorming design cache with $proj-b-only"}, nil, policy); err != nil {
+		t.Fatalf("SendPrompt skill: %v", err)
+	}
+	if err := <-doneCh; err != nil {
+		t.Fatalf("skill turn failed: %v", err)
+	}
+	mu.Lock()
+	skillOut := strings.Join(deltas, "")
+	deltas = nil
+	mu.Unlock()
+	if !strings.Contains(skillOut, "text=$brainstorming design cache with $proj-b-only") ||
+		!strings.Contains(skillOut, "brainstorming=/proj-b/skills/brainstorming/SKILL.md") ||
+		!strings.Contains(skillOut, "proj-b-only=/proj-b/skills/proj-b-only/SKILL.md") {
+		t.Fatalf("unexpected skill turn output: %q", skillOut)
 	}
 }

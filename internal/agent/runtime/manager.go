@@ -2,7 +2,9 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +48,7 @@ type managedSession struct {
 	key            SessionKey
 	projectPath    string
 	config         protocol.SessionConfigState
+	commands       []protocol.SlashCommand
 	status         string // "idle" | "running" | "waiting_input" | "error"
 	activity       *protocol.LiveActivity
 	streamingBuf   strings.Builder
@@ -59,10 +62,17 @@ type managedSession struct {
 	streamDirty    bool
 }
 
+type catalogCacheKey struct {
+	agentType   string
+	projectPath string
+}
+
 type catalogCacheEntry struct {
 	catalog   *protocol.CLICatalog
 	fetchedAt time.Time
 }
+
+const catalogCacheMaxEntries = 64
 
 // Manager coordinates native interactive Drivers, session pools, idle eviction,
 // pending human interactions, streaming coalescing, and policy enforcement.
@@ -80,7 +90,7 @@ type Manager struct {
 	mu           sync.Mutex
 	sessions     map[SessionKey]*managedSession
 	opening      map[SessionKey]chan struct{}
-	catalogCache map[string]catalogCacheEntry
+	catalogCache map[catalogCacheKey]catalogCacheEntry
 	stopping     bool
 
 	baseCtx    context.Context
@@ -109,7 +119,7 @@ func NewManager(
 		catalogCacheTTL: defaultCatalogCacheTTL,
 		sessions:        make(map[SessionKey]*managedSession),
 		opening:         make(map[SessionKey]chan struct{}),
-		catalogCache:    make(map[string]catalogCacheEntry),
+		catalogCache:    make(map[catalogCacheKey]catalogCacheEntry),
 		baseCtx:         baseCtx,
 		baseCancel:      baseCancel,
 	}
@@ -123,6 +133,7 @@ func NewManager(
 		}
 		d.SetCallbacks(DriverCallbacks{
 			OnConfigChanged:        m.handleConfigChanged,
+			OnCommandsChanged:      m.handleCommandsChanged,
 			OnActivity:             m.handleActivity,
 			OnContentDelta:         m.handleContentDelta,
 			OnInteractionRequested: m.handleInteractionRequested,
@@ -317,9 +328,13 @@ func filterAllowedModels(models []protocol.ModelOption, allowed []string) []prot
 	return out
 }
 
-// ListCatalog queries (with short TTL cache) the CLI's live model/effort/mode catalog.
-func (m *Manager) ListCatalog(ctx context.Context, agentType string) (*protocol.CLICatalog, *protocol.RPCError) {
+// ListCatalog queries (with short TTL cache) the CLI's live model/effort/mode/command catalog.
+func (m *Manager) ListCatalog(ctx context.Context, agentType, projectPath string) (*protocol.CLICatalog, *protocol.RPCError) {
 	agentType = strings.TrimSpace(agentType)
+	cleanProject := strings.TrimSpace(projectPath)
+	if cleanProject != "" {
+		cleanProject = filepath.Clean(cleanProject)
+	}
 	policy := m.policyFor(agentType)
 	defPerm := normalizePermissionMode("", policy)
 
@@ -334,16 +349,17 @@ func (m *Manager) ListCatalog(ctx context.Context, agentType string) (*protocol.
 		}, nil
 	}
 
+	cacheKey := catalogCacheKey{agentType: agentType, projectPath: cleanProject}
 	m.mu.Lock()
-	if cached, ok := m.catalogCache[agentType]; ok && m.now().Sub(cached.fetchedAt) < m.catalogCacheTTL {
-		cp := *cached.catalog
+	if cached, ok := m.catalogCache[cacheKey]; ok && m.now().Sub(cached.fetchedAt) < m.catalogCacheTTL {
+		cp := cloneCLICatalog(cached.catalog)
 		m.mu.Unlock()
-		return &cp, nil
+		return cp, nil
 	}
 	d := m.drivers[agentType]
 	m.mu.Unlock()
 
-	cat, err := d.ListCatalog(ctx, policy)
+	cat, err := d.ListCatalog(ctx, policy, cleanProject)
 	if err != nil {
 		return &protocol.CLICatalog{
 			AgentType:         agentType,
@@ -363,10 +379,21 @@ func (m *Manager) ListCatalog(ctx context.Context, agentType string) (*protocol.
 	cat.DefaultPermission = defPerm
 	cat.Models = filterAllowedModels(cat.Models, policy.AllowedModels)
 	cat.Modes = filterAllowedModes(cat.Modes, policy.AllowFullAccess)
+	cat.Commands = cloneSlashCommands(cat.Commands)
 
 	m.mu.Lock()
-	cp := *cat
-	m.catalogCache[agentType] = catalogCacheEntry{catalog: &cp, fetchedAt: m.now()}
+	if len(m.catalogCache) >= catalogCacheMaxEntries {
+		now := m.now()
+		for k, entry := range m.catalogCache {
+			if now.Sub(entry.fetchedAt) >= m.catalogCacheTTL {
+				delete(m.catalogCache, k)
+			}
+		}
+		if len(m.catalogCache) >= catalogCacheMaxEntries {
+			m.catalogCache = make(map[catalogCacheKey]catalogCacheEntry)
+		}
+	}
+	m.catalogCache[cacheKey] = catalogCacheEntry{catalog: cloneCLICatalog(cat), fetchedAt: m.now()}
 	m.mu.Unlock()
 	return cat, nil
 }
@@ -525,6 +552,7 @@ func (m *Manager) ensureOpenSession(ctx context.Context, agentType, sessionID, p
 			key:          key,
 			projectPath:  projectPath,
 			config:       cfg,
+			commands:     cloneSlashCommands(snap.Commands),
 			status:       status,
 			pending:      make(map[string]protocol.PendingInteraction),
 			resolving:    make(map[string]bool),
@@ -583,8 +611,9 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID,
 	if persisted.AgentMode != nil {
 		cfg.CurrentAgentMode = *persisted.AgentMode
 	}
+	var fallbackCmds []protocol.SlashCommand
 	if m.HasNativeDriver(agentType) {
-		if cat, _ := m.ListCatalog(ctx, agentType); cat != nil {
+		if cat, _ := m.ListCatalog(ctx, agentType, projectPath); cat != nil {
 			cfg.AvailableModels = cat.Models
 			cfg.AvailableEfforts = cat.Efforts
 			cfg.AvailableAgentModes = cat.Modes
@@ -598,6 +627,7 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID,
 				cp := *cat.PromptCapabilities
 				cfg.PromptCapabilities = &cp
 			}
+			fallbackCmds = cloneSlashCommands(cat.Commands)
 		}
 	}
 	return &protocol.SessionLiveState{
@@ -606,6 +636,7 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID,
 		Status:              "idle",
 		Config:              cfg,
 		PendingInteractions: []protocol.PendingInteraction{},
+		AvailableCommands:   fallbackCmds,
 	}, nil
 }
 
@@ -629,6 +660,7 @@ func (m *Manager) snapshotLiveStateLocked(ms *managedSession) *protocol.SessionL
 		Activity:            act,
 		StreamingMarkdown:   ms.streamingBuf.String(),
 		PendingInteractions: pending,
+		AvailableCommands:   cloneSlashCommands(ms.commands),
 	}
 }
 
@@ -672,6 +704,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath stri
 		key:          key,
 		projectPath:  projectPath,
 		config:       cfg,
+		commands:     cloneSlashCommands(snap.Commands),
 		status:       "running",
 		pending:      make(map[string]protocol.PendingInteraction),
 		resolving:    make(map[string]bool),
@@ -711,6 +744,10 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath stri
 		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = d.CloseSession(closeCtx, sessionID)
 		cancel()
+		var rpcErr *protocol.RPCError
+		if errors.As(err, &rpcErr) && rpcErr != nil {
+			return "", nil, rpcErr
+		}
 		return "", nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 	}
 
@@ -784,10 +821,19 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectP
 	m.mu.Unlock()
 
 	if err := d.SendPrompt(ctx, sessionID, input, &patch, policy); err != nil {
+		var rpcErr *protocol.RPCError
+		isBadReq := errors.As(err, &rpcErr) && rpcErr != nil && rpcErr.Code == protocol.ErrBadRequest
 		m.mu.Lock()
-		ms.status = "error"
+		if isBadReq {
+			ms.status = "idle"
+		} else {
+			ms.status = "error"
+		}
 		ms.activity = nil
 		m.mu.Unlock()
+		if errors.As(err, &rpcErr) && rpcErr != nil {
+			return rpcErr
+		}
 		return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 	}
 
@@ -1068,6 +1114,39 @@ func (m *Manager) handleConfigChanged(key SessionKey, cfg protocol.SessionConfig
 	m.mu.Unlock()
 	if m.callbacks.OnSessionUpdated != nil {
 		m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
+	}
+}
+
+func (m *Manager) handleCommandsChanged(key SessionKey, commands []protocol.SlashCommand) {
+	copied := cloneSlashCommands(commands)
+	var emit bool
+	m.mu.Lock()
+	sessProj := ""
+	if ms, ok := m.sessions[key]; ok {
+		ms.commands = copied
+		ms.lastActiveAt = m.now()
+		if p := strings.TrimSpace(ms.projectPath); p != "" {
+			sessProj = filepath.Clean(p)
+		}
+		emit = true
+	}
+	// Refresh matching catalog cache entries (global or same project) without cross-contaminating other projects.
+	for ck, entry := range m.catalogCache {
+		if ck.agentType == key.AgentType && (ck.projectPath == "" || ck.projectPath == sessProj) && entry.catalog != nil && len(copied) > 0 {
+			updated := cloneCLICatalog(entry.catalog)
+			updated.Commands = cloneSlashCommands(copied)
+			m.catalogCache[ck] = catalogCacheEntry{catalog: updated, fetchedAt: entry.fetchedAt}
+		}
+	}
+	m.mu.Unlock()
+
+	if emit && m.callbacks.OnLiveUpdate != nil {
+		m.callbacks.OnLiveUpdate(m.baseCtx, protocol.SessionLiveUpdateEvent{
+			MachineID:         m.cfg.MachineID,
+			AgentType:         key.AgentType,
+			SessionID:         key.SessionID,
+			AvailableCommands: cloneSlashCommands(copied),
+		})
 	}
 }
 

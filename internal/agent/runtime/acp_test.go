@@ -449,3 +449,84 @@ func TestACPInitCapabilitiesAndMultimodalBlocks(t *testing.T) {
 		t.Fatalf("expected downgrade to resource_link when embeddedContext=false, got %+v", downgraded)
 	}
 }
+
+func TestACPAvailableCommandsParsingAndLiveUpdates(t *testing.T) {
+	// 1. Parser sanitization, deduplication, and kind classification across flavors.
+	raw := []acpAvailableCommand{
+		{Name: "/compact", Description: "Compact context", Input: &struct {
+			Hint string `json:"hint"`
+		}{Hint: "[focus]"}},
+		{Name: "compact", Description: "Duplicate should be skipped"},
+		{Name: "bad name", Description: "Whitespace rejected"},
+		{Name: "skill:brainstorming", Description: "Design skill"},
+		{Name: "frontend-slides", Description: "Slides skill"},
+	}
+	agyCmds := parseACPAvailableCommands("agy", raw)
+	if len(agyCmds) != 3 {
+		t.Fatalf("expected 3 sanitized agy commands, got %+v", agyCmds)
+	}
+	if agyCmds[0].Name != "compact" || agyCmds[0].Kind != "command" || agyCmds[0].InputHint != "[focus]" {
+		t.Fatalf("unexpected agy compact cmd: %+v", agyCmds[0])
+	}
+	if agyCmds[1].Name != "skill:brainstorming" || agyCmds[1].Kind != "skill" {
+		t.Fatalf("unexpected agy skill: %+v", agyCmds[1])
+	}
+	if agyCmds[2].Name != "frontend-slides" || agyCmds[2].Kind != "skill" {
+		t.Fatalf("expected agy non-builtin frontend-slides classified as skill, got %+v", agyCmds[2])
+	}
+
+	ompCmds := parseACPAvailableCommands("omp", raw)
+	if ompCmds[2].Kind != "command" {
+		t.Fatalf("expected omp non-skill: command classified as command, got %+v", ompCmds[2])
+	}
+
+	// 2. Notification arriving before session registration is captured in sessionCommands & cachedCommands,
+	//    and mid-session update fires OnCommandsChanged callback.
+	drv := NewACPDriver(ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy"})
+	defer drv.Shutdown(context.Background())
+
+	var gotKey SessionKey
+	var gotCmds []protocol.SlashCommand
+	drv.SetCallbacks(DriverCallbacks{
+		OnCommandsChanged: func(key SessionKey, cmds []protocol.SlashCommand) {
+			gotKey = key
+			gotCmds = cmds
+		},
+	})
+
+	earlyParams := json.RawMessage(`{
+		"sessionId": "s-early",
+		"update": {
+			"sessionUpdate": "available_commands_update",
+			"availableCommands": [
+				{"name": "plan", "description": "Plan carefully"},
+				{"name": "brainstorming", "description": "Explore design"}
+			]
+		}
+	}`)
+	drv.handleNotification("session/update", earlyParams)
+	if len(gotCmds) != 0 {
+		t.Fatalf("expected no callback before session registered, got %+v", gotCmds)
+	}
+	drv.mu.Lock()
+	if len(drv.sessionCommands["s-early"]) != 2 || len(drv.cachedCommands) != 2 {
+		drv.mu.Unlock()
+		t.Fatalf("expected early commands captured in sessionCommands & cachedCommands")
+	}
+	drv.sessions["s-early"] = &acpSessionMeta{sessionID: "s-early"}
+	drv.mu.Unlock()
+
+	liveParams := json.RawMessage(`{
+		"sessionId": "s-early",
+		"update": {
+			"sessionUpdate": "available_commands_update",
+			"availableCommands": [
+				{"name": "compact", "description": "Compact now", "input": {"hint": "[focus]"}}
+			]
+		}
+	}`)
+	drv.handleNotification("session/update", liveParams)
+	if gotKey.SessionID != "s-early" || len(gotCmds) != 1 || gotCmds[0].Name != "compact" || gotCmds[0].InputHint != "[focus]" {
+		t.Fatalf("expected OnCommandsChanged callback with compact, got key=%+v cmds=%+v", gotKey, gotCmds)
+	}
+}

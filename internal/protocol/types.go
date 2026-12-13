@@ -155,6 +155,13 @@ type ModeOption struct {
 	Description string `json:"description,omitempty"`
 }
 
+type SlashCommand struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	InputHint   string `json:"input_hint,omitempty"`
+	Kind        string `json:"kind"` // "command" | "skill"
+}
+
 type PromptCapabilities struct {
 	Image           bool `json:"image"`
 	EmbeddedContext bool `json:"embedded_context"`
@@ -180,6 +187,7 @@ type CLICatalog struct {
 	Models             []ModelOption       `json:"models"`
 	Efforts            []string            `json:"efforts,omitempty"`
 	Modes              []ModeOption        `json:"modes,omitempty"`
+	Commands           []SlashCommand      `json:"commands,omitempty"`
 	PromptCapabilities *PromptCapabilities `json:"prompt_capabilities,omitempty"`
 	Diagnostic         string              `json:"diagnostic,omitempty"`
 }
@@ -241,6 +249,7 @@ type SessionLiveState struct {
 	Activity            *LiveActivity        `json:"activity,omitempty"`
 	StreamingMarkdown   string               `json:"streaming_markdown,omitempty"`
 	PendingInteractions []PendingInteraction `json:"pending_interactions"`
+	AvailableCommands   []SlashCommand       `json:"available_commands,omitempty"`
 }
 
 type InteractionRequestedEvent struct {
@@ -263,8 +272,9 @@ type SessionLiveUpdateEvent struct {
 	AgentType         string        `json:"agent_type"`
 	SessionID         string        `json:"session_id"`
 	Activity          *LiveActivity `json:"activity,omitempty"`
-	StreamingMarkdown string        `json:"streaming_markdown,omitempty"`
-	ResetStream       bool          `json:"reset_stream,omitempty"`
+	StreamingMarkdown string         `json:"streaming_markdown,omitempty"`
+	ResetStream       bool           `json:"reset_stream,omitempty"`
+	AvailableCommands []SlashCommand `json:"available_commands,omitempty"`
 }
 
 type ContentMessage struct {

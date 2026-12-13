@@ -12,6 +12,7 @@ import {
   Loader2,
   MoreHorizontal,
   Pin,
+  Slash,
   Square,
   Terminal,
 } from "lucide-react";
@@ -28,6 +29,7 @@ import type {
   SessionLiveState,
   SessionLiveUpdateEvent,
   SessionSummary,
+  SlashCommand,
   VaultKeyManager,
 } from "@actrls/protocol";
 import { MarkdownContent } from "../components/MarkdownContent.js";
@@ -49,10 +51,19 @@ import {
   type FileMentionPopoverHandle,
 } from "../components/FileMentionPopover.js";
 import {
+  SlashCommandPopover,
+  type SlashCommandPopoverHandle,
+} from "../components/SlashCommandPopover.js";
+import {
   detectActiveFileMention,
   removeMentionToken,
   type ActiveFileMention,
 } from "../utils/fileMention.js";
+import {
+  applySlashCommand,
+  detectActiveSlashTrigger,
+  type ActiveSlashTrigger,
+} from "../utils/slashCommand.js";
 import {
   ALLOWED_IMAGE_MIMES,
   MAX_PROMPT_FILES,
@@ -173,6 +184,9 @@ export function SessionChatView({
   const [pendingInteractions, setPendingInteractions] = useState<PendingInteraction[]>([]);
   const [liveActivity, setLiveActivity] = useState<LiveActivity | null>(null);
   const [streamingMarkdown, setStreamingMarkdown] = useState("");
+  const [availableCommands, setAvailableCommands] = useState<SlashCommand[]>([]);
+  const [activeSlash, setActiveSlash] = useState<ActiveSlashTrigger | null>(null);
+  const slashPopoverRef = useRef<SlashCommandPopoverHandle | null>(null);
 
   // Local terminal tmux compatibility (user's own personal tmux panes only).
   const hasLocalTmux = session.control_mode === "local_tmux" && Boolean(session.pane_id);
@@ -340,6 +354,9 @@ export function SessionChatView({
         setPendingInteractions(resp.payload.pending_interactions ?? []);
         setLiveActivity(resp.payload.activity ?? null);
         setStreamingMarkdown(resp.payload.streaming_markdown ?? "");
+        if (Array.isArray(resp.payload.available_commands)) {
+          setAvailableCommands(resp.payload.available_commands);
+        }
       }
     } catch {
       // keep existing fallback config on transient fetch failure
@@ -360,6 +377,8 @@ export function SessionChatView({
     setPendingInteractions([]);
     setLiveActivity(null);
     setStreamingMarkdown("");
+    setAvailableCommands([]);
+    setActiveSlash(null);
     attachmentGenRef.current += 1;
     processingImagesCountRef.current = 0;
     setProcessingImages(false);
@@ -459,6 +478,9 @@ export function SessionChatView({
           setStreamingMarkdown("");
         } else if (typeof ev.streaming_markdown === "string") {
           setStreamingMarkdown(ev.streaming_markdown);
+        }
+        if (Array.isArray(ev.available_commands)) {
+          setAvailableCommands(ev.available_commands);
         }
       }
     });
@@ -757,6 +779,8 @@ export function SessionChatView({
     isNativeControl &&
     (liveConfig.prompt_capabilities ? liveConfig.prompt_capabilities.image : true);
   const supportsFileContext = isNativeControl;
+  const supportsSlashCommands = isNativeControl && availableCommands.length > 0;
+  const allowDollarSkill = session.agent_type === "codex";
 
   const attachedFilePathSet = useMemo(
     () => new Set(attachedFiles.filter((f) => !f.startLine).map((f) => f.path)),
@@ -917,16 +941,73 @@ export function SessionChatView({
     [activeMention, addProjectFile, input]
   );
 
-  const syncMentionFromEl = useCallback(
+  const handleSelectSlash = useCallback(
+    (cmd: SlashCommand) => {
+      if (!activeSlash) return;
+      const next = applySlashCommand(input, activeSlash, cmd);
+      setInput(next.text);
+      setActiveSlash(null);
+      setActiveMention(null);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(next.caret, next.caret);
+        }
+      });
+    },
+    [activeSlash, input]
+  );
+
+  const syncComposerTriggers = useCallback(
     (value: string, caret: number | null) => {
-      if (!supportsFileContext || caret === null) {
+      if (caret === null) {
+        setActiveSlash(null);
+        setActiveMention(null);
+        return;
+      }
+      if (supportsSlashCommands) {
+        const slash = detectActiveSlashTrigger(value, caret, allowDollarSkill);
+        if (slash) {
+          setActiveSlash(slash);
+          setActiveMention(null);
+          return;
+        }
+      }
+      setActiveSlash(null);
+      if (!supportsFileContext) {
         setActiveMention(null);
         return;
       }
       setActiveMention(detectActiveFileMention(value, caret));
     },
-    [supportsFileContext]
+    [allowDollarSkill, supportsFileContext, supportsSlashCommands]
   );
+
+  const triggerSlashMenu = useCallback(() => {
+    if (!supportsSlashCommands) return;
+    const el = textareaRef.current;
+    const trimmedStart = input.replace(/^\s+/, "");
+    let nextVal = input;
+    let nextCaret = 1;
+    if (trimmedStart.startsWith("/")) {
+      const leadLen = input.length - trimmedStart.length;
+      const spaceIdx = trimmedStart.search(/\s/);
+      nextCaret = leadLen + (spaceIdx < 0 ? trimmedStart.length : spaceIdx);
+    } else {
+      nextVal = `/${input}`;
+      nextCaret = 1;
+    }
+    setInput(nextVal);
+    setActiveMention(null);
+    setActiveSlash(detectActiveSlashTrigger(nextVal, nextCaret, allowDollarSkill));
+    requestAnimationFrame(() => {
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  }, [allowDollarSkill, input, supportsSlashCommands]);
 
   const triggerAtMention = useCallback(() => {
     if (!supportsFileContext) return;
@@ -939,6 +1020,7 @@ export function SessionChatView({
     const nextVal = before + insert + after;
     const nextCaret = before.length + insert.length;
     setInput(nextVal);
+    setActiveSlash(null);
     setActiveMention(detectActiveFileMention(nextVal, nextCaret));
     requestAnimationFrame(() => {
       if (el) {
@@ -1008,6 +1090,7 @@ export function SessionChatView({
         setAttachedFiles(remainingFiles);
 
         setActiveMention(null);
+        setActiveSlash(null);
         isNearBottomRef.current = true;
         onSessionChanged();
         void loadMessages();
@@ -1505,7 +1588,17 @@ export function SessionChatView({
           />
 
           <div className="relative flex items-end gap-1.5">
-            {activeMention && supportsFileContext && (
+            {activeSlash && supportsSlashCommands && (
+              <SlashCommandPopover
+                ref={slashPopoverRef}
+                commands={availableCommands}
+                trigger={activeSlash.trigger}
+                query={activeSlash.query}
+                onSelect={handleSelectSlash}
+                onClose={() => setActiveSlash(null)}
+              />
+            )}
+            {!activeSlash && activeMention && supportsFileContext && (
               <FileMentionPopover
                 ref={mentionPopoverRef}
                 client={client}
@@ -1517,6 +1610,24 @@ export function SessionChatView({
                 onClose={() => setActiveMention(null)}
               />
             )}
+            <button
+              type="button"
+              disabled={!supportsSlashCommands || sending || pendingInteractions.length > 0}
+              onClick={triggerSlashMenu}
+              title={
+                !isNativeControl
+                  ? "Switch to Native Takeover to use slash commands & skills"
+                  : availableCommands.length === 0
+                    ? "No slash commands reported by this CLI yet"
+                    : allowDollarSkill
+                      ? "Slash commands & skills (/ or $)"
+                      : "Slash commands & skills (/)"
+              }
+              aria-label="Slash commands and skills"
+              className="h-11 w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] text-zinc-400 hover:text-zinc-100 disabled:opacity-40 transition"
+            >
+              <Slash className="h-4 w-4" />
+            </button>
             <button
               type="button"
               disabled={
@@ -1569,10 +1680,10 @@ export function SessionChatView({
               disabled={pendingInteractions.length > 0}
               onChange={(e) => {
                 setInput(e.target.value);
-                syncMentionFromEl(e.target.value, e.target.selectionStart);
+                syncComposerTriggers(e.target.value, e.target.selectionStart);
               }}
               onClick={(e) =>
-                syncMentionFromEl(e.currentTarget.value, e.currentTarget.selectionStart)
+                syncComposerTriggers(e.currentTarget.value, e.currentTarget.selectionStart)
               }
               onKeyUp={(e) => {
                 if (
@@ -1581,7 +1692,7 @@ export function SessionChatView({
                   e.key === "Home" ||
                   e.key === "End"
                 ) {
-                  syncMentionFromEl(e.currentTarget.value, e.currentTarget.selectionStart);
+                  syncComposerTriggers(e.currentTarget.value, e.currentTarget.selectionStart);
                 }
               }}
               onPaste={(e) => {
@@ -1595,6 +1706,10 @@ export function SessionChatView({
                 }
               }}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (activeSlash && slashPopoverRef.current?.handleKeyDown(e)) {
+                  return;
+                }
                 if (activeMention && mentionPopoverRef.current?.handleKeyDown(e)) {
                   return;
                 }
@@ -1613,9 +1728,13 @@ export function SessionChatView({
               placeholder={
                 pendingInteractions.length > 0
                   ? "请先在上方卡片中确认或回答问题..."
-                  : supportsFileContext
-                    ? "Send instruction... (@ for project files, paste or drop images)"
-                    : "Send next instruction..."
+                  : supportsSlashCommands
+                    ? allowDollarSkill
+                      ? "Send instruction... (/ commands & skills, $ skills, @ files, paste images)"
+                      : "Send instruction... (/ commands & skills, @ files, paste images)"
+                    : supportsFileContext
+                      ? "Send instruction... (@ for project files, paste or drop images)"
+                      : "Send next instruction..."
               }
               className="flex-1 resize-none rounded-xl border border-white/[0.08] bg-[#111318] px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 disabled:opacity-50 focus:border-white/25 focus:outline-none leading-snug"
             />

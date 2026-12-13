@@ -47,7 +47,7 @@ type TmuxController interface {
 type SessionProvider interface {
 	ListSessions(ctx context.Context) ([]protocol.SessionSummary, error)
 	ReadMessages(ctx context.Context, agentType, sessionID string, beforeSeq int64, limit int) ([]protocol.ContentMessage, error)
-	GetCLICatalog(ctx context.Context, agentType string) (*protocol.CLICatalog, *protocol.RPCError)
+	GetCLICatalog(ctx context.Context, agentType, projectPath string) (*protocol.CLICatalog, *protocol.RPCError)
 	GetSessionLiveState(ctx context.Context, agentType, sessionID string) (*protocol.SessionLiveState, *protocol.RPCError)
 	SendPrompt(ctx context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) *protocol.RPCError
 	CreateSession(ctx context.Context, agentType, projectPath, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError)
@@ -427,23 +427,25 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "control guard not configured"}
 		}
 		var p struct {
-			Agent string `json:"agent"`
+			Agent       string `json:"agent"`
+			ProjectPath string `json:"project_path"`
 		}
 		if err := json.Unmarshal(rawPayload, &p); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid get_cli_catalog"}
 		}
 		p.Agent = strings.TrimSpace(p.Agent)
+		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
 		if p.Agent == "" {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent is required"}
 		}
-		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
+		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
 			return nil, rpcErr
 		}
 		sp := tc.sessionProvider()
 		if sp == nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
 		}
-		return sp.GetCLICatalog(ctx, p.Agent)
+		return sp.GetCLICatalog(ctx, p.Agent, p.ProjectPath)
 
 	case protocol.ActionGetSessionLiveState:
 		if tc.guard == nil {

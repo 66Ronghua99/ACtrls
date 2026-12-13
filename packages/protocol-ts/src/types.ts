@@ -95,6 +95,13 @@ export interface ModeOption {
   description?: string;
 }
 
+export interface SlashCommand {
+  name: string;
+  description?: string;
+  input_hint?: string;
+  kind: "command" | "skill";
+}
+
 export interface PromptCapabilities {
   image: boolean;
   embedded_context: boolean;
@@ -126,6 +133,7 @@ export interface CLICatalog {
   models: ModelOption[];
   efforts?: string[];
   modes?: ModeOption[];
+  commands?: SlashCommand[];
   prompt_capabilities?: PromptCapabilities;
   diagnostic?: string;
 }
@@ -187,6 +195,7 @@ export interface SessionLiveState {
   activity?: LiveActivity;
   streaming_markdown?: string;
   pending_interactions: PendingInteraction[];
+  available_commands?: SlashCommand[];
 }
 
 export interface InteractionRequestedEvent extends PendingInteraction {
@@ -210,6 +219,7 @@ export interface SessionLiveUpdateEvent {
   activity?: LiveActivity;
   streaming_markdown?: string;
   reset_stream?: boolean;
+  available_commands?: SlashCommand[];
 }
 
 export interface ContentMessage {

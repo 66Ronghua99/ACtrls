@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/cory/actrls/internal/agent/config"
 	"github.com/cory/actrls/internal/protocol"
@@ -39,6 +42,23 @@ type codexThreadMeta struct {
 	activeTurnID   string
 }
 
+type codexSkillEntry struct {
+	Name        string
+	Description string
+	Path        string
+}
+
+type codexSkillCacheEntry struct {
+	byName    map[string]codexSkillEntry
+	commands  []protocol.SlashCommand
+	fetchedAt time.Time
+}
+
+const (
+	codexSkillCacheTTL        = 2 * time.Minute
+	codexSkillCacheMaxEntries = 64
+)
+
 // CodexDriver implements Driver using Codex's official `codex app-server --stdio` JSON-RPC protocol.
 type CodexDriver struct {
 	opts CodexDriverOptions
@@ -51,6 +71,7 @@ type CodexDriver struct {
 	threads     map[string]*codexThreadMeta
 	pending     map[string]*codexPendingReq
 	catalog     *protocol.CLICatalog
+	skillCache  map[string]codexSkillCacheEntry
 	baseCtx     context.Context
 	cancel      context.CancelFunc
 }
@@ -70,11 +91,12 @@ func NewCodexDriver(opts CodexDriverOptions) *CodexDriver {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &CodexDriver{
-		opts:    opts,
-		threads: make(map[string]*codexThreadMeta),
-		pending: make(map[string]*codexPendingReq),
-		baseCtx: ctx,
-		cancel:  cancel,
+		opts:       opts,
+		threads:    make(map[string]*codexThreadMeta),
+		pending:    make(map[string]*codexPendingReq),
+		skillCache: make(map[string]codexSkillCacheEntry),
+		baseCtx:    ctx,
+		cancel:     cancel,
 	}
 }
 
@@ -195,78 +217,263 @@ func (d *CodexDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duratio
 	_ = conn.Close(ctx)
 }
 
-func (d *CodexDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy) (*protocol.CLICatalog, error) {
+func codexBuiltInCommands() []protocol.SlashCommand {
+	return []protocol.SlashCommand{
+		{
+			Name:        "compact",
+			Description: "Compact conversation history to free context window",
+			Kind:        "command",
+		},
+		{
+			Name:        "review",
+			Description: "Run code review (uncommitted changes by default, or custom instructions)",
+			InputHint:   "[instructions]",
+			Kind:        "command",
+		},
+	}
+}
+
+func combineCodexCommands(skills []protocol.SlashCommand) []protocol.SlashCommand {
+	builtIns := codexBuiltInCommands()
+	seen := make(map[string]struct{}, len(builtIns)+len(skills))
+	out := make([]protocol.SlashCommand, 0, len(builtIns)+len(skills))
+	for _, cmd := range builtIns {
+		seen[cmd.Name] = struct{}{}
+		out = append(out, cmd)
+	}
+	for _, sk := range skills {
+		if _, dup := seen[sk.Name]; dup {
+			continue
+		}
+		seen[sk.Name] = struct{}{}
+		out = append(out, sk)
+	}
+	return out
+}
+
+func normalizeCodexSkillCacheKey(projectPath string) string {
+	p := strings.TrimSpace(projectPath)
+	if p == "" {
+		return ""
+	}
+	return filepath.Clean(p)
+}
+
+func (d *CodexDriver) getProjectSkills(ctx context.Context, conn *jsonrpcConn, projectPath string) (map[string]codexSkillEntry, []protocol.SlashCommand, error) {
+	key := normalizeCodexSkillCacheKey(projectPath)
+
+	d.mu.Lock()
+	if cached, ok := d.skillCache[key]; ok && time.Since(cached.fetchedAt) < codexSkillCacheTTL {
+		byName := make(map[string]codexSkillEntry, len(cached.byName))
+		for k, v := range cached.byName {
+			byName[k] = v
+		}
+		cmds := cloneSlashCommands(cached.commands)
+		d.mu.Unlock()
+		return byName, cmds, nil
+	}
+	d.mu.Unlock()
+
+	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
+	defer cancel()
+
+	params := map[string]any{}
+	if key != "" {
+		params["cwds"] = []string{key}
+	}
+
+	var res struct {
+		Data []struct {
+			CWD    string `json:"cwd"`
+			Skills []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+				Path        string `json:"path"`
+				Enabled     bool   `json:"enabled"`
+				Interface   *struct {
+					DisplayName      string `json:"displayName"`
+					ShortDescription string `json:"shortDescription"`
+				} `json:"interface"`
+			} `json:"skills"`
+		} `json:"data"`
+	}
+	if err := conn.Call(callCtx, "skills/list", params, &res); err != nil {
+		return nil, nil, fmt.Errorf("codex skills/list: %w", err)
+	}
+
+	byName := make(map[string]codexSkillEntry)
+	cmds := make([]protocol.SlashCommand, 0)
+	for _, bucket := range res.Data {
+		for _, s := range bucket.Skills {
+			if len(cmds) >= maxSlashCommands {
+				break
+			}
+			if !s.Enabled {
+				continue
+			}
+			name := strings.TrimPrefix(strings.TrimSpace(s.Name), "/")
+			name = strings.TrimPrefix(name, "$")
+			path := strings.TrimSpace(s.Path)
+			if !isValidSlashCommandName(name) || path == "" {
+				continue
+			}
+			if _, dup := byName[name]; dup {
+				continue
+			}
+			desc := ""
+			if s.Interface != nil && strings.TrimSpace(s.Interface.ShortDescription) != "" {
+				desc = truncateRunes(s.Interface.ShortDescription, maxSlashDescRunes)
+			} else {
+				desc = truncateRunes(s.Description, maxSlashDescRunes)
+			}
+			byName[name] = codexSkillEntry{
+				Name:        name,
+				Description: desc,
+				Path:        path,
+			}
+			cmds = append(cmds, protocol.SlashCommand{
+				Name:        name,
+				Description: desc,
+				Kind:        "skill",
+			})
+		}
+	}
+
+	d.mu.Lock()
+	if len(d.skillCache) >= codexSkillCacheMaxEntries {
+		now := time.Now()
+		for k, entry := range d.skillCache {
+			if now.Sub(entry.fetchedAt) >= codexSkillCacheTTL {
+				delete(d.skillCache, k)
+			}
+		}
+		if len(d.skillCache) >= codexSkillCacheMaxEntries {
+			d.skillCache = make(map[string]codexSkillCacheEntry)
+		}
+	}
+	cachedByName := make(map[string]codexSkillEntry, len(byName))
+	for k, v := range byName {
+		cachedByName[k] = v
+	}
+	d.skillCache[key] = codexSkillCacheEntry{
+		byName:    cachedByName,
+		commands:  cloneSlashCommands(cmds),
+		fetchedAt: time.Now(),
+	}
+	d.mu.Unlock()
+
+	return byName, cmds, nil
+}
+
+func cloneCLICatalog(cat *protocol.CLICatalog) *protocol.CLICatalog {
+	if cat == nil {
+		return nil
+	}
+	cp := *cat
+	if len(cat.Models) > 0 {
+		cp.Models = append([]protocol.ModelOption(nil), cat.Models...)
+	}
+	if len(cat.Efforts) > 0 {
+		cp.Efforts = append([]string(nil), cat.Efforts...)
+	}
+	if len(cat.Modes) > 0 {
+		cp.Modes = append([]protocol.ModeOption(nil), cat.Modes...)
+	}
+	if len(cat.Commands) > 0 {
+		cp.Commands = cloneSlashCommands(cat.Commands)
+	}
+	if cat.PromptCapabilities != nil {
+		pc := *cat.PromptCapabilities
+		cp.PromptCapabilities = &pc
+	}
+	return &cp
+}
+
+func (d *CodexDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, projectPath string) (*protocol.CLICatalog, error) {
 	conn, err := d.ensureConn(ctx, policy)
 	if err != nil {
 		return nil, err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
-	defer cancel()
 
-	var res struct {
-		Data []struct {
-			ID                        string `json:"id"`
-			Model                     string `json:"model"`
-			DisplayName               string `json:"displayName"`
-			Hidden                    bool   `json:"hidden"`
-			IsDefault                 bool   `json:"isDefault"`
-			DefaultReasoningEffort    string `json:"defaultReasoningEffort"`
-			SupportedReasoningEfforts []struct {
-				ReasoningEffort string `json:"reasoningEffort"`
-			} `json:"supportedReasoningEfforts"`
-		} `json:"data"`
-	}
-	if err := conn.Call(callCtx, "model/list", map[string]any{"limit": 100}, &res); err != nil {
-		return nil, fmt.Errorf("codex model/list: %w", err)
-	}
+	d.mu.Lock()
+	cached := cloneCLICatalog(d.catalog)
+	d.mu.Unlock()
 
-	models := make([]protocol.ModelOption, 0, len(res.Data))
-	var defaultModel, defaultEffort string
-	var defaultEfforts []string
-	for _, item := range res.Data {
-		if item.Hidden {
-			continue
+	var cat *protocol.CLICatalog
+	if cached != nil && len(cached.Models) > 0 {
+		cat = cached
+	} else {
+		callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
+		defer cancel()
+
+		var res struct {
+			Data []struct {
+				ID                        string `json:"id"`
+				Model                     string `json:"model"`
+				DisplayName               string `json:"displayName"`
+				Hidden                    bool   `json:"hidden"`
+				IsDefault                 bool   `json:"isDefault"`
+				DefaultReasoningEffort    string `json:"defaultReasoningEffort"`
+				SupportedReasoningEfforts []struct {
+					ReasoningEffort string `json:"reasoningEffort"`
+				} `json:"supportedReasoningEfforts"`
+			} `json:"data"`
 		}
-		id := strings.TrimSpace(item.Model)
-		if id == "" {
-			id = strings.TrimSpace(item.ID)
+		if err := conn.Call(callCtx, "model/list", map[string]any{"limit": 100}, &res); err != nil {
+			return nil, fmt.Errorf("codex model/list: %w", err)
 		}
-		name := strings.TrimSpace(item.DisplayName)
-		if name == "" {
-			name = id
-		}
-		efforts := make([]string, 0, len(item.SupportedReasoningEfforts))
-		for _, e := range item.SupportedReasoningEfforts {
-			if ev := strings.TrimSpace(e.ReasoningEffort); ev != "" {
-				efforts = append(efforts, ev)
+
+		models := make([]protocol.ModelOption, 0, len(res.Data))
+		var defaultModel, defaultEffort string
+		var defaultEfforts []string
+		for _, item := range res.Data {
+			if item.Hidden {
+				continue
+			}
+			id := strings.TrimSpace(item.Model)
+			if id == "" {
+				id = strings.TrimSpace(item.ID)
+			}
+			name := strings.TrimSpace(item.DisplayName)
+			if name == "" {
+				name = id
+			}
+			efforts := make([]string, 0, len(item.SupportedReasoningEfforts))
+			for _, e := range item.SupportedReasoningEfforts {
+				if ev := strings.TrimSpace(e.ReasoningEffort); ev != "" {
+					efforts = append(efforts, ev)
+				}
+			}
+			models = append(models, protocol.ModelOption{
+				ID:               id,
+				Name:             name,
+				SupportedEfforts: efforts,
+				DefaultEffort:    item.DefaultReasoningEffort,
+				IsDefault:        item.IsDefault,
+			})
+			if item.IsDefault || defaultModel == "" {
+				defaultModel = id
+				defaultEffort = item.DefaultReasoningEffort
+				defaultEfforts = efforts
 			}
 		}
-		models = append(models, protocol.ModelOption{
-			ID:               id,
-			Name:             name,
-			SupportedEfforts: efforts,
-			DefaultEffort:    item.DefaultReasoningEffort,
-			IsDefault:        item.IsDefault,
-		})
-		if item.IsDefault || defaultModel == "" {
-			defaultModel = id
-			defaultEffort = item.DefaultReasoningEffort
-			defaultEfforts = efforts
+
+		cat = &protocol.CLICatalog{
+			AgentType:          "codex",
+			NativeSupported:    true,
+			DefaultModel:       defaultModel,
+			DefaultEffort:      defaultEffort,
+			Models:             models,
+			Efforts:            defaultEfforts,
+			PromptCapabilities: &protocol.PromptCapabilities{Image: true, EmbeddedContext: true},
 		}
+		d.mu.Lock()
+		d.catalog = cloneCLICatalog(cat)
+		d.mu.Unlock()
 	}
 
-	cat := &protocol.CLICatalog{
-		AgentType:          "codex",
-		NativeSupported:    true,
-		DefaultModel:       defaultModel,
-		DefaultEffort:      defaultEffort,
-		Models:             models,
-		Efforts:            defaultEfforts,
-		PromptCapabilities: &protocol.PromptCapabilities{Image: true, EmbeddedContext: true},
-	}
-	d.mu.Lock()
-	d.catalog = cat
-	d.mu.Unlock()
+	_, skillCmds, _ := d.getProjectSkills(ctx, conn, projectPath)
+	cat.Commands = combineCodexCommands(skillCmds)
 	return cat, nil
 }
 
@@ -298,7 +505,7 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 	cat := d.catalog
 	d.mu.Unlock()
 	if cat == nil || len(cat.Models) == 0 {
-		cat, _ = d.ListCatalog(ctx, req.Policy)
+		cat, _ = d.ListCatalog(ctx, req.Policy, req.ProjectPath)
 	}
 	var models []protocol.ModelOption
 	if cat != nil {
@@ -397,9 +604,11 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 		_, _ = d.UpdateConfig(ctx, tid, ConfigPatch{Effort: req.Patch.Effort}, req.Policy)
 	}
 
+	_, skillCmds, _ := d.getProjectSkills(ctx, conn, req.ProjectPath)
 	return &ActiveSessionSnapshot{
 		SessionID: tid,
 		Config:    cfg,
+		Commands:  combineCodexCommands(skillCmds),
 		Running:   false,
 	}, nil
 }
@@ -495,6 +704,7 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 		d.mu.Unlock()
 		return fmt.Errorf("codex thread %q not open", sessionID)
 	}
+	projectPath := meta.projectPath
 	permMode := meta.permissionMode
 	model := meta.config.CurrentModel
 	effort := meta.config.CurrentEffort
@@ -511,10 +721,72 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 	}
 	d.mu.Unlock()
 
+	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
+	defer cancel()
+
+	// Handle Codex built-in slash RPC commands (/compact, /review).
+	if cmdName, cmdArgs, isSlash := parseLeadingSlashCommand(input.Text); isSlash {
+		switch strings.ToLower(cmdName) {
+		case "compact":
+			if cmdArgs != "" || len(input.Images) > 0 || len(input.Files) > 0 {
+				return &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: "/compact does not accept arguments or attachments in Codex",
+				}
+			}
+			if err := conn.Call(callCtx, "thread/compact/start", map[string]any{"threadId": sessionID}, nil); err != nil {
+				return fmt.Errorf("codex thread/compact/start: %w", err)
+			}
+			return nil
+		case "review":
+			if len(input.Images) > 0 || len(input.Files) > 0 {
+				return &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: "/review does not accept attachments in Codex",
+				}
+			}
+			target := map[string]any{"type": "uncommittedChanges"}
+			if cmdArgs != "" {
+				target = map[string]any{
+					"type":         "custom",
+					"instructions": cmdArgs,
+				}
+			}
+			var revRes struct {
+				Turn struct {
+					ID string `json:"id"`
+				} `json:"turn"`
+			}
+			if err := conn.Call(callCtx, "review/start", map[string]any{
+				"threadId": sessionID,
+				"delivery": "inline",
+				"target":   target,
+			}, &revRes); err != nil {
+				return fmt.Errorf("codex review/start: %w", err)
+			}
+			if revRes.Turn.ID != "" {
+				d.mu.Lock()
+				if cur, exists := d.threads[sessionID]; exists {
+					cur.activeTurnID = revRes.Turn.ID
+				}
+				d.mu.Unlock()
+			}
+			return nil
+		}
+	}
+
+	effectiveInput := input
+	var matchedSkills []codexSkillEntry
+	if mayReferenceCodexSkill(input.Text) {
+		if byName, _, skErr := d.getProjectSkills(ctx, conn, projectPath); skErr == nil && len(byName) > 0 {
+			effectiveInput.Text, matchedSkills = resolveCodexSkillsInText(input.Text, byName)
+		}
+	}
+
 	approvalPolicy, _, sandboxPolicy := codexPolicyArgs(permMode, policy.AllowFullAccess)
 	params := map[string]any{
 		"threadId":       sessionID,
-		"input":          buildCodexInputItems(input),
+		"input":          buildCodexInputItems(effectiveInput, matchedSkills),
 		"approvalPolicy": approvalPolicy,
 		"sandboxPolicy":  sandboxPolicy,
 	}
@@ -525,8 +797,6 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 		params["effort"] = effort
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
-	defer cancel()
 	var res struct {
 		Turn struct {
 			ID string `json:"id"`
@@ -544,12 +814,104 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 	return nil
 }
 
-func buildCodexInputItems(input PromptInput) []map[string]any {
-	items := make([]map[string]any, 0, 1+len(input.Images)+len(input.Files))
+func parseLeadingSlashCommand(text string) (name string, args string, ok bool) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", "", false
+	}
+	rest := trimmed[1:]
+	if rest == "" {
+		return "", "", false
+	}
+	sepIdx := strings.IndexFunc(rest, unicode.IsSpace)
+	if sepIdx < 0 {
+		return rest, "", true
+	}
+	if sepIdx == 0 {
+		return "", "", false
+	}
+	return rest[:sepIdx], strings.TrimSpace(rest[sepIdx:]), true
+}
+
+func mayReferenceCodexSkill(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	return strings.HasPrefix(trimmed, "/") || strings.ContainsRune(text, '$')
+}
+
+func resolveCodexSkillsInText(text string, byName map[string]codexSkillEntry) (string, []codexSkillEntry) {
+	if len(byName) == 0 || strings.TrimSpace(text) == "" {
+		return text, nil
+	}
+	outText := text
+	seen := make(map[string]struct{})
+	var matched []codexSkillEntry
+	addSkill := func(entry codexSkillEntry) {
+		if _, dup := seen[entry.Name]; dup {
+			return
+		}
+		seen[entry.Name] = struct{}{}
+		matched = append(matched, entry)
+	}
+
+	// If text starts with /<known-skill>, rewrite leading slash to native $<skill>.
+	leadIdx := strings.IndexFunc(outText, func(r rune) bool { return !unicode.IsSpace(r) })
+	if leadIdx >= 0 && outText[leadIdx] == '/' {
+		afterSlash := outText[leadIdx+1:]
+		tokenEnd := strings.IndexFunc(afterSlash, unicode.IsSpace)
+		var token string
+		if tokenEnd < 0 {
+			token = afterSlash
+		} else {
+			token = afterSlash[:tokenEnd]
+		}
+		if entry, ok := byName[token]; ok {
+			outText = outText[:leadIdx] + "$" + afterSlash
+			addSkill(entry)
+		}
+	}
+
+	// Scan for $<known-skill> tokens at string start or after whitespace.
+	for i := 0; i < len(outText); i++ {
+		if outText[i] != '$' {
+			continue
+		}
+		if i > 0 {
+			prevRune, _ := utf8.DecodeLastRuneInString(outText[:i])
+			if !unicode.IsSpace(prevRune) {
+				continue
+			}
+		}
+		rest := outText[i+1:]
+		end := strings.IndexFunc(rest, unicode.IsSpace)
+		var token string
+		if end < 0 {
+			token = rest
+		} else {
+			token = rest[:end]
+		}
+		// Strip trailing punctuation like comma/period so "$brainstorming," still matches.
+		cleanToken := strings.TrimRight(token, ".,;:!?)]}\"'")
+		if entry, ok := byName[cleanToken]; ok {
+			addSkill(entry)
+		}
+	}
+
+	return outText, matched
+}
+
+func buildCodexInputItems(input PromptInput, skills []codexSkillEntry) []map[string]any {
+	items := make([]map[string]any, 0, 1+len(input.Images)+len(input.Files)+len(skills))
 	if strings.TrimSpace(input.Text) != "" {
 		items = append(items, map[string]any{
 			"type": "text",
 			"text": input.Text,
+		})
+	}
+	for _, sk := range skills {
+		items = append(items, map[string]any{
+			"type": "skill",
+			"name": sk.Name,
+			"path": sk.Path,
 		})
 	}
 	for _, img := range input.Images {
@@ -760,6 +1122,10 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Thinking..."})
 			case "mcpToolCall":
 				cb.OnActivity(key, protocol.LiveActivity{Phase: "tool", Label: "Calling tool..."})
+			case "contextCompaction":
+				cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Compacting context..."})
+			case "enteredReviewMode":
+				cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Running code review..."})
 			}
 		}
 

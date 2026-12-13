@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AtSign, FolderOpen, ImagePlus, Loader2, X } from "lucide-react";
+import { AtSign, FolderOpen, ImagePlus, Loader2, Slash, X } from "lucide-react";
 import type {
   ACtrlsClient,
   CLICatalog,
   FileTreeEntry,
   MachineInfo,
   SessionSummary,
+  SlashCommand,
   VaultKeyManager,
 } from "@actrls/protocol";
 import { groupProjectsForMachine, splitProjectsByActivity } from "../views/sorting.js";
@@ -16,10 +17,19 @@ import {
   type FileMentionPopoverHandle,
 } from "./FileMentionPopover.js";
 import {
+  SlashCommandPopover,
+  type SlashCommandPopoverHandle,
+} from "./SlashCommandPopover.js";
+import {
   detectActiveFileMention,
   removeMentionToken,
   type ActiveFileMention,
 } from "../utils/fileMention.js";
+import {
+  applySlashCommand,
+  detectActiveSlashTrigger,
+  type ActiveSlashTrigger,
+} from "../utils/slashCommand.js";
 import {
   ALLOWED_IMAGE_MIMES,
   MAX_PROMPT_FILES,
@@ -81,6 +91,7 @@ export function NewSessionModal({
   const [attachedFiles, setAttachedFiles] = useState<ComposerFileDraft[]>([]);
   const [processingImages, setProcessingImages] = useState(false);
   const [activeMention, setActiveMention] = useState<ActiveFileMention | null>(null);
+  const [activeSlash, setActiveSlash] = useState<ActiveSlashTrigger | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
@@ -93,6 +104,8 @@ export function NewSessionModal({
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const mentionPopoverRef = useRef<FileMentionPopoverHandle | null>(null);
+  const slashPopoverRef = useRef<SlashCommandPopoverHandle | null>(null);
+  const projectCatalogKeyRef = useRef("");
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -107,6 +120,7 @@ export function NewSessionModal({
     attachedFilesRef.current = [];
     setAttachedFiles([]);
     setActiveMention(null);
+    setActiveSlash(null);
   }, [machineId, projectPath]);
 
   useEffect(() => {
@@ -128,9 +142,12 @@ export function NewSessionModal({
   useEffect(() => {
     if (!machineId || !agent) {
       setCatalog(null);
+      projectCatalogKeyRef.current = "";
       return;
     }
     let cancelled = false;
+    const baseKey = `${machineId}:${agent}`;
+    projectCatalogKeyRef.current = "";
     setCatalogLoading(true);
     setModel("");
     setEffort("");
@@ -139,15 +156,21 @@ export function NewSessionModal({
         const resp = await client.rpc<CLICatalog>(machineId, "get_cli_catalog", { agent });
         if (cancelled) return;
         if (!resp.error && resp.payload) {
-          setCatalog(resp.payload);
-          if (!resp.payload.allow_full_access) {
+          const payload = resp.payload;
+          setCatalog((prev) => {
+            if (prev && projectCatalogKeyRef.current === baseKey && prev.commands) {
+              return { ...payload, commands: prev.commands };
+            }
+            return payload;
+          });
+          if (!payload.allow_full_access) {
             setPermMode("default");
           }
-          if (resp.payload.default_model) {
-            setModel(resp.payload.default_model);
+          if (payload.default_model) {
+            setModel(payload.default_model);
           }
-          if (resp.payload.default_effort) {
-            setEffort(resp.payload.default_effort);
+          if (payload.default_effort) {
+            setEffort(payload.default_effort);
           }
         } else {
           setCatalog(null);
@@ -163,15 +186,59 @@ export function NewSessionModal({
     };
   }, [client, machineId, agent]);
 
+  // Refresh project-scoped commands/skills (e.g. Codex repo skills) without resetting selected model/effort.
+  useEffect(() => {
+    const trimmedPath = projectPath.trim();
+    if (!machineId || !agent || !trimmedPath) {
+      return;
+    }
+    let cancelled = false;
+    const baseKey = `${machineId}:${agent}`;
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const resp = await client.rpc<CLICatalog>(machineId, "get_cli_catalog", {
+            agent,
+            project_path: trimmedPath,
+          });
+          if (cancelled || resp.error || !resp.payload) return;
+          projectCatalogKeyRef.current = baseKey;
+          setCatalog((prev) =>
+            prev
+              ? { ...prev, commands: resp.payload?.commands ?? prev.commands }
+              : resp.payload ?? null
+          );
+        } catch {
+          // Ignore transient errors while user edits projectPath.
+        }
+      })();
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [client, machineId, agent, projectPath]);
+
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape" && !busy) {
+      if (ev.key === "Escape" && !ev.defaultPrevented && !busy) {
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [busy, onClose]);
+
+  const availableCommands = useMemo(() => {
+    const raw = catalog?.commands ?? [];
+    if (agent === "codex") {
+      // Cannot compact an empty brand-new thread.
+      return raw.filter((c) => c.name !== "compact");
+    }
+    return raw;
+  }, [agent, catalog]);
+  const supportsSlashCommands = availableCommands.length > 0;
+  const allowDollarSkill = agent === "codex";
 
   const activeModelObj = useMemo(
     () => catalog?.models.find((m) => m.id === model) ?? null,
@@ -569,6 +636,42 @@ export function NewSessionModal({
                   />
                   <button
                     type="button"
+                    disabled={!supportsSlashCommands || busy}
+                    onClick={() => {
+                      const el = promptRef.current;
+                      const trimmedStart = prompt.replace(/^\s+/, "");
+                      let nextVal = prompt;
+                      let nextCaret = 1;
+                      if (trimmedStart.startsWith("/")) {
+                        const leadLen = prompt.length - trimmedStart.length;
+                        const spaceIdx = trimmedStart.search(/\s/);
+                        nextCaret = leadLen + (spaceIdx < 0 ? trimmedStart.length : spaceIdx);
+                      } else {
+                        nextVal = `/${prompt}`;
+                        nextCaret = 1;
+                      }
+                      setPrompt(nextVal);
+                      setActiveMention(null);
+                      setActiveSlash(detectActiveSlashTrigger(nextVal, nextCaret, allowDollarSkill));
+                      requestAnimationFrame(() => {
+                        el?.focus();
+                        el?.setSelectionRange(nextCaret, nextCaret);
+                      });
+                    }}
+                    title={
+                      supportsSlashCommands
+                        ? allowDollarSkill
+                          ? "Insert slash command or skill (/ or $)"
+                          : "Insert slash command or skill (/)"
+                        : "No slash commands reported for this CLI yet"
+                    }
+                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] px-2 py-0.5 text-[11px] text-zinc-300 disabled:opacity-40 transition"
+                  >
+                    <Slash className="h-3 w-3" />
+                    <span>Cmd</span>
+                  </button>
+                  <button
+                    type="button"
                     disabled={
                       !supportsImages ||
                       busy ||
@@ -598,6 +701,7 @@ export function NewSessionModal({
                       const nextVal = before + insert + after;
                       const nextCaret = before.length + insert.length;
                       setPrompt(nextVal);
+                      setActiveSlash(null);
                       setActiveMention(detectActiveFileMention(nextVal, nextCaret));
                       requestAnimationFrame(() => {
                         el?.focus();
@@ -637,7 +741,27 @@ export function NewSessionModal({
               />
 
               <div className="relative">
-                {activeMention && supportsFiles && (
+                {activeSlash && supportsSlashCommands && (
+                  <SlashCommandPopover
+                    ref={slashPopoverRef}
+                    commands={availableCommands}
+                    trigger={activeSlash.trigger}
+                    query={activeSlash.query}
+                    onSelect={(cmd: SlashCommand) => {
+                      const next = applySlashCommand(prompt, activeSlash, cmd);
+                      setPrompt(next.text);
+                      setActiveSlash(null);
+                      setActiveMention(null);
+                      requestAnimationFrame(() => {
+                        const el = promptRef.current;
+                        el?.focus();
+                        el?.setSelectionRange(next.caret, next.caret);
+                      });
+                    }}
+                    onClose={() => setActiveSlash(null)}
+                  />
+                )}
+                {!activeSlash && activeMention && supportsFiles && (
                   <FileMentionPopover
                     ref={mentionPopoverRef}
                     client={client}
@@ -654,23 +778,38 @@ export function NewSessionModal({
                   rows={3}
                   value={prompt}
                   onChange={(e) => {
-                    setPrompt(e.target.value);
-                    setActiveMention(
-                      supportsFiles
-                        ? detectActiveFileMention(e.target.value, e.target.selectionStart ?? 0)
-                        : null
-                    );
+                    const val = e.target.value;
+                    const caret = e.target.selectionStart ?? 0;
+                    setPrompt(val);
+                    const slash = supportsSlashCommands
+                      ? detectActiveSlashTrigger(val, caret, allowDollarSkill)
+                      : null;
+                    if (slash) {
+                      setActiveSlash(slash);
+                      setActiveMention(null);
+                    } else {
+                      setActiveSlash(null);
+                      setActiveMention(
+                        supportsFiles ? detectActiveFileMention(val, caret) : null
+                      );
+                    }
                   }}
-                  onClick={(e) =>
-                    setActiveMention(
-                      supportsFiles
-                        ? detectActiveFileMention(
-                            e.currentTarget.value,
-                            e.currentTarget.selectionStart ?? 0
-                          )
-                        : null
-                    )
-                  }
+                  onClick={(e) => {
+                    const val = e.currentTarget.value;
+                    const caret = e.currentTarget.selectionStart ?? 0;
+                    const slash = supportsSlashCommands
+                      ? detectActiveSlashTrigger(val, caret, allowDollarSkill)
+                      : null;
+                    if (slash) {
+                      setActiveSlash(slash);
+                      setActiveMention(null);
+                    } else {
+                      setActiveSlash(null);
+                      setActiveMention(
+                        supportsFiles ? detectActiveFileMention(val, caret) : null
+                      );
+                    }
+                  }}
                   onKeyUp={(e) => {
                     if (
                       e.key === "ArrowLeft" ||
@@ -678,14 +817,20 @@ export function NewSessionModal({
                       e.key === "Home" ||
                       e.key === "End"
                     ) {
-                      setActiveMention(
-                        supportsFiles
-                          ? detectActiveFileMention(
-                              e.currentTarget.value,
-                              e.currentTarget.selectionStart ?? 0
-                            )
-                          : null
-                      );
+                      const val = e.currentTarget.value;
+                      const caret = e.currentTarget.selectionStart ?? 0;
+                      const slash = supportsSlashCommands
+                        ? detectActiveSlashTrigger(val, caret, allowDollarSkill)
+                        : null;
+                      if (slash) {
+                        setActiveSlash(slash);
+                        setActiveMention(null);
+                      } else {
+                        setActiveSlash(null);
+                        setActiveMention(
+                          supportsFiles ? detectActiveFileMention(val, caret) : null
+                        );
+                      }
                     }
                   }}
                   onPaste={(e) => {
@@ -698,11 +843,19 @@ export function NewSessionModal({
                     }
                   }}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
+                    if (activeSlash && slashPopoverRef.current?.handleKeyDown(e)) {
+                      return;
+                    }
                     if (activeMention && mentionPopoverRef.current?.handleKeyDown(e)) {
                       return;
                     }
                   }}
-                  placeholder="Describe the task to start... (@ for project files, paste images)"
+                  placeholder={
+                    supportsSlashCommands
+                      ? "Describe the task to start... (/ commands & skills, @ files, paste images)"
+                      : "Describe the task to start... (@ for project files, paste images)"
+                  }
                   className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none"
                 />
               </div>

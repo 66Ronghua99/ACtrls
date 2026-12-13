@@ -85,6 +85,7 @@ type OpenSessionRequest struct {
 type ActiveSessionSnapshot struct {
 	SessionID string
 	Config    protocol.SessionConfigState
+	Commands  []protocol.SlashCommand
 	Running   bool
 }
 
@@ -92,6 +93,7 @@ type ActiveSessionSnapshot struct {
 // All callbacks must be safe for concurrent invocation by drivers.
 type DriverCallbacks struct {
 	OnConfigChanged        func(key SessionKey, cfg protocol.SessionConfigState)
+	OnCommandsChanged      func(key SessionKey, commands []protocol.SlashCommand)
 	OnActivity             func(key SessionKey, act protocol.LiveActivity)
 	OnContentDelta         func(key SessionKey, turnID, deltaMarkdown string)
 	OnInteractionRequested func(key SessionKey, item protocol.PendingInteraction)
@@ -106,7 +108,7 @@ type Driver interface {
 	AgentType() string
 	Available(policy config.CLIPolicy) bool
 	SetCallbacks(cb DriverCallbacks)
-	ListCatalog(ctx context.Context, policy config.CLIPolicy) (*protocol.CLICatalog, error)
+	ListCatalog(ctx context.Context, policy config.CLIPolicy, projectPath string) (*protocol.CLICatalog, error)
 	OpenSession(ctx context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error)
 	UpdateConfig(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error)
 	SendPrompt(ctx context.Context, sessionID string, input PromptInput, patch *ConfigPatch, policy config.CLIPolicy) error

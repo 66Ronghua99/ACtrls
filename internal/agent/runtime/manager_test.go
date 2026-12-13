@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ type fakeDriver struct {
 	openCount  int
 	openDelay  time.Duration
 	prompts    []string
+	sendErr    error
 	responses  []InteractionResponse
 	canceled   []string
 	closed     []string
@@ -56,8 +58,18 @@ func (f *fakeDriver) AgentType() string              { return f.agent }
 func (f *fakeDriver) Available(_ config.CLIPolicy) bool { return f.available }
 func (f *fakeDriver) SetCallbacks(cb DriverCallbacks) { f.mu.Lock(); f.cb = cb; f.mu.Unlock() }
 
-func (f *fakeDriver) ListCatalog(_ context.Context, _ config.CLIPolicy) (*protocol.CLICatalog, error) {
+func (f *fakeDriver) ListCatalog(_ context.Context, _ config.CLIPolicy, projectPath string) (*protocol.CLICatalog, error) {
 	cp := *f.catalog
+	if len(f.catalog.Commands) > 0 {
+		cp.Commands = cloneSlashCommands(f.catalog.Commands)
+	}
+	if projectPath != "" {
+		cp.Commands = append(cp.Commands, protocol.SlashCommand{
+			Name:        "proj-skill-" + filepath.Base(projectPath),
+			Description: "Scoped to " + projectPath,
+			Kind:        "skill",
+		})
+	}
 	return &cp, nil
 }
 
@@ -96,7 +108,7 @@ func (f *fakeDriver) OpenSession(_ context.Context, req OpenSessionRequest) (*Ac
 		cfg.CurrentAgentMode = *req.Patch.AgentMode
 	}
 	f.sessions[sid] = cfg
-	return &ActiveSessionSnapshot{SessionID: sid, Config: cfg}, nil
+	return &ActiveSessionSnapshot{SessionID: sid, Config: cfg, Commands: cloneSlashCommands(f.catalog.Commands)}, nil
 }
 
 func (f *fakeDriver) UpdateConfig(_ context.Context, sessionID string, patch ConfigPatch, _ config.CLIPolicy) (*protocol.SessionConfigState, error) {
@@ -122,9 +134,12 @@ func (f *fakeDriver) UpdateConfig(_ context.Context, sessionID string, patch Con
 
 func (f *fakeDriver) SendPrompt(_ context.Context, _ string, input PromptInput, _ *ConfigPatch, _ config.CLIPolicy) error {
 	f.mu.Lock()
-	f.prompts = append(f.prompts, input.Text)
+	err := f.sendErr
+	if err == nil {
+		f.prompts = append(f.prompts, input.Text)
+	}
 	f.mu.Unlock()
-	return nil
+	return err
 }
 
 func (f *fakeDriver) RespondInteraction(_ context.Context, _ string, resp InteractionResponse) error {
@@ -340,7 +355,7 @@ func TestManagerSecurityHardeningSingleFlightAndCancel(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Catalog filters out auto-approval modes and disallowed models when AllowFullAccess=false.
-	cat, rpcErr := mgr.ListCatalog(ctx, "agy")
+	cat, rpcErr := mgr.ListCatalog(ctx, "agy", "")
 	if rpcErr != nil {
 		t.Fatalf("ListCatalog: %v", rpcErr)
 	}
@@ -413,7 +428,7 @@ func TestLiveCLICatalogSmoke(t *testing.T) {
 			t.Logf("[SKIP] %s not on PATH", d.AgentType())
 			continue
 		}
-		cat, err := d.ListCatalog(ctx, policy)
+		cat, err := d.ListCatalog(ctx, policy, "")
 		if err != nil {
 			t.Errorf("[FAIL] %s ListCatalog: %v", d.AgentType(), err)
 			continue
@@ -423,5 +438,94 @@ func TestLiveCLICatalogSmoke(t *testing.T) {
 		if len(cat.Models) == 0 {
 			t.Errorf("[FAIL] %s returned 0 models", d.AgentType())
 		}
+	}
+}
+
+func TestManagerSlashCommandsLiveStateAndBroadcast(t *testing.T) {
+	drv := newFakeDriver("codex")
+	drv.catalog.Commands = []protocol.SlashCommand{
+		{Name: "compact", Description: "Compact context", Kind: "command"},
+	}
+
+	var mu sync.Mutex
+	var liveEvents []protocol.SessionLiveUpdateEvent
+	cfg := &config.Config{
+		MachineID: "m1",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"codex": {AllowFullAccess: true},
+		},
+	}
+	mgr := NewManager(cfg, nil, []Driver{drv}, ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			mu.Lock()
+			liveEvents = append(liveEvents, ev)
+			mu.Unlock()
+		},
+	})
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+
+	// 1. Project-scoped ListCatalog caches independently per projectPath.
+	catA, rpcErr := mgr.ListCatalog(ctx, "codex", "/workspace/proj-a")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog proj-a: %v", rpcErr)
+	}
+	catB, rpcErr := mgr.ListCatalog(ctx, "codex", "/workspace/proj-b")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog proj-b: %v", rpcErr)
+	}
+	if len(catA.Commands) != 2 || catA.Commands[1].Name != "proj-skill-proj-a" {
+		t.Fatalf("unexpected proj-a commands: %+v", catA.Commands)
+	}
+	if len(catB.Commands) != 2 || catB.Commands[1].Name != "proj-skill-proj-b" {
+		t.Fatalf("unexpected proj-b commands: %+v", catB.Commands)
+	}
+
+	// 2. Inactive GetSessionLiveState falls back to project-scoped catalog commands.
+	idleLive, rpcErr := mgr.GetSessionLiveState(ctx, "codex", "s-idle", "/workspace/proj-a", false)
+	if rpcErr != nil {
+		t.Fatalf("GetSessionLiveState inactive: %v", rpcErr)
+	}
+	if len(idleLive.AvailableCommands) != 2 || idleLive.AvailableCommands[1].Name != "proj-skill-proj-a" {
+		t.Fatalf("expected inactive live state fallback commands, got %+v", idleLive.AvailableCommands)
+	}
+
+	// 3. Active session receives OnCommandsChanged live update & updates snapshot.
+	activeLive, rpcErr := mgr.GetSessionLiveState(ctx, "codex", "s-active", "/workspace/proj-a", true)
+	if rpcErr != nil || len(activeLive.AvailableCommands) != 1 {
+		t.Fatalf("expected active live state initial commands, got live=%+v err=%v", activeLive, rpcErr)
+	}
+	drv.cb.OnCommandsChanged(SessionKey{AgentType: "codex", SessionID: "s-active"}, []protocol.SlashCommand{
+		{Name: "compact", Kind: "command"},
+		{Name: "brainstorming", Kind: "skill"},
+	})
+	refreshed, _ := mgr.GetSessionLiveState(ctx, "codex", "s-active", "/workspace/proj-a", false)
+	if len(refreshed.AvailableCommands) != 2 || refreshed.AvailableCommands[1].Name != "brainstorming" {
+		t.Fatalf("expected refreshed live commands, got %+v", refreshed.AvailableCommands)
+	}
+	mu.Lock()
+	foundCmdBroadcast := false
+	for _, ev := range liveEvents {
+		if ev.SessionID == "s-active" && len(ev.AvailableCommands) == 2 && ev.AvailableCommands[1].Name == "brainstorming" {
+			foundCmdBroadcast = true
+			break
+		}
+	}
+	mu.Unlock()
+	if !foundCmdBroadcast {
+		t.Fatalf("expected SessionLiveUpdateEvent with AvailableCommands broadcast")
+	}
+
+	// 4. ERR_BAD_REQUEST from driver SendPrompt preserves error code and keeps session idle.
+	drv.mu.Lock()
+	drv.sendErr = &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "/compact does not accept args"}
+	drv.mu.Unlock()
+	if rpcErr := mgr.SendPrompt(ctx, "codex", "s-active", "/workspace/proj-a", PromptInput{Text: "/compact bad"}, ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST preserved, got %+v", rpcErr)
+	}
+	afterBad, _ := mgr.GetSessionLiveState(ctx, "codex", "s-active", "/workspace/proj-a", false)
+	if afterBad.Status != "idle" {
+		t.Fatalf("expected session status to remain idle after ERR_BAD_REQUEST, got %q", afterBad.Status)
 	}
 }

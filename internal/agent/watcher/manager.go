@@ -1699,7 +1699,7 @@ func (m *Manager) ReadMessages(ctx context.Context, agentType, sessionID string,
 	return out, nil
 }
 
-func (m *Manager) GetCLICatalog(ctx context.Context, agentType string) (*protocol.CLICatalog, *protocol.RPCError) {
+func (m *Manager) GetCLICatalog(ctx context.Context, agentType, projectPath string) (*protocol.CLICatalog, *protocol.RPCError) {
 	if _, ok := m.adapters[agentType]; !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
 	}
@@ -1714,7 +1714,7 @@ func (m *Manager) GetCLICatalog(ctx context.Context, agentType string) (*protoco
 			Models:            []protocol.ModelOption{},
 		}, nil
 	}
-	return rt.ListCatalog(ctx, agentType)
+	return rt.ListCatalog(ctx, agentType, projectPath)
 }
 
 func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID string) (*protocol.SessionLiveState, *protocol.RPCError) {
