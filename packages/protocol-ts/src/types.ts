@@ -196,6 +196,8 @@ export interface SessionLiveState {
   streaming_markdown?: string;
   pending_interactions: PendingInteraction[];
   available_commands?: SlashCommand[];
+  pending_rewind_before_seq?: number;
+  pending_rewind_prompt?: string;
 }
 
 export interface InteractionRequestedEvent extends PendingInteraction {
@@ -228,6 +230,68 @@ export interface ContentMessage {
   markdown: string;
   timestamp: number;
   origin: "local" | "remote";
+  turn_id?: string;
+  has_checkpoint?: boolean;
+}
+
+export interface CheckpointFileChange {
+  path: string;
+  status: "added" | "modified" | "deleted";
+}
+
+export interface CheckpointDiffResponse {
+  available: boolean;
+  reason?: string;
+  files: CheckpointFileChange[];
+  diff: string;
+  truncated?: boolean;
+}
+
+export interface RewindSessionPayload {
+  agent: string;
+  session_id: string;
+  target_seq?: number;
+  rewind_conversation?: boolean;
+  restore_workspace?: boolean;
+  cancel_pending_rewind?: boolean;
+  restore_checkpoint_id?: string;
+}
+
+export interface RewindSessionResponse {
+  ok: boolean;
+  session_id: string;
+  conversation_rewound: boolean;
+  pending_rebind?: boolean;
+  restored_prompt_text?: string;
+  workspace_restored: boolean;
+  pre_restore_checkpoint_id?: string;
+  summary?: SessionSummary;
+}
+
+export interface ForkSessionPayload {
+  agent: string;
+  session_id: string;
+  at_seq?: number;
+}
+
+export interface ForkSessionResponse {
+  ok: boolean;
+  native: boolean;
+  summary: SessionSummary;
+}
+
+export interface SendPromptResponse {
+  ok: boolean;
+  rebound_session_id?: string;
+  summary?: SessionSummary;
+}
+
+export interface SessionReboundEvent {
+  machine_id: string;
+  agent_type: string;
+  old_session_id: string;
+  new_session_id: string;
+  summary: SessionSummary;
 }
 
 export interface TurnCompletedEvent {

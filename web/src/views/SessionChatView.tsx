@@ -6,12 +6,17 @@ import {
   AtSign,
   Bell,
   BellOff,
+  Check,
+  Copy,
   FileCode2,
+  GitBranch,
   GitCompare,
+  History,
   ImagePlus,
   Loader2,
   MoreHorizontal,
   Pin,
+  RotateCcw,
   Slash,
   Square,
   Terminal,
@@ -20,11 +25,14 @@ import type {
   ACtrlsClient,
   ContentMessage,
   FileTreeEntry,
+  ForkSessionResponse,
   InteractionRequestedEvent,
   InteractionResolvedEvent,
   LiveActivity,
   ParsedFileLink,
   PendingInteraction,
+  RewindSessionResponse,
+  SendPromptResponse,
   SessionConfigState,
   SessionLiveState,
   SessionLiveUpdateEvent,
@@ -35,6 +43,11 @@ import type {
 import { MarkdownContent } from "../components/MarkdownContent.js";
 import { FileViewerModal } from "../components/FileViewerModal.js";
 import { GitDiffModal } from "../components/GitDiffModal.js";
+import {
+  RewindSessionModal,
+  type RewindConfirmOptions,
+} from "../components/RewindSessionModal.js";
+import { TurnJumpRail, extractTurnJumpItems } from "../components/TurnJumpRail.js";
 import { AgentBadge, StatusIndicator } from "../components/AgentBadge.js";
 import { PinnedStrip } from "../components/PinnedStrip.js";
 import {
@@ -100,6 +113,7 @@ interface Props {
   onTogglePin: (s: SessionSummary) => void;
   onRequestUnlock: () => void;
   onSessionChanged: () => void;
+  onSessionRebound?: (oldSessionKey: string, nextSummary: SessionSummary) => void;
   syncGeneration?: number;
   onOpenFileLinkTab?: (link: ParsedFileLink) => void;
   onOpenFilesPanel?: () => void;
@@ -133,6 +147,7 @@ export function SessionChatView({
   onTogglePin,
   onRequestUnlock,
   onSessionChanged,
+  onSessionRebound,
   syncGeneration = 0,
   onOpenFileLinkTab,
   onOpenFilesPanel,
@@ -158,6 +173,20 @@ export function SessionChatView({
   const [fileModal, setFileModal] = useState<ParsedFileLink | { path?: string } | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [rewindTarget, setRewindTarget] = useState<ContentMessage | null>(null);
+  const [rewindBusy, setRewindBusy] = useState(false);
+  const [rewindErr, setRewindErr] = useState("");
+  const [forkBusySeq, setForkBusySeq] = useState<number | null>(null);
+  const [pendingRewind, setPendingRewind] = useState<{ beforeSeq: number; prompt: string } | null>(
+    null
+  );
+  const [undoRestoreCheckpointId, setUndoRestoreCheckpointId] = useState<string | null>(null);
+  const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
+  const [activeTurnSeq, setActiveTurnSeq] = useState<number | null>(null);
+  const [highlightedTurnSeq, setHighlightedTurnSeq] = useState<number | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const userMsgRefs = useRef<Map<number, HTMLDivElement>>(new Map());
 
   // Multimodal image & project file attachments + @ mention state.
   const [attachedImages, setAttachedImages] = useState<ComposerImageDraft[]>([]);
@@ -257,6 +286,37 @@ export function SessionChatView({
     []
   );
 
+  const turnJumpItems = useMemo(() => extractTurnJumpItems(messages), [messages]);
+
+  const updateActiveTurnFromScroll = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container || turnJumpItems.length === 0) {
+      setActiveTurnSeq(null);
+      return;
+    }
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    if (distanceFromBottom <= 24) {
+      const lastSeq = turnJumpItems[turnJumpItems.length - 1].seq;
+      setActiveTurnSeq((prev) => (prev === lastSeq ? prev : lastSeq));
+      return;
+    }
+    const containerRect = container.getBoundingClientRect();
+    const thresholdY = containerRect.top + 80;
+    let activeSeq = turnJumpItems[0].seq;
+    for (const turn of turnJumpItems) {
+      const el = userMsgRefs.current.get(turn.seq);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.top <= thresholdY) {
+        activeSeq = turn.seq;
+      } else {
+        break;
+      }
+    }
+    setActiveTurnSeq((prev) => (prev === activeSeq ? prev : activeSeq));
+  }, [turnJumpItems]);
+
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -264,6 +324,81 @@ export function SessionChatView({
     const nearBottom = distanceFromBottom <= BOTTOM_STICKY_PX;
     isNearBottomRef.current = nearBottom;
     setShowJumpLatest(!nearBottom && el.scrollHeight > el.clientHeight + BOTTOM_STICKY_PX);
+    updateActiveTurnFromScroll();
+  }, [updateActiveTurnFromScroll]);
+
+  useEffect(() => {
+    updateActiveTurnFromScroll();
+  }, [updateActiveTurnFromScroll]);
+
+  const jumpToTurn = useCallback((seq: number) => {
+    const container = scrollContainerRef.current;
+    const el = userMsgRefs.current.get(seq);
+    if (!container || !el) return;
+    const containerRect = container.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    const targetTop = Math.max(0, container.scrollTop + (elRect.top - containerRect.top) - 16);
+    isNearBottomRef.current = false;
+    container.scrollTo({ top: targetTop, behavior: "smooth" });
+    setActiveTurnSeq(seq);
+    setHighlightedTurnSeq(seq);
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedTurnSeq((prev) => (prev === seq ? null : prev));
+    }, 1200);
+  }, []);
+
+  const jumpToTop = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    isNearBottomRef.current = false;
+    container.scrollTo({ top: 0, behavior: "smooth" });
+  }, []);
+
+  const copyMessageText = useCallback(async (seq: number, markdown: string) => {
+    let ok = false;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(markdown);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok && typeof document !== "undefined") {
+      const prevFocused = document.activeElement as HTMLElement | null;
+      const ta = document.createElement("textarea");
+      ta.value = markdown;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      try {
+        ta.select();
+        ok = document.execCommand("copy");
+      } catch {
+        ok = false;
+      } finally {
+        if (ta.parentNode) {
+          ta.parentNode.removeChild(ta);
+        }
+        prevFocused?.focus?.();
+      }
+    }
+    if (!ok || unmountedRef.current) return;
+    setCopiedSeq(seq);
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      if (!unmountedRef.current) {
+        setCopiedSeq((prev) => (prev === seq ? null : prev));
+      }
+    }, 1500);
   }, []);
 
   const clearRetryTimer = useCallback(() => {
@@ -279,6 +414,14 @@ export function SessionChatView({
       unmountedRef.current = true;
       attachmentGenRef.current += 1;
       clearRetryTimer();
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
       revokeImageDrafts(attachedImagesRef.current);
     };
   }, [clearRetryTimer]);
@@ -357,6 +500,18 @@ export function SessionChatView({
         if (Array.isArray(resp.payload.available_commands)) {
           setAvailableCommands(resp.payload.available_commands);
         }
+        if (resp.payload.pending_rewind_before_seq && resp.payload.pending_rewind_before_seq > 0) {
+          const savedPrompt = resp.payload.pending_rewind_prompt ?? "";
+          setPendingRewind({
+            beforeSeq: resp.payload.pending_rewind_before_seq,
+            prompt: savedPrompt,
+          });
+          if (savedPrompt) {
+            setInput((prev) => (prev.trim() === "" ? savedPrompt : prev));
+          }
+        } else {
+          setPendingRewind(null);
+        }
       }
     } catch {
       // keep existing fallback config on transient fetch failure
@@ -371,6 +526,24 @@ export function SessionChatView({
     setErr("");
     setShowJumpLatest(false);
     setMenuOpen(false);
+    setRewindTarget(null);
+    setRewindBusy(false);
+    setRewindErr("");
+    setForkBusySeq(null);
+    setPendingRewind(null);
+    setUndoRestoreCheckpointId(null);
+    setCopiedSeq(null);
+    setActiveTurnSeq(null);
+    setHighlightedTurnSeq(null);
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    userMsgRefs.current.clear();
     setShowTmux(false);
     setTmuxTail("");
     setLiveConfig(initialConfigFromSummary(session));
@@ -1065,7 +1238,7 @@ export function SessionChatView({
         payload.permission_mode = liveConfig.permission_mode;
       }
       const signed = await vault.signWriteEnvelope(session.machine_id, "send_prompt", payload);
-      const resp = await client.rpc(session.machine_id, "send_prompt", signed);
+      const resp = await client.rpc<SendPromptResponse>(session.machine_id, "send_prompt", signed);
       if (unmountedRef.current || activeSessionKeyRef.current !== sentSessionKey) {
         onSessionChanged();
         return;
@@ -1091,9 +1264,15 @@ export function SessionChatView({
 
         setActiveMention(null);
         setActiveSlash(null);
+        setPendingRewind(null);
+        setUndoRestoreCheckpointId(null);
         isNearBottomRef.current = true;
-        onSessionChanged();
-        void loadMessages();
+        if (resp.payload?.rebound_session_id && resp.payload.summary) {
+          onSessionRebound?.(sentSessionKey, resp.payload.summary);
+        } else {
+          onSessionChanged();
+          void loadMessages();
+        }
       }
     } catch (e) {
       if (!unmountedRef.current && activeSessionKeyRef.current === sentSessionKey) {
@@ -1103,6 +1282,166 @@ export function SessionChatView({
       if (!unmountedRef.current && activeSessionKeyRef.current === sentSessionKey) {
         setSending(false);
       }
+    }
+  };
+
+  const confirmRewind = async (opts: RewindConfirmOptions) => {
+    if (!rewindTarget) return;
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+    const target = rewindTarget;
+    setRewindBusy(true);
+    setRewindErr("");
+    setErr("");
+    try {
+      const signed = await vault.signWriteEnvelope(session.machine_id, "rewind_session", {
+        agent: session.agent_type,
+        session_id: session.session_id,
+        target_seq: target.seq,
+        rewind_conversation: opts.rewindConversation,
+        restore_workspace: opts.restoreWorkspace,
+      });
+      const resp = await client.rpc<RewindSessionResponse>(
+        session.machine_id,
+        "rewind_session",
+        signed
+      );
+      if (resp.error) {
+        setRewindErr(`${resp.error.code}: ${resp.error.message}`);
+        return;
+      }
+      const data = resp.payload;
+      setRewindErr("");
+      setRewindTarget(null);
+      if (data?.workspace_restored && data.pre_restore_checkpoint_id) {
+        setUndoRestoreCheckpointId(data.pre_restore_checkpoint_id);
+      }
+      if (data?.conversation_rewound) {
+        const promptText = data.restored_prompt_text ?? target.markdown;
+        setInput(promptText);
+        if (data.pending_rebind) {
+          setPendingRewind({ beforeSeq: target.seq, prompt: promptText });
+        } else {
+          setPendingRewind(null);
+        }
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(promptText.length, promptText.length);
+          }
+        });
+      }
+      onSessionChanged();
+      void loadMessages();
+    } catch (e) {
+      setRewindErr(e instanceof Error ? e.message : "Failed to rewind session");
+    } finally {
+      setRewindBusy(false);
+    }
+  };
+
+  const cancelPendingRewind = async () => {
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+    setRewindBusy(true);
+    setErr("");
+    try {
+      const signed = await vault.signWriteEnvelope(session.machine_id, "rewind_session", {
+        agent: session.agent_type,
+        session_id: session.session_id,
+        cancel_pending_rewind: true,
+      });
+      const resp = await client.rpc<RewindSessionResponse>(
+        session.machine_id,
+        "rewind_session",
+        signed
+      );
+      if (resp.error) {
+        setErr(`${resp.error.code}: ${resp.error.message}`);
+        return;
+      }
+      if (pendingRewind && input === pendingRewind.prompt) {
+        setInput("");
+      }
+      setPendingRewind(null);
+      onSessionChanged();
+      void loadMessages();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Failed to cancel rewind");
+    } finally {
+      setRewindBusy(false);
+    }
+  };
+
+  const undoWorkspaceRestore = async () => {
+    if (!undoRestoreCheckpointId) return;
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+    setRewindBusy(true);
+    setErr("");
+    try {
+      const signed = await vault.signWriteEnvelope(session.machine_id, "rewind_session", {
+        agent: session.agent_type,
+        session_id: session.session_id,
+        restore_checkpoint_id: undoRestoreCheckpointId,
+      });
+      const resp = await client.rpc<RewindSessionResponse>(
+        session.machine_id,
+        "rewind_session",
+        signed
+      );
+      if (resp.error) {
+        setErr(`${resp.error.code}: ${resp.error.message}`);
+        return;
+      }
+      setUndoRestoreCheckpointId(null);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Failed to undo workspace restore");
+    } finally {
+      setRewindBusy(false);
+    }
+  };
+
+  const forkFrom = async (atSeq?: number) => {
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+    setForkBusySeq(atSeq ?? -1);
+    setErr("");
+    try {
+      const payload: Record<string, unknown> = {
+        agent: session.agent_type,
+        session_id: session.session_id,
+      };
+      if (typeof atSeq === "number" && atSeq > 0) {
+        payload.at_seq = atSeq;
+      }
+      const signed = await vault.signWriteEnvelope(session.machine_id, "fork_session", payload);
+      const resp = await client.rpc<ForkSessionResponse>(
+        session.machine_id,
+        "fork_session",
+        signed
+      );
+      if (resp.error) {
+        setErr(`${resp.error.code}: ${resp.error.message}`);
+        return;
+      }
+      onSessionChanged();
+      if (resp.payload?.summary?.session_id) {
+        onSelectSession(resp.payload.summary);
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Failed to fork session");
+    } finally {
+      setForkBusySeq(null);
     }
   };
 
@@ -1241,6 +1580,29 @@ export function SessionChatView({
                 {!embeddedInTab && <span>Diff</span>}
               </button>
             )}
+            <button
+              type="button"
+              disabled={isActiveTurn || forkBusySeq !== null || !isNativeControl}
+              onClick={() => void forkFrom()}
+              title={
+                !isNativeControl
+                  ? "Switch to Native Takeover to fork session"
+                  : isActiveTurn
+                    ? "Wait for current turn to finish before forking"
+                    : "Fork new session from current conversation"
+              }
+              aria-label="Fork session"
+              className={`h-7 inline-flex items-center gap-1 rounded-lg border border-white/[0.07] text-[11px] text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 disabled:opacity-40 transition ${
+                embeddedInTab ? "w-7 justify-center px-0" : "px-2"
+              }`}
+            >
+              {forkBusySeq === -1 ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <GitBranch className="h-3.5 w-3.5" />
+              )}
+              {!embeddedInTab && <span>Fork</span>}
+            </button>
             {hasLocalTmux && (
               <button
                 type="button"
@@ -1341,6 +1703,19 @@ export function SessionChatView({
                 <span>Git Diff</span>
               </button>
             )}
+            <button
+              type="button"
+              role="menuitem"
+              disabled={isActiveTurn || forkBusySeq !== null || !isNativeControl}
+              onClick={() => {
+                setMenuOpen(false);
+                void forkFrom();
+              }}
+              className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-zinc-200 hover:bg-white/[0.06] disabled:opacity-40"
+            >
+              <GitBranch className="h-3.5 w-3.5 text-zinc-400" />
+              <span>Fork Session</span>
+            </button>
             {hasLocalTmux && (
               <button
                 type="button"
@@ -1415,7 +1790,9 @@ export function SessionChatView({
           onScroll={handleScroll}
           onWheel={handleUserScrollInterrupt}
           onTouchMove={handleUserScrollInterrupt}
-          className="h-full overflow-y-auto px-3 py-4 md:px-6 md:py-6"
+          className={`h-full overflow-y-auto px-3 py-4 md:px-6 md:py-6 ${
+            turnJumpItems.length >= 2 ? "pr-8 md:pr-10" : ""
+          }`}
         >
           <div className="max-w-3xl mx-auto space-y-5">
             {loadingMessages && messages.length === 0 && !streamingMarkdown && (
@@ -1426,35 +1803,148 @@ export function SessionChatView({
                 No conversation messages recorded yet.
               </p>
             )}
-            {messages.map((m) => {
+            {messages.map((m, idx) => {
               const rel = formatRelativeTime(m.timestamp);
+              const subsequentCount = messages.length - 1 - idx;
+              const actionDisabled = isActiveTurn || rewindBusy || forkBusySeq !== null;
+              const isCopied = copiedSeq === m.seq;
               if (m.role === "user") {
                 return (
-                  <div key={m.seq} className="flex justify-end">
-                    <div className="max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md border border-white/[0.07] bg-[#171A21] px-3.5 py-2.5 space-y-1">
+                  <div
+                    key={m.seq}
+                    data-turn-seq={m.seq}
+                    ref={(el) => {
+                      if (el) {
+                        userMsgRefs.current.set(m.seq, el);
+                      } else {
+                        userMsgRefs.current.delete(m.seq);
+                      }
+                    }}
+                    className="group flex justify-end"
+                  >
+                    <div
+                      className={`max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md border bg-[#171A21] px-3.5 py-2.5 space-y-1 transition ${
+                        highlightedTurnSeq === m.seq
+                          ? "border-sky-400/60 ring-2 ring-sky-400/35"
+                          : "border-white/[0.07]"
+                      }`}
+                    >
                       <MarkdownContent
                         markdown={m.markdown}
                         projectPath={session.project_path}
                         onOpenFileLink={handleOpenFileLink}
                       />
-                      {(rel || m.origin === "remote") && (
-                        <div className="flex items-center justify-end gap-1.5 text-[10px] text-zinc-500 tabular-nums pt-0.5">
+                      <div className="flex items-center justify-between gap-3 pt-1">
+                        <div className="flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
+                          <button
+                            type="button"
+                            onClick={() => void copyMessageText(m.seq, m.markdown)}
+                            title={isCopied ? "Copied" : "Copy message"}
+                            aria-label={isCopied ? "Copied message" : "Copy message"}
+                            className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.09] px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:text-zinc-100 transition"
+                          >
+                            {isCopied ? (
+                              <Check className="h-2.5 w-2.5 text-emerald-400" />
+                            ) : (
+                              <Copy className="h-2.5 w-2.5" />
+                            )}
+                            <span>{isCopied ? "Copied" : "Copy"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={actionDisabled}
+                            onClick={() => {
+                              setRewindErr("");
+                              setRewindTarget(m);
+                            }}
+                            title={
+                              isActiveTurn
+                                ? "Wait for current turn to finish"
+                                : "Back to this message (rewind conversation and/or workspace)"
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.09] disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:text-zinc-100 transition"
+                          >
+                            <RotateCcw className="h-2.5 w-2.5" />
+                            <span>Back</span>
+                          </button>
+                          {isNativeControl && (
+                            <button
+                              type="button"
+                              disabled={actionDisabled}
+                              onClick={() => void forkFrom(m.seq)}
+                              title="Fork a new session from this turn"
+                              className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.09] disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:text-zinc-100 transition"
+                            >
+                              {forkBusySeq === m.seq ? (
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              ) : (
+                                <GitBranch className="h-2.5 w-2.5" />
+                              )}
+                              <span>Fork</span>
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-end gap-1.5 text-[10px] text-zinc-500 tabular-nums">
+                          {m.has_checkpoint && (
+                            <span
+                              title="Workspace checkpoint recorded before this turn"
+                              className="inline-flex items-center text-amber-400/80"
+                            >
+                              <History className="h-2.5 w-2.5" />
+                            </span>
+                          )}
                           {m.origin === "remote" && <span className="text-zinc-400">remote</span>}
                           {rel && <span>{rel}</span>}
                         </div>
-                      )}
+                      </div>
                     </div>
                   </div>
                 );
               }
               return (
-                <div key={m.seq} className="space-y-1.5 px-0.5">
+                <div key={m.seq} className="group space-y-1.5 px-0.5">
                   <MarkdownContent
                     markdown={m.markdown}
                     projectPath={session.project_path}
                     onOpenFileLink={handleOpenFileLink}
                   />
-                  {rel && <div className="text-[11px] text-zinc-500 tabular-nums">{rel}</div>}
+                  <div className="flex items-center gap-1.5 text-[11px] text-zinc-500 tabular-nums">
+                    {rel && <span>{rel}</span>}
+                    <button
+                      type="button"
+                      onClick={() => void copyMessageText(m.seq, m.markdown)}
+                      title={isCopied ? "Copied" : "Copy reply"}
+                      aria-label={isCopied ? "Copied reply" : "Copy reply"}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/[0.07] bg-white/[0.02] hover:bg-white/[0.08] px-1.5 py-0.5 text-[10.5px] text-zinc-400 hover:text-zinc-100 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
+                    >
+                      {isCopied ? (
+                        <Check className="h-2.5 w-2.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-2.5 w-2.5" />
+                      )}
+                      <span>{isCopied ? "Copied" : "Copy"}</span>
+                    </button>
+                    {isNativeControl && (
+                      <button
+                        type="button"
+                        disabled={actionDisabled}
+                        onClick={() => void forkFrom(m.seq)}
+                        title={
+                          subsequentCount === 0
+                            ? "Fork a new session from here"
+                            : "Fork a new session from this reply"
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-white/[0.07] bg-white/[0.02] hover:bg-white/[0.08] disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-zinc-400 hover:text-zinc-100 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
+                      >
+                        {forkBusySeq === m.seq ? (
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        ) : (
+                          <GitBranch className="h-2.5 w-2.5" />
+                        )}
+                        <span>Fork</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               );
             })}
@@ -1475,6 +1965,15 @@ export function SessionChatView({
             )}
           </div>
         </div>
+
+        {/* Floating right-edge Turn Jump Rail (collapsed ticks -> expandable turn list) */}
+        <TurnJumpRail
+          turns={turnJumpItems}
+          activeTurnSeq={activeTurnSeq}
+          onJumpToTurn={jumpToTurn}
+          onJumpTop={jumpToTop}
+          onJumpBottom={() => scrollToBottom("smooth", true)}
+        />
 
         {/* Floating Jump to Latest button when user scrolled up */}
         {showJumpLatest && (
@@ -1534,6 +2033,51 @@ export function SessionChatView({
               >
                 Dismiss
               </button>
+            </div>
+          )}
+
+          {pendingRewind && (
+            <div className="rounded-lg border border-sky-500/30 bg-sky-950/35 px-3 py-1.5 text-[11.5px] text-sky-200 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <RotateCcw className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                <span className="truncate">
+                  Rewound to earlier point · Edit and send to continue from here
+                </span>
+              </span>
+              <button
+                type="button"
+                disabled={rewindBusy || sending}
+                onClick={() => void cancelPendingRewind()}
+                className="shrink-0 rounded-md border border-sky-400/30 bg-sky-900/40 hover:bg-sky-800/50 disabled:opacity-40 px-2 py-0.5 text-[11px] font-medium text-sky-100 transition"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
+          {undoRestoreCheckpointId && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-950/35 px-3 py-1.5 text-[11.5px] text-amber-200 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <History className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                <span className="truncate">Workspace files restored to checkpoint</span>
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={rewindBusy}
+                  onClick={() => void undoWorkspaceRestore()}
+                  className="rounded-md border border-amber-400/30 bg-amber-900/40 hover:bg-amber-800/50 disabled:opacity-40 px-2 py-0.5 text-[11px] font-medium text-amber-100 transition"
+                >
+                  Undo restore
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUndoRestoreCheckpointId(null)}
+                  className="text-[11px] text-amber-300/80 hover:text-white"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
 
@@ -1773,6 +2317,24 @@ export function SessionChatView({
           machineId={session.machine_id}
           projectPath={session.project_path}
           onClose={() => setShowDiff(false)}
+        />
+      )}
+      {rewindTarget && (
+        <RewindSessionModal
+          client={client}
+          session={session}
+          targetMessage={rewindTarget}
+          subsequentCount={Math.max(
+            0,
+            messages.length - 1 - messages.findIndex((m) => m.seq === rewindTarget.seq)
+          )}
+          submitting={rewindBusy}
+          errorMsg={rewindErr}
+          onClose={() => {
+            setRewindErr("");
+            setRewindTarget(null);
+          }}
+          onConfirm={(opts) => void confirmRewind(opts)}
         />
       )}
     </div>

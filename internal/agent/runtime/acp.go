@@ -61,6 +61,7 @@ type ACPDriver struct {
 	pending         map[string]*acpPendingReq
 	catalog         *protocol.CLICatalog
 	promptCaps      *protocol.PromptCapabilities
+	supportsFork    bool
 	baseCtx         context.Context
 	cancel          context.CancelFunc
 }
@@ -176,14 +177,59 @@ func (d *ACPDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (*j
 		return nil, fmt.Errorf("%s acp initialize: %w", d.opts.AgentType, err)
 	}
 	parsedCaps := parseACPInitPromptCapabilities(initRes)
+	supportsFork := parseACPInitSupportsFork(initRes)
 
 	d.mu.Lock()
 	d.conn = conn
 	d.connBin = bin
 	d.lastUsedAt = time.Now()
 	d.promptCaps = parsedCaps
+	d.supportsFork = supportsFork
 	d.mu.Unlock()
 	return conn, nil
+}
+
+func parseACPInitSupportsFork(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var res struct {
+		AgentCapabilities *struct {
+			SessionCapabilities *struct {
+				Fork json.RawMessage `json:"fork"`
+			} `json:"sessionCapabilities"`
+			SessionCapabilitiesSnake *struct {
+				Fork json.RawMessage `json:"fork"`
+			} `json:"session_capabilities"`
+		} `json:"agentCapabilities"`
+		AgentCapabilitiesSnake *struct {
+			SessionCapabilities *struct {
+				Fork json.RawMessage `json:"fork"`
+			} `json:"sessionCapabilities"`
+			SessionCapabilitiesSnake *struct {
+				Fork json.RawMessage `json:"fork"`
+			} `json:"session_capabilities"`
+		} `json:"agent_capabilities"`
+	}
+	if json.Unmarshal(raw, &res) != nil {
+		return false
+	}
+	ac := res.AgentCapabilities
+	if ac == nil {
+		ac = res.AgentCapabilitiesSnake
+	}
+	if ac == nil {
+		return false
+	}
+	sc := ac.SessionCapabilities
+	if sc == nil {
+		sc = ac.SessionCapabilitiesSnake
+	}
+	if sc == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(sc.Fork))
+	return trimmed != "" && trimmed != "null" && trimmed != "false"
 }
 
 func parseACPInitPromptCapabilities(raw json.RawMessage) *protocol.PromptCapabilities {
@@ -618,6 +664,58 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 		Commands:  initialCmds,
 		Running:   false,
 	}, nil
+}
+
+func (d *ACPDriver) SupportsMidHistoryFork() bool { return false }
+
+// ForkSession invokes native ACP v1 `session/fork` at the current end of sessionID.
+func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ string, _ int, policy config.CLIPolicy) (string, error) {
+	conn, err := d.ensureConn(ctx, policy)
+	if err != nil {
+		return "", err
+	}
+	d.mu.Lock()
+	canFork := d.supportsFork
+	srcPerm := normalizePermissionMode("", policy)
+	if src, ok := d.sessions[sessionID]; ok {
+		srcPerm = src.permissionMode
+	}
+	d.mu.Unlock()
+	if !canFork {
+		return "", fmt.Errorf("%s acp server does not advertise sessionCapabilities.fork", d.opts.AgentType)
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
+	defer cancel()
+
+	var res acpSessionResponse
+	if err := conn.Call(callCtx, "session/fork", map[string]any{
+		"sessionId":  sessionID,
+		"cwd":        projectPath,
+		"mcpServers": []any{},
+	}, &res); err != nil {
+		return "", fmt.Errorf("%s session/fork: %w", d.opts.AgentType, err)
+	}
+	newID := strings.TrimSpace(res.SessionID)
+	if newID == "" {
+		return "", fmt.Errorf("%s session/fork returned empty sessionId", d.opts.AgentType)
+	}
+
+	cfg, configIDs, hasConfigOpts := parseACPSessionConfig(res, srcPerm, policy.AllowFullAccess)
+	cfg.PromptCapabilities = d.promptCapabilitiesCopy()
+	d.mu.Lock()
+	d.sessions[newID] = &acpSessionMeta{
+		sessionID:      newID,
+		projectPath:    projectPath,
+		permissionMode: srcPerm,
+		allowFull:      policy.AllowFullAccess,
+		config:         cfg,
+		configIDs:      configIDs,
+		hasConfigOpts:  hasConfigOpts,
+		commands:       cloneSlashCommands(d.cachedCommands),
+	}
+	d.mu.Unlock()
+	return newID, nil
 }
 
 func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error) {

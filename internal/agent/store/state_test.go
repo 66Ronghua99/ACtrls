@@ -436,3 +436,132 @@ func TestSetSessionConfigAndNativeTakeover(t *testing.T) {
 		t.Fatalf("unexpected takeover state: %+v", got)
 	}
 }
+
+func TestRewindLineageAndCheckpoints(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Pending rewind round-trip & cancel.
+	if err := st.SetPendingRewind("agy", "s1", 5, "fix bug"); err != nil {
+		t.Fatalf("SetPendingRewind: %v", err)
+	}
+	got, err := st.Get("agy", "s1")
+	if err != nil || got == nil || got.PendingRewindBeforeSeq != 5 || got.PendingRewindPrompt != "fix bug" {
+		t.Fatalf("unexpected pending rewind state: %+v err=%v", got, err)
+	}
+	if err := st.SetPendingRewind("agy", "s1", 0, ""); err != nil {
+		t.Fatalf("clear pending rewind: %v", err)
+	}
+	got, _ = st.Get("agy", "s1")
+	if got.PendingRewindBeforeSeq != 0 || got.PendingRewindPrompt != "" {
+		t.Fatalf("expected cleared pending rewind: %+v", got)
+	}
+
+	// MarkSuperseded hides old session.
+	if err := st.MarkSuperseded("agy", "s1", "s2"); err != nil {
+		t.Fatalf("MarkSuperseded: %v", err)
+	}
+	got, _ = st.Get("agy", "s1")
+	if !got.Hidden || got.SupersededBy != "s2" {
+		t.Fatalf("expected hidden superseded session: %+v", got)
+	}
+
+	// SaveReboundSession + ListSeededSessions + ClearPendingContextSeed.
+	if err := st.SaveReboundSession(SessionState{
+		AgentType:          "agy",
+		SessionID:          "s2",
+		Pinned:             true,
+		Watched:            true,
+		EverRemote:         true,
+		HistoryPrefixJSON:  `[{"seq":1,"role":"user","markdown":"hi"}]`,
+		PendingContextSeed: true,
+		SeededProjectPath:  "/tmp/proj",
+		SeededTitle:        "Fork: hi",
+	}); err != nil {
+		t.Fatalf("SaveReboundSession: %v", err)
+	}
+	seeded, err := st.ListSeededSessions()
+	if err != nil || len(seeded) != 1 || seeded[0].SessionID != "s2" || seeded[0].SeededTitle != "Fork: hi" {
+		t.Fatalf("unexpected seeded sessions: %+v err=%v", seeded, err)
+	}
+	if err := st.ClearPendingContextSeed("agy", "s2"); err != nil {
+		t.Fatalf("ClearPendingContextSeed: %v", err)
+	}
+	seeded, _ = st.ListSeededSessions()
+	if len(seeded) != 0 {
+		t.Fatalf("expected 0 seeded sessions after clear, got %+v", seeded)
+	}
+
+	// ResetCursorsAfterRewind moves cursors backward cleanly.
+	_, _, _ = st.SyncSessionBaselineOrUpdate("codex", "c1", 6, "turn 3", 5, false)
+	if err := st.ResetCursorsAfterRewind("codex", "c1", 2, "turn 1", 1); err != nil {
+		t.Fatalf("ResetCursorsAfterRewind: %v", err)
+	}
+	c1, _ := st.Get("codex", "c1")
+	if c1.LastContentSeq != 2 || c1.LastReadSeq != 2 || c1.LastUserSeq != 1 || c1.HasUnread() {
+		t.Fatalf("expected rewound cursors: %+v", c1)
+	}
+
+	// Checkpoint CRUD, copy, seq-prune, and retention pruning.
+	for i, seq := range []int64{1, 3, 5} {
+		if err := st.SaveCheckpoint(SessionCheckpoint{
+			ID:          fmt.Sprintf("cp-%d", i+1),
+			AgentType:   "agy",
+			SessionID:   "s1",
+			UserMsgSeq:  seq,
+			ProjectPath: "/tmp/proj",
+			TreeSHA:     fmt.Sprintf("sha-%d", i+1),
+			Kind:        "pre_turn",
+			CreatedAt:   int64(100 + i),
+		}); err != nil {
+			t.Fatalf("SaveCheckpoint %d: %v", i, err)
+		}
+	}
+	if err := st.SaveCheckpoint(SessionCheckpoint{
+		ID:          "cp-pre-restore",
+		AgentType:   "agy",
+		SessionID:   "s1",
+		ProjectPath: "/tmp/proj",
+		TreeSHA:     "sha-restore",
+		Kind:        "pre_restore",
+		CreatedAt:   110,
+	}); err != nil {
+		t.Fatalf("SaveCheckpoint pre_restore: %v", err)
+	}
+
+	cp3, err := st.FindPreTurnCheckpoint("agy", "s1", 3)
+	if err != nil || cp3 == nil || cp3.TreeSHA != "sha-2" {
+		t.Fatalf("FindPreTurnCheckpoint(3): %+v err=%v", cp3, err)
+	}
+	seqs, err := st.ListPreTurnCheckpointSeqs("agy", "s1")
+	if err != nil || !seqs[1] || !seqs[3] || !seqs[5] || len(seqs) != 3 {
+		t.Fatalf("ListPreTurnCheckpointSeqs: %+v err=%v", seqs, err)
+	}
+
+	copied, err := st.CopyCheckpoints("agy", "s1", "s2", "s2cp", 3)
+	if err != nil || len(copied) != 2 {
+		t.Fatalf("CopyCheckpoints(<=3): %+v err=%v", copied, err)
+	}
+	s2Seqs, _ := st.ListPreTurnCheckpointSeqs("agy", "s2")
+	if !s2Seqs[1] || !s2Seqs[3] || s2Seqs[5] {
+		t.Fatalf("unexpected s2 copied seqs: %+v", s2Seqs)
+	}
+
+	pruned, err := st.PruneCheckpointsFromSeq("agy", "s1", 3)
+	if err != nil || len(pruned) != 2 {
+		t.Fatalf("PruneCheckpointsFromSeq(>=3): %+v err=%v", pruned, err)
+	}
+	// pre_restore row must survive PruneCheckpointsFromSeq.
+	preRest, err := st.GetCheckpointByID("cp-pre-restore")
+	if err != nil || preRest == nil {
+		t.Fatalf("expected pre_restore checkpoint preserved, got %+v err=%v", preRest, err)
+	}
+
+	prunedOld, err := st.PruneOldCheckpoints("agy", "s1", 1)
+	if err != nil || len(prunedOld) != 1 || prunedOld[0] != "cp-1" {
+		t.Fatalf("PruneOldCheckpoints(1): %+v err=%v", prunedOld, err)
+	}
+}

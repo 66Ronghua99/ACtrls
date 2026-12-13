@@ -14,24 +14,45 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// SessionState tracks per-session content, user, read cursors, and watch/pin/origin flags.
+// SessionState tracks per-session content, user, read cursors, and watch/pin/origin/rewind flags.
 type SessionState struct {
-	AgentType               string
-	SessionID               string
-	LastContentSeq          int64
-	LastContentHash         string
-	LastUserSeq             int64
-	LastReadSeq             int64
-	Watched                 bool
-	Pinned                  bool
-	EverRemote              bool
-	CreatedRemotely      bool
-	LastOrigin           string // "local" | "remote"
-	PermissionMode       string
-	Model                string
-	Effort               string
-	AgentMode            string
-	NativeTakeoverPaneID string
+	AgentType              string
+	SessionID              string
+	LastContentSeq         int64
+	LastContentHash        string
+	LastUserSeq            int64
+	LastReadSeq            int64
+	Watched                bool
+	Pinned                 bool
+	EverRemote             bool
+	CreatedRemotely        bool
+	LastOrigin             string // "local" | "remote"
+	PermissionMode         string
+	Model                  string
+	Effort                 string
+	AgentMode              string
+	NativeTakeoverPaneID   string
+	Hidden                 bool
+	SupersededBy           string
+	PendingRewindBeforeSeq int64
+	PendingRewindPrompt    string
+	HistoryPrefixJSON      string
+	PendingContextSeed     bool
+	SeededProjectPath      string
+	SeededTitle            string
+}
+
+// SessionCheckpoint persists a local Shadow Git workspace tree snapshot tied to a session turn.
+type SessionCheckpoint struct {
+	ID          string
+	AgentType   string
+	SessionID   string
+	UserMsgSeq  int64
+	TurnID      string
+	ProjectPath string
+	TreeSHA     string
+	Kind        string // "pre_turn" | "pre_restore"
+	CreatedAt   int64
 }
 
 // HasUnread reports whether there is assistant content newer than the last read cursor.
@@ -121,9 +142,30 @@ CREATE TABLE IF NOT EXISTS session_state (
 	effort TEXT NOT NULL DEFAULT '',
 	agent_mode TEXT NOT NULL DEFAULT '',
 	native_takeover_pane_id TEXT NOT NULL DEFAULT '',
+	hidden INTEGER NOT NULL DEFAULT 0,
+	superseded_by TEXT NOT NULL DEFAULT '',
+	pending_rewind_before_seq INTEGER NOT NULL DEFAULT 0,
+	pending_rewind_prompt TEXT NOT NULL DEFAULT '',
+	history_prefix_json TEXT NOT NULL DEFAULT '',
+	pending_context_seed INTEGER NOT NULL DEFAULT 0,
+	seeded_project_path TEXT NOT NULL DEFAULT '',
+	seeded_title TEXT NOT NULL DEFAULT '',
 	updated_at INTEGER NOT NULL,
 	PRIMARY KEY (agent_type, session_id)
-);`
+);
+CREATE TABLE IF NOT EXISTS session_checkpoints (
+	id TEXT PRIMARY KEY,
+	agent_type TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	user_msg_seq INTEGER NOT NULL DEFAULT 0,
+	turn_id TEXT NOT NULL DEFAULT '',
+	project_path TEXT NOT NULL,
+	tree_sha TEXT NOT NULL,
+	kind TEXT NOT NULL DEFAULT 'pre_turn',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_checkpoints_lookup
+	ON session_checkpoints(agent_type, session_id, kind, user_msg_seq);`
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
 		cleanupOnErr()
@@ -194,9 +236,19 @@ func migrateSessionStateColumns(db *sql.DB) error {
 			return err
 		}
 	}
-	for _, col := range []string{"permission_mode", "model", "effort", "agent_mode", "native_takeover_pane_id"} {
+	for _, col := range []string{
+		"permission_mode", "model", "effort", "agent_mode", "native_takeover_pane_id",
+		"superseded_by", "pending_rewind_prompt", "history_prefix_json", "seeded_project_path", "seeded_title",
+	} {
 		if !cols[col] {
 			if _, err := db.Exec(`ALTER TABLE session_state ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+	}
+	for _, col := range []string{"hidden", "pending_rewind_before_seq", "pending_context_seed"} {
+		if !cols[col] {
+			if _, err := db.Exec(`ALTER TABLE session_state ADD COLUMN ` + col + ` INTEGER NOT NULL DEFAULT 0`); err != nil {
 				return err
 			}
 		}
@@ -215,12 +267,22 @@ type rowScanner interface {
 
 func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, error) {
 	var st SessionState
-	var watched, pinned, everRemote, createdRemotely int
+	var watched, pinned, everRemote, createdRemotely, hidden, pendingContextSeed int
 	err := q.QueryRow(
-		`SELECT agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq, watched, pinned, ever_remote, created_remotely, last_origin, permission_mode, model, effort, agent_mode, native_takeover_pane_id
+		`SELECT agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq,
+		        watched, pinned, ever_remote, created_remotely, last_origin,
+		        permission_mode, model, effort, agent_mode, native_takeover_pane_id,
+		        hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt,
+		        history_prefix_json, pending_context_seed, seeded_project_path, seeded_title
 		 FROM session_state WHERE agent_type = ? AND session_id = ?`,
 		agentType, sessionID,
-	).Scan(&st.AgentType, &st.SessionID, &st.LastContentSeq, &st.LastContentHash, &st.LastUserSeq, &st.LastReadSeq, &watched, &pinned, &everRemote, &createdRemotely, &st.LastOrigin, &st.PermissionMode, &st.Model, &st.Effort, &st.AgentMode, &st.NativeTakeoverPaneID)
+	).Scan(
+		&st.AgentType, &st.SessionID, &st.LastContentSeq, &st.LastContentHash, &st.LastUserSeq, &st.LastReadSeq,
+		&watched, &pinned, &everRemote, &createdRemotely, &st.LastOrigin,
+		&st.PermissionMode, &st.Model, &st.Effort, &st.AgentMode, &st.NativeTakeoverPaneID,
+		&hidden, &st.SupersededBy, &st.PendingRewindBeforeSeq, &st.PendingRewindPrompt,
+		&st.HistoryPrefixJSON, &pendingContextSeed, &st.SeededProjectPath, &st.SeededTitle,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -231,6 +293,8 @@ func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, 
 	st.Pinned = pinned != 0
 	st.EverRemote = everRemote != 0
 	st.CreatedRemotely = createdRemotely != 0
+	st.Hidden = hidden != 0
+	st.PendingContextSeed = pendingContextSeed != 0
 	return &st, nil
 }
 
@@ -510,5 +574,475 @@ func (s *StateStore) SetNativeTakeover(agentType, sessionID, paneID string) erro
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, paneID, time.Now().Unix(),
 	)
+	return err
+}
+
+// ResetCursorsAfterRewind resets persisted seq/hash/read cursors to match a natively reverted transcript.
+func (s *StateStore) ResetCursorsAfterRewind(agentType, sessionID string, lastContentSeq int64, lastContentMarkdown string, lastUserSeq int64) error {
+	if lastContentSeq < 0 {
+		lastContentSeq = 0
+	}
+	if lastUserSeq < 0 {
+		lastUserSeq = 0
+	}
+	trimmed := strings.TrimSpace(lastContentMarkdown)
+	contentHash := ""
+	if trimmed != "" && lastContentSeq > 0 {
+		sum := sha256.Sum256([]byte(trimmed))
+		contentHash = hex.EncodeToString(sum[:])
+	} else {
+		lastContentSeq = 0
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO session_state (agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq, pending_rewind_before_seq, pending_rewind_prompt, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, 0, '', ?)
+		 ON CONFLICT(agent_type, session_id) DO UPDATE SET
+			last_content_seq = excluded.last_content_seq,
+			last_content_hash = excluded.last_content_hash,
+			last_user_seq = excluded.last_user_seq,
+			last_read_seq = excluded.last_read_seq,
+			pending_rewind_before_seq = 0,
+			pending_rewind_prompt = '',
+			updated_at = excluded.updated_at`,
+		agentType, sessionID, lastContentSeq, contentHash, lastUserSeq, lastContentSeq, time.Now().Unix(),
+	)
+	return err
+}
+
+// SetPendingRewind records or clears an ACP lazy-rebind truncation point and saved prompt draft.
+func (s *StateStore) SetPendingRewind(agentType, sessionID string, beforeSeq int64, prompt string) error {
+	if beforeSeq <= 0 {
+		beforeSeq = 0
+		prompt = ""
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO session_state (agent_type, session_id, pending_rewind_before_seq, pending_rewind_prompt, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(agent_type, session_id) DO UPDATE SET
+			pending_rewind_before_seq = excluded.pending_rewind_before_seq,
+			pending_rewind_prompt = excluded.pending_rewind_prompt,
+			updated_at = excluded.updated_at`,
+		agentType, sessionID, beforeSeq, prompt, time.Now().Unix(),
+	)
+	return err
+}
+
+// MarkSuperseded hides oldSessionID from ListSessions and records the replacement session ID.
+func (s *StateStore) MarkSuperseded(agentType, oldSessionID, newSessionID string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO session_state (agent_type, session_id, hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt, pending_context_seed, updated_at)
+		 VALUES (?, ?, 1, ?, 0, '', 0, ?)
+		 ON CONFLICT(agent_type, session_id) DO UPDATE SET
+			hidden = 1,
+			superseded_by = excluded.superseded_by,
+			pending_rewind_before_seq = 0,
+			pending_rewind_prompt = '',
+			pending_context_seed = 0,
+			updated_at = excluded.updated_at`,
+		agentType, oldSessionID, strings.TrimSpace(newSessionID), time.Now().Unix(),
+	)
+	return err
+}
+
+// SaveReboundSession initializes a newly created replacement or forked session with inherited metadata and history prefix.
+func (s *StateStore) SaveReboundSession(st SessionState) error {
+	watched, pinned, everRemote, createdRemotely, hidden, pendingSeed := 0, 0, 0, 0, 0, 0
+	if st.Watched {
+		watched = 1
+	}
+	if st.Pinned {
+		pinned = 1
+	}
+	if st.EverRemote {
+		everRemote = 1
+	}
+	if st.CreatedRemotely {
+		createdRemotely = 1
+	}
+	if st.Hidden {
+		hidden = 1
+	}
+	if st.PendingContextSeed {
+		pendingSeed = 1
+	}
+	origin := strings.TrimSpace(st.LastOrigin)
+	if origin == "" {
+		origin = "remote"
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO session_state (
+			agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq,
+			watched, pinned, ever_remote, created_remotely, last_origin,
+			permission_mode, model, effort, agent_mode, native_takeover_pane_id,
+			hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt,
+			history_prefix_json, pending_context_seed, seeded_project_path, seeded_title, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(agent_type, session_id) DO UPDATE SET
+			last_content_seq = excluded.last_content_seq,
+			last_content_hash = excluded.last_content_hash,
+			last_user_seq = excluded.last_user_seq,
+			last_read_seq = excluded.last_read_seq,
+			watched = excluded.watched,
+			pinned = excluded.pinned,
+			ever_remote = MAX(session_state.ever_remote, excluded.ever_remote),
+			created_remotely = MAX(session_state.created_remotely, excluded.created_remotely),
+			last_origin = excluded.last_origin,
+			permission_mode = excluded.permission_mode,
+			model = excluded.model,
+			effort = excluded.effort,
+			agent_mode = excluded.agent_mode,
+			hidden = excluded.hidden,
+			superseded_by = excluded.superseded_by,
+			pending_rewind_before_seq = excluded.pending_rewind_before_seq,
+			pending_rewind_prompt = excluded.pending_rewind_prompt,
+			history_prefix_json = excluded.history_prefix_json,
+			pending_context_seed = excluded.pending_context_seed,
+			seeded_project_path = excluded.seeded_project_path,
+			seeded_title = excluded.seeded_title,
+			updated_at = excluded.updated_at`,
+		st.AgentType, st.SessionID, st.LastContentSeq, st.LastContentHash, st.LastUserSeq, st.LastReadSeq,
+		watched, pinned, everRemote, createdRemotely, origin,
+		st.PermissionMode, st.Model, st.Effort, st.AgentMode, st.NativeTakeoverPaneID,
+		hidden, st.SupersededBy, st.PendingRewindBeforeSeq, st.PendingRewindPrompt,
+		st.HistoryPrefixJSON, pendingSeed, st.SeededProjectPath, st.SeededTitle, time.Now().Unix(),
+	)
+	return err
+}
+
+// ClearPendingContextSeed clears pending_context_seed after the first prompt is dispatched on a mid-history ACP fork.
+func (s *StateStore) ClearPendingContextSeed(agentType, sessionID string) error {
+	_, err := s.db.Exec(
+		`UPDATE session_state SET pending_context_seed = 0, updated_at = ? WHERE agent_type = ? AND session_id = ?`,
+		time.Now().Unix(), agentType, sessionID,
+	)
+	return err
+}
+
+// ListSeededSessions returns all non-hidden sessions awaiting their first prompt (e.g. newly created ACP mid-history forks).
+func (s *StateStore) ListSeededSessions() ([]SessionState, error) {
+	rows, err := s.db.Query(
+		`SELECT agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq,
+		        watched, pinned, ever_remote, created_remotely, last_origin,
+		        permission_mode, model, effort, agent_mode, native_takeover_pane_id,
+		        hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt,
+		        history_prefix_json, pending_context_seed, seeded_project_path, seeded_title
+		 FROM session_state WHERE hidden = 0 AND pending_context_seed = 1`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SessionState
+	for rows.Next() {
+		var st SessionState
+		var watched, pinned, everRemote, createdRemotely, hidden, pendingSeed int
+		if err := rows.Scan(
+			&st.AgentType, &st.SessionID, &st.LastContentSeq, &st.LastContentHash, &st.LastUserSeq, &st.LastReadSeq,
+			&watched, &pinned, &everRemote, &createdRemotely, &st.LastOrigin,
+			&st.PermissionMode, &st.Model, &st.Effort, &st.AgentMode, &st.NativeTakeoverPaneID,
+			&hidden, &st.SupersededBy, &st.PendingRewindBeforeSeq, &st.PendingRewindPrompt,
+			&st.HistoryPrefixJSON, &pendingSeed, &st.SeededProjectPath, &st.SeededTitle,
+		); err != nil {
+			return nil, err
+		}
+		st.Watched = watched != 0
+		st.Pinned = pinned != 0
+		st.EverRemote = everRemote != 0
+		st.CreatedRemotely = createdRemotely != 0
+		st.Hidden = hidden != 0
+		st.PendingContextSeed = pendingSeed != 0
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+// SaveCheckpoint inserts a local Shadow Git checkpoint record.
+func (s *StateStore) SaveCheckpoint(cp SessionCheckpoint) error {
+	if strings.TrimSpace(cp.ID) == "" || strings.TrimSpace(cp.AgentType) == "" || strings.TrimSpace(cp.SessionID) == "" || strings.TrimSpace(cp.TreeSHA) == "" {
+		return fmt.Errorf("checkpoint id, agent_type, session_id, and tree_sha are required")
+	}
+	if cp.Kind == "" {
+		cp.Kind = "pre_turn"
+	}
+	if cp.CreatedAt <= 0 {
+		cp.CreatedAt = time.Now().Unix()
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO session_checkpoints (id, agent_type, session_id, user_msg_seq, turn_id, project_path, tree_sha, kind, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		cp.ID, cp.AgentType, cp.SessionID, cp.UserMsgSeq, cp.TurnID, cp.ProjectPath, cp.TreeSHA, cp.Kind, cp.CreatedAt,
+	)
+	return err
+}
+
+// FindPreTurnCheckpoint returns the most recent pre_turn checkpoint for (agentType, sessionID, userMsgSeq).
+func (s *StateStore) FindPreTurnCheckpoint(agentType, sessionID string, userMsgSeq int64) (*SessionCheckpoint, error) {
+	var cp SessionCheckpoint
+	err := s.db.QueryRow(
+		`SELECT id, agent_type, session_id, user_msg_seq, turn_id, project_path, tree_sha, kind, created_at
+		 FROM session_checkpoints
+		 WHERE agent_type = ? AND session_id = ? AND kind = 'pre_turn' AND user_msg_seq = ?
+		 ORDER BY created_at DESC LIMIT 1`,
+		agentType, sessionID, userMsgSeq,
+	).Scan(&cp.ID, &cp.AgentType, &cp.SessionID, &cp.UserMsgSeq, &cp.TurnID, &cp.ProjectPath, &cp.TreeSHA, &cp.Kind, &cp.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &cp, nil
+}
+
+// GetCheckpointByID fetches a checkpoint by primary key ID.
+func (s *StateStore) GetCheckpointByID(id string) (*SessionCheckpoint, error) {
+	var cp SessionCheckpoint
+	err := s.db.QueryRow(
+		`SELECT id, agent_type, session_id, user_msg_seq, turn_id, project_path, tree_sha, kind, created_at
+		 FROM session_checkpoints WHERE id = ?`,
+		id,
+	).Scan(&cp.ID, &cp.AgentType, &cp.SessionID, &cp.UserMsgSeq, &cp.TurnID, &cp.ProjectPath, &cp.TreeSHA, &cp.Kind, &cp.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &cp, nil
+}
+
+// ListPreTurnCheckpointSeqs returns the set of user_msg_seq values that have a pre_turn checkpoint.
+func (s *StateStore) ListPreTurnCheckpointSeqs(agentType, sessionID string) (map[int64]bool, error) {
+	rows, err := s.db.Query(
+		`SELECT DISTINCT user_msg_seq FROM session_checkpoints
+		 WHERE agent_type = ? AND session_id = ? AND kind = 'pre_turn' AND user_msg_seq > 0`,
+		agentType, sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]bool)
+	for rows.Next() {
+		var seq int64
+		if err := rows.Scan(&seq); err != nil {
+			return nil, err
+		}
+		out[seq] = true
+	}
+	return out, rows.Err()
+}
+
+// CopyCheckpoints copies pre_turn checkpoints with user_msg_seq <= maxSeq from oldSessionID to newSessionID
+// (assigning fresh IDs with prefix newIDPrefix so both sessions can prune independently without colliding).
+// Pass maxSeq <= 0 to copy all pre_turn checkpoints.
+func (s *StateStore) CopyCheckpoints(agentType, oldSessionID, newSessionID, newIDPrefix string, maxSeq int64) ([]SessionCheckpoint, error) {
+	var rows *sql.Rows
+	var err error
+	if maxSeq > 0 {
+		rows, err = s.db.Query(
+			`SELECT id, user_msg_seq, turn_id, project_path, tree_sha, kind, created_at
+			 FROM session_checkpoints
+			 WHERE agent_type = ? AND session_id = ? AND kind = 'pre_turn' AND user_msg_seq <= ?
+			 ORDER BY user_msg_seq ASC, created_at ASC`,
+			agentType, oldSessionID, maxSeq,
+		)
+	} else {
+		rows, err = s.db.Query(
+			`SELECT id, user_msg_seq, turn_id, project_path, tree_sha, kind, created_at
+			 FROM session_checkpoints
+			 WHERE agent_type = ? AND session_id = ? AND kind = 'pre_turn'
+			 ORDER BY user_msg_seq ASC, created_at ASC`,
+			agentType, oldSessionID,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var src []SessionCheckpoint
+	for rows.Next() {
+		var cp SessionCheckpoint
+		if scanErr := rows.Scan(&cp.ID, &cp.UserMsgSeq, &cp.TurnID, &cp.ProjectPath, &cp.TreeSHA, &cp.Kind, &cp.CreatedAt); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		src = append(src, cp)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(src) == 0 {
+		return nil, nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var created []SessionCheckpoint
+	for i, cp := range src {
+		next := SessionCheckpoint{
+			ID:          fmt.Sprintf("%s-%d", newIDPrefix, i),
+			AgentType:   agentType,
+			SessionID:   newSessionID,
+			UserMsgSeq:  cp.UserMsgSeq,
+			TurnID:      cp.TurnID,
+			ProjectPath: cp.ProjectPath,
+			TreeSHA:     cp.TreeSHA,
+			Kind:        cp.Kind,
+			CreatedAt:   cp.CreatedAt,
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO session_checkpoints (id, agent_type, session_id, user_msg_seq, turn_id, project_path, tree_sha, kind, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			next.ID, next.AgentType, next.SessionID, next.UserMsgSeq, next.TurnID, next.ProjectPath, next.TreeSHA, next.Kind, next.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		created = append(created, next)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+// PruneCheckpointsFromSeq deletes pre_turn checkpoints with user_msg_seq >= fromSeq and returns their deleted IDs.
+func (s *StateStore) PruneCheckpointsFromSeq(agentType, sessionID string, fromSeq int64) ([]string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(
+		`SELECT id FROM session_checkpoints WHERE agent_type = ? AND session_id = ? AND kind = 'pre_turn' AND user_msg_seq >= ?`,
+		agentType, sessionID, fromSeq,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM session_checkpoints WHERE agent_type = ? AND session_id = ? AND kind = 'pre_turn' AND user_msg_seq >= ?`,
+		agentType, sessionID, fromSeq,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// PruneOldCheckpoints retains at most maxKeep newest checkpoints per (agentType, sessionID) and returns pruned IDs.
+func (s *StateStore) PruneOldCheckpoints(agentType, sessionID string, maxKeep int) ([]string, error) {
+	if maxKeep <= 0 {
+		return nil, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(
+		`SELECT id FROM session_checkpoints
+		 WHERE agent_type = ? AND session_id = ?
+		 ORDER BY created_at DESC, rowid DESC
+		 LIMIT -1 OFFSET ?`,
+		agentType, sessionID, maxKeep,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	for _, id := range ids {
+		if _, err := tx.Exec(`DELETE FROM session_checkpoints WHERE id = ?`, id); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// DeleteSessionCheckpoints removes all checkpoint rows for (agentType, sessionID) and returns their IDs
+// so the caller can unpin corresponding Shadow Git refs.
+func (s *StateStore) DeleteSessionCheckpoints(agentType, sessionID string) ([]string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(
+		`SELECT id FROM session_checkpoints WHERE agent_type = ? AND session_id = ?`,
+		agentType, sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if _, err := tx.Exec(`DELETE FROM session_checkpoints WHERE agent_type = ? AND session_id = ?`, agentType, sessionID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// DeleteSessionState removes a session_state row (used to clean up an uncommitted replacement session on send failure).
+func (s *StateStore) DeleteSessionState(agentType, sessionID string) error {
+	_, err := s.db.Exec(`DELETE FROM session_state WHERE agent_type = ? AND session_id = ?`, agentType, sessionID)
 	return err
 }

@@ -46,19 +46,22 @@ const (
 	ActionSetSessionConfig   = "set_session_config"
 	ActionRespondInteraction = "respond_interaction"
 	ActionTakeoverNative     = "takeover_native"
+	ActionRewindSession      = "rewind_session"
+	ActionForkSession        = "fork_session"
 
-	ActionListSessions       = "list_sessions_summary"
-	ActionReadMessages       = "read_messages"
-	ActionMarkRead           = "mark_read"
-	ActionSetWatch           = "set_watch"
-	ActionSetPin             = "set_pin"
-	ActionGitDiff            = "git_diff"
-	ActionFileTree           = "file_tree"
-	ActionFileRead           = "file_read"
-	ActionFileSearch         = "file_search"
-	ActionListDirs           = "list_dirs"
-	ActionTmuxTail           = "tmux_tail"
-	ActionGetCLICatalog      = "get_cli_catalog"
+	ActionListSessions        = "list_sessions_summary"
+	ActionReadMessages        = "read_messages"
+	ActionMarkRead            = "mark_read"
+	ActionSetWatch            = "set_watch"
+	ActionSetPin              = "set_pin"
+	ActionGitDiff             = "git_diff"
+	ActionCheckpointDiff      = "checkpoint_diff"
+	ActionFileTree            = "file_tree"
+	ActionFileRead            = "file_read"
+	ActionFileSearch          = "file_search"
+	ActionListDirs            = "list_dirs"
+	ActionTmuxTail            = "tmux_tail"
+	ActionGetCLICatalog       = "get_cli_catalog"
 	ActionGetSessionLiveState = "get_session_live_state"
 )
 
@@ -242,14 +245,16 @@ type LiveActivity struct {
 }
 
 type SessionLiveState struct {
-	AgentType           string               `json:"agent_type"`
-	SessionID           string               `json:"session_id"`
-	Status              string               `json:"status"`
-	Config              SessionConfigState   `json:"config"`
-	Activity            *LiveActivity        `json:"activity,omitempty"`
-	StreamingMarkdown   string               `json:"streaming_markdown,omitempty"`
-	PendingInteractions []PendingInteraction `json:"pending_interactions"`
-	AvailableCommands   []SlashCommand       `json:"available_commands,omitempty"`
+	AgentType              string               `json:"agent_type"`
+	SessionID              string               `json:"session_id"`
+	Status                 string               `json:"status"`
+	Config                 SessionConfigState   `json:"config"`
+	Activity               *LiveActivity        `json:"activity,omitempty"`
+	StreamingMarkdown      string               `json:"streaming_markdown,omitempty"`
+	PendingInteractions    []PendingInteraction `json:"pending_interactions"`
+	AvailableCommands      []SlashCommand       `json:"available_commands,omitempty"`
+	PendingRewindBeforeSeq int64                `json:"pending_rewind_before_seq,omitempty"`
+	PendingRewindPrompt    string               `json:"pending_rewind_prompt,omitempty"`
 }
 
 type InteractionRequestedEvent struct {
@@ -278,11 +283,73 @@ type SessionLiveUpdateEvent struct {
 }
 
 type ContentMessage struct {
-	Seq       int64  `json:"seq"`
-	Role      string `json:"role"`
-	Markdown  string `json:"markdown"`
-	Timestamp int64  `json:"timestamp"`
-	Origin    string `json:"origin"`
+	Seq           int64  `json:"seq"`
+	Role          string `json:"role"`
+	Markdown      string `json:"markdown"`
+	Timestamp     int64  `json:"timestamp"`
+	Origin        string `json:"origin"`
+	TurnID        string `json:"turn_id,omitempty"`
+	HasCheckpoint bool   `json:"has_checkpoint,omitempty"`
+}
+
+type CheckpointFileChange struct {
+	Path   string `json:"path"`
+	Status string `json:"status"` // "added" | "modified" | "deleted"
+}
+
+type CheckpointDiffResponse struct {
+	Available bool                   `json:"available"`
+	Reason    string                 `json:"reason,omitempty"`
+	Files     []CheckpointFileChange `json:"files"`
+	Diff      string                 `json:"diff"`
+	Truncated bool                   `json:"truncated,omitempty"`
+}
+
+type RewindSessionPayload struct {
+	Agent               string `json:"agent"`
+	SessionID           string `json:"session_id"`
+	TargetSeq           int64  `json:"target_seq,omitempty"`
+	RewindConversation  bool   `json:"rewind_conversation,omitempty"`
+	RestoreWorkspace    bool   `json:"restore_workspace,omitempty"`
+	CancelPendingRewind bool   `json:"cancel_pending_rewind,omitempty"`
+	RestoreCheckpointID string `json:"restore_checkpoint_id,omitempty"`
+}
+
+type RewindSessionResponse struct {
+	OK                     bool            `json:"ok"`
+	SessionID              string          `json:"session_id"`
+	ConversationRewound    bool            `json:"conversation_rewound"`
+	PendingRebind          bool            `json:"pending_rebind,omitempty"`
+	RestoredPromptText     string          `json:"restored_prompt_text,omitempty"`
+	WorkspaceRestored      bool            `json:"workspace_restored"`
+	PreRestoreCheckpointID string          `json:"pre_restore_checkpoint_id,omitempty"`
+	Summary                *SessionSummary `json:"summary,omitempty"`
+}
+
+type ForkSessionPayload struct {
+	Agent     string `json:"agent"`
+	SessionID string `json:"session_id"`
+	AtSeq     int64  `json:"at_seq,omitempty"`
+}
+
+type ForkSessionResponse struct {
+	OK      bool           `json:"ok"`
+	Native  bool           `json:"native"`
+	Summary SessionSummary `json:"summary"`
+}
+
+type SendPromptResponse struct {
+	OK               bool            `json:"ok"`
+	ReboundSessionID string          `json:"rebound_session_id,omitempty"`
+	Summary          *SessionSummary `json:"summary,omitempty"`
+}
+
+type SessionReboundEvent struct {
+	MachineID    string         `json:"machine_id"`
+	AgentType    string         `json:"agent_type"`
+	OldSessionID string         `json:"old_session_id"`
+	NewSessionID string         `json:"new_session_id"`
+	Summary      SessionSummary `json:"summary"`
 }
 
 type TurnCompletedEvent struct {
@@ -349,7 +416,9 @@ func IsControlWriteAction(action string) bool {
 		ActionSetMachineMode,
 		ActionSetSessionConfig,
 		ActionRespondInteraction,
-		ActionTakeoverNative:
+		ActionTakeoverNative,
+		ActionRewindSession,
+		ActionForkSession:
 		return true
 	default:
 		return false

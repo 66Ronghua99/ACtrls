@@ -613,6 +613,151 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 	}, nil
 }
 
+func (d *CodexDriver) resolveTurnID(ctx context.Context, conn *jsonrpcConn, sessionID, explicitTurnID string, userTurnIndex int) (string, error) {
+	if tid := strings.TrimSpace(explicitTurnID); tid != "" {
+		return tid, nil
+	}
+	if userTurnIndex < 0 {
+		return "", nil
+	}
+	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
+	defer cancel()
+
+	var turnsListRes struct {
+		Turns []struct {
+			ID string `json:"id"`
+		} `json:"turns"`
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := conn.Call(callCtx, "thread/turns/list", map[string]any{"threadId": sessionID}, &turnsListRes); err == nil {
+		turns := turnsListRes.Turns
+		if len(turns) == 0 {
+			turns = turnsListRes.Data
+		}
+		if userTurnIndex < len(turns) && strings.TrimSpace(turns[userTurnIndex].ID) != "" {
+			return strings.TrimSpace(turns[userTurnIndex].ID), nil
+		}
+	}
+
+	var readRes struct {
+		Thread struct {
+			Turns []struct {
+				ID string `json:"id"`
+			} `json:"turns"`
+		} `json:"thread"`
+	}
+	if err := conn.Call(callCtx, "thread/read", map[string]any{"threadId": sessionID, "includeTurns": true}, &readRes); err == nil {
+		if userTurnIndex < len(readRes.Thread.Turns) && strings.TrimSpace(readRes.Thread.Turns[userTurnIndex].ID) != "" {
+			return strings.TrimSpace(readRes.Thread.Turns[userTurnIndex].ID), nil
+		}
+	}
+	return "", fmt.Errorf("could not resolve codex turn id for turn index %d", userTurnIndex)
+}
+
+// RevertSession natively truncates Codex durable conversation history to before the target turn.
+func (d *CodexDriver) RevertSession(ctx context.Context, sessionID, projectPath, beforeTurnID string, userTurnIndex int, policy config.CLIPolicy) error {
+	conn, err := d.ensureConn(ctx, policy)
+	if err != nil {
+		return err
+	}
+	resolvedID, err := d.resolveTurnID(ctx, conn, sessionID, beforeTurnID, userTurnIndex)
+	if err != nil {
+		return err
+	}
+	if resolvedID == "" {
+		return fmt.Errorf("codex revert requires beforeTurnId")
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
+	defer cancel()
+
+	var res json.RawMessage
+	if err := conn.Call(callCtx, "thread/revert", map[string]any{
+		"threadId":     sessionID,
+		"beforeTurnId": resolvedID,
+	}, &res); err != nil {
+		return fmt.Errorf("codex thread/revert: %w", err)
+	}
+	return nil
+}
+
+func (d *CodexDriver) SupportsMidHistoryFork() bool { return true }
+
+// ForkSession natively forks a Codex thread at the current tail (userTurnIndex < 0 && lastTurnID == "")
+// or inclusively through a historical turn (lastTurnId).
+func (d *CodexDriver) ForkSession(ctx context.Context, sessionID, projectPath, lastTurnID string, userTurnIndex int, policy config.CLIPolicy) (string, error) {
+	conn, err := d.ensureConn(ctx, policy)
+	if err != nil {
+		return "", err
+	}
+	params := map[string]any{
+		"threadId": sessionID,
+	}
+	if strings.TrimSpace(projectPath) != "" {
+		params["cwd"] = projectPath
+	}
+	if strings.TrimSpace(lastTurnID) != "" || userTurnIndex >= 0 {
+		resolvedID, err := d.resolveTurnID(ctx, conn, sessionID, lastTurnID, userTurnIndex)
+		if err != nil {
+			return "", err
+		}
+		if resolvedID != "" {
+			params["lastTurnId"] = resolvedID
+		}
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
+	defer cancel()
+
+	var res struct {
+		Thread struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+		Model           string `json:"model"`
+		ReasoningEffort string `json:"reasoningEffort"`
+	}
+	if err := conn.Call(callCtx, "thread/fork", params, &res); err != nil {
+		return "", fmt.Errorf("codex thread/fork: %w", err)
+	}
+	newID := strings.TrimSpace(res.Thread.ID)
+	if newID == "" {
+		return "", fmt.Errorf("codex thread/fork returned empty thread id")
+	}
+
+	permMode := normalizePermissionMode("", policy)
+	d.mu.Lock()
+	var models []protocol.ModelOption
+	if d.catalog != nil {
+		models = d.catalog.Models
+	}
+	if src, ok := d.threads[sessionID]; ok {
+		permMode = src.permissionMode
+	}
+	curModel := strings.TrimSpace(res.Model)
+	curEffort := strings.TrimSpace(res.ReasoningEffort)
+	cfg := protocol.SessionConfigState{
+		PermissionMode:     permMode,
+		AllowFullAccess:    policy.AllowFullAccess,
+		CurrentModel:       curModel,
+		AvailableModels:    models,
+		CurrentEffort:      curEffort,
+		AvailableEfforts:   effortsForCodexModel(models, curModel),
+		PromptCapabilities: &protocol.PromptCapabilities{Image: true, EmbeddedContext: true},
+		RuntimeActive:      true,
+	}
+	d.threads[newID] = &codexThreadMeta{
+		threadID:       newID,
+		projectPath:    projectPath,
+		permissionMode: permMode,
+		allowFull:      policy.AllowFullAccess,
+		config:         cfg,
+	}
+	d.mu.Unlock()
+	return newID, nil
+}
+
 func (d *CodexDriver) UpdateConfig(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error) {
 	conn, err := d.ensureConn(ctx, policy)
 	if err != nil {

@@ -27,8 +27,29 @@ const (
 
 	DefaultRuntimeIdleEvictSec = 1800 // 30 minutes
 
+	DefaultCheckpointMaxFiles      = 20000
+	DefaultCheckpointMaxMB         = 200
+	DefaultCheckpointTimeoutSec    = 10
+	DefaultCheckpointMaxPerSession = 50
+
 	maxEnrollResponseBytes = 1 << 20 // 1 MiB
 )
+
+type CheckpointConfig struct {
+	Enabled       *bool `yaml:"enabled,omitempty"`
+	MaxFiles      int   `yaml:"max_files,omitempty"`
+	MaxMB         int   `yaml:"max_mb,omitempty"`
+	TimeoutSec    int   `yaml:"timeout_sec,omitempty"`
+	MaxPerSession int   `yaml:"max_per_session,omitempty"`
+}
+
+type EffectiveCheckpointConfig struct {
+	Enabled       bool
+	MaxFiles      int
+	MaxMB         int
+	TimeoutSec    int
+	MaxPerSession int
+}
 
 type CLIPolicy struct {
 	DefaultPermission    string   `yaml:"default_permission"` // "default" | "workspace-write" | "full-access"
@@ -51,6 +72,37 @@ type Config struct {
 	GraceWindowSec      int                  `yaml:"grace_window_sec"`
 	SecretDenyGlobs     []string             `yaml:"secret_deny_globs"`
 	RuntimeIdleEvictSec int                  `yaml:"runtime_idle_evict_sec,omitempty"`
+	Checkpoints         CheckpointConfig     `yaml:"checkpoints,omitempty"`
+}
+
+// EffectiveCheckpoints returns checkpoint settings with safe defaults applied.
+func (c *Config) EffectiveCheckpoints() EffectiveCheckpointConfig {
+	eff := EffectiveCheckpointConfig{
+		Enabled:       true,
+		MaxFiles:      DefaultCheckpointMaxFiles,
+		MaxMB:         DefaultCheckpointMaxMB,
+		TimeoutSec:    DefaultCheckpointTimeoutSec,
+		MaxPerSession: DefaultCheckpointMaxPerSession,
+	}
+	if c == nil {
+		return eff
+	}
+	if c.Checkpoints.Enabled != nil {
+		eff.Enabled = *c.Checkpoints.Enabled
+	}
+	if c.Checkpoints.MaxFiles > 0 {
+		eff.MaxFiles = c.Checkpoints.MaxFiles
+	}
+	if c.Checkpoints.MaxMB > 0 {
+		eff.MaxMB = c.Checkpoints.MaxMB
+	}
+	if c.Checkpoints.TimeoutSec > 0 {
+		eff.TimeoutSec = c.Checkpoints.TimeoutSec
+	}
+	if c.Checkpoints.MaxPerSession > 0 {
+		eff.MaxPerSession = c.Checkpoints.MaxPerSession
+	}
+	return eff
 }
 
 // EffectiveRuntimeIdleEvictSec returns the configured native runtime idle eviction TTL or the 30-minute default.

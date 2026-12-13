@@ -17,6 +17,7 @@ import (
 	"github.com/cory/actrls/internal/agent/adapters/codex"
 	"github.com/cory/actrls/internal/agent/adapters/kimi"
 	"github.com/cory/actrls/internal/agent/adapters/omp"
+	"github.com/cory/actrls/internal/agent/checkpoint"
 	"github.com/cory/actrls/internal/agent/client"
 	"github.com/cory/actrls/internal/agent/config"
 	"github.com/cory/actrls/internal/agent/files"
@@ -155,6 +156,8 @@ func runServe(args []string) {
 	mgr := watcher.NewManager(cfg, st, tb, adapterList, tc.EmitEvent)
 	mgr.SetAuditFunc(g.RecordAudit)
 	mgr.SetFileResolver(fileSvc)
+	cpMgr := checkpoint.NewManager(filepath.Join(*dir, "checkpoints"), cfg.EffectiveCheckpoints(), g, cfg.SecretDenyGlobs)
+	mgr.SetCheckpoints(cpMgr)
 
 	rtDrivers := []runtime.Driver{
 		runtime.NewCodexDriver(runtime.CodexDriverOptions{DefaultBinary: "codex"}),

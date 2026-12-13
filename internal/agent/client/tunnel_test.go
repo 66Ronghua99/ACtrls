@@ -128,7 +128,37 @@ func (m *mockSessionProvider) GetSessionLiveState(_ context.Context, agentType, 
 	}, nil
 }
 
-func (m *mockSessionProvider) SendPrompt(_ context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) *protocol.RPCError {
+func (m *mockSessionProvider) CheckpointDiff(_ context.Context, _, _ string, _ int64) (*protocol.CheckpointDiffResponse, *protocol.RPCError) {
+	return &protocol.CheckpointDiffResponse{
+		Available: true,
+		Files:     []protocol.CheckpointFileChange{{Path: "main.go", Status: "modified"}},
+		Diff:      "--- a/main.go\n+++ b/main.go\n",
+	}, nil
+}
+
+func (m *mockSessionProvider) RewindSession(_ context.Context, req protocol.RewindSessionPayload) (*protocol.RewindSessionResponse, *protocol.RPCError) {
+	return &protocol.RewindSessionResponse{
+		OK:                  true,
+		SessionID:           req.SessionID,
+		ConversationRewound: req.RewindConversation,
+		WorkspaceRestored:   req.RestoreWorkspace,
+		RestoredPromptText:  "restored prompt",
+	}, nil
+}
+
+func (m *mockSessionProvider) ForkSession(_ context.Context, req protocol.ForkSessionPayload) (*protocol.ForkSessionResponse, *protocol.RPCError) {
+	return &protocol.ForkSessionResponse{
+		OK:     true,
+		Native: true,
+		Summary: protocol.SessionSummary{
+			AgentType: req.Agent,
+			SessionID: req.SessionID + "-fork",
+			Title:     "Fork: session",
+		},
+	}, nil
+}
+
+func (m *mockSessionProvider) SendPrompt(_ context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SendPromptResponse, *protocol.RPCError) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	perm := ""
@@ -147,7 +177,7 @@ func (m *mockSessionProvider) SendPrompt(_ context.Context, agentType, sessionID
 		PermMode:    perm,
 		Model:       model,
 	})
-	return nil
+	return &protocol.SendPromptResponse{OK: true}, nil
 }
 
 func (m *mockSessionProvider) CreateSession(_ context.Context, agentType, projectPath, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError) {
@@ -1263,6 +1293,73 @@ func TestDispatchCanonicalPayloadTamperPolicyAndTmuxScope(t *testing.T) {
 	mockSP.mu.Unlock()
 	if !gotPromptAtts || !gotCreateAtts {
 		t.Fatalf("expected attachments forwarded to SessionProvider: prompts=%+v creates=%+v", mockSP.prompts, mockSP.creates)
+	}
+
+	// Verify checkpoint_diff (read-only) succeeds without write signature.
+	diffRes, rpcErr := tc.dispatch(context.Background(), protocol.ActionCheckpointDiff, json.RawMessage(`{"agent_type":"codex","session_id":"s1","target_seq":3}`))
+	if rpcErr != nil {
+		t.Fatalf("checkpoint_diff failed: %+v", rpcErr)
+	}
+	if dr, ok := diffRes.(*protocol.CheckpointDiffResponse); !ok || !dr.Available || len(dr.Files) != 1 {
+		t.Fatalf("unexpected checkpoint_diff result: %+v", diffRes)
+	}
+
+	// Verify unsigned rewind_session and fork_session are rejected by ControlGuard.
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionRewindSession, json.RawMessage(`{"agent":"codex","session_id":"s1","target_seq":3,"rewind_conversation":true}`)); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected unsigned rewind_session rejected, got %+v", rpcErr)
+	}
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionForkSession, json.RawMessage(`{"agent":"codex","session_id":"s1","at_seq":2}`)); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected unsigned fork_session rejected, got %+v", rpcErr)
+	}
+
+	// Verify signed rewind_session and fork_session succeed in control mode.
+	rwEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-rw-1", protocol.ActionRewindSession, "n-rw-1", map[string]any{
+		"agent":               "codex",
+		"session_id":          "s1",
+		"target_seq":          3,
+		"rewind_conversation": true,
+		"restore_workspace":   true,
+	})
+	rawRW, _ := json.Marshal(rwEnv)
+	if res, rpcErr := tc.dispatch(context.Background(), protocol.ActionRewindSession, rawRW); rpcErr != nil {
+		t.Fatalf("expected signed rewind_session to succeed, got %+v", rpcErr)
+	} else if rr, ok := res.(*protocol.RewindSessionResponse); !ok || !rr.OK || !rr.ConversationRewound || !rr.WorkspaceRestored {
+		t.Fatalf("unexpected rewind_session response: %+v", res)
+	}
+
+	fkEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-fk-1", protocol.ActionForkSession, "n-fk-1", map[string]any{
+		"agent":      "codex",
+		"session_id": "s1",
+		"at_seq":     2,
+	})
+	rawFK, _ := json.Marshal(fkEnv)
+	if res, rpcErr := tc.dispatch(context.Background(), protocol.ActionForkSession, rawFK); rpcErr != nil {
+		t.Fatalf("expected signed fork_session to succeed, got %+v", rpcErr)
+	} else if fr, ok := res.(*protocol.ForkSessionResponse); !ok || !fr.OK || fr.Summary.SessionID != "s1-fork" {
+		t.Fatalf("unexpected fork_session response: %+v", res)
+	}
+
+	// Verify readonly mode blocks signed rewind_session and fork_session.
+	if err := g.SetMode(config.ModeReadOnly); err != nil {
+		t.Fatalf("SetMode readonly: %v", err)
+	}
+	rwROEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-rw-ro", protocol.ActionRewindSession, "n-rw-ro", map[string]any{
+		"agent":               "codex",
+		"session_id":          "s1",
+		"target_seq":          3,
+		"rewind_conversation": true,
+	})
+	rawRWRO, _ := json.Marshal(rwROEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionRewindSession, rawRWRO); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+		t.Fatalf("expected readonly rewind_session rejected, got %+v", rpcErr)
+	}
+	fkROEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-fk-ro", protocol.ActionForkSession, "n-fk-ro", map[string]any{
+		"agent":      "codex",
+		"session_id": "s1",
+	})
+	rawFKRO, _ := json.Marshal(fkROEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionForkSession, rawFKRO); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+		t.Fatalf("expected readonly fork_session rejected, got %+v", rpcErr)
 	}
 }
 

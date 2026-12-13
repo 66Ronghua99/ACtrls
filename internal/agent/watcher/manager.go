@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cory/actrls/internal/agent/adapters"
+	"github.com/cory/actrls/internal/agent/checkpoint"
 	"github.com/cory/actrls/internal/agent/client"
 	"github.com/cory/actrls/internal/agent/config"
 	"github.com/cory/actrls/internal/agent/files"
@@ -110,10 +111,11 @@ type Manager struct {
 	state    *store.StateStore
 	tmux     TmuxBridge
 	runs     *adapters.RunManager
-	adapters map[string]adapters.AgentAdapter
-	rt       *runtime.Manager
-	files    ContextFileResolver
-	emit     EventSink
+	adapters    map[string]adapters.AgentAdapter
+	rt          *runtime.Manager
+	files       ContextFileResolver
+	checkpoints *checkpoint.Manager
+	emit        EventSink
 
 	sampleDesktopIdle func(ctx context.Context) (int64, bool)
 	auditFn           func(action, status, detail string)
@@ -121,9 +123,11 @@ type Manager struct {
 	debounceInterval  time.Duration
 	fallbackInterval  time.Duration
 
-	tmuxOpsMu sync.Mutex
-	tmuxBusy  map[string]bool
-	scanMu    sync.Mutex
+	tmuxOpsMu     sync.Mutex
+	tmuxBusy      map[string]bool
+	sessionOpsMu  sync.Mutex
+	sessionOpBusy map[string]bool
+	scanMu        sync.Mutex
 	baselined bool
 
 	mu           sync.RWMutex
@@ -186,6 +190,7 @@ func NewManager(
 		debounceInterval:  fsDebounceInterval,
 		fallbackInterval:  fallbackScanInterval,
 		tmuxBusy:          make(map[string]bool),
+		sessionOpBusy:     make(map[string]bool),
 		sessions:          make(map[string]cachedSession),
 		staleRunning:      make(map[string]staleRunningSuppression),
 		baseCtx:           baseCtx,
@@ -288,6 +293,25 @@ func (m *Manager) TriggerScan(ctx context.Context) {
 		ctx = m.baseCtx
 	}
 	m.scanAll(ctx, false)
+}
+
+func (m *Manager) tryAcquireSessionOp(key string) bool {
+	m.sessionOpsMu.Lock()
+	defer m.sessionOpsMu.Unlock()
+	if m.sessionOpBusy == nil {
+		m.sessionOpBusy = make(map[string]bool)
+	}
+	if m.sessionOpBusy[key] {
+		return false
+	}
+	m.sessionOpBusy[key] = true
+	return true
+}
+
+func (m *Manager) releaseSessionOp(key string) {
+	m.sessionOpsMu.Lock()
+	delete(m.sessionOpBusy, key)
+	m.sessionOpsMu.Unlock()
 }
 
 func (m *Manager) tryAcquireTmuxOp(key string) bool {
@@ -1080,6 +1104,9 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 }
 
 func (m *Manager) handleTurnCompleted(ctx context.Context, cs cachedSession, st store.SessionState) {
+	if st.Hidden {
+		return
+	}
 	rec := cs.rec
 	key := m.runs.Key(rec.AgentType, rec.SessionID)
 	snap := m.samplePresence(ctx, cs.paneID)
@@ -1524,6 +1551,14 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 	if status == "running" || status == "waiting_input" {
 		runningSince = cs.rec.UpdatedAt
 	}
+	title := cs.rec.Title
+	if st != nil && strings.TrimSpace(st.SeededTitle) != "" {
+		if strings.TrimSpace(title) == "" || strings.HasPrefix(strings.TrimSpace(title), rebindContextStartTag) || strings.HasPrefix(strings.TrimSpace(st.SeededTitle), "Fork: ") {
+			title = strings.TrimSpace(st.SeededTitle)
+		}
+	} else if strings.HasPrefix(strings.TrimSpace(title), rebindContextStartTag) {
+		title = adapters.TruncatePreview(stripRebindContextEnvelope(title), 60)
+	}
 	return protocol.SessionSummary{
 		MachineID:               m.cfg.MachineID,
 		AgentType:               cs.rec.AgentType,
@@ -1532,7 +1567,7 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		ProjectPath:             cs.rec.ProjectPath,
 		IsGitRepo:               isGitRepo(cs.rec.ProjectPath),
 		SessionID:               cs.rec.SessionID,
-		Title:                   cs.rec.Title,
+		Title:                   title,
 		Status:                  status,
 		ControlMode:             controlMode,
 		PaneID:                  cs.paneID,
@@ -1597,6 +1632,12 @@ func (m *Manager) emitSessionUpdated(ctx context.Context, cs cachedSession, st *
 	if m.emit == nil {
 		return
 	}
+	if st == nil && m.state != nil {
+		st, _ = m.state.Get(cs.rec.AgentType, cs.rec.SessionID)
+	}
+	if st != nil && st.Hidden {
+		return
+	}
 	summary := m.buildSummary(cs, st)
 	_ = m.emit(ctx, "session.updated", summary)
 }
@@ -1624,14 +1665,42 @@ func (m *Manager) ListSessions(ctx context.Context) ([]protocol.SessionSummary, 
 
 	m.mu.RLock()
 	snaps := make([]cachedSession, 0, len(m.sessions))
-	for _, cs := range m.sessions {
+	seen := make(map[string]bool, len(m.sessions))
+	for k, cs := range m.sessions {
 		snaps = append(snaps, cs)
+		seen[k] = true
 	}
 	m.mu.RUnlock()
 
+	if m.state != nil {
+		if seeded, err := m.state.ListSeededSessions(); err == nil {
+			for _, st := range seeded {
+				k := m.runs.Key(st.AgentType, st.SessionID)
+				if seen[k] || strings.TrimSpace(st.SeededProjectPath) == "" {
+					continue
+				}
+				if _, ok := m.adapters[st.AgentType]; !ok {
+					continue
+				}
+				if !adapters.IsProjectPathAllowed(st.SeededProjectPath, m.cfg.AllowedRoots) {
+					continue
+				}
+				snaps = append(snaps, m.syntheticCachedSession(st))
+				seen[k] = true
+			}
+		}
+	}
+
 	out := make([]protocol.SessionSummary, 0, len(snaps))
 	for _, cs := range snaps {
-		out = append(out, m.buildSummary(cs, nil))
+		var st *store.SessionState
+		if m.state != nil {
+			st, _ = m.state.Get(cs.rec.AgentType, cs.rec.SessionID)
+			if st != nil && st.Hidden {
+				continue
+			}
+		}
+		out = append(out, m.buildSummary(cs, st))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].LastCompletedAt != out[j].LastCompletedAt {
@@ -1646,39 +1715,23 @@ func (m *Manager) ListSessions(ctx context.Context) ([]protocol.SessionSummary, 
 }
 
 func (m *Manager) ReadMessages(ctx context.Context, agentType, sessionID string, beforeSeq int64, limit int) ([]protocol.ContentMessage, error) {
-	m.mu.RLock()
-	cs, ok := m.sessions[m.runs.Key(agentType, sessionID)]
-	m.mu.RUnlock()
-	if !ok {
-		return []protocol.ContentMessage{}, nil
-	}
-	adapter, ok := m.adapters[agentType]
-	if !ok {
-		return []protocol.ContentMessage{}, nil
-	}
-	if strings.TrimSpace(cs.rec.ProjectPath) == "" || !adapters.IsProjectPathAllowed(cs.rec.ProjectPath, m.cfg.AllowedRoots) {
-		return nil, fmt.Errorf("session project path outside allowed roots")
-	}
-	if strings.TrimSpace(cs.rec.FilePath) == "" {
-		return []protocol.ContentMessage{}, nil
-	}
-	if !adapters.IsUnderAnyRoot(cs.rec.FilePath, adapter.WatchRoots()) {
-		return nil, fmt.Errorf("session transcript path outside watch roots")
-	}
-	if _, err := os.Stat(cs.rec.FilePath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	cs, st, rpcErr := m.lookupSessionForAction(agentType, sessionID)
+	if rpcErr != nil {
+		if rpcErr.Code == protocol.ErrNotFound {
 			return []protocol.ContentMessage{}, nil
 		}
-		return nil, err
+		return nil, fmt.Errorf("%s", rpcErr.Message)
 	}
-	fresh, err := adapter.ParseSessionFile(cs.rec.FilePath)
+	if strings.TrimSpace(cs.rec.FilePath) != "" {
+		adapter := m.adapters[agentType]
+		if !adapters.IsUnderAnyRoot(cs.rec.FilePath, adapter.WatchRoots()) {
+			return nil, fmt.Errorf("session transcript path outside watch roots")
+		}
+	}
+	msgs, err := m.readFullDisplayMessages(agentType, sessionID, cs, st, true)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return []protocol.ContentMessage{}, nil
-		}
 		return nil, err
 	}
-	msgs := fresh.Messages
 	if beforeSeq > 0 {
 		filtered := make([]protocol.ContentMessage, 0, len(msgs))
 		for _, msg := range msgs {
@@ -1718,23 +1771,21 @@ func (m *Manager) GetCLICatalog(ctx context.Context, agentType, projectPath stri
 }
 
 func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID string) (*protocol.SessionLiveState, *protocol.RPCError) {
-	if _, ok := m.adapters[agentType]; !ok {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
+	cs, st, rpcErr := m.lookupSessionForAction(agentType, sessionID)
+	if rpcErr != nil {
+		return nil, rpcErr
 	}
-	key := m.runs.Key(agentType, sessionID)
-	m.mu.RLock()
-	cs, ok := m.sessions[key]
-	m.mu.RUnlock()
-	if !ok {
-		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "session not found"}
-	}
-	if strings.TrimSpace(cs.rec.ProjectPath) == "" || !adapters.IsProjectPathAllowed(cs.rec.ProjectPath, m.cfg.AllowedRoots) {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "session project path outside allowed_roots"}
+	attachPendingRewind := func(live *protocol.SessionLiveState) *protocol.SessionLiveState {
+		if live != nil && st != nil && st.PendingRewindBeforeSeq > 0 {
+			live.PendingRewindBeforeSeq = st.PendingRewindBeforeSeq
+			live.PendingRewindPrompt = st.PendingRewindPrompt
+		}
+		return live
 	}
 	rt := m.runtimeMgr()
 	if rt == nil {
 		policy := m.cfg.CLIPolicies[agentType]
-		return &protocol.SessionLiveState{
+		return attachPendingRewind(&protocol.SessionLiveState{
 			AgentType: agentType,
 			SessionID: sessionID,
 			Status:    cs.rec.Status,
@@ -1744,14 +1795,14 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 				AvailableModels: []protocol.ModelOption{},
 			},
 			PendingInteractions: []protocol.PendingInteraction{},
-		}, nil
+		}), nil
 	}
 	openIfInactive := cs.mode != "local_tmux"
 	live, rpcErr := rt.GetSessionLiveState(ctx, agentType, sessionID, cs.rec.ProjectPath, openIfInactive)
 	if rpcErr == nil && live != nil && live.Config.RuntimeActive && live.Status != "" && live.Status != cs.rec.Status {
 		m.NotifySessionStateChanged(ctx, agentType, sessionID)
 	}
-	return live, rpcErr
+	return attachPendingRewind(live), rpcErr
 }
 
 func (m *Manager) SetSessionConfig(ctx context.Context, agentType, sessionID, projectPath string, patch runtime.ConfigPatch) (*protocol.SessionConfigState, *protocol.RPCError) {
@@ -2015,42 +2066,36 @@ func derivePromptTitle(input runtime.PromptInput) string {
 	return "New Session"
 }
 
-func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) *protocol.RPCError {
-	adapter, ok := m.adapters[agentType]
-	if !ok {
-		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
-	}
+func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SendPromptResponse, *protocol.RPCError) {
 	key := m.runs.Key(agentType, sessionID)
-	m.mu.RLock()
-	cs, ok := m.sessions[key]
-	m.mu.RUnlock()
-	if !ok {
-		return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "session not found"}
+	if !m.tryAcquireSessionOp(key) {
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "another session mutation is already in progress"}
 	}
-	if strings.TrimSpace(cs.rec.ProjectPath) == "" || !adapters.IsProjectPathAllowed(cs.rec.ProjectPath, m.cfg.AllowedRoots) {
-		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "session project path outside allowed_roots"}
+	defer m.releaseSessionOp(key)
+
+	cs, st, rpcErr := m.lookupSessionForAction(agentType, sessionID)
+	if rpcErr != nil {
+		return nil, rpcErr
 	}
-	rt := m.runtimeMgr()
-	hasActiveRuntime := false
-	if rt != nil {
-		if ov, ok := rt.OverlaySummary(agentType, sessionID); ok {
-			hasActiveRuntime = true
-			if ov.Status == "waiting_input" || ov.PendingInteractionCount > 0 {
-				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is waiting for interaction response; answer or abort first"}
-			}
-			if ov.Status == "running" {
-				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
-			}
-		} else if rt.IsSessionWaitingInput(agentType, sessionID) {
-			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is waiting for interaction response; answer or abort first"}
-		}
+	adapter := m.adapters[agentType]
+	if busyErr := m.checkSessionIdle(agentType, sessionID, cs); busyErr != nil {
+		return nil, busyErr
 	}
-	if (!hasActiveRuntime && cs.rec.Status == "running") || m.isSessionRunning(agentType, sessionID) {
-		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
+
+	// ACP lazy in-place rebind: user clicked Back earlier and is now sending the revised message.
+	if st != nil && st.PendingRewindBeforeSeq > 0 {
+		return m.executeACPRebindSend(ctx, agentType, sessionID, cs, st, text, attachments, patch)
 	}
+
+	// Compute next user message seq for pre-turn workspace checkpoint anchoring.
+	var nextUserSeq int64 = 1
+	if curMsgs, err := m.readFullDisplayMessages(agentType, sessionID, cs, st, true); err == nil && len(curMsgs) > 0 {
+		nextUserSeq = curMsgs[len(curMsgs)-1].Seq + 1
+	}
+
 	if cs.mode == "local_tmux" && cs.paneID != "" && m.tmux != nil {
 		if !m.tryAcquireTmuxOp(key) {
-			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session tmux operation already in progress"}
+			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session tmux operation already in progress"}
 		}
 		defer m.releaseTmuxOp(key)
 
@@ -2064,18 +2109,19 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 			matched, forbidden := m.verifyLiveTmuxPane(ctx, adapter, cs)
 			if forbidden {
 				m.clearStaleTmuxPane(key, cs.paneID)
-				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "tmux pane working directory outside allowed_roots"}
+				return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "tmux pane working directory outside allowed_roots"}
 			}
 			if matched {
 				if len(attachments) > 0 {
-					return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "attachments require native interactive runtime; switch to Native Takeover first"}
+					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "attachments require native interactive runtime; switch to Native Takeover first"}
 				}
+				m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
 				m.cancelGraceTimer(key)
 				if err := m.tmux.SendPrompt(ctx, cs.paneID, text); err != nil {
-					return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+					return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 				}
 				m.clearStaleRunning(key)
-				return nil
+				return &protocol.SendPromptResponse{OK: true}, nil
 			}
 			m.clearStaleTmuxPane(key, cs.paneID)
 		}
@@ -2085,27 +2131,50 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 	if rt := m.runtimeMgr(); rt != nil && rt.HasNativeDriver(agentType) {
 		input, rpcErr := m.resolvePromptInput(cs.rec.ProjectPath, text, attachments)
 		if rpcErr != nil {
-			return rpcErr
+			return nil, rpcErr
 		}
+		// If this is the first prompt on a mid-history ACP fork, inject its seeded context once.
+		clearSeed := false
+		if st != nil && st.PendingContextSeed {
+			if envelope := buildRebindContextEnvelope(parseHistoryPrefix(st.HistoryPrefixJSON)); envelope != "" {
+				if strings.TrimSpace(input.Text) != "" {
+					input.Text = envelope + "\n\n" + input.Text
+				} else {
+					input.Text = envelope
+				}
+				clearSeed = true
+			}
+		}
+		cpID := m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
 		m.cancelGraceTimer(key)
 		if rpcErr := rt.SendPrompt(ctx, agentType, sessionID, cs.rec.ProjectPath, input, patch); rpcErr != nil {
-			return rpcErr
+			if cpID != "" && m.state != nil {
+				if pruned, _ := m.state.PruneCheckpointsFromSeq(agentType, sessionID, nextUserSeq); len(pruned) > 0 {
+					if cpMgr := m.checkpointMgr(); cpMgr != nil {
+						cpMgr.DeleteRefs(ctx, cs.rec.ProjectPath, pruned)
+					}
+				}
+			}
+			return nil, rpcErr
+		}
+		if clearSeed && m.state != nil {
+			_ = m.state.ClearPendingContextSeed(agentType, sessionID)
 		}
 		if len(input.Images) > 0 || len(input.Files) > 0 {
 			m.recordAudit("send_prompt_attachments", "ok", fmt.Sprintf("agent=%s session=%s images=%d files=%d", agentType, sessionID, len(input.Images), len(input.Files)))
 		}
 		m.clearStaleRunning(key)
-		return nil
+		return &protocol.SendPromptResponse{OK: true}, nil
 	}
 
 	if len(attachments) > 0 {
-		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "attachments require native interactive runtime"}
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "attachments require native interactive runtime"}
 	}
 
 	// Fallback path: legacy one-shot CLI execution when native runtime is unavailable/disabled.
 	runCtx, ok := m.managedRunContext()
 	if !ok {
-		return &protocol.RPCError{Code: protocol.ErrInternal, Message: "session watcher is shutting down"}
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session watcher is shutting down"}
 	}
 	permMode := ""
 	if patch.PermissionMode != nil {
@@ -2116,8 +2185,9 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 		Policy:         m.cfg.CLIPolicies[agentType],
 	})
 	if err != nil {
-		return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 	}
+	m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
 	m.cancelGraceTimer(key)
 	if rpcErr := m.startManagedRun(key, cmd, func(_ error) {
 		if m.isStopping() || runCtx.Err() != nil {
@@ -2125,12 +2195,12 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 		}
 		m.scanAll(runCtx, false)
 	}); rpcErr != nil {
-		return rpcErr
+		return nil, rpcErr
 	}
 
 	m.clearStaleRunning(key)
 	m.markSessionRunning(runCtx, key)
-	return nil
+	return &protocol.SendPromptResponse{OK: true}, nil
 }
 
 func (m *Manager) markSessionRunning(ctx context.Context, key string) {

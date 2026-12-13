@@ -71,6 +71,46 @@ describe("canonicalWriteBytes", () => {
     );
   });
 
+  it("canonicalizes rewind_session and fork_session write payloads deterministically", () => {
+    const rewindOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-rw",
+        machine_id: "m-01",
+        action: "rewind_session",
+        issued_at: 1796220020,
+        nonce: "nonce-rw",
+        payload: {
+          restore_workspace: true,
+          rewind_conversation: true,
+          target_seq: 5,
+          session_id: "s-1",
+          agent: "codex",
+        },
+      })
+    );
+    expect(rewindOut).toBe(
+      `{"action":"rewind_session","issued_at":1796220020,"machine_id":"m-01","nonce":"nonce-rw","payload":{"agent":"codex","restore_workspace":true,"rewind_conversation":true,"session_id":"s-1","target_seq":5},"req_id":"req-rw"}`
+    );
+
+    const forkOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-fk",
+        machine_id: "m-01",
+        action: "fork_session",
+        issued_at: 1796220021,
+        nonce: "nonce-fk",
+        payload: {
+          at_seq: 4,
+          session_id: "s-1",
+          agent: "agy",
+        },
+      })
+    );
+    expect(forkOut).toBe(
+      `{"action":"fork_session","issued_at":1796220021,"machine_id":"m-01","nonce":"nonce-fk","payload":{"agent":"agy","at_seq":4,"session_id":"s-1"},"req_id":"req-fk"}`
+    );
+  });
+
   it("matches Go byte-for-byte for HTML chars, control chars, line separators, and UTF-16 key order", () => {
     const htmlOut = new TextDecoder().decode(
       canonicalWriteBytes({

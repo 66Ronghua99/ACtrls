@@ -103,7 +103,27 @@ func TestHelperACPServer(t *testing.T) {
 			write(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      json.RawMessage(env.ID),
-				"result":  map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{"loadSession": true}},
+				"result": map[string]any{
+					"protocolVersion": 1,
+					"agentCapabilities": map[string]any{
+						"loadSession":         true,
+						"sessionCapabilities": map[string]any{"fork": map[string]any{}},
+					},
+				},
+			})
+		case "session/fork":
+			var p struct {
+				SessionID string `json:"sessionId"`
+				CWD       string `json:"cwd"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(env.ID),
+				"result": map[string]any{
+					"sessionId":     p.SessionID + "-forked",
+					"configOptions": makeConfigOptions(),
+				},
 			})
 		case "session/list":
 			write(map[string]any{
@@ -528,5 +548,40 @@ func TestACPAvailableCommandsParsingAndLiveUpdates(t *testing.T) {
 	drv.handleNotification("session/update", liveParams)
 	if gotKey.SessionID != "s-early" || len(gotCmds) != 1 || gotCmds[0].Name != "compact" || gotCmds[0].InputHint != "[focus]" {
 		t.Fatalf("expected OnCommandsChanged callback with compact, got key=%+v cmds=%+v", gotKey, gotCmds)
+	}
+}
+
+func TestACPDriverForkSession(t *testing.T) {
+	if !parseACPInitSupportsFork(json.RawMessage(`{"agentCapabilities":{"sessionCapabilities":{"fork":{}}}}`)) {
+		t.Fatalf("expected camelCase fork capability parsed")
+	}
+	if !parseACPInitSupportsFork(json.RawMessage(`{"agent_capabilities":{"session_capabilities":{"fork":{}}}}`)) {
+		t.Fatalf("expected snake_case fork capability parsed")
+	}
+	if parseACPInitSupportsFork(json.RawMessage(`{"agentCapabilities":{"sessionCapabilities":{"list":{}}}}`)) {
+		t.Fatalf("expected missing fork capability to return false")
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	drv := NewACPDriver(ACPDriverOptions{
+		AgentType:      "agy",
+		DefaultBinary:  exe,
+		ACPArgs:        []string{"-test.run=TestHelperACPServer"},
+		ExtraEnv:       []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy"},
+		InitTimeout:    5 * time.Second,
+		RequestTimeout: 5 * time.Second,
+	})
+	defer drv.Shutdown(context.Background())
+
+	policy := config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true}
+	if drv.SupportsMidHistoryFork() {
+		t.Fatalf("ACP v1 driver must report SupportsMidHistoryFork() == false")
+	}
+	newID, err := drv.ForkSession(context.Background(), "acp-sess-1", "/tmp/proj", "", -1, policy)
+	if err != nil || newID != "acp-sess-1-forked" {
+		t.Fatalf("ACP ForkSession failed: newID=%q err=%v", newID, err)
 	}
 }

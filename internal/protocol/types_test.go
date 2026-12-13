@@ -346,6 +346,8 @@ func TestIsControlWriteAction(t *testing.T) {
 		ActionSetSessionConfig,
 		ActionRespondInteraction,
 		ActionTakeoverNative,
+		ActionRewindSession,
+		ActionForkSession,
 	}
 	for _, a := range writeActions {
 		if !IsControlWriteAction(a) {
@@ -359,6 +361,7 @@ func TestIsControlWriteAction(t *testing.T) {
 		ActionMarkRead,
 		ActionSetWatch,
 		ActionGitDiff,
+		ActionCheckpointDiff,
 		ActionFileTree,
 		ActionFileRead,
 		ActionTmuxTail,

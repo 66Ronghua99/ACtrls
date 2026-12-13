@@ -585,7 +585,7 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 
 	// SendPrompt with a short-lived RPC context that cancels right after SendPrompt returns.
 	rpcCtx, rpcCancel := context.WithCancel(context.Background())
-	if rpcErr := mgr.SendPrompt(rpcCtx, "codex", "r1", "continue work", nil, runtime.ConfigPatch{}); rpcErr != nil {
+	if _, rpcErr := mgr.SendPrompt(rpcCtx, "codex", "r1", "continue work", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt failed: %v", rpcErr)
 	}
 	rpcCancel()
@@ -598,7 +598,7 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 	}
 
 	// Second SendPrompt while running must fail with ErrSessionBusy.
-	busyErr := mgr.SendPrompt(context.Background(), "codex", "r1", "concurrent prompt", nil, runtime.ConfigPatch{})
+	_, busyErr := mgr.SendPrompt(context.Background(), "codex", "r1", "concurrent prompt", nil, runtime.ConfigPatch{})
 	if busyErr == nil || busyErr.Code != protocol.ErrSessionBusy {
 		t.Fatalf("expected ErrSessionBusy, got %+v", busyErr)
 	}
@@ -613,7 +613,7 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 
 	// Disallowed project root must be rejected even if cached.
 	cfg.AllowedRoots = []string{t.TempDir()}
-	forbidErr := mgr.SendPrompt(context.Background(), "codex", "r1", "blocked", nil, runtime.ConfigPatch{})
+	_, forbidErr := mgr.SendPrompt(context.Background(), "codex", "r1", "blocked", nil, runtime.ConfigPatch{})
 	if forbidErr == nil || forbidErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ErrPathForbidden for project outside allowed_roots, got %+v", forbidErr)
 	}
@@ -715,7 +715,7 @@ func TestWatcherStartNestedFSNotifyLiveAppendAndCleanShutdown(t *testing.T) {
 	}, "fsnotify detection of append inside newly created nested subdir")
 
 	// Start a managed background run so shutdown verifies AbortAll cleans up child processes.
-	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "s-new", "long task", nil, runtime.ConfigPatch{}); rpcErr != nil {
+	if _, rpcErr := mgr.SendPrompt(context.Background(), "codex", "s-new", "long task", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt during Start: %v", rpcErr)
 	}
 	runKey := mgr.runs.Key("codex", "s-new")
@@ -776,7 +776,7 @@ func TestWatcherPrunesDisappearedSessionsAndTmuxRouting(t *testing.T) {
 	}
 
 	// SendPrompt and AbortSession route through TmuxBridge for local_tmux sessions.
-	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "t1", "run tests", nil, runtime.ConfigPatch{}); rpcErr != nil {
+	if _, rpcErr := mgr.SendPrompt(context.Background(), "codex", "t1", "run tests", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("tmux SendPrompt: %v", rpcErr)
 	}
 	if rpcErr := mgr.AbortSession(context.Background(), "codex", "t1"); rpcErr != nil {
@@ -950,7 +950,7 @@ func TestWatcherStaleTmuxPaneTOCTOU(t *testing.T) {
 	}})
 
 	// 2. SendPrompt MUST NOT paste into zsh; must fall back cleanly to managed RunFollowUp.
-	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "st1", "rm -rf /not-for-shell", nil, runtime.ConfigPatch{}); rpcErr != nil {
+	if _, rpcErr := mgr.SendPrompt(context.Background(), "codex", "st1", "rm -rf /not-for-shell", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt fallback to managed failed: %+v", rpcErr)
 	}
 	mt.mu.Lock()
@@ -990,7 +990,7 @@ func TestWatcherStaleTmuxPaneTOCTOU(t *testing.T) {
 		Attached:       true,
 		ClientIdleSec:  2,
 	}})
-	forbidErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked", nil, runtime.ConfigPatch{})
+	_, forbidErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked", nil, runtime.ConfigPatch{})
 	if forbidErr == nil || forbidErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ErrPathForbidden when live tmux pane path is disallowed, got %+v", forbidErr)
 	}
@@ -1003,7 +1003,7 @@ func TestWatcherStaleTmuxPaneTOCTOU(t *testing.T) {
 	mgr.sessions[runKey] = cs
 	mgr.mu.Unlock()
 
-	emptyPathErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked empty path", nil, runtime.ConfigPatch{})
+	_, emptyPathErr := mgr.SendPrompt(context.Background(), "codex", "st1", "blocked empty path", nil, runtime.ConfigPatch{})
 	if emptyPathErr == nil || emptyPathErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ErrPathForbidden for empty ProjectPath, got %+v", emptyPathErr)
 	}
@@ -1053,7 +1053,7 @@ func TestWatcherSendPromptCancelsActiveGraceTimer(t *testing.T) {
 
 	// SendPrompt must cancel the active grace timer immediately.
 	start := time.Now()
-	if rpcErr := mgr.SendPrompt(ctx, "codex", "gc1", "follow up", nil, runtime.ConfigPatch{}); rpcErr != nil {
+	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "gc1", "follow up", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt failed: %+v", rpcErr)
 	}
 	mgr.graceWG.Wait()
@@ -1671,7 +1671,7 @@ func TestWatcherTmuxPaneDoesNotHijackOtherOrRemoteSessions(t *testing.T) {
 	}
 
 	// Sending a prompt to sess-remote-created MUST use managed CLI, NEVER tmux pane %2!
-	if rpcErr := mgr.SendPrompt(context.Background(), "codex", "sess-remote-created", "按照方案一", nil, runtime.ConfigPatch{}); rpcErr != nil {
+	if _, rpcErr := mgr.SendPrompt(context.Background(), "codex", "sess-remote-created", "按照方案一", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt to sess-remote-created failed: %+v", rpcErr)
 	}
 	waitForCondition(t, 3*time.Second, func() bool {
@@ -2097,7 +2097,7 @@ func TestWatcherNativeRuntimeAndTakeoverStickiness(t *testing.T) {
 	if _, rpcErr := mgr.SetSessionConfig(ctx, "codex", "native-1", projDir, runtime.ConfigPatch{PermissionMode: &full}); rpcErr != nil {
 		t.Fatalf("SetSessionConfig after takeover failed: %+v", rpcErr)
 	}
-	if rpcErr := mgr.SendPrompt(ctx, "codex", "native-1", "do native work", nil, runtime.ConfigPatch{}); rpcErr != nil {
+	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "native-1", "do native work", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt native failed: %+v", rpcErr)
 	}
 	if len(mt.sentPrompt) != 0 || len(drv.prompts) != 1 || drv.prompts[0] != "do native work" {
@@ -2191,7 +2191,7 @@ func TestWatcherStaleDiskRunningReconciledByRuntimeAndAbort(t *testing.T) {
 
 	// 3. SendPrompt must succeed now that stale running is cleared, and when turn finishes,
 	// authoritative native runtime status="idle" must override stale disk "running" on rescan!
-	if rpcErr := mgr.SendPrompt(ctx, "codex", "stale-1", "next prompt", nil, runtime.ConfigPatch{}); rpcErr != nil {
+	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "stale-1", "next prompt", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt after stale abort failed: %+v", rpcErr)
 	}
 	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "stale-1"}, "t1", nil)
@@ -2200,7 +2200,7 @@ func TestWatcherStaleDiskRunningReconciledByRuntimeAndAbort(t *testing.T) {
 	if len(list2) != 1 || list2[0].Status != "idle" {
 		t.Fatalf("expected authoritative runtime idle to override stale disk running, got %+v", list2)
 	}
-	if rpcErr := mgr.SendPrompt(ctx, "codex", "stale-1", "follow up", nil, runtime.ConfigPatch{}); rpcErr != nil {
+	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "stale-1", "follow up", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt while runtime idle (despite stale disk running) failed: %+v", rpcErr)
 	}
 
@@ -2211,7 +2211,7 @@ func TestWatcherStaleDiskRunningReconciledByRuntimeAndAbort(t *testing.T) {
 	if len(list3) != 1 || list3[0].Status != "error" {
 		t.Fatalf("expected status=error after process crash despite stale disk running, got %+v", list3)
 	}
-	if rpcErr := mgr.SendPrompt(ctx, "codex", "stale-1", "recover after crash", nil, runtime.ConfigPatch{}); rpcErr != nil {
+	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "stale-1", "recover after crash", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt after process crash failed: %+v", rpcErr)
 	}
 }
@@ -2351,13 +2351,13 @@ func TestWatcherMultimodalAttachmentsValidationAndBudget(t *testing.T) {
 	}
 	pngB64 := base64.StdEncoding.EncodeToString(pngBytes)
 
-	if rpcErr := mgr.SendPrompt(ctx, "codex", "mm-1", "spoof", []protocol.PromptAttachment{
+	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "mm-1", "spoof", []protocol.PromptAttachment{
 		{Type: "image", MIMEType: "image/jpeg", DataBase64: pngB64},
 	}, runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 		t.Fatalf("expected ERR_BAD_REQUEST for mismatched MIME, got %+v", rpcErr)
 	}
 
-	if rpcErr := mgr.SendPrompt(ctx, "codex", "mm-1", "padded", []protocol.PromptAttachment{
+	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "mm-1", "padded", []protocol.PromptAttachment{
 		{Type: "image", MIMEType: "image/png", DataBase64: pngB64[:8] + "\n\n\n" + pngB64[8:]},
 	}, runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 		t.Fatalf("expected ERR_BAD_REQUEST for newline-padded base64, got %+v", rpcErr)
@@ -2367,11 +2367,11 @@ func TestWatcherMultimodalAttachmentsValidationAndBudget(t *testing.T) {
 	for i := range tooMany {
 		tooMany[i] = protocol.PromptAttachment{Type: "image", MIMEType: "image/png", DataBase64: pngB64}
 	}
-	if rpcErr := mgr.SendPrompt(ctx, "codex", "mm-1", "", tooMany, runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "mm-1", "", tooMany, runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 		t.Fatalf("expected ERR_BAD_REQUEST for >4 images, got %+v", rpcErr)
 	}
 
-	if rpcErr := mgr.SendPrompt(ctx, "codex", "mm-1", "read env", []protocol.PromptAttachment{
+	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "mm-1", "read env", []protocol.PromptAttachment{
 		{Type: "project_file", Path: ".env"},
 	}, runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ERR_PATH_FORBIDDEN for .env attachment, got %+v", rpcErr)
@@ -2385,7 +2385,7 @@ func TestWatcherMultimodalAttachmentsValidationAndBudget(t *testing.T) {
 		{Type: "project_file", Path: "f4.txt"},
 		{Type: "project_file", Path: "f5.txt"},
 	}
-	if rpcErr := mgr.SendPrompt(ctx, "codex", "mm-1", "", atts, runtime.ConfigPatch{}); rpcErr != nil {
+	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "mm-1", "", atts, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("expected valid multimodal prompt to succeed, got %+v", rpcErr)
 	}
 	drv.mu.Lock()

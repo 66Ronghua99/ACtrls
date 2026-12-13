@@ -4,6 +4,7 @@ import {
   ACtrlsClient,
   VaultKeyManager,
   type MachineInfo,
+  type SessionReboundEvent,
   type SessionSummary,
 } from "@actrls/protocol";
 import { LoginView } from "./components/LoginView.js";
@@ -92,6 +93,12 @@ export function App() {
   const [createdSessionForDesktop, setCreatedSessionForDesktop] = useState<SessionSummary | null>(
     null
   );
+  const [reboundEvent, setReboundEvent] = useState<{
+    oldKey: string;
+    next: SessionSummary;
+    seq: number;
+  } | null>(null);
+  const reboundSeqRef = useRef(0);
 
   const [nav, setNav] = useState<WorkspaceNavState>(() =>
     typeof window !== "undefined" ? parseNavFromHash(window.location.hash) : initialNavState()
@@ -350,6 +357,29 @@ export function App() {
     void refreshAll();
   }, [refreshAll]);
 
+  const handleSessionRebound = useCallback((oldSessionKey: string, nextSummary: SessionSummary) => {
+    const newKey = sessionCompositeKey(nextSummary);
+    const machineId = nextSummary.machine_id;
+    setSessionsByMachine((prev) => {
+      const existing = prev[machineId] ?? [];
+      const filtered = existing.filter(
+        (s) => sessionCompositeKey(s) !== oldSessionKey && sessionCompositeKey(s) !== newKey
+      );
+      return {
+        ...prev,
+        [machineId]: [nextSummary, ...filtered],
+      };
+    });
+    setFallbackActiveSession((prev) =>
+      prev && sessionCompositeKey(prev) === oldSessionKey ? nextSummary : prev
+    );
+    setNav((prev) =>
+      prev.activeSessionKey === oldSessionKey ? { ...prev, activeSessionKey: newKey } : prev
+    );
+    reboundSeqRef.current += 1;
+    setReboundEvent({ oldKey: oldSessionKey, next: nextSummary, seq: reboundSeqRef.current });
+  }, []);
+
   const handleUnauthorized = useCallback(() => {
     refreshEpochRef.current += 1;
     refreshQueuedEpochRef.current = null;
@@ -437,6 +467,20 @@ export function App() {
           if (applySessionUpdatedEvent(frame.machine_id, frame.payload)) {
             return;
           }
+        } else if (frame.action === "session.rebound") {
+          const ev = frame.payload as Partial<SessionReboundEvent> | undefined;
+          if (
+            ev &&
+            typeof ev.machine_id === "string" &&
+            typeof ev.agent_type === "string" &&
+            typeof ev.old_session_id === "string" &&
+            ev.summary &&
+            typeof ev.summary.session_id === "string"
+          ) {
+            const oldKey = `${ev.machine_id}:${ev.agent_type}:${ev.old_session_id}`;
+            handleSessionRebound(oldKey, ev.summary);
+            return;
+          }
         } else if (frame.action === "machine.status") {
           const cameOnline = applyMachineStatusEvent(frame.machine_id, frame.payload);
           if (!cameOnline) {
@@ -517,6 +561,7 @@ export function App() {
     scheduleRefresh,
     applySessionUpdatedEvent,
     applyMachineStatusEvent,
+    handleSessionRebound,
   ]);
 
   const allSessions = useMemo(
@@ -741,6 +786,8 @@ export function App() {
           onRequestUnlock={() => setShowUnlock(true)}
           onLogout={() => void handleLogout()}
           onSessionChanged={handleSessionChanged}
+          onSessionRebound={handleSessionRebound}
+          reboundEvent={reboundEvent}
           syncGeneration={syncGeneration}
           externalOpenSession={createdSessionForDesktop}
           onConsumeExternalOpenSession={() => setCreatedSessionForDesktop(null)}
@@ -815,6 +862,7 @@ export function App() {
                 onTogglePin={(s) => void handleTogglePin(s)}
                 onRequestUnlock={() => setShowUnlock(true)}
                 onSessionChanged={handleSessionChanged}
+                onSessionRebound={handleSessionRebound}
                 syncGeneration={syncGeneration}
               />
             </div>

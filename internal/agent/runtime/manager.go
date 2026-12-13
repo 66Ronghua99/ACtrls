@@ -757,6 +757,158 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath stri
 	return sessionID, &cfg, nil
 }
 
+// SupportsNativeRevert reports whether agentType's driver supports native in-place conversation truncation.
+func (m *Manager) SupportsNativeRevert(agentType string) bool {
+	d, ok := m.drivers[agentType]
+	if !ok {
+		return false
+	}
+	_, ok = d.(RevertableDriver)
+	return ok
+}
+
+// CloseSession cleanly closes an open native session and removes it from the runtime pool.
+func (m *Manager) CloseSession(ctx context.Context, agentType, sessionID string) {
+	d, ok := m.drivers[agentType]
+	if !ok {
+		return
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	if ms, exists := m.sessions[key]; exists {
+		if ms.streamTimer != nil {
+			ms.streamTimer.Stop()
+		}
+		delete(m.sessions, key)
+	}
+	m.mu.Unlock()
+	closeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_ = d.CloseSession(closeCtx, sessionID)
+}
+
+// OpenNewEmptySession opens a fresh interactive session without immediately sending a prompt.
+// Used by ACP lazy in-place rebind and mid-history seeded forks.
+func (m *Manager) OpenNewEmptySession(ctx context.Context, agentType, projectPath string, patch ConfigPatch) (string, *protocol.SessionConfigState, *protocol.RPCError) {
+	if rpcErr := m.validatePatch(agentType, patch); rpcErr != nil {
+		return "", nil, rpcErr
+	}
+	d, ok := m.drivers[agentType]
+	if !ok {
+		return "", nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "native runtime not registered for " + agentType}
+	}
+	policy := m.policyFor(agentType)
+	if !d.Available(policy) {
+		return "", nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "cli binary not available for " + agentType}
+	}
+	if patch.PermissionMode == nil {
+		defPerm := normalizePermissionMode("", policy)
+		patch.PermissionMode = &defPerm
+	}
+	snap, err := d.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   agentType,
+		ProjectPath: projectPath,
+		CreateNew:   true,
+		Patch:       patch,
+		Policy:      policy,
+	})
+	if err != nil {
+		return "", nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+	sessionID := strings.TrimSpace(snap.SessionID)
+	if sessionID == "" {
+		return "", nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "driver returned empty session id"}
+	}
+	cfg := m.normalizeSessionConfig(agentType, snap.Config, policy)
+	cfg.RuntimeActive = true
+
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	m.sessions[key] = &managedSession{
+		key:          key,
+		projectPath:  projectPath,
+		config:       cfg,
+		commands:     cloneSlashCommands(snap.Commands),
+		status:       "idle",
+		pending:      make(map[string]protocol.PendingInteraction),
+		resolving:    make(map[string]bool),
+		lastActiveAt: m.now(),
+	}
+	m.mu.Unlock()
+
+	m.persistConfig(agentType, sessionID, patch)
+	return sessionID, &cfg, nil
+}
+
+// RevertSession invokes native in-place history truncation on drivers implementing RevertableDriver.
+func (m *Manager) RevertSession(ctx context.Context, agentType, sessionID, projectPath, beforeTurnID string, userTurnIndex int) *protocol.RPCError {
+	d, ok := m.drivers[agentType]
+	if !ok {
+		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "native runtime not registered for " + agentType}
+	}
+	rd, ok := d.(RevertableDriver)
+	if !ok {
+		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: agentType + " does not support native session revert"}
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	if cur, exists := m.sessions[key]; exists {
+		if cur.status == "running" || cur.status == "waiting_input" || len(cur.pending) > 0 {
+			m.mu.Unlock()
+			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "cannot revert while session is running or awaiting input"}
+		}
+	}
+	m.mu.Unlock()
+
+	policy := m.policyFor(agentType)
+	if err := rd.RevertSession(ctx, sessionID, projectPath, beforeTurnID, userTurnIndex, policy); err != nil {
+		return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+
+	m.mu.Lock()
+	if cur, exists := m.sessions[key]; exists {
+		cur.status = "idle"
+		cur.activity = nil
+		cur.streamingBuf.Reset()
+		cur.lastActiveAt = m.now()
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+// ForkSession invokes native ForkableDriver (`thread/fork` or ACP `session/fork`).
+// When midHistory is true and the driver does not support mid-history native forking,
+// it returns ("", false, nil) so the caller can fall back to a context-seeded fork.
+func (m *Manager) ForkSession(ctx context.Context, agentType, sessionID, projectPath, lastTurnID string, userTurnIndex int, midHistory bool) (string, bool, *protocol.RPCError) {
+	d, ok := m.drivers[agentType]
+	if !ok {
+		return "", false, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "native runtime not registered for " + agentType}
+	}
+	fd, ok := d.(ForkableDriver)
+	if !ok {
+		return "", false, nil
+	}
+	if midHistory && !fd.SupportsMidHistoryFork() {
+		return "", false, nil
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	if cur, exists := m.sessions[key]; exists {
+		if cur.status == "running" || cur.status == "waiting_input" || len(cur.pending) > 0 {
+			m.mu.Unlock()
+			return "", false, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "cannot fork while session is running or awaiting input"}
+		}
+	}
+	m.mu.Unlock()
+
+	policy := m.policyFor(agentType)
+	newID, err := fd.ForkSession(ctx, sessionID, projectPath, lastTurnID, userTurnIndex, policy)
+	if err != nil {
+		return "", false, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+	return newID, true, nil
+}
+
 // SendPrompt dispatches a user prompt to an existing session via its native driver.
 func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectPath string, input PromptInput, patch ConfigPatch) *protocol.RPCError {
 	if !input.HasContent() {

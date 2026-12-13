@@ -1,0 +1,516 @@
+package watcher
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cory/actrls/internal/agent/adapters"
+	"github.com/cory/actrls/internal/agent/checkpoint"
+	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/agent/guard"
+	"github.com/cory/actrls/internal/agent/runtime"
+	"github.com/cory/actrls/internal/agent/store"
+	"github.com/cory/actrls/internal/protocol"
+)
+
+type stubRewindAdapter struct {
+	name       string
+	watchRoots []string
+	mu         sync.Mutex
+	records    map[string]adapters.SessionRecord
+}
+
+func (a *stubRewindAdapter) Name() string        { return a.name }
+func (a *stubRewindAdapter) BinaryName() string  { return a.name }
+func (a *stubRewindAdapter) WatchRoots() []string { return a.watchRoots }
+func (a *stubRewindAdapter) Discover(_ context.Context, _ []string) ([]adapters.SessionRecord, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]adapters.SessionRecord, 0, len(a.records))
+	for _, r := range a.records {
+		out = append(out, r)
+	}
+	return out, nil
+}
+func (a *stubRewindAdapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.records[filePath]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	cp := r
+	cp.Messages = append([]protocol.ContentMessage(nil), r.Messages...)
+	return &cp, nil
+}
+func (a *stubRewindAdapter) RunFollowUp(_ context.Context, _ adapters.SessionRecord, _ string, _ adapters.PromptOptions) (*exec.Cmd, error) {
+	return nil, os.ErrInvalid
+}
+func (a *stubRewindAdapter) RunNewSession(_ context.Context, _, _ string, _ adapters.PromptOptions) (*exec.Cmd, error) {
+	return nil, os.ErrInvalid
+}
+
+type stubRewindDriver struct {
+	agentType          string
+	supportsRevert     bool
+	supportsMidFork    bool
+	mu                 sync.Mutex
+	cb                 runtime.DriverCallbacks
+	nextID             int
+	prompts            map[string][]runtime.PromptInput
+	reverts            []string
+	forks              []string
+	closed             []string
+	onRevertTruncateFn func(sessionID string, userTurnIdx int)
+	onSendRecordFn     func(sessionID string, input runtime.PromptInput)
+}
+
+func (d *stubRewindDriver) AgentType() string                        { return d.agentType }
+func (d *stubRewindDriver) Available(_ config.CLIPolicy) bool        { return true }
+func (d *stubRewindDriver) SetCallbacks(cb runtime.DriverCallbacks) {
+	d.mu.Lock()
+	d.cb = cb
+	d.mu.Unlock()
+}
+func (d *stubRewindDriver) EvictIdleProcess(_ context.Context, _ time.Duration) {}
+func (d *stubRewindDriver) Shutdown(_ context.Context) error         { return nil }
+func (d *stubRewindDriver) RespondInteraction(_ context.Context, _ string, _ runtime.InteractionResponse) error {
+	return nil
+}
+func (d *stubRewindDriver) CancelTurn(_ context.Context, _ string) error { return nil }
+func (d *stubRewindDriver) ListCatalog(_ context.Context, _ config.CLIPolicy, _ string) (*protocol.CLICatalog, error) {
+	return &protocol.CLICatalog{AgentType: d.agentType, NativeSupported: true}, nil
+}
+func (d *stubRewindDriver) OpenSession(_ context.Context, req runtime.OpenSessionRequest) (*runtime.ActiveSessionSnapshot, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	sid := req.SessionID
+	if req.CreateNew || sid == "" {
+		d.nextID++
+		sid = d.agentType + "-new-" + string(rune('0'+d.nextID))
+	}
+	return &runtime.ActiveSessionSnapshot{
+		SessionID: sid,
+		Config:    protocol.SessionConfigState{PermissionMode: "default", RuntimeActive: true},
+	}, nil
+}
+func (d *stubRewindDriver) UpdateConfig(_ context.Context, _ string, _ runtime.ConfigPatch, _ config.CLIPolicy) (*protocol.SessionConfigState, error) {
+	return &protocol.SessionConfigState{PermissionMode: "default", RuntimeActive: true}, nil
+}
+func (d *stubRewindDriver) SendPrompt(_ context.Context, sessionID string, input runtime.PromptInput, _ *runtime.ConfigPatch, _ config.CLIPolicy) error {
+	d.mu.Lock()
+	if d.prompts == nil {
+		d.prompts = make(map[string][]runtime.PromptInput)
+	}
+	d.prompts[sessionID] = append(d.prompts[sessionID], input)
+	fn := d.onSendRecordFn
+	cb := d.cb
+	d.mu.Unlock()
+	if fn != nil {
+		fn(sessionID, input)
+	}
+	if cb.OnTurnFinished != nil {
+		cb.OnTurnFinished(runtime.SessionKey{AgentType: d.agentType, SessionID: sessionID}, "turn-done", nil)
+	}
+	return nil
+}
+func (d *stubRewindDriver) CloseSession(_ context.Context, sessionID string) error {
+	d.mu.Lock()
+	d.closed = append(d.closed, sessionID)
+	d.mu.Unlock()
+	return nil
+}
+func (d *stubRewindDriver) SupportsMidHistoryFork() bool { return d.supportsMidFork }
+func (d *stubRewindDriver) ForkSession(_ context.Context, sessionID, _, lastTurnID string, userTurnIdx int, _ config.CLIPolicy) (string, error) {
+	d.mu.Lock()
+	d.nextID++
+	newID := sessionID + "-fork-" + string(rune('0'+d.nextID))
+	d.forks = append(d.forks, sessionID+"->"+newID+":"+lastTurnID)
+	d.mu.Unlock()
+	return newID, nil
+}
+
+type stubCodexRewindDriver struct {
+	*stubRewindDriver
+}
+
+func (d *stubCodexRewindDriver) RevertSession(_ context.Context, sessionID, _, beforeTurnID string, userTurnIdx int, _ config.CLIPolicy) error {
+	d.mu.Lock()
+	d.reverts = append(d.reverts, sessionID+":"+beforeTurnID)
+	fn := d.onRevertTruncateFn
+	d.mu.Unlock()
+	if fn != nil {
+		fn(sessionID, userTurnIdx)
+	}
+	return nil
+}
+
+func newTestCheckpointGuard(t *testing.T, root string) *guard.Guard {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	cfg := &config.Config{
+		MachineID:    "m-rw",
+		OwnerPubKey:  base64.StdEncoding.EncodeToString(pub),
+		Mode:         config.ModeControl,
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"agy", "codex"},
+	}
+	g, err := guard.New(cfg, filepath.Join(t.TempDir(), "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	return g
+}
+
+func TestACPRewindLazyInPlaceRebindWorkspaceRestoreAndFork(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "plain-proj")
+	watchRoot := filepath.Join(root, "transcripts")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+	if err := os.MkdirAll(watchRoot, 0o755); err != nil {
+		t.Fatalf("mkdir watchRoot: %v", err)
+	}
+	mainFile := filepath.Join(proj, "app.go")
+	if err := os.WriteFile(mainFile, []byte("v1\n"), 0o644); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	s1File := filepath.Join(watchRoot, "s1.jsonl")
+	_ = os.WriteFile(s1File, []byte("stub"), 0o644)
+
+	st, err := store.Open(filepath.Join(root, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m-rw",
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"agy"},
+	}
+	g := newTestCheckpointGuard(t, root)
+	cpMgr := checkpoint.NewManager(filepath.Join(root, "checkpoints"), cfg.EffectiveCheckpoints(), g, nil)
+
+	adp := &stubRewindAdapter{
+		name:       "agy",
+		watchRoots: []string{watchRoot},
+		records: map[string]adapters.SessionRecord{
+			s1File: {
+				AgentType:   "agy",
+				SessionID:   "s1",
+				Title:       "Original Title",
+				ProjectPath: proj,
+				FilePath:    s1File,
+				Status:      "idle",
+				UpdatedAt:   1000,
+				Messages: []protocol.ContentMessage{
+					{Seq: 1, Role: "user", Markdown: "first prompt", Timestamp: 100, Origin: "remote"},
+					{Seq: 2, Role: "assistant", Markdown: "first answer", Timestamp: 101, Origin: "local"},
+					{Seq: 3, Role: "user", Markdown: "bad prompt", Timestamp: 102, Origin: "remote"},
+					{Seq: 4, Role: "assistant", Markdown: "bad answer", Timestamp: 103, Origin: "local"},
+				},
+				LatestUserSeq:           3,
+				LatestAssistantSeq:      4,
+				LatestAssistantMarkdown: "bad answer",
+			},
+		},
+	}
+
+	var evMu sync.Mutex
+	var reboundEvents []protocol.SessionReboundEvent
+	mgr := NewManager(cfg, st, nil, []adapters.AgentAdapter{adp}, func(_ context.Context, event string, payload any) error {
+		if event == "session.rebound" {
+			if ev, ok := payload.(protocol.SessionReboundEvent); ok {
+				evMu.Lock()
+				reboundEvents = append(reboundEvents, ev)
+				evMu.Unlock()
+			}
+		}
+		return nil
+	})
+	mgr.SetCheckpoints(cpMgr)
+
+	drv := &stubRewindDriver{
+		agentType:       "agy",
+		supportsMidFork: false,
+		onSendRecordFn: func(sid string, input runtime.PromptInput) {
+			f := filepath.Join(watchRoot, sid+".jsonl")
+			_ = os.WriteFile(f, []byte("stub"), 0o644)
+			adp.mu.Lock()
+			adp.records[f] = adapters.SessionRecord{
+				AgentType:   "agy",
+				SessionID:   sid,
+				Title:       adapters.TruncatePreview(input.Text, 60),
+				ProjectPath: proj,
+				FilePath:    f,
+				Status:      "idle",
+				UpdatedAt:   2000,
+				Messages: []protocol.ContentMessage{
+					{Seq: 1, Role: "user", Markdown: input.Text, Timestamp: 200, Origin: "remote"},
+					{Seq: 2, Role: "assistant", Markdown: "revised answer", Timestamp: 201, Origin: "local"},
+				},
+				LatestUserSeq:           1,
+				LatestAssistantSeq:      2,
+				LatestAssistantMarkdown: "revised answer",
+			}
+			adp.mu.Unlock()
+		},
+	}
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{})
+	defer rtMgr.Shutdown(context.Background())
+	mgr.SetRuntime(rtMgr)
+
+	ctx := context.Background()
+	mgr.InitBaseline(ctx)
+	_ = st.SetPinned("agy", "s1", true)
+
+	// Record a pre_turn checkpoint for seq=3 while app.go is "v1\n", then modify app.go to "v2-broken\n".
+	cpID := mgr.capturePreTurnCheckpoint(ctx, "agy", "s1", proj, 3)
+	if cpID == "" {
+		t.Fatalf("expected pre_turn checkpoint captured on non-git project")
+	}
+	if err := os.WriteFile(mainFile, []byte("v2-broken\n"), 0o644); err != nil {
+		t.Fatalf("write app.go v2: %v", err)
+	}
+
+	// 1. ReadMessages annotates HasCheckpoint on seq=3.
+	msgs, err := mgr.ReadMessages(ctx, "agy", "s1", 0, 50)
+	if err != nil || len(msgs) != 4 || !msgs[2].HasCheckpoint {
+		t.Fatalf("expected HasCheckpoint on seq=3: %+v err=%v", msgs, err)
+	}
+
+	// 2. CheckpointDiff reports app.go modified.
+	diffResp, rpcErr := mgr.CheckpointDiff(ctx, "agy", "s1", 3)
+	if rpcErr != nil || !diffResp.Available || len(diffResp.Files) != 1 || diffResp.Files[0].Path != "app.go" {
+		t.Fatalf("unexpected CheckpointDiff: %+v err=%v", diffResp, rpcErr)
+	}
+
+	// 3. RewindSession(conv=true, ws=true) sets pending rewind + restores app.go to v1 + returns pre_restore ID.
+	rwResp, rpcErr := mgr.RewindSession(ctx, protocol.RewindSessionPayload{
+		Agent:              "agy",
+		SessionID:          "s1",
+		TargetSeq:          3,
+		RewindConversation: true,
+		RestoreWorkspace:   true,
+	})
+	if rpcErr != nil || !rwResp.ConversationRewound || !rwResp.PendingRebind || !rwResp.WorkspaceRestored || rwResp.RestoredPromptText != "bad prompt" || rwResp.PreRestoreCheckpointID == "" {
+		t.Fatalf("unexpected RewindSession response: %+v err=%v", rwResp, rpcErr)
+	}
+	gotFile, _ := os.ReadFile(mainFile)
+	if string(gotFile) != "v1\n" {
+		t.Fatalf("expected app.go restored to v1, got %q", string(gotFile))
+	}
+
+	// 4. ReadMessages truncates to < 3, GetSessionLiveState exposes pending rewind.
+	truncMsgs, _ := mgr.ReadMessages(ctx, "agy", "s1", 0, 50)
+	if len(truncMsgs) != 2 {
+		t.Fatalf("expected 2 visible messages during pending rewind, got %+v", truncMsgs)
+	}
+	live, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "s1")
+	if rpcErr != nil || live.PendingRewindBeforeSeq != 3 || live.PendingRewindPrompt != "bad prompt" {
+		t.Fatalf("expected pending rewind in live state: %+v err=%v", live, rpcErr)
+	}
+
+	// 5. Undo workspace restore brings back v2-broken, then cancel pending rewind restores 4 messages.
+	undoResp, rpcErr := mgr.RewindSession(ctx, protocol.RewindSessionPayload{
+		Agent:               "agy",
+		SessionID:           "s1",
+		RestoreCheckpointID: rwResp.PreRestoreCheckpointID,
+	})
+	if rpcErr != nil || !undoResp.WorkspaceRestored {
+		t.Fatalf("undo workspace restore failed: %+v err=%v", undoResp, rpcErr)
+	}
+	gotFile, _ = os.ReadFile(mainFile)
+	if string(gotFile) != "v2-broken\n" {
+		t.Fatalf("expected undo restore to bring back v2-broken, got %q", string(gotFile))
+	}
+	if _, rpcErr := mgr.RewindSession(ctx, protocol.RewindSessionPayload{
+		Agent:               "agy",
+		SessionID:           "s1",
+		CancelPendingRewind: true,
+	}); rpcErr != nil {
+		t.Fatalf("cancel pending rewind failed: %v", rpcErr)
+	}
+	fullAgain, _ := mgr.ReadMessages(ctx, "agy", "s1", 0, 50)
+	if len(fullAgain) != 4 {
+		t.Fatalf("expected 4 messages after cancel, got %d", len(fullAgain))
+	}
+
+	// 6. Rewind again and SendPrompt -> triggers transparent ACP in-place rebind to S2!
+	_, rpcErr = mgr.RewindSession(ctx, protocol.RewindSessionPayload{
+		Agent:              "agy",
+		SessionID:          "s1",
+		TargetSeq:          3,
+		RewindConversation: true,
+	})
+	if rpcErr != nil {
+		t.Fatalf("second RewindSession failed: %v", rpcErr)
+	}
+	sendResp, rpcErr := mgr.SendPrompt(ctx, "agy", "s1", "better prompt", nil, runtime.ConfigPatch{})
+	if rpcErr != nil || sendResp == nil || sendResp.ReboundSessionID == "" || sendResp.ReboundSessionID == "s1" {
+		t.Fatalf("expected rebound session ID from SendPrompt: %+v err=%v", sendResp, rpcErr)
+	}
+	s2 := sendResp.ReboundSessionID
+
+	// Verify S2 received <actrls_rebind_context> containing turn 1, but ReadMessages strips the envelope!
+	drv.mu.Lock()
+	sentToS2 := drv.prompts[s2]
+	drv.mu.Unlock()
+	if len(sentToS2) != 1 || !strings.Contains(sentToS2[0].Text, rebindContextStartTag) || !strings.Contains(sentToS2[0].Text, "first answer") || !strings.Contains(sentToS2[0].Text, "better prompt") {
+		t.Fatalf("unexpected prompt injected to S2: %+v", sentToS2)
+	}
+
+	// Rescan so S2's disk transcript is loaded, then check ListSessions hides S1 and keeps S2 pinned with Original Title!
+	mgr.scanAll(ctx, false)
+	list, err := mgr.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(list) != 1 || list[0].SessionID != s2 || !list[0].Pinned || list[0].Title != "Original Title" {
+		t.Fatalf("expected only S2 visible, pinned, with Original Title; got %+v", list)
+	}
+	s2Msgs, err := mgr.ReadMessages(ctx, "agy", s2, 0, 50)
+	if err != nil || len(s2Msgs) != 4 || s2Msgs[2].Markdown != "better prompt" || strings.Contains(s2Msgs[2].Markdown, rebindContextStartTag) {
+		t.Fatalf("expected merged clean timeline on S2, got %+v err=%v", s2Msgs, err)
+	}
+	evMu.Lock()
+	if len(reboundEvents) != 1 || reboundEvents[0].OldSessionID != "s1" || reboundEvents[0].NewSessionID != s2 {
+		evMu.Unlock()
+		t.Fatalf("expected session.rebound event, got %+v", reboundEvents)
+	}
+	evMu.Unlock()
+
+	// 7. ACP Tail Fork uses native session/fork, while ACP Mid-History Fork uses seeded session keeping S2 visible.
+	tailFork, rpcErr := mgr.ForkSession(ctx, protocol.ForkSessionPayload{Agent: "agy", SessionID: s2})
+	if rpcErr != nil || !tailFork.Native || tailFork.Summary.SessionID == "" {
+		t.Fatalf("expected native ACP tail fork: %+v err=%v", tailFork, rpcErr)
+	}
+	midFork, rpcErr := mgr.ForkSession(ctx, protocol.ForkSessionPayload{Agent: "agy", SessionID: s2, AtSeq: 2})
+	if rpcErr != nil || midFork.Native || midFork.Summary.SessionID == "" {
+		t.Fatalf("expected seeded ACP mid-history fork: %+v err=%v", midFork, rpcErr)
+	}
+	midMsgs, _ := mgr.ReadMessages(ctx, "agy", midFork.Summary.SessionID, 0, 50)
+	if len(midMsgs) != 2 {
+		t.Fatalf("expected 2 prefix messages on mid-history fork, got %+v", midMsgs)
+	}
+	// First prompt on mid-history fork injects context once.
+	if _, rpcErr := mgr.SendPrompt(ctx, "agy", midFork.Summary.SessionID, "explore branch", nil, runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt on mid-history fork: %v", rpcErr)
+	}
+	drv.mu.Lock()
+	forkPrompts := drv.prompts[midFork.Summary.SessionID]
+	drv.mu.Unlock()
+	if len(forkPrompts) != 1 || !strings.Contains(forkPrompts[0].Text, rebindContextStartTag) || !strings.Contains(forkPrompts[0].Text, "explore branch") {
+		t.Fatalf("expected context seeded on first prompt of mid-history fork: %+v", forkPrompts)
+	}
+}
+
+func TestCodexNativeRevertAndMidHistoryFork(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "codex-proj")
+	watchRoot := filepath.Join(root, "codex-sessions")
+	_ = os.MkdirAll(proj, 0o755)
+	_ = os.MkdirAll(watchRoot, 0o755)
+	c1File := filepath.Join(watchRoot, "c1.jsonl")
+	_ = os.WriteFile(c1File, []byte("stub"), 0o644)
+
+	st, err := store.Open(filepath.Join(root, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m-cdx",
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"codex"},
+	}
+	adp := &stubRewindAdapter{
+		name:       "codex",
+		watchRoots: []string{watchRoot},
+		records: map[string]adapters.SessionRecord{
+			c1File: {
+				AgentType:   "codex",
+				SessionID:   "c1",
+				Title:       "Codex Session",
+				ProjectPath: proj,
+				FilePath:    c1File,
+				Status:      "idle",
+				UpdatedAt:   1000,
+				Messages: []protocol.ContentMessage{
+					{Seq: 1, Role: "user", Markdown: "turn 0", TurnID: "t-0", Timestamp: 100, Origin: "remote"},
+					{Seq: 2, Role: "assistant", Markdown: "ans 0", TurnID: "t-0", Timestamp: 101, Origin: "local"},
+					{Seq: 3, Role: "user", Markdown: "turn 1", TurnID: "t-1", Timestamp: 102, Origin: "remote"},
+					{Seq: 4, Role: "assistant", Markdown: "ans 1", TurnID: "t-1", Timestamp: 103, Origin: "local"},
+				},
+				LatestUserSeq:           3,
+				LatestAssistantSeq:      4,
+				LatestAssistantMarkdown: "ans 1",
+			},
+		},
+	}
+
+	mgr := NewManager(cfg, st, nil, []adapters.AgentAdapter{adp}, nil)
+	baseDrv := &stubRewindDriver{
+		agentType:       "codex",
+		supportsRevert:  true,
+		supportsMidFork: true,
+		onRevertTruncateFn: func(_ string, _ int) {
+			adp.mu.Lock()
+			rec := adp.records[c1File]
+			rec.Messages = rec.Messages[:2]
+			rec.LatestUserSeq = 1
+			rec.LatestAssistantSeq = 2
+			rec.LatestAssistantMarkdown = "ans 0"
+			adp.records[c1File] = rec
+			adp.mu.Unlock()
+		},
+	}
+	codexDrv := &stubCodexRewindDriver{stubRewindDriver: baseDrv}
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{codexDrv}, runtime.ManagerCallbacks{})
+	defer rtMgr.Shutdown(context.Background())
+	mgr.SetRuntime(rtMgr)
+
+	ctx := context.Background()
+	mgr.InitBaseline(ctx)
+
+	// 1. Mid-history Codex fork is native and passes lastTurnId="t-0".
+	fk, rpcErr := mgr.ForkSession(ctx, protocol.ForkSessionPayload{Agent: "codex", SessionID: "c1", AtSeq: 2})
+	if rpcErr != nil || !fk.Native {
+		t.Fatalf("expected native codex mid-history fork: %+v err=%v", fk, rpcErr)
+	}
+	if len(baseDrv.forks) != 1 || !strings.HasSuffix(baseDrv.forks[0], ":t-0") {
+		t.Fatalf("expected lastTurnId=t-0 in codex fork, got %+v", baseDrv.forks)
+	}
+
+	// 2. Codex RewindConversation calls native thread/revert in place (PendingRebind=false).
+	rw, rpcErr := mgr.RewindSession(ctx, protocol.RewindSessionPayload{
+		Agent:              "codex",
+		SessionID:          "c1",
+		TargetSeq:          3,
+		RewindConversation: true,
+	})
+	if rpcErr != nil || !rw.ConversationRewound || rw.PendingRebind || rw.RestoredPromptText != "turn 1" {
+		t.Fatalf("unexpected codex rewind response: %+v err=%v", rw, rpcErr)
+	}
+	if len(baseDrv.reverts) != 1 || baseDrv.reverts[0] != "c1:t-1" {
+		t.Fatalf("expected codex revert before t-1, got %+v", baseDrv.reverts)
+	}
+	msgs, _ := mgr.ReadMessages(ctx, "codex", "c1", 0, 50)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages after native codex revert, got %+v", msgs)
+	}
+}

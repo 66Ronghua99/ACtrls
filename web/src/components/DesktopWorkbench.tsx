@@ -81,6 +81,8 @@ interface Props {
   onRequestUnlock: () => void;
   onLogout: () => void;
   onSessionChanged: () => void;
+  onSessionRebound?: (oldSessionKey: string, nextSummary: SessionSummary) => void;
+  reboundEvent?: { oldKey: string; next: SessionSummary; seq: number } | null;
   syncGeneration?: number;
   externalOpenSession?: SessionSummary | null;
   onConsumeExternalOpenSession?: () => void;
@@ -115,6 +117,8 @@ export function DesktopWorkbench({
   onRequestUnlock,
   onLogout,
   onSessionChanged,
+  onSessionRebound,
+  reboundEvent = null,
   syncGeneration = 0,
   externalOpenSession,
   onConsumeExternalOpenSession,
@@ -226,6 +230,43 @@ export function DesktopWorkbench({
     setWb((prev) => openWorkbenchTab(prev, sessionTabFromSummary(externalOpenSession), "active"));
     onConsumeExternalOpenSession?.();
   }, [externalOpenSession, onConsumeExternalOpenSession]);
+
+  // Seamlessly swap any open session tab in place when an ACP session rebinds after rewind.
+  useEffect(() => {
+    if (!reboundEvent) return;
+    const { oldKey, next } = reboundEvent;
+    const newKey = sessionCompositeKey(next);
+    const nextTab = sessionTabFromSummary(next);
+    setFallbackSessions((prev) => {
+      const updated = { ...prev, [newKey]: next };
+      delete updated[oldKey];
+      return updated;
+    });
+    setWb((prev) => {
+      let changed = false;
+      const panes = prev.panes.map((pane) => {
+        let paneChanged = false;
+        let nextActiveTabId = pane.activeTabId;
+        const tabs = pane.tabs.map((tab) => {
+          if (
+            tab.kind === "session" &&
+            `${tab.machineId}:${tab.agentType}:${tab.sessionId}` === oldKey
+          ) {
+            paneChanged = true;
+            if (pane.activeTabId === tab.id) {
+              nextActiveTabId = nextTab.id;
+            }
+            return nextTab;
+          }
+          return tab;
+        });
+        if (!paneChanged) return pane;
+        changed = true;
+        return { ...pane, tabs, activeTabId: nextActiveTabId };
+      });
+      return changed ? { ...prev, panes } : prev;
+    });
+  }, [reboundEvent]);
 
   // Global desktop workbench keyboard shortcuts:
   // Cmd/Ctrl+B: toggle left Project/Session rail
@@ -500,6 +541,7 @@ export function DesktopWorkbench({
             onTogglePin={onTogglePin}
             onRequestUnlock={onRequestUnlock}
             onSessionChanged={onSessionChanged}
+            onSessionRebound={onSessionRebound}
             syncGeneration={syncGeneration}
             onOpenFileLinkTab={(link: ParsedFileLink) =>
               openFileInWorkbench(projCtx, link.path, "side", {

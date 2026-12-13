@@ -49,11 +49,14 @@ type SessionProvider interface {
 	ReadMessages(ctx context.Context, agentType, sessionID string, beforeSeq int64, limit int) ([]protocol.ContentMessage, error)
 	GetCLICatalog(ctx context.Context, agentType, projectPath string) (*protocol.CLICatalog, *protocol.RPCError)
 	GetSessionLiveState(ctx context.Context, agentType, sessionID string) (*protocol.SessionLiveState, *protocol.RPCError)
-	SendPrompt(ctx context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) *protocol.RPCError
+	CheckpointDiff(ctx context.Context, agentType, sessionID string, targetSeq int64) (*protocol.CheckpointDiffResponse, *protocol.RPCError)
+	SendPrompt(ctx context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SendPromptResponse, *protocol.RPCError)
 	CreateSession(ctx context.Context, agentType, projectPath, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError)
 	SetSessionConfig(ctx context.Context, agentType, sessionID, projectPath string, patch runtime.ConfigPatch) (*protocol.SessionConfigState, *protocol.RPCError)
 	RespondInteraction(ctx context.Context, agentType, sessionID string, resp runtime.InteractionResponse) *protocol.RPCError
 	TakeoverNative(ctx context.Context, agentType, sessionID, projectPath string) (*protocol.SessionSummary, *protocol.RPCError)
+	RewindSession(ctx context.Context, req protocol.RewindSessionPayload) (*protocol.RewindSessionResponse, *protocol.RPCError)
+	ForkSession(ctx context.Context, req protocol.ForkSessionPayload) (*protocol.ForkSessionResponse, *protocol.RPCError)
 	AbortSession(ctx context.Context, agentType, sessionID string) *protocol.RPCError
 }
 
@@ -674,6 +677,30 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 		}
 		return tc.files.GitDiff(ctx, p.ProjectPath)
 
+	case protocol.ActionCheckpointDiff:
+		var p struct {
+			Agent     string `json:"agent"`
+			AgentType string `json:"agent_type"`
+			SessionID string `json:"session_id"`
+			TargetSeq int64  `json:"target_seq"`
+		}
+		if err := json.Unmarshal(rawPayload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid checkpoint_diff"}
+		}
+		agent := strings.TrimSpace(p.AgentType)
+		if agent == "" {
+			agent = strings.TrimSpace(p.Agent)
+		}
+		p.SessionID = strings.TrimSpace(p.SessionID)
+		if agent == "" || p.SessionID == "" || p.TargetSeq <= 0 {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent_type, session_id, and target_seq are required"}
+		}
+		sp := tc.sessionProvider()
+		if sp == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
+		}
+		return sp.CheckpointDiff(ctx, agent, p.SessionID, p.TargetSeq)
+
 	case protocol.ActionTmuxTail:
 		var p struct {
 			PaneID string `json:"pane_id"`
@@ -875,6 +902,45 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		}
 		return sp.TakeoverNative(ctx, p.Agent, p.SessionID, p.ProjectPath)
 
+	case protocol.ActionRewindSession:
+		var p protocol.RewindSessionPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid rewind_session"}
+		}
+		p.Agent = strings.TrimSpace(p.Agent)
+		p.SessionID = strings.TrimSpace(p.SessionID)
+		p.RestoreCheckpointID = strings.TrimSpace(p.RestoreCheckpointID)
+		if p.Agent == "" || p.SessionID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
+		}
+		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
+			return nil, rpcErr
+		}
+		sp := tc.sessionProvider()
+		if sp == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
+		}
+		return sp.RewindSession(ctx, p)
+
+	case protocol.ActionForkSession:
+		var p protocol.ForkSessionPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid fork_session"}
+		}
+		p.Agent = strings.TrimSpace(p.Agent)
+		p.SessionID = strings.TrimSpace(p.SessionID)
+		if p.Agent == "" || p.SessionID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
+		}
+		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
+			return nil, rpcErr
+		}
+		sp := tc.sessionProvider()
+		if sp == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
+		}
+		return sp.ForkSession(ctx, p)
+
 	case protocol.ActionSendPrompt:
 		var p struct {
 			Agent          string                      `json:"agent"`
@@ -916,18 +982,26 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		if sp == nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
 		}
-		if rpcErr := sp.SendPrompt(ctx, p.Agent, p.SessionID, p.Text, p.Attachments, runtime.ConfigPatch{
+		resp, rpcErr := sp.SendPrompt(ctx, p.Agent, p.SessionID, p.Text, p.Attachments, runtime.ConfigPatch{
 			PermissionMode: p.PermissionMode,
 			Model:          p.Model,
 			Effort:         p.Effort,
 			AgentMode:      p.AgentMode,
-		}); rpcErr != nil {
+		})
+		if rpcErr != nil {
 			return nil, rpcErr
 		}
-		if tc.state != nil {
-			_ = tc.state.MarkRemoteOrigin(p.Agent, p.SessionID, true)
+		targetID := p.SessionID
+		if resp != nil && strings.TrimSpace(resp.ReboundSessionID) != "" {
+			targetID = strings.TrimSpace(resp.ReboundSessionID)
 		}
-		return map[string]any{"ok": true}, nil
+		if tc.state != nil {
+			_ = tc.state.MarkRemoteOrigin(p.Agent, targetID, true)
+		}
+		if resp == nil {
+			resp = &protocol.SendPromptResponse{OK: true}
+		}
+		return resp, nil
 
 	case protocol.ActionCreateSession:
 		var p struct {

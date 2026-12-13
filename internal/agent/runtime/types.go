@@ -118,3 +118,16 @@ type Driver interface {
 	EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 	Shutdown(ctx context.Context) error
 }
+
+// RevertableDriver is optionally implemented by Drivers that support native in-place
+// conversation history truncation (e.g. Codex `thread/revert`).
+type RevertableDriver interface {
+	RevertSession(ctx context.Context, sessionID, projectPath, beforeTurnID string, userTurnIndex int, policy config.CLIPolicy) error
+}
+
+// ForkableDriver is optionally implemented by Drivers that support native session forking
+// (Codex `thread/fork` with optional historical `lastTurnId`, ACP `session/fork` at tail).
+type ForkableDriver interface {
+	SupportsMidHistoryFork() bool
+	ForkSession(ctx context.Context, sessionID, projectPath, lastTurnID string, userTurnIndex int, policy config.CLIPolicy) (string, error)
+}

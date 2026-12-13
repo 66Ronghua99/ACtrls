@@ -118,6 +118,46 @@ func TestHelperCodexAppServer(t *testing.T) {
 					"data": []map[string]any{{"cwd": cwd, "skills": skills}},
 				},
 			})
+		case "thread/turns/list":
+			write(map[string]any{
+				"id": json.RawMessage(env.ID),
+				"result": map[string]any{
+					"turns": []map[string]any{
+						{"id": "turn-0"},
+						{"id": "turn-1"},
+						{"id": "turn-2"},
+					},
+				},
+			})
+		case "thread/revert":
+			var p struct {
+				ThreadID     string `json:"threadId"`
+				BeforeTurnID string `json:"beforeTurnId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			if p.ThreadID == "" || p.BeforeTurnID == "" {
+				write(map[string]any{"id": json.RawMessage(env.ID), "error": map[string]any{"code": -32602, "message": "missing params"}})
+				continue
+			}
+			write(map[string]any{"id": json.RawMessage(env.ID), "result": map[string]any{"revertedBefore": p.BeforeTurnID}})
+		case "thread/fork":
+			var p struct {
+				ThreadID   string `json:"threadId"`
+				LastTurnID string `json:"lastTurnId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			newID := p.ThreadID + "-fork"
+			if p.LastTurnID != "" {
+				newID = p.ThreadID + "-fork-" + p.LastTurnID
+			}
+			write(map[string]any{
+				"id": json.RawMessage(env.ID),
+				"result": map[string]any{
+					"thread":          map[string]any{"id": newID},
+					"model":           "gpt-5.4",
+					"reasoningEffort": "high",
+				},
+			})
 		case "thread/compact/start":
 			var p struct {
 				ThreadID string `json:"threadId"`
@@ -603,5 +643,43 @@ func TestCodexSlashCommandsAndSkills(t *testing.T) {
 		!strings.Contains(skillOut, "brainstorming=/proj-b/skills/brainstorming/SKILL.md") ||
 		!strings.Contains(skillOut, "proj-b-only=/proj-b/skills/proj-b-only/SKILL.md") {
 		t.Fatalf("unexpected skill turn output: %q", skillOut)
+	}
+}
+
+func TestCodexDriverRevertAndFork(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	drv := NewCodexDriver(CodexDriverOptions{
+		DefaultBinary:  exe,
+		Args:           []string{"-test.run=TestHelperCodexAppServer"},
+		ExtraEnv:       []string{"GO_WANT_CODEX_HELPER=1"},
+		InitTimeout:    5 * time.Second,
+		RequestTimeout: 5 * time.Second,
+	})
+	defer drv.Shutdown(context.Background())
+
+	ctx := context.Background()
+	policy := config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true}
+
+	// Explicit beforeTurnID revert succeeds.
+	if err := drv.RevertSession(ctx, "thr-1", "/tmp/proj", "turn-1", -1, policy); err != nil {
+		t.Fatalf("RevertSession explicit turnID: %v", err)
+	}
+	// Fallback turn index resolution via thread/turns/list succeeds.
+	if err := drv.RevertSession(ctx, "thr-1", "/tmp/proj", "", 2, policy); err != nil {
+		t.Fatalf("RevertSession index lookup: %v", err)
+	}
+
+	// Tail fork omits lastTurnId.
+	tailForkID, err := drv.ForkSession(ctx, "thr-1", "/tmp/proj", "", -1, policy)
+	if err != nil || tailForkID != "thr-1-fork" {
+		t.Fatalf("tail ForkSession: id=%q err=%v", tailForkID, err)
+	}
+	// Mid-history fork resolves turn index and passes lastTurnId.
+	midForkID, err := drv.ForkSession(ctx, "thr-1", "/tmp/proj", "", 1, policy)
+	if err != nil || midForkID != "thr-1-fork-turn-1" {
+		t.Fatalf("mid ForkSession: id=%q err=%v", midForkID, err)
 	}
 }

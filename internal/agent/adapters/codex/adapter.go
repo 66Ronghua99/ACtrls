@@ -102,6 +102,7 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 	reader := bufio.NewReaderSize(f, readBufSize)
 	var seq int64
 	hasOpenTask := false
+	currentTurnID := ""
 	for {
 		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
 		if !oversized && len(rawLine) > 0 {
@@ -136,14 +137,33 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 								rec.IsAutomated = true
 							}
 						}
+					case "turn_context":
+						var tc struct {
+							TurnID string `json:"turn_id"`
+							ID     string `json:"id"`
+						}
+						if json.Unmarshal(env.Payload, &tc) == nil {
+							if tid := strings.TrimSpace(tc.TurnID); tid != "" {
+								currentTurnID = tid
+							} else if tid := strings.TrimSpace(tc.ID); tid != "" {
+								currentTurnID = tid
+							}
+						}
 					case "event_msg":
 						var ev struct {
-							Type string `json:"type"`
+							Type   string `json:"type"`
+							TurnID string `json:"turn_id"`
+							ID     string `json:"id"`
 						}
 						if json.Unmarshal(env.Payload, &ev) == nil {
 							switch ev.Type {
 							case "task_started":
 								hasOpenTask = true
+								if tid := strings.TrimSpace(ev.TurnID); tid != "" {
+									currentTurnID = tid
+								} else if tid := strings.TrimSpace(ev.ID); tid != "" {
+									currentTurnID = tid
+								}
 							case "task_complete", "turn_complete", "turn_aborted":
 								hasOpenTask = false
 							}
@@ -190,6 +210,7 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 									Markdown:  joined,
 									Timestamp: ts,
 									Origin:    "local",
+									TurnID:    currentTurnID,
 								})
 								if item.Role == "user" {
 									rec.LatestUserSeq = seq
