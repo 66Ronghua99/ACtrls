@@ -439,3 +439,26 @@ func TestAgyWatchDirFilterAndExtraWatchFiles(t *testing.T) {
 		t.Fatalf("expected ExtraWatchFiles to include %q and %q, got %v", wantDB, wantWAL, extra)
 	}
 }
+
+func TestAgyUserImageMarkerParsing(t *testing.T) {
+	base := t.TempDir()
+	p := filepath.Join(base, "conv-img", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fixture := strings.Join([]string{
+		`{"type":"USER_INPUT","cwd":"/tmp/proj","content":"","images":[{"mime_type":"image/png"}]}`,
+		`{"type":"USER_INPUT","cwd":"/tmp/proj","content":"<USER_REQUEST>\nFix layout\n</USER_REQUEST>","attachments":[{"type":"image","mimeType":"image/png"},{"type":"image","mimeType":"image/webp"}]}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(p, []byte(fixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := New(base, "agy")
+	rec, err := a.ParseSessionFile(p)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if len(rec.Messages) != 2 || rec.Messages[0].Markdown != "[Image]" || rec.Messages[1].Markdown != "Fix layout\n\n[2 images]" {
+		t.Fatalf("unexpected agy image marker messages: %+v", rec.Messages)
+	}
+}

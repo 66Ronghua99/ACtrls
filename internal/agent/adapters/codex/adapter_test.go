@@ -374,3 +374,30 @@ func TestCodexAutomatedClassificationStaleRunningAndSystemPromptStripping(t *tes
 		t.Fatalf("expected stale unclosed task_started to normalize to idle, got %q", staleRec.Status)
 	}
 }
+
+func TestCodexUserImageMarkerParsing(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "rollout-img.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"img-1","cwd":"/tmp/proj"}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check screenshots"},{"type":"input_image","image_url":"data:image/png;base64,BBBB"},{"type":"input_image","image_url":"data:image/png;base64,CCCC"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(p, []byte(fixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := New(dir, "codex")
+	rec, err := a.ParseSessionFile(p)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if len(rec.Messages) != 2 {
+		t.Fatalf("expected 2 user messages, got %+v", rec.Messages)
+	}
+	if rec.Messages[0].Markdown != "[Image]" {
+		t.Fatalf("expected [Image] marker, got %q", rec.Messages[0].Markdown)
+	}
+	if rec.Messages[1].Markdown != "Check screenshots\n\n[2 images]" {
+		t.Fatalf("expected text + [2 images], got %q", rec.Messages[1].Markdown)
+	}
+}

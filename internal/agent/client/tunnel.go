@@ -30,7 +30,7 @@ const (
 	rpcTimeout        = 25 * time.Second
 	pingInterval      = 25 * time.Second
 	pingTimeout       = 10 * time.Second
-	agentReadLimit    = 4 << 20
+	agentReadLimit    = 16 << 20
 	initialBackoff    = time.Second
 	maxBackoff        = 30 * time.Second
 )
@@ -49,8 +49,8 @@ type SessionProvider interface {
 	ReadMessages(ctx context.Context, agentType, sessionID string, beforeSeq int64, limit int) ([]protocol.ContentMessage, error)
 	GetCLICatalog(ctx context.Context, agentType string) (*protocol.CLICatalog, *protocol.RPCError)
 	GetSessionLiveState(ctx context.Context, agentType, sessionID string) (*protocol.SessionLiveState, *protocol.RPCError)
-	SendPrompt(ctx context.Context, agentType, sessionID, text string, patch runtime.ConfigPatch) *protocol.RPCError
-	CreateSession(ctx context.Context, agentType, projectPath, text string, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError)
+	SendPrompt(ctx context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) *protocol.RPCError
+	CreateSession(ctx context.Context, agentType, projectPath, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError)
 	SetSessionConfig(ctx context.Context, agentType, sessionID, projectPath string, patch runtime.ConfigPatch) (*protocol.SessionConfigState, *protocol.RPCError)
 	RespondInteraction(ctx context.Context, agentType, sessionID string, resp runtime.InteractionResponse) *protocol.RPCError
 	TakeoverNative(ctx context.Context, agentType, sessionID, projectPath string) (*protocol.SessionSummary, *protocol.RPCError)
@@ -623,6 +623,24 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 		}
 		return tc.files.ReadFile(p.ProjectPath, p.Path)
 
+	case protocol.ActionFileSearch:
+		var p struct {
+			ProjectPath string `json:"project_path"`
+			Query       string `json:"query"`
+			Limit       int    `json:"limit"`
+		}
+		if err := json.Unmarshal(rawPayload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid file_search"}
+		}
+		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
+		if p.ProjectPath == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path is required"}
+		}
+		if tc.files == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}
+		}
+		return tc.files.SearchFiles(p.ProjectPath, p.Query, p.Limit)
+
 	case protocol.ActionListDirs:
 		var p struct {
 			Path       string `json:"path"`
@@ -857,14 +875,15 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 
 	case protocol.ActionSendPrompt:
 		var p struct {
-			Agent          string  `json:"agent"`
-			SessionID      string  `json:"session_id"`
-			ProjectPath    string  `json:"project_path"`
-			Text           string  `json:"text"`
-			PermissionMode *string `json:"permission_mode,omitempty"`
-			Model          *string `json:"model,omitempty"`
-			Effort         *string `json:"effort,omitempty"`
-			AgentMode      *string `json:"agent_mode,omitempty"`
+			Agent          string                      `json:"agent"`
+			SessionID      string                      `json:"session_id"`
+			ProjectPath    string                      `json:"project_path"`
+			Text           string                      `json:"text"`
+			Attachments    []protocol.PromptAttachment `json:"attachments,omitempty"`
+			PermissionMode *string                     `json:"permission_mode,omitempty"`
+			Model          *string                     `json:"model,omitempty"`
+			Effort         *string                     `json:"effort,omitempty"`
+			AgentMode      *string                     `json:"agent_mode,omitempty"`
 		}
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid send_prompt"}
@@ -872,8 +891,8 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		p.Agent = strings.TrimSpace(p.Agent)
 		p.SessionID = strings.TrimSpace(p.SessionID)
 		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.Agent == "" || p.SessionID == "" || strings.TrimSpace(p.Text) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and text are required"}
+		if p.Agent == "" || p.SessionID == "" || (strings.TrimSpace(p.Text) == "" && len(p.Attachments) == 0) {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and text or attachments are required"}
 		}
 		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
 			return nil, rpcErr
@@ -895,7 +914,7 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		if sp == nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
 		}
-		if rpcErr := sp.SendPrompt(ctx, p.Agent, p.SessionID, p.Text, runtime.ConfigPatch{
+		if rpcErr := sp.SendPrompt(ctx, p.Agent, p.SessionID, p.Text, p.Attachments, runtime.ConfigPatch{
 			PermissionMode: p.PermissionMode,
 			Model:          p.Model,
 			Effort:         p.Effort,
@@ -910,21 +929,22 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 
 	case protocol.ActionCreateSession:
 		var p struct {
-			Agent          string  `json:"agent"`
-			ProjectPath    string  `json:"project_path"`
-			Text           string  `json:"text"`
-			PermissionMode *string `json:"permission_mode,omitempty"`
-			Model          *string `json:"model,omitempty"`
-			Effort         *string `json:"effort,omitempty"`
-			AgentMode      *string `json:"agent_mode,omitempty"`
+			Agent          string                      `json:"agent"`
+			ProjectPath    string                      `json:"project_path"`
+			Text           string                      `json:"text"`
+			Attachments    []protocol.PromptAttachment `json:"attachments,omitempty"`
+			PermissionMode *string                     `json:"permission_mode,omitempty"`
+			Model          *string                     `json:"model,omitempty"`
+			Effort         *string                     `json:"effort,omitempty"`
+			AgentMode      *string                     `json:"agent_mode,omitempty"`
 		}
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid create_session"}
 		}
 		p.Agent = strings.TrimSpace(p.Agent)
 		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.Agent == "" || p.ProjectPath == "" || strings.TrimSpace(p.Text) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, project_path, and text are required"}
+		if p.Agent == "" || p.ProjectPath == "" || (strings.TrimSpace(p.Text) == "" && len(p.Attachments) == 0) {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, project_path, and text or attachments are required"}
 		}
 		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
 			return nil, rpcErr
@@ -946,7 +966,7 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		if sp == nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
 		}
-		sess, rpcErr := sp.CreateSession(ctx, p.Agent, p.ProjectPath, p.Text, runtime.ConfigPatch{
+		sess, rpcErr := sp.CreateSession(ctx, p.Agent, p.ProjectPath, p.Text, p.Attachments, runtime.ConfigPatch{
 			PermissionMode: p.PermissionMode,
 			Model:          p.Model,
 			Effort:         p.Effort,

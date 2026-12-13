@@ -30,17 +30,19 @@ import (
 )
 
 type mockPromptCall struct {
-	AgentType string
-	SessionID string
-	Text      string
-	PermMode  string
-	Model     string
+	AgentType   string
+	SessionID   string
+	Text        string
+	Attachments []protocol.PromptAttachment
+	PermMode    string
+	Model       string
 }
 
 type mockCreateCall struct {
 	AgentType   string
 	ProjectPath string
 	Text        string
+	Attachments []protocol.PromptAttachment
 	PermMode    string
 	Model       string
 }
@@ -121,7 +123,7 @@ func (m *mockSessionProvider) GetSessionLiveState(_ context.Context, agentType, 
 	}, nil
 }
 
-func (m *mockSessionProvider) SendPrompt(_ context.Context, agentType, sessionID, text string, patch runtime.ConfigPatch) *protocol.RPCError {
+func (m *mockSessionProvider) SendPrompt(_ context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) *protocol.RPCError {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	perm := ""
@@ -133,16 +135,17 @@ func (m *mockSessionProvider) SendPrompt(_ context.Context, agentType, sessionID
 		model = *patch.Model
 	}
 	m.prompts = append(m.prompts, mockPromptCall{
-		AgentType: agentType,
-		SessionID: sessionID,
-		Text:      text,
-		PermMode:  perm,
-		Model:     model,
+		AgentType:   agentType,
+		SessionID:   sessionID,
+		Text:        text,
+		Attachments: append([]protocol.PromptAttachment(nil), attachments...),
+		PermMode:    perm,
+		Model:       model,
 	})
 	return nil
 }
 
-func (m *mockSessionProvider) CreateSession(_ context.Context, agentType, projectPath, text string, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError) {
+func (m *mockSessionProvider) CreateSession(_ context.Context, agentType, projectPath, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	perm := ""
@@ -157,6 +160,7 @@ func (m *mockSessionProvider) CreateSession(_ context.Context, agentType, projec
 		AgentType:   agentType,
 		ProjectPath: projectPath,
 		Text:        text,
+		Attachments: append([]protocol.PromptAttachment(nil), attachments...),
 		PermMode:    perm,
 		Model:       model,
 	})
@@ -1191,6 +1195,58 @@ func TestDispatchCanonicalPayloadTamperPolicyAndTmuxScope(t *testing.T) {
 	mockSP.mu.Unlock()
 	if !okAll {
 		t.Fatalf("expected config/respond/takeover recorded, got configs=%d responds=%d takeovers=%d", len(mockSP.configs), len(mockSP.responds), len(mockSP.takeovers))
+	}
+
+	// Verify file_search read-only RPC routes cleanly to files.Service.
+	projDir := filepath.Join(allowedRoot, "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	searchPayload, _ := json.Marshal(map[string]any{"project_path": projDir, "query": "main"})
+	searchRes, rpcErr := tc.dispatch(context.Background(), protocol.ActionFileSearch, searchPayload)
+	if rpcErr != nil {
+		t.Fatalf("file_search failed: %+v", rpcErr)
+	}
+	sr, ok := searchRes.(*protocol.FileSearchResponse)
+	if !ok || len(sr.Entries) != 1 || sr.Entries[0].Path != "main.go" {
+		t.Fatalf("unexpected file_search result: %+v", searchRes)
+	}
+
+	// Verify image-only signed send_prompt & create_session (empty text + attachments) succeed.
+	imgPromptEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-img-1", protocol.ActionSendPrompt, "n-img-1", map[string]any{
+		"agent":        "codex",
+		"session_id":   "s1",
+		"project_path": projDir,
+		"text":         "",
+		"attachments": []map[string]any{
+			{"type": "project_file", "path": "main.go", "start_line": 1, "end_line": 1},
+		},
+	})
+	rawImgPrompt, _ := json.Marshal(imgPromptEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionSendPrompt, rawImgPrompt); rpcErr != nil {
+		t.Fatalf("expected attachment-only send_prompt to succeed, got %+v", rpcErr)
+	}
+	imgCreateEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-img-2", protocol.ActionCreateSession, "n-img-2", map[string]any{
+		"agent":        "codex",
+		"project_path": projDir,
+		"text":         "",
+		"attachments": []map[string]any{
+			{"type": "project_file", "path": "main.go"},
+		},
+	})
+	rawImgCreate, _ := json.Marshal(imgCreateEnv)
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionCreateSession, rawImgCreate); rpcErr != nil {
+		t.Fatalf("expected attachment-only create_session to succeed, got %+v", rpcErr)
+	}
+	mockSP.mu.Lock()
+	gotPromptAtts := len(mockSP.prompts) >= 1 && len(mockSP.prompts[len(mockSP.prompts)-1].Attachments) == 1
+	gotCreateAtts := len(mockSP.creates) >= 1 && len(mockSP.creates[len(mockSP.creates)-1].Attachments) == 1
+	mockSP.mu.Unlock()
+	if !gotPromptAtts || !gotCreateAtts {
+		t.Fatalf("expected attachments forwarded to SessionProvider: prompts=%+v creates=%+v", mockSP.prompts, mockSP.creates)
 	}
 }
 

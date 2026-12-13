@@ -120,9 +120,9 @@ func (f *fakeDriver) UpdateConfig(_ context.Context, sessionID string, patch Con
 	return &cp, nil
 }
 
-func (f *fakeDriver) SendPrompt(_ context.Context, _ string, text string, _ *ConfigPatch, _ config.CLIPolicy) error {
+func (f *fakeDriver) SendPrompt(_ context.Context, _ string, input PromptInput, _ *ConfigPatch, _ config.CLIPolicy) error {
 	f.mu.Lock()
-	f.prompts = append(f.prompts, text)
+	f.prompts = append(f.prompts, input.Text)
 	f.mu.Unlock()
 	return nil
 }
@@ -212,12 +212,12 @@ func TestManagerLifecycleInteractionsPolicyAndEviction(t *testing.T) {
 
 	// 1. CreateSession with allowed model & full-access rejected when disallowed model passed.
 	badModel := "model-blocked"
-	if _, _, rpcErr := mgr.CreateSession(ctx, "codex", "/proj", "hi", ConfigPatch{Model: &badModel}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+	if _, _, rpcErr := mgr.CreateSession(ctx, "codex", "/proj", PromptInput{Text: "hi"}, ConfigPatch{Model: &badModel}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ERR_PATH_FORBIDDEN for blocked model, got %v", rpcErr)
 	}
 
 	modelB := "model-b"
-	sid, scfg, rpcErr := mgr.CreateSession(ctx, "codex", "/proj", "hello", ConfigPatch{Model: &modelB})
+	sid, scfg, rpcErr := mgr.CreateSession(ctx, "codex", "/proj", PromptInput{Text: "hello"}, ConfigPatch{Model: &modelB})
 	if rpcErr != nil || sid != "new-sess-1" || scfg.CurrentModel != "model-b" {
 		t.Fatalf("CreateSession failed: sid=%q cfg=%+v err=%v", sid, scfg, rpcErr)
 	}
@@ -234,7 +234,7 @@ func TestManagerLifecycleInteractionsPolicyAndEviction(t *testing.T) {
 	})
 
 	// SendPrompt while waiting_input must return ERR_SESSION_BUSY.
-	if rpcErr := mgr.SendPrompt(ctx, "codex", sid, "/proj", "next", ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+	if rpcErr := mgr.SendPrompt(ctx, "codex", sid, "/proj", PromptInput{Text: "next"}, ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
 		t.Fatalf("expected ERR_SESSION_BUSY while waiting_input, got %v", rpcErr)
 	}
 
@@ -388,7 +388,7 @@ func TestManagerSecurityHardeningSingleFlightAndCancel(t *testing.T) {
 	if rpcErr := mgr.CancelTurn(ctx, "agy", "s-hard"); rpcErr != nil {
 		t.Fatalf("CancelTurn: %v", rpcErr)
 	}
-	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-hard", "/proj", "after cancel", ConfigPatch{}); rpcErr != nil {
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-hard", "/proj", PromptInput{Text: "after cancel"}, ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("expected SendPrompt to succeed after CancelTurn cleared waiting_input, got %v", rpcErr)
 	}
 }

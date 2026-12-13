@@ -8,6 +8,7 @@ import {
   Folder,
   FolderOpen,
   GitCompare,
+  Plus,
   RefreshCw,
   X,
 } from "lucide-react";
@@ -22,6 +23,7 @@ interface Props {
   selectedFilePath: string | null;
   onSelectProject: (proj: ActiveProjectContext) => void;
   onOpenFile: (filePath: string, target: "active" | "side") => void;
+  onAttachFile?: (filePath: string) => void;
   onOpenDiff: () => void;
   onClose: () => void;
 }
@@ -33,6 +35,7 @@ export function RightFileTreeSidebar({
   selectedFilePath,
   onSelectProject,
   onOpenFile,
+  onAttachFile,
   onOpenDiff,
   onClose,
 }: Props) {
@@ -148,6 +151,17 @@ export function RightFileTreeSidebar({
                 <span className="ml-auto text-[10px] text-zinc-500">...</span>
               )}
             </button>
+            {!e.is_dir && onAttachFile && (
+              <button
+                type="button"
+                onClick={() => onAttachFile(e.path)}
+                title="Add file to chat context"
+                aria-label={`Add ${e.name} to chat context`}
+                className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-sky-400/80 hover:bg-sky-500/15 hover:text-sky-300 transition shrink-0"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+            )}
             {!e.is_dir && (
               <button
                 type="button"

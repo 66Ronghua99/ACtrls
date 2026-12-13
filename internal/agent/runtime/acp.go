@@ -56,6 +56,7 @@ type ACPDriver struct {
 	sessions    map[string]*acpSessionMeta
 	pending     map[string]*acpPendingReq
 	catalog     *protocol.CLICatalog
+	promptCaps  *protocol.PromptCapabilities
 	baseCtx     context.Context
 	cancel      context.CancelFunc
 }
@@ -169,13 +170,78 @@ func (d *ACPDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (*j
 		_ = conn.Close(context.Background())
 		return nil, fmt.Errorf("%s acp initialize: %w", d.opts.AgentType, err)
 	}
+	parsedCaps := parseACPInitPromptCapabilities(initRes)
 
 	d.mu.Lock()
 	d.conn = conn
 	d.connBin = bin
 	d.lastUsedAt = time.Now()
+	d.promptCaps = parsedCaps
 	d.mu.Unlock()
 	return conn, nil
+}
+
+func parseACPInitPromptCapabilities(raw json.RawMessage) *protocol.PromptCapabilities {
+	if len(raw) == 0 {
+		return nil
+	}
+	var res struct {
+		AgentCapabilities *struct {
+			PromptCapabilities *struct {
+				Image                bool `json:"image"`
+				EmbeddedContext      bool `json:"embeddedContext"`
+				EmbeddedContextSnake bool `json:"embedded_context"`
+			} `json:"promptCapabilities"`
+			PromptCapabilitiesSnake *struct {
+				Image                bool `json:"image"`
+				EmbeddedContext      bool `json:"embeddedContext"`
+				EmbeddedContextSnake bool `json:"embedded_context"`
+			} `json:"prompt_capabilities"`
+		} `json:"agentCapabilities"`
+		AgentCapabilitiesSnake *struct {
+			PromptCapabilities *struct {
+				Image                bool `json:"image"`
+				EmbeddedContext      bool `json:"embeddedContext"`
+				EmbeddedContextSnake bool `json:"embedded_context"`
+			} `json:"promptCapabilities"`
+			PromptCapabilitiesSnake *struct {
+				Image                bool `json:"image"`
+				EmbeddedContext      bool `json:"embeddedContext"`
+				EmbeddedContextSnake bool `json:"embedded_context"`
+			} `json:"prompt_capabilities"`
+		} `json:"agent_capabilities"`
+	}
+	if json.Unmarshal(raw, &res) != nil {
+		return nil
+	}
+	ac := res.AgentCapabilities
+	if ac == nil {
+		ac = res.AgentCapabilitiesSnake
+	}
+	if ac == nil {
+		return nil
+	}
+	pc := ac.PromptCapabilities
+	if pc == nil {
+		pc = ac.PromptCapabilitiesSnake
+	}
+	if pc == nil {
+		return &protocol.PromptCapabilities{}
+	}
+	return &protocol.PromptCapabilities{
+		Image:           pc.Image,
+		EmbeddedContext: pc.EmbeddedContext || pc.EmbeddedContextSnake,
+	}
+}
+
+func (d *ACPDriver) promptCapabilitiesCopy() *protocol.PromptCapabilities {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.promptCaps == nil {
+		return nil
+	}
+	cp := *d.promptCaps
+	return &cp
 }
 
 func (d *ACPDriver) handleConnExit(exited *jsonrpcConn, err error) {
@@ -267,6 +333,7 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy) (*
 			}, &res); rErr == nil {
 				_ = conn.Call(listCtx, "session/close", map[string]any{"sessionId": first.SessionID}, nil)
 				cfg, _, _ := parseACPSessionConfig(res, "default", policy.AllowFullAccess)
+				cfg.PromptCapabilities = d.promptCapabilitiesCopy()
 				cat := catalogFromSessionConfig(d.opts.AgentType, cfg)
 				d.mu.Lock()
 				d.catalog = cat
@@ -277,9 +344,10 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy) (*
 	}
 
 	return &protocol.CLICatalog{
-		AgentType:       d.opts.AgentType,
-		NativeSupported: true,
-		Models:          []protocol.ModelOption{},
+		AgentType:          d.opts.AgentType,
+		NativeSupported:    true,
+		Models:             []protocol.ModelOption{},
+		PromptCapabilities: d.promptCapabilitiesCopy(),
 	}, nil
 }
 
@@ -311,22 +379,29 @@ func (d *ACPDriver) probeAgyModelsCLI(ctx context.Context, policy config.CLIPoli
 		models = append(models, protocol.ModelOption{ID: id, Name: name})
 	}
 	return &protocol.CLICatalog{
-		AgentType:       d.opts.AgentType,
-		NativeSupported: true,
-		Models:          models,
-		Efforts:         []string{"low", "medium", "high", "xhigh"},
+		AgentType:          d.opts.AgentType,
+		NativeSupported:    true,
+		Models:             models,
+		Efforts:            []string{"low", "medium", "high", "xhigh"},
+		PromptCapabilities: &protocol.PromptCapabilities{Image: true, EmbeddedContext: true},
 	}, nil
 }
 
 func catalogFromSessionConfig(agentType string, cfg protocol.SessionConfigState) *protocol.CLICatalog {
+	var pc *protocol.PromptCapabilities
+	if cfg.PromptCapabilities != nil {
+		cp := *cfg.PromptCapabilities
+		pc = &cp
+	}
 	return &protocol.CLICatalog{
-		AgentType:       agentType,
-		NativeSupported: true,
-		DefaultModel:    cfg.CurrentModel,
-		DefaultEffort:   cfg.CurrentEffort,
-		Models:          append([]protocol.ModelOption(nil), cfg.AvailableModels...),
-		Efforts:         append([]string(nil), cfg.AvailableEfforts...),
-		Modes:           append([]protocol.ModeOption(nil), cfg.AvailableAgentModes...),
+		AgentType:          agentType,
+		NativeSupported:    true,
+		DefaultModel:       cfg.CurrentModel,
+		DefaultEffort:      cfg.CurrentEffort,
+		Models:             append([]protocol.ModelOption(nil), cfg.AvailableModels...),
+		Efforts:            append([]string(nil), cfg.AvailableEfforts...),
+		Modes:              append([]protocol.ModeOption(nil), cfg.AvailableAgentModes...),
+		PromptCapabilities: pc,
 	}
 }
 
@@ -482,6 +557,7 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 		permMode = normalizePermissionMode(*req.Patch.PermissionMode, req.Policy)
 	}
 	cfg, configIDs, hasConfigOpts := parseACPSessionConfig(res, permMode, req.Policy.AllowFullAccess)
+	cfg.PromptCapabilities = d.promptCapabilitiesCopy()
 
 	meta := &acpSessionMeta{
 		sessionID:      sid,
@@ -644,6 +720,10 @@ func (d *ACPDriver) applyConfigOptionsUpdate(sessionID string, opts []acpConfigO
 		return
 	}
 	cfg, ids, has := parseACPSessionConfig(acpSessionResponse{ConfigOptions: opts}, meta.permissionMode, meta.allowFull)
+	if d.promptCaps != nil {
+		cp := *d.promptCaps
+		cfg.PromptCapabilities = &cp
+	}
 	meta.config = cfg
 	meta.configIDs = ids
 	meta.hasConfigOpts = has
@@ -655,7 +735,10 @@ func (d *ACPDriver) applyConfigOptionsUpdate(sessionID string, opts []acpConfigO
 	}
 }
 
-func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID, text string, _ *ConfigPatch, policy config.CLIPolicy) error {
+func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input PromptInput, _ *ConfigPatch, policy config.CLIPolicy) error {
+	if !input.HasContent() {
+		return fmt.Errorf("prompt text or attachments required")
+	}
 	conn, err := d.ensureConn(ctx, policy)
 	if err != nil {
 		return err
@@ -668,17 +751,26 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID, text string, _ *C
 		d.mu.Unlock()
 		return fmt.Errorf("acp session %q not open", sessionID)
 	}
+	var caps *protocol.PromptCapabilities
+	if d.promptCaps != nil {
+		cp := *d.promptCaps
+		caps = &cp
+	}
+	if len(input.Images) > 0 && caps != nil && !caps.Image {
+		d.mu.Unlock()
+		return fmt.Errorf("%s acp does not support image attachments", d.opts.AgentType)
+	}
 	meta.activeTurn = true
 	meta.turnID = turnID
 	d.mu.Unlock()
+
+	promptBlocks := buildACPPromptBlocks(input, caps)
 
 	// ACP session/prompt blocks until the turn finishes; run asynchronously so SendPrompt RPC returns immediately.
 	go func() {
 		params := map[string]any{
 			"sessionId": sessionID,
-			"prompt": []map[string]any{
-				{"type": "text", "text": text},
-			},
+			"prompt":    promptBlocks,
 		}
 		var promptRes json.RawMessage
 		callErr := conn.Call(d.baseCtx, "session/prompt", params, &promptRes)
@@ -697,6 +789,44 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID, text string, _ *C
 		}
 	}()
 	return nil
+}
+
+func buildACPPromptBlocks(input PromptInput, caps *protocol.PromptCapabilities) []map[string]any {
+	blocks := make([]map[string]any, 0, 1+len(input.Images)+len(input.Files))
+	if strings.TrimSpace(input.Text) != "" {
+		blocks = append(blocks, map[string]any{
+			"type": "text",
+			"text": input.Text,
+		})
+	}
+	for _, img := range input.Images {
+		blocks = append(blocks, map[string]any{
+			"type":     "image",
+			"mimeType": img.MIMEType,
+			"data":     img.DataBase64,
+		})
+	}
+	allowEmbed := caps == nil || caps.EmbeddedContext
+	for _, f := range input.Files {
+		if f.Mode == "embedded" && allowEmbed {
+			blocks = append(blocks, map[string]any{
+				"type": "resource",
+				"resource": map[string]any{
+					"uri":      f.URI,
+					"mimeType": f.MIMEType,
+					"text":     f.Content,
+				},
+			})
+		} else {
+			blocks = append(blocks, map[string]any{
+				"type":     "resource_link",
+				"uri":      f.URI,
+				"name":     f.RelPath,
+				"mimeType": f.MIMEType,
+			})
+		}
+	}
+	return blocks
 }
 
 func (d *ACPDriver) RespondInteraction(_ context.Context, _ string, resp InteractionResponse) error {

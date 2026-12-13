@@ -381,15 +381,19 @@ func extractKimiUserText(raw json.RawMessage) string {
 		return ""
 	}
 	var parts []string
+	imageCount := 0
 	for _, b := range blocks {
-		if b.Type == "text" {
+		switch b.Type {
+		case "text":
 			t := strings.TrimSpace(b.Text)
 			if t != "" && !isInjectedKimiUserBlock(t) {
 				parts = append(parts, t)
 			}
+		case "image", "image_url", "input_image":
+			imageCount++
 		}
 	}
-	return strings.TrimSpace(strings.Join(parts, "\n\n"))
+	return adapters.AppendImageMarker(strings.Join(parts, "\n\n"), imageCount)
 }
 
 func parseKimiTimestamp(raw json.RawMessage, fallback int64) int64 {

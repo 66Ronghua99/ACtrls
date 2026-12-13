@@ -460,3 +460,20 @@ func TestKimiRunningIdleAndWatchDirFilter(t *testing.T) {
 		t.Fatalf("expected bin/cache dirs under baseDir to be pruned")
 	}
 }
+
+func TestKimiUserImageMarkerParsing(t *testing.T) {
+	base := t.TempDir()
+	wirePath := filepath.Join(base, "wire.jsonl")
+	writeFile(t, wirePath, strings.Join([]string{
+		`{"type":"turn.prompt","time":1700000001,"input":[{"type":"image","data":"AAAA"}]}`,
+		`{"type":"turn.prompt","time":1700000002,"input":[{"type":"text","text":"Inspect UI"},{"type":"image","data":"BBBB"},{"type":"image_url","url":"data:image/png;base64,CCCC"}]}`,
+	}, "\n")+"\n")
+	a := New(base, "kimi")
+	rec, err := a.ParseSessionFile(wirePath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if len(rec.Messages) != 2 || rec.Messages[0].Markdown != "[Image]" || rec.Messages[1].Markdown != "Inspect UI\n\n[2 images]" {
+		t.Fatalf("unexpected Kimi image marker messages: %+v", rec.Messages)
+	}
+}

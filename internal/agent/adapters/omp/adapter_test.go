@@ -373,3 +373,21 @@ func TestOMPRunningAndIdleStatusDetection(t *testing.T) {
 		t.Fatalf("expected status=idle after final assistant reply, got %q", recIdle.Status)
 	}
 }
+
+func TestOMPUserImageMarkerParsing(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "s-img.jsonl")
+	writeFile(t, fpath, strings.Join([]string{
+		`{"type":"session","id":"omp-img","cwd":"/tmp/app"}`,
+		`{"type":"message","message":{"role":"user","content":[{"type":"image","data":"AAAA"}]}}`,
+		`{"type":"message","message":{"role":"user","content":[{"type":"text","text":"See attached"},{"type":"image","data":"BBBB"},{"type":"image","data":"CCCC"}]}}`,
+	}, "\n")+"\n")
+	a := New(dir, "omp")
+	rec, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if len(rec.Messages) != 2 || rec.Messages[0].Markdown != "[Image]" || rec.Messages[1].Markdown != "See attached\n\n[2 images]" {
+		t.Fatalf("unexpected OMP image marker messages: %+v", rec.Messages)
+	}
+}

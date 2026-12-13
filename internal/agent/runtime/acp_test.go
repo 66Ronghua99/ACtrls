@@ -305,7 +305,7 @@ func TestACPDriverDynamicConfigApprovalsAndFullAccess(t *testing.T) {
 	}
 
 	// 3. Default mode: session/request_permission emits PendingInteraction and waits for RespondInteraction.
-	if err := drv.SendPrompt(ctx, snap.SessionID, "please need_approval", nil, policy); err != nil {
+	if err := drv.SendPrompt(ctx, snap.SessionID, PromptInput{Text: "please need_approval"}, nil, policy); err != nil {
 		t.Fatalf("SendPrompt default: %v", err)
 	}
 	var pending protocol.PendingInteraction
@@ -348,7 +348,7 @@ func TestACPDriverDynamicConfigApprovalsAndFullAccess(t *testing.T) {
 	if _, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{PermissionMode: &full}, policy); err != nil {
 		t.Fatalf("UpdateConfig full-access: %v", err)
 	}
-	if err := drv.SendPrompt(ctx, snap.SessionID, "again need_approval", nil, policy); err != nil {
+	if err := drv.SendPrompt(ctx, snap.SessionID, PromptInput{Text: "again need_approval"}, nil, policy); err != nil {
 		t.Fatalf("SendPrompt full-access: %v", err)
 	}
 	select {
@@ -396,5 +396,56 @@ func TestACPDriverCancelTurnWithoutActiveConnNotifiesTurnFinished(t *testing.T) 
 		}
 	case <-time.After(time.Second):
 		t.Fatalf("expected OnTurnFinished when CancelTurn called with no active connection")
+	}
+}
+
+func TestACPInitCapabilitiesAndMultimodalBlocks(t *testing.T) {
+	rawInit := json.RawMessage(`{
+		"protocolVersion": 1,
+		"agentCapabilities": {
+			"promptCapabilities": {
+				"image": true,
+				"embeddedContext": true
+			}
+		}
+	}`)
+	caps := parseACPInitPromptCapabilities(rawInit)
+	if caps == nil || !caps.Image || !caps.EmbeddedContext {
+		t.Fatalf("unexpected parsed prompt capabilities: %+v", caps)
+	}
+
+	blocks := buildACPPromptBlocks(PromptInput{
+		Text: "explain this",
+		Images: []ResolvedImage{
+			{MIMEType: "image/png", DataBase64: "iVBORw0KGgo="},
+		},
+		Files: []ResolvedFile{
+			{RelPath: "a.go", URI: "file:///repo/a.go", MIMEType: "text/x-go", Mode: "embedded", Content: "package a"},
+			{RelPath: "big.log", URI: "file:///repo/big.log", MIMEType: "text/plain", Mode: "link"},
+		},
+	}, caps)
+
+	if len(blocks) != 4 {
+		t.Fatalf("expected 4 ACP blocks, got %d: %+v", len(blocks), blocks)
+	}
+	if blocks[0]["type"] != "text" || blocks[1]["type"] != "image" || blocks[1]["mimeType"] != "image/png" {
+		t.Fatalf("unexpected text/image blocks: %+v", blocks[:2])
+	}
+	if blocks[2]["type"] != "resource" {
+		t.Fatalf("expected embedded file mapped to resource, got %+v", blocks[2])
+	}
+	if blocks[3]["type"] != "resource_link" || blocks[3]["name"] != "big.log" {
+		t.Fatalf("expected link file mapped to resource_link, got %+v", blocks[3])
+	}
+
+	// When CLI does not support embeddedContext, even embedded files downgrade to resource_link.
+	noEmbedCaps := &protocol.PromptCapabilities{Image: true, EmbeddedContext: false}
+	downgraded := buildACPPromptBlocks(PromptInput{
+		Files: []ResolvedFile{
+			{RelPath: "a.go", URI: "file:///repo/a.go", MIMEType: "text/x-go", Mode: "embedded", Content: "package a"},
+		},
+	}, noEmbedCaps)
+	if len(downgraded) != 1 || downgraded[0]["type"] != "resource_link" {
+		t.Fatalf("expected downgrade to resource_link when embeddedContext=false, got %+v", downgraded)
 	}
 }

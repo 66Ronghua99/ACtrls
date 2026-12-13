@@ -1161,3 +1161,12 @@ func TestInteractionRequestedTriggersOfflinePushWithoutPersistence(t *testing.T)
 		t.Fatalf("expected 1 offline push for interaction_requested, got %d", env.pushHits.Load())
 	}
 }
+
+func TestIsKnownActionIncludesFileSearch(t *testing.T) {
+	if !isKnownAction(protocol.ActionFileSearch) {
+		t.Fatalf("expected Hub router allowlist to accept %q", protocol.ActionFileSearch)
+	}
+	if isKnownAction("unknown_rpc_action") {
+		t.Fatalf("expected Hub router allowlist to reject unknown actions")
+	}
+}

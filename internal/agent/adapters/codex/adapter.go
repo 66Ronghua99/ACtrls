@@ -160,11 +160,17 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 						if json.Unmarshal(env.Payload, &item) == nil && item.Type == "message" &&
 							(item.Role == "user" || item.Role == "assistant") {
 							var parts []string
+							imageCount := 0
 							for _, blk := range item.Content {
-								if item.Role == "user" && blk.Type == "input_text" {
-									t := strings.TrimSpace(blk.Text)
-									if t != "" && !isInjectedCodexUserBlock(t) {
-										parts = append(parts, t)
+								if item.Role == "user" {
+									switch blk.Type {
+									case "input_text":
+										t := strings.TrimSpace(blk.Text)
+										if t != "" && !isInjectedCodexUserBlock(t) {
+											parts = append(parts, t)
+										}
+									case "input_image", "image":
+										imageCount++
 									}
 								} else if item.Role == "assistant" && blk.Type == "output_text" {
 									if t := strings.TrimSpace(blk.Text); t != "" {
@@ -173,6 +179,9 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 								}
 							}
 							joined := strings.TrimSpace(strings.Join(parts, "\n\n"))
+							if item.Role == "user" {
+								joined = adapters.AppendImageMarker(joined, imageCount)
+							}
 							if joined != "" {
 								seq++
 								rec.Messages = append(rec.Messages, protocol.ContentMessage{

@@ -1,14 +1,38 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { FolderOpen, X } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AtSign, FolderOpen, ImagePlus, Loader2, X } from "lucide-react";
 import type {
   ACtrlsClient,
   CLICatalog,
+  FileTreeEntry,
   MachineInfo,
   SessionSummary,
   VaultKeyManager,
 } from "@actrls/protocol";
 import { groupProjectsForMachine, splitProjectsByActivity } from "../views/sorting.js";
 import { DirectoryPicker } from "./DirectoryPicker.js";
+import { ComposerAttachmentBar } from "./ComposerAttachmentBar.js";
+import {
+  FileMentionPopover,
+  type FileMentionPopoverHandle,
+} from "./FileMentionPopover.js";
+import {
+  detectActiveFileMention,
+  removeMentionToken,
+  type ActiveFileMention,
+} from "../utils/fileMention.js";
+import {
+  ALLOWED_IMAGE_MIMES,
+  MAX_PROMPT_FILES,
+  MAX_PROMPT_IMAGES,
+  MAX_TOTAL_IMAGE_BYTES,
+  fileDraftKey,
+  processImageFile,
+  revokeImageDraft,
+  revokeImageDrafts,
+  toProtocolAttachments,
+  type ComposerFileDraft,
+  type ComposerImageDraft,
+} from "../utils/imageAttachment.js";
 
 const SUPPORTED_CLIS = ["codex", "agy", "omp", "kimi-code"] as const;
 
@@ -53,8 +77,37 @@ export function NewSessionModal({
   const [catalog, setCatalog] = useState<CLICatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [prompt, setPrompt] = useState("");
+  const [attachedImages, setAttachedImages] = useState<ComposerImageDraft[]>([]);
+  const [attachedFiles, setAttachedFiles] = useState<ComposerFileDraft[]>([]);
+  const [processingImages, setProcessingImages] = useState(false);
+  const [activeMention, setActiveMention] = useState<ActiveFileMention | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+
+  const attachedImagesRef = useRef<ComposerImageDraft[]>([]);
+  attachedImagesRef.current = attachedImages;
+  const attachedFilesRef = useRef<ComposerFileDraft[]>([]);
+  attachedFilesRef.current = attachedFiles;
+  const unmountedRef = useRef(false);
+  const processingImagesCountRef = useRef(0);
+  const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const mentionPopoverRef = useRef<FileMentionPopoverHandle | null>(null);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      revokeImageDrafts(attachedImagesRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    // Clear attached project files when machine or project folder changes.
+    attachedFilesRef.current = [];
+    setAttachedFiles([]);
+    setActiveMention(null);
+  }, [machineId, projectPath]);
 
   useEffect(() => {
     if (onlineMachines.length === 0) {
@@ -140,12 +193,133 @@ export function NewSessionModal({
   }, [sessions, machineId]);
 
   const allowFullAccess = catalog ? catalog.allow_full_access : false;
+  const nativeSupported = catalog ? catalog.native_supported : true;
+  const supportsImages =
+    nativeSupported && (catalog?.prompt_capabilities ? catalog.prompt_capabilities.image : true);
+  const supportsFiles = nativeSupported && projectPath.trim().startsWith("/");
+
+  useEffect(() => {
+    if (!supportsImages && attachedImagesRef.current.length > 0) {
+      revokeImageDrafts(attachedImagesRef.current);
+      attachedImagesRef.current = [];
+      setAttachedImages([]);
+    }
+    if (!nativeSupported && attachedFilesRef.current.length > 0) {
+      attachedFilesRef.current = [];
+      setAttachedFiles([]);
+      setActiveMention(null);
+    }
+  }, [supportsImages, nativeSupported]);
+
+  const attachedFilePathSet = useMemo(
+    () => new Set(attachedFiles.filter((f) => !f.startLine).map((f) => f.path)),
+    [attachedFiles]
+  );
+
+  const addImageFiles = useCallback(
+    async (rawFiles: FileList | File[]) => {
+      const list = Array.from(rawFiles);
+      if (list.length === 0) return;
+      if (!supportsImages) {
+        setErr("This CLI does not support image attachments.");
+        return;
+      }
+      processingImagesCountRef.current += 1;
+      setProcessingImages(true);
+      setErr("");
+      const processed: ComposerImageDraft[] = [];
+      try {
+        for (const file of list) {
+          if (unmountedRef.current) {
+            revokeImageDrafts(processed);
+            return;
+          }
+          const draft = await processImageFile(file);
+          if (unmountedRef.current) {
+            revokeImageDraft(draft);
+            revokeImageDrafts(processed);
+            return;
+          }
+          processed.push(draft);
+        }
+
+        const current = attachedImagesRef.current;
+        let count = current.length;
+        let total = current.reduce((s, img) => s + img.sizeBytes, 0);
+        const accepted: ComposerImageDraft[] = [];
+        let limitErr = "";
+        for (const draft of processed) {
+          if (count >= MAX_PROMPT_IMAGES) {
+            revokeImageDraft(draft);
+            if (!limitErr) limitErr = `At most ${MAX_PROMPT_IMAGES} images can be attached.`;
+            continue;
+          }
+          if (total + draft.sizeBytes > MAX_TOTAL_IMAGE_BYTES) {
+            revokeImageDraft(draft);
+            if (!limitErr) limitErr = "Total attached images exceed the 6 MB limit.";
+            continue;
+          }
+          accepted.push(draft);
+          count += 1;
+          total += draft.sizeBytes;
+        }
+        if (limitErr) setErr(limitErr);
+        if (accepted.length > 0) {
+          const next = [...current, ...accepted];
+          attachedImagesRef.current = next;
+          setAttachedImages(next);
+        }
+      } catch (e2) {
+        revokeImageDrafts(processed);
+        if (!unmountedRef.current) {
+          setErr(e2 instanceof Error ? e2.message : "Failed to attach image");
+        }
+      } finally {
+        if (!unmountedRef.current) {
+          processingImagesCountRef.current = Math.max(0, processingImagesCountRef.current - 1);
+          setProcessingImages(processingImagesCountRef.current > 0);
+        }
+      }
+    },
+    [supportsImages]
+  );
+
+  const handleSelectMention = useCallback(
+    (entry: FileTreeEntry) => {
+      const key = fileDraftKey(entry.path);
+      const current = attachedFilesRef.current;
+      if (!current.some((f) => f.id === key) && current.length < MAX_PROMPT_FILES) {
+        const nextFiles = [...current, { id: key, path: entry.path }];
+        attachedFilesRef.current = nextFiles;
+        setAttachedFiles(nextFiles);
+      }
+      if (activeMention) {
+        const next = removeMentionToken(prompt, activeMention);
+        setPrompt(next.text);
+        setActiveMention(null);
+        requestAnimationFrame(() => {
+          const el = promptRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(next.caret, next.caret);
+          }
+        });
+      } else {
+        setActiveMention(null);
+      }
+    },
+    [activeMention, prompt]
+  );
+
+  const hasPromptOrAttachments =
+    prompt.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedPath = projectPath.trim();
     const trimmedPrompt = prompt.trim();
-    if (!machineId || !trimmedPath || !trimmedPrompt) return;
+    const attachments = toProtocolAttachments(attachedImages, attachedFiles);
+    if (!machineId || !trimmedPath || (!trimmedPrompt && attachments.length === 0)) return;
     if (!trimmedPath.startsWith("/")) {
       setErr("Project path must be an absolute path starting with '/', or pick a folder with Browse.");
       return;
@@ -163,6 +337,9 @@ export function NewSessionModal({
         text: trimmedPrompt,
         permission_mode: allowFullAccess ? permMode : "default",
       };
+      if (attachments.length > 0) {
+        payload.attachments = attachments;
+      }
       if (model.trim()) {
         payload.model = model.trim();
       }
@@ -174,6 +351,7 @@ export function NewSessionModal({
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {
+        revokeImageDrafts(attachedImagesRef.current);
         onCreated(resp.payload);
       }
     } catch (e2) {
@@ -372,17 +550,163 @@ export function NewSessionModal({
               )}
             </div>
 
-            <label className="block space-y-1.5">
-              <span className="text-[11px] font-medium text-zinc-400">Initial Prompt</span>
-              <textarea
-                rows={3}
-                required
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                placeholder="Describe the task to start in this project..."
-                className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none"
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-zinc-400">Initial Prompt</span>
+                <div className="flex items-center gap-1">
+                  <input
+                    ref={imageInputRef}
+                    type="file"
+                    accept={ALLOWED_IMAGE_MIMES.join(",")}
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files && e.target.files.length > 0) {
+                        void addImageFiles(e.target.files);
+                      }
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={
+                      !supportsImages ||
+                      busy ||
+                      processingImages ||
+                      attachedImages.length >= MAX_PROMPT_IMAGES
+                    }
+                    onClick={() => imageInputRef.current?.click()}
+                    title={`Attach image (${attachedImages.length}/${MAX_PROMPT_IMAGES})`}
+                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] px-2 py-0.5 text-[11px] text-zinc-300 disabled:opacity-40 transition"
+                  >
+                    {processingImages ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <ImagePlus className="h-3 w-3" />
+                    )}
+                    <span>Image</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!supportsFiles || busy || attachedFiles.length >= MAX_PROMPT_FILES}
+                    onClick={() => {
+                      const el = promptRef.current;
+                      const caret = el?.selectionStart ?? prompt.length;
+                      const before = prompt.slice(0, caret);
+                      const after = prompt.slice(caret);
+                      const insert = before.length > 0 && !/\s$/.test(before) ? " @" : "@";
+                      const nextVal = before + insert + after;
+                      const nextCaret = before.length + insert.length;
+                      setPrompt(nextVal);
+                      setActiveMention(detectActiveFileMention(nextVal, nextCaret));
+                      requestAnimationFrame(() => {
+                        el?.focus();
+                        el?.setSelectionRange(nextCaret, nextCaret);
+                      });
+                    }}
+                    title={
+                      supportsFiles
+                        ? `Attach project file (${attachedFiles.length}/${MAX_PROMPT_FILES})`
+                        : "Select a project folder first to attach files"
+                    }
+                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] px-2 py-0.5 text-[11px] text-zinc-300 disabled:opacity-40 transition"
+                  >
+                    <AtSign className="h-3 w-3" />
+                    <span>File</span>
+                  </button>
+                </div>
+              </div>
+
+              <ComposerAttachmentBar
+                images={attachedImages}
+                files={attachedFiles}
+                disabled={busy}
+                onRemoveImage={(id) => {
+                  const current = attachedImagesRef.current;
+                  const target = current.find((img) => img.id === id);
+                  if (target) revokeImageDraft(target);
+                  const next = current.filter((img) => img.id !== id);
+                  attachedImagesRef.current = next;
+                  setAttachedImages(next);
+                }}
+                onRemoveFile={(id) => {
+                  const next = attachedFilesRef.current.filter((f) => f.id !== id);
+                  attachedFilesRef.current = next;
+                  setAttachedFiles(next);
+                }}
               />
-            </label>
+
+              <div className="relative">
+                {activeMention && supportsFiles && (
+                  <FileMentionPopover
+                    ref={mentionPopoverRef}
+                    client={client}
+                    machineId={machineId}
+                    projectPath={projectPath.trim()}
+                    query={activeMention.query}
+                    attachedPaths={attachedFilePathSet}
+                    onSelect={handleSelectMention}
+                    onClose={() => setActiveMention(null)}
+                  />
+                )}
+                <textarea
+                  ref={promptRef}
+                  rows={3}
+                  value={prompt}
+                  onChange={(e) => {
+                    setPrompt(e.target.value);
+                    setActiveMention(
+                      supportsFiles
+                        ? detectActiveFileMention(e.target.value, e.target.selectionStart ?? 0)
+                        : null
+                    );
+                  }}
+                  onClick={(e) =>
+                    setActiveMention(
+                      supportsFiles
+                        ? detectActiveFileMention(
+                            e.currentTarget.value,
+                            e.currentTarget.selectionStart ?? 0
+                          )
+                        : null
+                    )
+                  }
+                  onKeyUp={(e) => {
+                    if (
+                      e.key === "ArrowLeft" ||
+                      e.key === "ArrowRight" ||
+                      e.key === "Home" ||
+                      e.key === "End"
+                    ) {
+                      setActiveMention(
+                        supportsFiles
+                          ? detectActiveFileMention(
+                              e.currentTarget.value,
+                              e.currentTarget.selectionStart ?? 0
+                            )
+                          : null
+                      );
+                    }
+                  }}
+                  onPaste={(e) => {
+                    const items = Array.from(e.clipboardData?.files ?? []).filter((f) =>
+                      f.type.startsWith("image/")
+                    );
+                    if (items.length > 0) {
+                      e.preventDefault();
+                      void addImageFiles(items);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (activeMention && mentionPopoverRef.current?.handleKeyDown(e)) {
+                      return;
+                    }
+                  }}
+                  placeholder="Describe the task to start... (@ for project files, paste images)"
+                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none"
+                />
+              </div>
+            </div>
 
             <div className="flex justify-end gap-2 pt-1">
               <button
@@ -395,7 +719,7 @@ export function NewSessionModal({
               </button>
               <button
                 type="submit"
-                disabled={busy || !projectPath.trim() || !prompt.trim()}
+                disabled={busy || processingImages || !projectPath.trim() || !hasPromptOrAttachments}
                 className="rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-40 px-4 py-2 text-xs font-semibold text-zinc-950 transition"
               >
                 {busy ? "Creating..." : "Create Session"}

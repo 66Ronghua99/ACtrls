@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	maxRPCLineBytes   = 8 * 1024 * 1024
+	maxRPCLineBytes   = 16 * 1024 * 1024
 	maxStderrTailSize = 4096
 )
 

@@ -267,6 +267,7 @@ func inspectOMPContent(raw json.RawMessage, filterUserInjections bool) (string, 
 	}
 	var parts []string
 	hasToolCall := false
+	imageCount := 0
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
@@ -274,11 +275,19 @@ func inspectOMPContent(raw json.RawMessage, filterUserInjections bool) (string, 
 			if t != "" && (!filterUserInjections || !isInjectedOMPUserBlock(t)) {
 				parts = append(parts, t)
 			}
+		case "image", "input_image":
+			if filterUserInjections {
+				imageCount++
+			}
 		case "toolCall", "tool_use":
 			hasToolCall = true
 		}
 	}
-	return strings.TrimSpace(strings.Join(parts, "\n\n")), hasToolCall
+	joined := strings.TrimSpace(strings.Join(parts, "\n\n"))
+	if filterUserInjections {
+		joined = adapters.AppendImageMarker(joined, imageCount)
+	}
+	return joined, hasToolCall
 }
 
 func (a *Adapter) approvalMode(opts adapters.PromptOptions) string {

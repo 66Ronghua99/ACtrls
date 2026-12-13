@@ -55,6 +55,7 @@ const (
 	ActionGitDiff            = "git_diff"
 	ActionFileTree           = "file_tree"
 	ActionFileRead           = "file_read"
+	ActionFileSearch         = "file_search"
 	ActionListDirs           = "list_dirs"
 	ActionTmuxTail           = "tmux_tail"
 	ActionGetCLICatalog      = "get_cli_catalog"
@@ -154,29 +155,46 @@ type ModeOption struct {
 	Description string `json:"description,omitempty"`
 }
 
+type PromptCapabilities struct {
+	Image           bool `json:"image"`
+	EmbeddedContext bool `json:"embedded_context"`
+}
+
+type PromptAttachment struct {
+	Type       string `json:"type"` // "image" | "project_file"
+	MIMEType   string `json:"mime_type,omitempty"`
+	DataBase64 string `json:"data_base64,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Path       string `json:"path,omitempty"`
+	StartLine  int    `json:"start_line,omitempty"`
+	EndLine    int    `json:"end_line,omitempty"`
+}
+
 type CLICatalog struct {
-	AgentType         string        `json:"agent_type"`
-	NativeSupported   bool          `json:"native_supported"`
-	AllowFullAccess   bool          `json:"allow_full_access"`
-	DefaultPermission string        `json:"default_permission"`
-	DefaultModel      string        `json:"default_model,omitempty"`
-	DefaultEffort     string        `json:"default_effort,omitempty"`
-	Models            []ModelOption `json:"models"`
-	Efforts           []string      `json:"efforts,omitempty"`
-	Modes             []ModeOption  `json:"modes,omitempty"`
-	Diagnostic        string        `json:"diagnostic,omitempty"`
+	AgentType          string              `json:"agent_type"`
+	NativeSupported    bool                `json:"native_supported"`
+	AllowFullAccess    bool                `json:"allow_full_access"`
+	DefaultPermission  string              `json:"default_permission"`
+	DefaultModel       string              `json:"default_model,omitempty"`
+	DefaultEffort      string              `json:"default_effort,omitempty"`
+	Models             []ModelOption       `json:"models"`
+	Efforts            []string            `json:"efforts,omitempty"`
+	Modes              []ModeOption        `json:"modes,omitempty"`
+	PromptCapabilities *PromptCapabilities `json:"prompt_capabilities,omitempty"`
+	Diagnostic         string              `json:"diagnostic,omitempty"`
 }
 
 type SessionConfigState struct {
-	PermissionMode      string        `json:"permission_mode"`
-	AllowFullAccess     bool          `json:"allow_full_access"`
-	CurrentModel        string        `json:"current_model,omitempty"`
-	AvailableModels     []ModelOption `json:"available_models"`
-	CurrentEffort       string        `json:"current_effort,omitempty"`
-	AvailableEfforts    []string      `json:"available_efforts,omitempty"`
-	CurrentAgentMode    string        `json:"current_agent_mode,omitempty"`
-	AvailableAgentModes []ModeOption  `json:"available_agent_modes,omitempty"`
-	RuntimeActive       bool          `json:"runtime_active"`
+	PermissionMode      string              `json:"permission_mode"`
+	AllowFullAccess     bool                `json:"allow_full_access"`
+	CurrentModel        string              `json:"current_model,omitempty"`
+	AvailableModels     []ModelOption       `json:"available_models"`
+	CurrentEffort       string              `json:"current_effort,omitempty"`
+	AvailableEfforts    []string            `json:"available_efforts,omitempty"`
+	CurrentAgentMode    string              `json:"current_agent_mode,omitempty"`
+	AvailableAgentModes []ModeOption        `json:"available_agent_modes,omitempty"`
+	PromptCapabilities  *PromptCapabilities `json:"prompt_capabilities,omitempty"`
+	RuntimeActive       bool                `json:"runtime_active"`
 }
 
 type InteractionOption struct {
@@ -275,6 +293,11 @@ type FileTreeEntry struct {
 	Path  string `json:"path"`
 	IsDir bool   `json:"is_dir"`
 	Size  int64  `json:"size,omitempty"`
+}
+
+type FileSearchResponse struct {
+	Entries   []FileTreeEntry `json:"entries"`
+	Truncated bool            `json:"truncated,omitempty"`
 }
 
 type DirEntry struct {

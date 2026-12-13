@@ -1,12 +1,14 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  AtSign,
   Bell,
   BellOff,
   FileCode2,
   GitCompare,
+  ImagePlus,
   Loader2,
   MoreHorizontal,
   Pin,
@@ -16,6 +18,7 @@ import {
 import type {
   ACtrlsClient,
   ContentMessage,
+  FileTreeEntry,
   InteractionRequestedEvent,
   InteractionResolvedEvent,
   LiveActivity,
@@ -40,10 +43,40 @@ import {
   InteractionCard,
   type InteractionAnswerPayload,
 } from "../components/InteractionCard.js";
+import { ComposerAttachmentBar } from "../components/ComposerAttachmentBar.js";
+import {
+  FileMentionPopover,
+  type FileMentionPopoverHandle,
+} from "../components/FileMentionPopover.js";
+import {
+  detectActiveFileMention,
+  removeMentionToken,
+  type ActiveFileMention,
+} from "../utils/fileMention.js";
+import {
+  ALLOWED_IMAGE_MIMES,
+  MAX_PROMPT_FILES,
+  MAX_PROMPT_IMAGES,
+  MAX_TOTAL_IMAGE_BYTES,
+  fileDraftKey,
+  processImageFile,
+  revokeImageDraft,
+  revokeImageDrafts,
+  toProtocolAttachments,
+  type ComposerFileDraft,
+  type ComposerImageDraft,
+} from "../utils/imageAttachment.js";
 import { formatRelativeTime, sessionCompositeKey } from "./sorting.js";
 
 const TMUX_QUICK_KEYS = ["y", "n", "Enter", "C-c"] as const;
 const BOTTOM_STICKY_PX = 100;
+
+export interface ExternalFileAttachmentRequest {
+  id: number;
+  path: string;
+  startLine?: number;
+  endLine?: number;
+}
 
 interface Props {
   client: ACtrlsClient;
@@ -60,6 +93,8 @@ interface Props {
   onOpenFileLinkTab?: (link: ParsedFileLink) => void;
   onOpenFilesPanel?: () => void;
   onOpenDiffTab?: () => void;
+  pendingExternalFile?: ExternalFileAttachmentRequest | null;
+  onConsumeExternalFile?: () => void;
 }
 
 function initialConfigFromSummary(s: SessionSummary): SessionConfigState {
@@ -91,6 +126,8 @@ export function SessionChatView({
   onOpenFileLinkTab,
   onOpenFilesPanel,
   onOpenDiffTab,
+  pendingExternalFile,
+  onConsumeExternalFile,
 }: Props) {
   const sessionKey = sessionCompositeKey(session);
   const [messageState, setMessageState] = useState<{ key: string; list: ContentMessage[] }>({
@@ -110,6 +147,24 @@ export function SessionChatView({
   const [fileModal, setFileModal] = useState<ParsedFileLink | { path?: string } | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+
+  // Multimodal image & project file attachments + @ mention state.
+  const [attachedImages, setAttachedImages] = useState<ComposerImageDraft[]>([]);
+  const [attachedFiles, setAttachedFiles] = useState<ComposerFileDraft[]>([]);
+  const [processingImages, setProcessingImages] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [activeMention, setActiveMention] = useState<ActiveFileMention | null>(null);
+  const attachedImagesRef = useRef<ComposerImageDraft[]>([]);
+  attachedImagesRef.current = attachedImages;
+  const attachedFilesRef = useRef<ComposerFileDraft[]>([]);
+  attachedFilesRef.current = attachedFiles;
+  const activeSessionKeyRef = useRef<string>(sessionKey);
+  activeSessionKeyRef.current = sessionKey;
+  const attachmentGenRef = useRef<number>(0);
+  const processingImagesCountRef = useRef<number>(0);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const mentionPopoverRef = useRef<FileMentionPopoverHandle | null>(null);
+  const lastConsumedExtFileIdRef = useRef<number>(0);
 
   // Live native interactive state (warm re-attach + real-time WSS events).
   const [liveConfig, setLiveConfig] = useState<SessionConfigState>(() =>
@@ -142,6 +197,16 @@ export function SessionChatView({
   const tmuxReqSeqRef = useRef(0);
   const onSessionChangedRef = useRef(onSessionChanged);
   onSessionChangedRef.current = onSessionChanged;
+  const onOpenFileLinkTabRef = useRef(onOpenFileLinkTab);
+  onOpenFileLinkTabRef.current = onOpenFileLinkTab;
+
+  const handleOpenFileLink = useCallback((link: ParsedFileLink) => {
+    if (onOpenFileLinkTabRef.current) {
+      onOpenFileLinkTabRef.current(link);
+    } else {
+      setFileModal(link);
+    }
+  }, []);
 
   const scrollToBottom = useCallback(
     (behavior: ScrollBehavior = "instant", userTriggered = false) => {
@@ -162,15 +227,21 @@ export function SessionChatView({
     []
   );
 
-  const handleUserScrollInterrupt = useCallback(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom > BOTTOM_STICKY_PX) {
-      isNearBottomRef.current = false;
-      setShowJumpLatest(true);
-    }
-  }, []);
+  const handleUserScrollInterrupt = useCallback(
+    (e?: React.WheelEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
+      if (e && "deltaX" in e && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        return;
+      }
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (distanceFromBottom > BOTTOM_STICKY_PX) {
+        isNearBottomRef.current = false;
+        setShowJumpLatest(true);
+      }
+    },
+    []
+  );
 
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
@@ -192,7 +263,9 @@ export function SessionChatView({
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      attachmentGenRef.current += 1;
       clearRetryTimer();
+      revokeImageDrafts(attachedImagesRef.current);
     };
   }, [clearRetryTimer]);
 
@@ -287,6 +360,16 @@ export function SessionChatView({
     setPendingInteractions([]);
     setLiveActivity(null);
     setStreamingMarkdown("");
+    attachmentGenRef.current += 1;
+    processingImagesCountRef.current = 0;
+    setProcessingImages(false);
+    revokeImageDrafts(attachedImagesRef.current);
+    attachedImagesRef.current = [];
+    attachedFilesRef.current = [];
+    setAttachedImages([]);
+    setAttachedFiles([]);
+    setActiveMention(null);
+    setDragActive(false);
     tmuxReqSeqRef.current += 1;
     initialScrolledKeyRef.current = "";
     isNearBottomRef.current = true;
@@ -669,13 +752,219 @@ export function SessionChatView({
     }
   };
 
+  const isNativeControl = session.control_mode === "native";
+  const supportsImages =
+    isNativeControl &&
+    (liveConfig.prompt_capabilities ? liveConfig.prompt_capabilities.image : true);
+  const supportsFileContext = isNativeControl;
+
+  const attachedFilePathSet = useMemo(
+    () => new Set(attachedFiles.filter((f) => !f.startLine).map((f) => f.path)),
+    [attachedFiles]
+  );
+
+  const addImageFiles = useCallback(
+    async (rawFiles: FileList | File[]) => {
+      const list = Array.from(rawFiles);
+      if (list.length === 0) return;
+      if (!supportsImages) {
+        setErr(
+          isNativeControl
+            ? "This CLI agent does not support image attachments."
+            : "Image attachments require Native runtime; switch to Native Takeover first."
+        );
+        return;
+      }
+      const gen = attachmentGenRef.current;
+      processingImagesCountRef.current += 1;
+      setProcessingImages(true);
+      setErr("");
+      const processed: ComposerImageDraft[] = [];
+      try {
+        for (const file of list) {
+          if (gen !== attachmentGenRef.current || unmountedRef.current) {
+            revokeImageDrafts(processed);
+            return;
+          }
+          const draft = await processImageFile(file);
+          if (gen !== attachmentGenRef.current || unmountedRef.current) {
+            revokeImageDraft(draft);
+            revokeImageDrafts(processed);
+            return;
+          }
+          processed.push(draft);
+        }
+
+        // Enforce count & total byte limits atomically against latest live attachments
+        // right before committing state, revoking any overflow drafts immediately.
+        const current = attachedImagesRef.current;
+        let currentCount = current.length;
+        let currentBytes = current.reduce((sum, img) => sum + img.sizeBytes, 0);
+        const accepted: ComposerImageDraft[] = [];
+        let limitErr = "";
+
+        for (const draft of processed) {
+          if (currentCount >= MAX_PROMPT_IMAGES) {
+            revokeImageDraft(draft);
+            if (!limitErr) {
+              limitErr = `At most ${MAX_PROMPT_IMAGES} images can be attached per message.`;
+            }
+            continue;
+          }
+          if (currentBytes + draft.sizeBytes > MAX_TOTAL_IMAGE_BYTES) {
+            revokeImageDraft(draft);
+            if (!limitErr) {
+              limitErr = "Total attached images exceed the 6 MB limit.";
+            }
+            continue;
+          }
+          accepted.push(draft);
+          currentCount += 1;
+          currentBytes += draft.sizeBytes;
+        }
+        if (limitErr) {
+          setErr(limitErr);
+        }
+        if (accepted.length > 0) {
+          const next = [...current, ...accepted];
+          attachedImagesRef.current = next;
+          setAttachedImages(next);
+        }
+      } catch (e) {
+        revokeImageDrafts(processed);
+        if (!unmountedRef.current && gen === attachmentGenRef.current) {
+          setErr(e instanceof Error ? e.message : "Failed to attach image");
+        }
+      } finally {
+        if (!unmountedRef.current && gen === attachmentGenRef.current) {
+          processingImagesCountRef.current = Math.max(0, processingImagesCountRef.current - 1);
+          setProcessingImages(processingImagesCountRef.current > 0);
+        }
+      }
+    },
+    [isNativeControl, supportsImages]
+  );
+
+  const addProjectFile = useCallback(
+    (path: string, startLine?: number, endLine?: number) => {
+      if (!supportsFileContext) {
+        setErr("Project file context requires Native runtime; switch to Native Takeover first.");
+        return;
+      }
+      const cleanPath = path.trim();
+      if (!cleanPath) return;
+      const key = fileDraftKey(cleanPath, startLine, endLine);
+      const current = attachedFilesRef.current;
+      if (current.some((item) => item.id === key)) return;
+      if (current.length >= MAX_PROMPT_FILES) {
+        setErr(`At most ${MAX_PROMPT_FILES} project files can be attached per message.`);
+        return;
+      }
+      const next = [...current, { id: key, path: cleanPath, startLine, endLine }];
+      attachedFilesRef.current = next;
+      setAttachedFiles(next);
+    },
+    [supportsFileContext]
+  );
+
+  useEffect(() => {
+    if (!pendingExternalFile || pendingExternalFile.id === lastConsumedExtFileIdRef.current) {
+      return;
+    }
+    lastConsumedExtFileIdRef.current = pendingExternalFile.id;
+    addProjectFile(
+      pendingExternalFile.path,
+      pendingExternalFile.startLine,
+      pendingExternalFile.endLine
+    );
+    onConsumeExternalFile?.();
+    textareaRef.current?.focus();
+  }, [pendingExternalFile, addProjectFile, onConsumeExternalFile]);
+
+  const removeAttachedImage = useCallback((id: string) => {
+    const current = attachedImagesRef.current;
+    const target = current.find((img) => img.id === id);
+    if (target) revokeImageDraft(target);
+    const next = current.filter((img) => img.id !== id);
+    attachedImagesRef.current = next;
+    setAttachedImages(next);
+  }, []);
+
+  const removeAttachedFile = useCallback((id: string) => {
+    const next = attachedFilesRef.current.filter((f) => f.id !== id);
+    attachedFilesRef.current = next;
+    setAttachedFiles(next);
+  }, []);
+
+  const handleSelectMention = useCallback(
+    (entry: FileTreeEntry) => {
+      addProjectFile(entry.path);
+      if (activeMention) {
+        const next = removeMentionToken(input, activeMention);
+        setInput(next.text);
+        setActiveMention(null);
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(next.caret, next.caret);
+          }
+        });
+      } else {
+        setActiveMention(null);
+      }
+    },
+    [activeMention, addProjectFile, input]
+  );
+
+  const syncMentionFromEl = useCallback(
+    (value: string, caret: number | null) => {
+      if (!supportsFileContext || caret === null) {
+        setActiveMention(null);
+        return;
+      }
+      setActiveMention(detectActiveFileMention(value, caret));
+    },
+    [supportsFileContext]
+  );
+
+  const triggerAtMention = useCallback(() => {
+    if (!supportsFileContext) return;
+    const el = textareaRef.current;
+    const caret = el?.selectionStart ?? input.length;
+    const before = input.slice(0, caret);
+    const after = input.slice(caret);
+    const needsSpace = before.length > 0 && !/\s$/.test(before);
+    const insert = needsSpace ? " @" : "@";
+    const nextVal = before + insert + after;
+    const nextCaret = before.length + insert.length;
+    setInput(nextVal);
+    setActiveMention(detectActiveFileMention(nextVal, nextCaret));
+    requestAnimationFrame(() => {
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  }, [input, supportsFileContext]);
+
+  const hasSendableContent =
+    input.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
+
   const sendPrompt = async (textToSend: string) => {
     const trimmed = textToSend.trim();
-    if (!trimmed) return;
+    const sentImages = attachedImagesRef.current;
+    const sentFiles = attachedFilesRef.current;
+    const attachments = toProtocolAttachments(sentImages, sentFiles);
+    if (!trimmed && attachments.length === 0) return;
     if (!vault.isUnlocked()) {
       onRequestUnlock();
       return;
     }
+    const sentSessionKey = sessionKey;
+    const sentImageIds = new Set(sentImages.map((img) => img.id));
+    const sentFileIds = new Set(sentFiles.map((f) => f.id));
+
     setSending(true);
     setErr("");
     try {
@@ -685,6 +974,9 @@ export function SessionChatView({
         project_path: session.project_path,
         text: trimmed,
       };
+      if (attachments.length > 0) {
+        payload.attachments = attachments;
+      }
       // Only attach permission_mode for legacy headless fallback sessions; native sessions
       // persist authoritative config via set_session_config.
       if (session.control_mode === "managed" && liveConfig.permission_mode) {
@@ -692,18 +984,42 @@ export function SessionChatView({
       }
       const signed = await vault.signWriteEnvelope(session.machine_id, "send_prompt", payload);
       const resp = await client.rpc(session.machine_id, "send_prompt", signed);
+      if (unmountedRef.current || activeSessionKeyRef.current !== sentSessionKey) {
+        onSessionChanged();
+        return;
+      }
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {
-        setInput("");
+        setInput((prev) => (prev === textToSend ? "" : prev));
+        const remainingImages: ComposerImageDraft[] = [];
+        for (const img of attachedImagesRef.current) {
+          if (sentImageIds.has(img.id)) {
+            revokeImageDraft(img);
+          } else {
+            remainingImages.push(img);
+          }
+        }
+        attachedImagesRef.current = remainingImages;
+        setAttachedImages(remainingImages);
+
+        const remainingFiles = attachedFilesRef.current.filter((f) => !sentFileIds.has(f.id));
+        attachedFilesRef.current = remainingFiles;
+        setAttachedFiles(remainingFiles);
+
+        setActiveMention(null);
         isNearBottomRef.current = true;
         onSessionChanged();
         void loadMessages();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to send prompt");
+      if (!unmountedRef.current && activeSessionKeyRef.current === sentSessionKey) {
+        setErr(e instanceof Error ? e.message : "Failed to send prompt");
+      }
     } finally {
-      setSending(false);
+      if (!unmountedRef.current && activeSessionKeyRef.current === sentSessionKey) {
+        setSending(false);
+      }
     }
   };
 
@@ -1036,9 +1352,7 @@ export function SessionChatView({
                       <MarkdownContent
                         markdown={m.markdown}
                         projectPath={session.project_path}
-                        onOpenFileLink={(link) =>
-                          onOpenFileLinkTab ? onOpenFileLinkTab(link) : setFileModal(link)
-                        }
+                        onOpenFileLink={handleOpenFileLink}
                       />
                       {(rel || m.origin === "remote") && (
                         <div className="flex items-center justify-end gap-1.5 text-[10px] text-zinc-500 tabular-nums pt-0.5">
@@ -1055,9 +1369,7 @@ export function SessionChatView({
                   <MarkdownContent
                     markdown={m.markdown}
                     projectPath={session.project_path}
-                    onOpenFileLink={(link) =>
-                      onOpenFileLinkTab ? onOpenFileLinkTab(link) : setFileModal(link)
-                    }
+                    onOpenFileLink={handleOpenFileLink}
                   />
                   {rel && <div className="text-[11px] text-zinc-500 tabular-nums">{rel}</div>}
                 </div>
@@ -1070,9 +1382,7 @@ export function SessionChatView({
                 <MarkdownContent
                   markdown={streamingMarkdown}
                   projectPath={session.project_path}
-                  onOpenFileLink={(link) =>
-                    onOpenFileLinkTab ? onOpenFileLinkTab(link) : setFileModal(link)
-                  }
+                  onOpenFileLink={handleOpenFileLink}
                 />
                 <div className="inline-flex items-center gap-1.5 text-[11px] text-sky-400/90">
                   <Loader2 className="h-3 w-3 animate-spin" />
@@ -1097,7 +1407,36 @@ export function SessionChatView({
       </div>
 
       {/* Interactive Confirmation Dock + Direct Runtime Controls + Composer */}
-      <div className="shrink-0 border-t border-white/[0.06] bg-[#0D0F14]/95 backdrop-blur px-3 pt-2 safe-pb">
+      <div
+        className={`shrink-0 border-t border-white/[0.06] bg-[#0D0F14]/95 backdrop-blur px-3 pt-2 safe-pb transition ${
+          dragActive ? "ring-2 ring-inset ring-sky-400/60 bg-sky-950/20" : ""
+        }`}
+        onDragOver={(e) => {
+          if (sending || !supportsImages || !Array.from(e.dataTransfer.types).includes("Files")) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          if (!dragActive) setDragActive(true);
+        }}
+        onDragLeave={(e) => {
+          if (!dragActive) return;
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragActive(false);
+          }
+        }}
+        onDrop={(e) => {
+          if (sending || !supportsImages || !Array.from(e.dataTransfer.types).includes("Files")) return;
+          e.preventDefault();
+          setDragActive(false);
+          const dropped = Array.from(e.dataTransfer.files).filter((f) =>
+            f.type.startsWith("image/")
+          );
+          if (dropped.length > 0) {
+            void addImageFiles(dropped);
+          } else {
+            setErr("Only image files (PNG, JPEG, WebP, GIF) can be dropped here.");
+          }
+        }}
+      >
         <div className="max-w-3xl mx-auto space-y-2">
           {err && (
             <div
@@ -1143,19 +1482,128 @@ export function SessionChatView({
             onTakeoverNative={() => void takeoverNative()}
           />
 
-          <div className="flex items-end gap-2">
+          <ComposerAttachmentBar
+            images={attachedImages}
+            files={attachedFiles}
+            disabled={sending}
+            onRemoveImage={removeAttachedImage}
+            onRemoveFile={removeAttachedFile}
+          />
+
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept={ALLOWED_IMAGE_MIMES.join(",")}
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                void addImageFiles(e.target.files);
+              }
+              e.target.value = "";
+            }}
+          />
+
+          <div className="relative flex items-end gap-1.5">
+            {activeMention && supportsFileContext && (
+              <FileMentionPopover
+                ref={mentionPopoverRef}
+                client={client}
+                machineId={session.machine_id}
+                projectPath={session.project_path}
+                query={activeMention.query}
+                attachedPaths={attachedFilePathSet}
+                onSelect={handleSelectMention}
+                onClose={() => setActiveMention(null)}
+              />
+            )}
+            <button
+              type="button"
+              disabled={
+                !supportsImages ||
+                sending ||
+                processingImages ||
+                pendingInteractions.length > 0 ||
+                attachedImages.length >= MAX_PROMPT_IMAGES
+              }
+              onClick={() => imageInputRef.current?.click()}
+              title={
+                !isNativeControl
+                  ? "Switch to Native Takeover to attach images"
+                  : !supportsImages
+                    ? "This CLI does not support image input"
+                    : `Attach image (${attachedImages.length}/${MAX_PROMPT_IMAGES})`
+              }
+              aria-label="Attach image"
+              className="h-11 w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] text-zinc-400 hover:text-zinc-100 disabled:opacity-40 transition"
+            >
+              {processingImages ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <ImagePlus className="h-4 w-4" />
+              )}
+            </button>
+            <button
+              type="button"
+              disabled={
+                !supportsFileContext ||
+                sending ||
+                pendingInteractions.length > 0 ||
+                attachedFiles.length >= MAX_PROMPT_FILES
+              }
+              onClick={triggerAtMention}
+              title={
+                !supportsFileContext
+                  ? "Switch to Native Takeover to attach project files"
+                  : `Mention project file (@) (${attachedFiles.length}/${MAX_PROMPT_FILES})`
+              }
+              aria-label="Attach project file"
+              className="h-11 w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] text-zinc-400 hover:text-zinc-100 disabled:opacity-40 transition"
+            >
+              <AtSign className="h-4 w-4" />
+            </button>
             <textarea
               ref={textareaRef}
               rows={1}
               value={input}
               disabled={pendingInteractions.length > 0}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => {
+                setInput(e.target.value);
+                syncMentionFromEl(e.target.value, e.target.selectionStart);
+              }}
+              onClick={(e) =>
+                syncMentionFromEl(e.currentTarget.value, e.currentTarget.selectionStart)
+              }
+              onKeyUp={(e) => {
+                if (
+                  e.key === "ArrowLeft" ||
+                  e.key === "ArrowRight" ||
+                  e.key === "Home" ||
+                  e.key === "End"
+                ) {
+                  syncMentionFromEl(e.currentTarget.value, e.currentTarget.selectionStart);
+                }
+              }}
+              onPaste={(e) => {
+                if (sending) return;
+                const items = Array.from(e.clipboardData?.files ?? []).filter((f) =>
+                  f.type.startsWith("image/")
+                );
+                if (items.length > 0) {
+                  e.preventDefault();
+                  void addImageFiles(items);
+                }
+              }}
               onKeyDown={(e) => {
+                if (activeMention && mentionPopoverRef.current?.handleKeyDown(e)) {
+                  return;
+                }
                 if (
                   (e.metaKey || e.ctrlKey) &&
                   e.key === "Enter" &&
-                  input.trim() &&
+                  hasSendableContent &&
                   !sending &&
+                  !processingImages &&
                   pendingInteractions.length === 0
                 ) {
                   e.preventDefault();
@@ -1165,13 +1613,20 @@ export function SessionChatView({
               placeholder={
                 pendingInteractions.length > 0
                   ? "请先在上方卡片中确认或回答问题..."
-                  : "Send next instruction..."
+                  : supportsFileContext
+                    ? "Send instruction... (@ for project files, paste or drop images)"
+                    : "Send next instruction..."
               }
               className="flex-1 resize-none rounded-xl border border-white/[0.08] bg-[#111318] px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 disabled:opacity-50 focus:border-white/25 focus:outline-none leading-snug"
             />
             <button
               type="button"
-              disabled={sending || !input.trim() || pendingInteractions.length > 0}
+              disabled={
+                sending ||
+                processingImages ||
+                !hasSendableContent ||
+                pendingInteractions.length > 0
+              }
               onClick={() => void sendPrompt(input)}
               aria-label="Send"
               className="h-11 w-11 shrink-0 inline-flex items-center justify-center rounded-xl bg-zinc-100 hover:bg-white disabled:bg-white/[0.06] disabled:text-zinc-500 text-zinc-950 transition"

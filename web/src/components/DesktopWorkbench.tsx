@@ -25,7 +25,7 @@ import { GitDiffContent } from "./GitDiffContent.js";
 import { AgentDot, StatusDot } from "./AgentBadge.js";
 import { InboxView } from "../views/InboxView.js";
 import { ProjectDetailView } from "../views/ProjectDetailView.js";
-import { SessionChatView } from "../views/SessionChatView.js";
+import { SessionChatView, type ExternalFileAttachmentRequest } from "../views/SessionChatView.js";
 import {
   filterPinnedSessions,
   groupProjectsForMachine,
@@ -128,6 +128,52 @@ export function DesktopWorkbench({
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [dragTab, setDragTab] = useState<{ paneId: PaneId; tabId: string } | null>(null);
   const [dropIndicator, setDropIndicator] = useState<DropIndicatorState | null>(null);
+  const [pendingChatFile, setPendingChatFile] = useState<
+    (ExternalFileAttachmentRequest & { sessionKey: string }) | null
+  >(null);
+  const extFileSeqRef = useRef(0);
+
+  const findVisibleNativeSessionKey = useCallback(
+    (machineId: string, projectPath: string): string | null => {
+      const orderedPanes = [
+        ...wb.panes.filter((p) => p.id === wb.activePaneId),
+        ...wb.panes.filter((p) => p.id !== wb.activePaneId),
+      ];
+      for (const pane of orderedPanes) {
+        const active =
+          pane.tabs.find((t) => t.id === pane.activeTabId) ?? pane.tabs[0] ?? null;
+        if (!active || active.kind !== "session") continue;
+        const sKey = `${active.machineId}:${active.agentType}:${active.sessionId}`;
+        const live =
+          sessions.find((s) => sessionCompositeKey(s) === sKey) ?? fallbackSessions[sKey];
+        if (
+          live &&
+          live.machine_id === machineId &&
+          live.project_path === projectPath &&
+          live.control_mode === "native"
+        ) {
+          return sKey;
+        }
+      }
+      return null;
+    },
+    [wb.panes, wb.activePaneId, sessions, fallbackSessions]
+  );
+
+  const attachFileToVisibleSession = useCallback(
+    (machineId: string, projectPath: string, filePath: string, startLine?: number, endLine?: number) => {
+      const targetKey = findVisibleNativeSessionKey(machineId, projectPath);
+      if (!targetKey) return;
+      setPendingChatFile({
+        id: ++extFileSeqRef.current,
+        sessionKey: targetKey,
+        path: filePath,
+        startLine,
+        endLine,
+      });
+    },
+    [findVisibleNativeSessionKey]
+  );
 
   const centerAreaRef = useRef<HTMLDivElement | null>(null);
 
@@ -466,6 +512,14 @@ export function DesktopWorkbench({
               setWb((prev) => ({ ...prev, rightSidebarOpen: !prev.rightSidebarOpen }));
             }}
             onOpenDiffTab={() => openDiffInWorkbench(projCtx, "side")}
+            pendingExternalFile={
+              pendingChatFile && pendingChatFile.sessionKey === sKey ? pendingChatFile : null
+            }
+            onConsumeExternalFile={() =>
+              setPendingChatFile((prev) =>
+                prev && pendingChatFile && prev.id === pendingChatFile.id ? null : prev
+              )
+            }
           />
         );
       }
@@ -476,6 +530,9 @@ export function DesktopWorkbench({
           projectName: tab.projectName,
           projectPath: tab.projectPath,
         };
+        const canAttachFile = Boolean(
+          findVisibleNativeSessionKey(tab.machineId, tab.projectPath)
+        );
         return (
           <FileViewerContent
             client={client}
@@ -489,6 +546,12 @@ export function DesktopWorkbench({
                 start: link.startLine,
                 end: link.endLine,
               })
+            }
+            onAttachToChat={
+              canAttachFile
+                ? (fp, sLine, eLine) =>
+                    attachFileToVisibleSession(tab.machineId, tab.projectPath, fp, sLine, eLine)
+                : undefined
             }
           />
         );
@@ -925,6 +988,20 @@ export function DesktopWorkbench({
             if (!rightFileTreeProject) return;
             openFileInWorkbench(rightFileTreeProject, filePath, target);
           }}
+          onAttachFile={
+            rightFileTreeProject &&
+            findVisibleNativeSessionKey(
+              rightFileTreeProject.machineId,
+              rightFileTreeProject.projectPath
+            )
+              ? (filePath) =>
+                  attachFileToVisibleSession(
+                    rightFileTreeProject.machineId,
+                    rightFileTreeProject.projectPath,
+                    filePath
+                  )
+              : undefined
+          }
           onOpenDiff={() => {
             if (!rightFileTreeProject) return;
             openDiffInWorkbench(rightFileTreeProject, "side");

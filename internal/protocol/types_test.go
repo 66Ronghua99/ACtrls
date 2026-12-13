@@ -468,3 +468,48 @@ func TestCanonicalPayloadBytes(t *testing.T) {
 		t.Fatalf("CanonicalPayloadBytes() = %q, want %q", string(got), want)
 	}
 }
+
+func TestCanonicalWriteBytesWithAttachmentsParity(t *testing.T) {
+	payload := map[string]any{
+		"agent":        "agy",
+		"session_id":   "s-1",
+		"project_path": "/tmp/proj",
+		"text":         "check this",
+		"attachments": []PromptAttachment{
+			{
+				Type:       "image",
+				MIMEType:   "image/png",
+				DataBase64: "iVBORw0KGgo=",
+				Name:       "shot.png",
+			},
+			{
+				Type:      "project_file",
+				Path:      "src/app.ts",
+				StartLine: 10,
+				EndLine:   25,
+			},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	got, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-att",
+		MachineID: "m-01",
+		Action:    ActionSendPrompt,
+		IssuedAt:  1796220010,
+		Nonce:     "nonce-att",
+		Payload:   raw,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes error: %v", err)
+	}
+	want := `{"action":"send_prompt","issued_at":1796220010,"machine_id":"m-01","nonce":"nonce-att","payload":{"agent":"agy","attachments":[{"data_base64":"iVBORw0KGgo=","mime_type":"image/png","name":"shot.png","type":"image"},{"end_line":25,"path":"src/app.ts","start_line":10,"type":"project_file"}],"project_path":"/tmp/proj","session_id":"s-1","text":"check this"},"req_id":"req-att"}`
+	if string(got) != want {
+		t.Fatalf("canonical mismatch:\ngot:  %s\nwant: %s", string(got), want)
+	}
+	if IsControlWriteAction(ActionFileSearch) {
+		t.Fatalf("ActionFileSearch must remain a read-only action")
+	}
+}

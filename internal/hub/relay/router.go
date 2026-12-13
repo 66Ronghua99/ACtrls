@@ -23,9 +23,9 @@ import (
 
 const (
 	agentPreAuthReadLimit = 4096
-	agentReadLimit        = 4 << 20
+	agentReadLimit        = 16 << 20
 	clientReadLimit       = 64 << 10
-	maxRPCBodyBytes       = 2 << 20
+	maxRPCBodyBytes       = 12 << 20
 	maxEnrollBodyBytes    = 8192
 	maxMachineMetaLen     = 128
 	wsHandshakeTimeout    = 10 * time.Second
@@ -875,6 +875,7 @@ func isKnownAction(action string) bool {
 		protocol.ActionGitDiff,
 		protocol.ActionFileTree,
 		protocol.ActionFileRead,
+		protocol.ActionFileSearch,
 		protocol.ActionListDirs,
 		protocol.ActionTmuxTail,
 		protocol.ActionGetCLICatalog,

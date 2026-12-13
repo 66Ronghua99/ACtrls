@@ -48,38 +48,37 @@ pnpm --dir web test
 pnpm --dir web build
 ```
 
-## 5. Mandatory Codex CLI Review Workflow
+## 5. Mandatory Kimi Code CLI Review Workflow
 
-Because ACtrls is a security-sensitive, long-lived open-source codebase, **every non-trivial change, completed task, security-boundary edit, or PR candidate MUST be reviewed using `codex review`** before being marked done.
+Because ACtrls is a security-sensitive, long-lived open-source codebase, **every non-trivial change, completed task, security-boundary edit, or PR candidate MUST be reviewed using Kimi Code CLI (`kimi`)** before being marked done.
 
 ### Required Review Commands
 
 ```bash
 # Review all staged, unstaged, and untracked changes in the working tree
-codex review --uncommitted
+kimi -p "Review all uncommitted git changes (git diff and untracked files) for correctness, security, concurrency, and resource leaks. Do not modify any files."
 
 # Review changes on a feature branch against main
-codex review --base main
+kimi -p "Review git diff main...HEAD for correctness, security, concurrency, and resource leaks. Do not modify any files."
 
 # Review a specific commit
-codex review --commit <SHA>
+kimi -p "Review git show <SHA> for correctness, security, concurrency, and resource leaks. Do not modify any files."
 ```
 
 ### Targeted Security / Domain Review Prompts
 
-When modifying auth, cryptography, `ControlGuard`, `TmuxBridge`, `files`, or `AgentAdapter` parsers, pass a focused prompt via stdin or argument:
+When modifying auth, cryptography, `ControlGuard`, `TmuxBridge`, `files`, `runtime`, or `AgentAdapter` parsers, pass a focused security review prompt:
 
 ```bash
-codex review --uncommitted \
-  "Review for auth bypass, Ed25519 canonicalization/replay flaws, path traversal or symlink escape, race conditions, and resource leaks."
+kimi -p "Review all uncommitted git changes for auth bypass, Ed25519 canonicalization/replay flaws, path traversal or symlink escape, base64/MIME spoofing, race conditions, and resource leaks. Do not modify any files."
 ```
 
 ### Review Gate Policy
 
-1. Run local tests (`go test -race ./...` / `pnpm test`) **first** so Codex reviews working code.
-2. Run `codex review --uncommitted` (or `--base main`).
+1. Run local tests (`go test -race ./...` / `pnpm test`) **first** so Kimi reviews working code.
+2. Run `kimi -p ...` on the uncommitted diff (or branch diff against `main`).
 3. Fix every blocking/high-severity finding (correctness, security, concurrency, contract mismatch) directly at the root cause.
-4. Re-run tests and re-run `codex review` until no blocking issues remain.
+4. Re-run tests and re-run `kimi` review until no blocking issues remain.
 5. Do not silence warnings or bypass review findings without documenting a concrete technical justification.
 
 ## 6. Remote Self-Hosting & Safe Hot-Update Workflow (`agent-server`)
@@ -131,4 +130,4 @@ To add support for a new coding agent CLI:
    - `last_content_seq` does not advance when no new assistant `content` is written.
    - Corrupt/truncated transcript lines degrade only that session without crashing the daemon.
 3. Register the adapter behind `config.yaml` explicit allowlist opt-in.
-4. Run `go test -race ./internal/agent/adapters/...` and `codex review --uncommitted`.
+4. Run `go test -race ./internal/agent/adapters/...` and a `kimi -p` review on uncommitted changes.

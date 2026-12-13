@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -21,7 +22,7 @@ import (
 )
 
 const (
-	MaxJSONLLineBytes = 8 * 1024 * 1024
+	MaxJSONLLineBytes = 16 * 1024 * 1024
 
 	defaultSIGINTGrace  = 3 * time.Second
 	defaultSIGTERMGrace = 3 * time.Second
@@ -432,4 +433,21 @@ func isSameOrUnder(path, root string) bool {
 		return strings.HasPrefix(path, root)
 	}
 	return strings.HasPrefix(path, root+string(filepath.Separator))
+}
+
+// AppendImageMarker appends a lightweight placeholder marker ("[Image]" or "[N images]")
+// to user message text when structured image blocks were attached, without exposing base64 payloads.
+func AppendImageMarker(text string, imageCount int) string {
+	trimmed := strings.TrimSpace(text)
+	if imageCount <= 0 {
+		return trimmed
+	}
+	marker := "[Image]"
+	if imageCount > 1 {
+		marker = fmt.Sprintf("[%d images]", imageCount)
+	}
+	if trimmed == "" {
+		return marker
+	}
+	return trimmed + "\n\n" + marker
 }

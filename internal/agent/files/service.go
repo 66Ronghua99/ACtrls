@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,12 +22,30 @@ import (
 )
 
 const (
-	MaxFileReadBytes  = 1 << 20 // 1 MiB
-	MaxGitDiffBytes   = 512 << 10
-	MaxDirListEntries = 500
+	MaxFileReadBytes          = 1 << 20 // 1 MiB
+	DefaultContextEmbedBytes  = 64 << 10
+	MaxGitDiffBytes           = 512 << 10
+	MaxDirListEntries         = 500
+	MaxSearchInspectedEntries = 5000
+	DefaultSearchLimit        = 30
+	MaxSearchLimit            = 50
 
+	binaryProbeBytes  = 8192
 	maxGitStderrBytes = 8 << 10
 )
+
+// ContextFile describes a validated, read-only project file prepared for prompt context injection.
+type ContextFile struct {
+	RelPath   string
+	AbsPath   string
+	URI       string
+	MIMEType  string
+	StartLine int
+	EndLine   int
+	Mode      string // "embedded" | "link"
+	Content   string
+	SizeBytes int64
+}
 
 var defaultIgnoredDirs = map[string]bool{
 	".git":         true,
@@ -632,6 +652,451 @@ func (s *Service) ReadFile(projectPath, reqPath string) (*protocol.FileContentRe
 		Truncated: truncated,
 		Size:      finfo.Size(),
 	}, nil
+}
+
+// SearchFiles searches non-secret, non-ignored project files by relative path/basename.
+// It is strictly read-only, skips symlinks that escape the project or target secrets,
+// and caps both inspected entries and returned results.
+func (s *Service) SearchFiles(projectPath, query string, limit int) (*protocol.FileSearchResponse, *protocol.RPCError) {
+	projReal, _, rpcErr := s.resolveSafePath(projectPath, ".")
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if s.isSecretTarget(projectPath, projReal, ".", projReal) {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing secret paths is blocked"}
+	}
+	if limit <= 0 {
+		limit = DefaultSearchLimit
+	} else if limit > MaxSearchLimit {
+		limit = MaxSearchLimit
+	}
+
+	q := strings.ToLower(strings.TrimSpace(query))
+	terms := strings.Fields(q)
+
+	type scoredEntry struct {
+		entry protocol.FileTreeEntry
+		score int
+	}
+	var matches []scoredEntry
+	inspected := 0
+	truncated := false
+
+	_ = filepath.WalkDir(projReal, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d == nil {
+			return nil
+		}
+		if path == projReal {
+			return nil
+		}
+		inspected++
+		if inspected > MaxSearchInspectedEntries {
+			truncated = true
+			return fs.SkipAll
+		}
+
+		name := d.Name()
+		isSymlink := d.Type()&os.ModeSymlink != 0
+		if d.IsDir() {
+			if defaultIgnoredDirs[name] || s.isSecretName(name) || config.IsSensitiveDirName(name) {
+				return filepath.SkipDir
+			}
+			rel, err := filepath.Rel(projReal, path)
+			if err != nil || s.hasSecretSegment(rel) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if s.isSecretName(name) {
+			return nil
+		}
+
+		rel, err := filepath.Rel(projReal, path)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil
+		}
+		if s.hasSecretSegment(rel) {
+			return nil
+		}
+
+		var size int64
+		if isSymlink {
+			_, targetReal, safeErr := s.resolveSafePath(projReal, path)
+			if safeErr != nil {
+				return nil
+			}
+			if s.isSecretTarget(projReal, projReal, path, targetReal) {
+				return nil
+			}
+			info, statErr := os.Stat(targetReal)
+			if statErr != nil || info.IsDir() || !info.Mode().IsRegular() {
+				return nil
+			}
+			size = info.Size()
+		} else {
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			if info, infoErr := d.Info(); infoErr == nil {
+				size = info.Size()
+			}
+		}
+
+		relSlash := filepath.ToSlash(rel)
+		score, ok := scoreFileMatch(name, relSlash, q, terms)
+		if !ok {
+			return nil
+		}
+		matches = append(matches, scoredEntry{
+			entry: protocol.FileTreeEntry{
+				Name:  name,
+				Path:  relSlash,
+				IsDir: false,
+				Size:  size,
+			},
+			score: score,
+		})
+		return nil
+	})
+
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].score != matches[j].score {
+			return matches[i].score < matches[j].score
+		}
+		if len(matches[i].entry.Path) != len(matches[j].entry.Path) {
+			return len(matches[i].entry.Path) < len(matches[j].entry.Path)
+		}
+		li, lj := strings.ToLower(matches[i].entry.Path), strings.ToLower(matches[j].entry.Path)
+		if li != lj {
+			return li < lj
+		}
+		return matches[i].entry.Path < matches[j].entry.Path
+	})
+
+	if len(matches) > limit {
+		matches = matches[:limit]
+		truncated = true
+	}
+	out := make([]protocol.FileTreeEntry, len(matches))
+	for i, m := range matches {
+		out[i] = m.entry
+	}
+	return &protocol.FileSearchResponse{
+		Entries:   out,
+		Truncated: truncated,
+	}, nil
+}
+
+func scoreFileMatch(name, relSlash, query string, terms []string) (int, bool) {
+	if query == "" {
+		return 100, true
+	}
+	lowerName := strings.ToLower(name)
+	lowerPath := strings.ToLower(relSlash)
+	switch {
+	case lowerName == query:
+		return 0, true
+	case strings.HasPrefix(lowerName, query):
+		return 1, true
+	case strings.Contains(lowerName, query):
+		return 2, true
+	case strings.Contains(lowerPath, query):
+		return 3, true
+	}
+	if len(terms) > 1 {
+		allMatch := true
+		for _, t := range terms {
+			if !strings.Contains(lowerPath, t) {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			return 4, true
+		}
+	}
+	if isSubsequence(query, lowerPath) {
+		return 5, true
+	}
+	return 0, false
+}
+
+func isSubsequence(needle, haystack string) bool {
+	if needle == "" {
+		return true
+	}
+	ni := 0
+	for hi := 0; hi < len(haystack) && ni < len(needle); hi++ {
+		if haystack[hi] == needle[ni] {
+			ni++
+		}
+	}
+	return ni == len(needle)
+}
+
+// ResolveContextFile validates a project file through all read-only security guards
+// and prepares it for prompt context injection: embedding text up to maxEmbedBytes
+// (or explicit line slices up to maxEmbedBytes), and downgrading larger text files
+// to lightweight path references ("link"). Binary and secret files are always rejected.
+func (s *Service) ResolveContextFile(projectPath, relPath string, startLine, endLine int, maxEmbedBytes int) (*ContextFile, *protocol.RPCError) {
+	relPath = strings.TrimSpace(relPath)
+	if relPath == "" || relPath == "." {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "file path is required"}
+	}
+	if startLine < 0 || endLine < 0 {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "line numbers must be positive"}
+	}
+	if startLine == 0 && endLine > 0 {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "start_line is required when end_line is set"}
+	}
+	if startLine > 0 && endLine > 0 && endLine < startLine {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "end_line must be >= start_line"}
+	}
+	if maxEmbedBytes > MaxFileReadBytes {
+		maxEmbedBytes = MaxFileReadBytes
+	}
+
+	projReal, fileReal, rpcErr := s.resolveSafePath(projectPath, relPath)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if s.isSecretTarget(projectPath, projReal, relPath, fileReal) {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing secret files is blocked"}
+	}
+	rel, err := filepath.Rel(projReal, fileReal)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
+	}
+
+	root, err := os.OpenRoot(projReal)
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "project not found"}
+	}
+	defer root.Close()
+
+	f, err := root.OpenFile(rel, openReadOnlyFlags, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: err.Error()}
+		}
+		if errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "escapes") {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: err.Error()}
+		}
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+	if finfo.IsDir() {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cannot attach directory as file context"}
+	}
+	if !finfo.Mode().IsRegular() {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cannot attach non-regular file"}
+	}
+
+	relSlash := filepath.ToSlash(rel)
+	mimeType := detectTextMIME(relSlash)
+	baseURI := (&url.URL{Scheme: "file", Path: filepath.ToSlash(fileReal)}).String()
+
+	buildURI := func(sLine, eLine int) string {
+		if sLine <= 0 {
+			return baseURI
+		}
+		if eLine > sLine {
+			return fmt.Sprintf("%s#L%d-L%d", baseURI, sLine, eLine)
+		}
+		return fmt.Sprintf("%s#L%d", baseURI, sLine)
+	}
+
+	probeNonBinary := func() *protocol.RPCError {
+		probe, rerr := io.ReadAll(io.LimitReader(f, binaryProbeBytes))
+		if rerr != nil {
+			return &protocol.RPCError{Code: protocol.ErrInternal, Message: rerr.Error()}
+		}
+		if int64(len(probe)) < finfo.Size() {
+			probe = trimIncompleteTrailingUTF8(probe)
+		}
+		if bytes.IndexByte(probe, 0) >= 0 || !utf8.Valid(probe) {
+			return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "binary files cannot be attached as text context; upload images using the image button"}
+		}
+		return nil
+	}
+
+	if maxEmbedBytes <= 0 {
+		if bErr := probeNonBinary(); bErr != nil {
+			return nil, bErr
+		}
+		effEnd := endLine
+		if startLine > 0 && effEnd == 0 {
+			effEnd = startLine
+		}
+		return &ContextFile{
+			RelPath:   relSlash,
+			AbsPath:   fileReal,
+			URI:       buildURI(startLine, effEnd),
+			MIMEType:  mimeType,
+			StartLine: startLine,
+			EndLine:   effEnd,
+			Mode:      "link",
+			SizeBytes: finfo.Size(),
+		}, nil
+	}
+
+	if startLine > 0 {
+		raw, rerr := io.ReadAll(io.LimitReader(f, MaxFileReadBytes+1))
+		if rerr != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: rerr.Error()}
+		}
+		truncated := len(raw) > MaxFileReadBytes
+		if truncated {
+			raw = trimIncompleteTrailingUTF8(raw[:MaxFileReadBytes])
+		}
+		if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "binary files cannot be attached as text context; upload images using the image button"}
+		}
+		lines := strings.Split(string(raw), "\n")
+		effEnd := endLine
+		if effEnd == 0 {
+			effEnd = startLine
+		}
+		if startLine > len(lines) {
+			if truncated {
+				return &ContextFile{
+					RelPath:   relSlash,
+					AbsPath:   fileReal,
+					URI:       buildURI(startLine, effEnd),
+					MIMEType:  mimeType,
+					StartLine: startLine,
+					EndLine:   effEnd,
+					Mode:      "link",
+					SizeBytes: finfo.Size(),
+				}, nil
+			}
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("start_line %d exceeds file line count (%d)", startLine, len(lines))}
+		}
+		if truncated && effEnd >= len(lines) {
+			return &ContextFile{
+				RelPath:   relSlash,
+				AbsPath:   fileReal,
+				URI:       buildURI(startLine, effEnd),
+				MIMEType:  mimeType,
+				StartLine: startLine,
+				EndLine:   effEnd,
+				Mode:      "link",
+				SizeBytes: finfo.Size(),
+			}, nil
+		}
+		if effEnd > len(lines) {
+			effEnd = len(lines)
+		}
+		snippet := strings.Join(lines[startLine-1:effEnd], "\n")
+		if len(snippet) > maxEmbedBytes {
+			return &ContextFile{
+				RelPath:   relSlash,
+				AbsPath:   fileReal,
+				URI:       buildURI(startLine, effEnd),
+				MIMEType:  mimeType,
+				StartLine: startLine,
+				EndLine:   effEnd,
+				Mode:      "link",
+				SizeBytes: finfo.Size(),
+			}, nil
+		}
+		return &ContextFile{
+			RelPath:   relSlash,
+			AbsPath:   fileReal,
+			URI:       buildURI(startLine, effEnd),
+			MIMEType:  mimeType,
+			StartLine: startLine,
+			EndLine:   effEnd,
+			Mode:      "embedded",
+			Content:   snippet,
+			SizeBytes: finfo.Size(),
+		}, nil
+	}
+
+	if finfo.Size() > int64(maxEmbedBytes) {
+		if bErr := probeNonBinary(); bErr != nil {
+			return nil, bErr
+		}
+		return &ContextFile{
+			RelPath:   relSlash,
+			AbsPath:   fileReal,
+			URI:       baseURI,
+			MIMEType:  mimeType,
+			Mode:      "link",
+			SizeBytes: finfo.Size(),
+		}, nil
+	}
+
+	raw, rerr := io.ReadAll(io.LimitReader(f, int64(maxEmbedBytes)+1))
+	if rerr != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: rerr.Error()}
+	}
+	if len(raw) > maxEmbedBytes {
+		prefix := trimIncompleteTrailingUTF8(raw[:min(len(raw), binaryProbeBytes)])
+		if bytes.IndexByte(prefix, 0) >= 0 || !utf8.Valid(prefix) {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "binary files cannot be attached as text context; upload images using the image button"}
+		}
+		return &ContextFile{
+			RelPath:   relSlash,
+			AbsPath:   fileReal,
+			URI:       baseURI,
+			MIMEType:  mimeType,
+			Mode:      "link",
+			SizeBytes: finfo.Size(),
+		}, nil
+	}
+	if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "binary files cannot be attached as text context; upload images using the image button"}
+	}
+	return &ContextFile{
+		RelPath:   relSlash,
+		AbsPath:   fileReal,
+		URI:       baseURI,
+		MIMEType:  mimeType,
+		Mode:      "embedded",
+		Content:   string(raw),
+		SizeBytes: finfo.Size(),
+	}, nil
+}
+
+func detectTextMIME(relPath string) string {
+	switch strings.ToLower(filepath.Ext(relPath)) {
+	case ".md", ".markdown":
+		return "text/markdown"
+	case ".json":
+		return "application/json"
+	case ".yaml", ".yml":
+		return "text/yaml"
+	case ".toml":
+		return "application/toml"
+	case ".html", ".htm":
+		return "text/html"
+	case ".css":
+		return "text/css"
+	case ".xml", ".svg":
+		return "application/xml"
+	case ".js", ".mjs", ".cjs":
+		return "text/javascript"
+	case ".ts", ".tsx":
+		return "text/typescript"
+	case ".go":
+		return "text/x-go"
+	case ".py":
+		return "text/x-python"
+	case ".rs":
+		return "text/x-rust"
+	case ".sh", ".bash", ".zsh":
+		return "text/x-shellscript"
+	case ".sql":
+		return "text/x-sql"
+	default:
+		return "text/plain"
+	}
 }
 
 func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.GitDiffResponse, *protocol.RPCError) {

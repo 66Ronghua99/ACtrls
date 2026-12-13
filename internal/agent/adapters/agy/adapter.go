@@ -309,13 +309,19 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 			line := bytes.TrimSpace(rawLine)
 			if len(line) > 0 {
 				var row struct {
-					Type        string `json:"type"`
-					Content     string `json:"content"`
-					CreatedAt   string `json:"created_at"`
-					Status      string `json:"status"`
-					ProjectPath string `json:"project_path"`
-					CWD         string `json:"cwd"`
-					Workspace   string `json:"workspace"`
+					Type        string            `json:"type"`
+					Content     string            `json:"content"`
+					CreatedAt   string            `json:"created_at"`
+					Status      string            `json:"status"`
+					ProjectPath string            `json:"project_path"`
+					CWD         string            `json:"cwd"`
+					Workspace   string            `json:"workspace"`
+					Images      []json.RawMessage `json:"images"`
+					Attachments []struct {
+						Type     string `json:"type"`
+						MIMEType string `json:"mime_type"`
+						MimeType string `json:"mimeType"`
+					} `json:"attachments"`
 				}
 				if json.Unmarshal(line, &row) == nil {
 					if rec.ProjectPath == "" {
@@ -335,7 +341,15 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 					}
 					switch row.Type {
 					case "USER_INPUT":
-						c := cleanAgyUserInput(row.Content)
+						imgCount := len(row.Images)
+						for _, att := range row.Attachments {
+							if strings.EqualFold(att.Type, "image") ||
+								strings.HasPrefix(strings.ToLower(att.MIMEType), "image/") ||
+								strings.HasPrefix(strings.ToLower(att.MimeType), "image/") {
+								imgCount++
+							}
+						}
+						c := adapters.AppendImageMarker(cleanAgyUserInput(row.Content), imgCount)
 						if c != "" {
 							seq++
 							rec.Messages = append(rec.Messages, protocol.ContentMessage{

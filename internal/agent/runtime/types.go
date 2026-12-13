@@ -2,11 +2,44 @@ package runtime
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/cory/actrls/internal/agent/config"
 	"github.com/cory/actrls/internal/protocol"
 )
+
+// ResolvedImage holds a locally validated image attachment ready for driver transmission.
+type ResolvedImage struct {
+	MIMEType   string
+	DataBase64 string
+	Name       string
+	SizeBytes  int
+}
+
+// ResolvedFile holds a locally validated, read-only project file context item.
+type ResolvedFile struct {
+	RelPath   string
+	AbsPath   string
+	URI       string
+	MIMEType  string
+	StartLine int
+	EndLine   int
+	Mode      string // "embedded" | "link"
+	Content   string
+	SizeBytes int64
+}
+
+// PromptInput carries user prompt text along with optional validated multimodal attachments.
+type PromptInput struct {
+	Text   string
+	Images []ResolvedImage
+	Files  []ResolvedFile
+}
+
+func (p PromptInput) HasContent() bool {
+	return strings.TrimSpace(p.Text) != "" || len(p.Images) > 0 || len(p.Files) > 0
+}
 
 // SessionKey uniquely identifies a session within an agent-server instance.
 type SessionKey struct {
@@ -76,7 +109,7 @@ type Driver interface {
 	ListCatalog(ctx context.Context, policy config.CLIPolicy) (*protocol.CLICatalog, error)
 	OpenSession(ctx context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error)
 	UpdateConfig(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error)
-	SendPrompt(ctx context.Context, sessionID, text string, patch *ConfigPatch, policy config.CLIPolicy) error
+	SendPrompt(ctx context.Context, sessionID string, input PromptInput, patch *ConfigPatch, policy config.CLIPolicy) error
 	RespondInteraction(ctx context.Context, sessionID string, resp InteractionResponse) error
 	CancelTurn(ctx context.Context, sessionID string) error
 	CloseSession(ctx context.Context, sessionID string) error

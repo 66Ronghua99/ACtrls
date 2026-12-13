@@ -154,6 +154,7 @@ func runServe(args []string) {
 	}
 	mgr := watcher.NewManager(cfg, st, tb, adapterList, tc.EmitEvent)
 	mgr.SetAuditFunc(g.RecordAudit)
+	mgr.SetFileResolver(fileSvc)
 
 	rtDrivers := []runtime.Driver{
 		runtime.NewCodexDriver(runtime.CodexDriverOptions{DefaultBinary: "codex"}),

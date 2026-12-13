@@ -7,4 +7,4 @@ import (
 	"syscall"
 )
 
-const openReadOnlyFlags = os.O_RDONLY | syscall.O_NONBLOCK
+const openReadOnlyFlags = os.O_RDONLY | syscall.O_NONBLOCK | syscall.O_NOFOLLOW

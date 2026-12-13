@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Code2, Copy, Eye, RefreshCw } from "lucide-react";
+import { Check, Code2, Copy, Eye, Plus, RefreshCw } from "lucide-react";
 import type {
   ACtrlsClient,
   FileContentResponse,
@@ -15,6 +15,7 @@ interface Props {
   highlightStart?: number;
   highlightEnd?: number;
   onOpenFileLink: (link: ParsedFileLink) => void;
+  onAttachToChat?: (filePath: string, startLine?: number, endLine?: number) => void;
 }
 
 export function FileViewerContent({
@@ -25,15 +26,26 @@ export function FileViewerContent({
   highlightStart,
   highlightEnd,
   onOpenFileLink,
+  onAttachToChat,
 }: Props) {
   const [file, setFile] = useState<FileContentResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [mdPreview, setMdPreview] = useState(highlightStart === undefined);
   const [copied, setCopied] = useState(false);
+  const [attached, setAttached] = useState(false);
 
   const lineRef = useRef<HTMLDivElement | null>(null);
   const reqSeqRef = useRef(0);
+  const attachedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (attachedTimerRef.current !== null) {
+        clearTimeout(attachedTimerRef.current);
+      }
+    };
+  }, []);
 
   const isMarkdown = filePath.toLowerCase().endsWith(".md");
 
@@ -115,6 +127,31 @@ export function FileViewerContent({
             >
               {mdPreview ? <Code2 className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
               <span>{mdPreview ? "Raw" : "Preview"}</span>
+            </button>
+          )}
+          {file && onAttachToChat && (
+            <button
+              type="button"
+              onClick={() => {
+                onAttachToChat(filePath, highlightStart, highlightEnd);
+                setAttached(true);
+                if (attachedTimerRef.current !== null) {
+                  clearTimeout(attachedTimerRef.current);
+                }
+                attachedTimerRef.current = setTimeout(() => {
+                  attachedTimerRef.current = null;
+                  setAttached(false);
+                }, 1500);
+              }}
+              title={
+                highlightStart
+                  ? `Attach ${filePath}:L${highlightStart}${highlightEnd && highlightEnd > highlightStart ? `-L${highlightEnd}` : ""} to chat`
+                  : `Attach ${filePath} to chat context`
+              }
+              className="h-6 inline-flex items-center gap-1 rounded-md border border-sky-500/25 bg-sky-500/10 hover:bg-sky-500/20 px-2 text-[11px] text-sky-300 hover:text-sky-100 transition"
+            >
+              {attached ? <Check className="h-3 w-3 text-emerald-400" /> : <Plus className="h-3 w-3" />}
+              <span>{attached ? "Added" : "Attach"}</span>
             </button>
           )}
           {file && (

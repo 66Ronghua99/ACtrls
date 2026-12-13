@@ -36,6 +36,41 @@ describe("canonicalWriteBytes", () => {
     );
   });
 
+  it("matches Go byte-for-byte for send_prompt payloads with multimodal attachments", () => {
+    const out = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-att",
+        machine_id: "m-01",
+        action: "send_prompt",
+        issued_at: 1796220010,
+        nonce: "nonce-att",
+        payload: {
+          agent: "agy",
+          session_id: "s-1",
+          project_path: "/tmp/proj",
+          text: "check this",
+          attachments: [
+            {
+              type: "image",
+              mime_type: "image/png",
+              data_base64: "iVBORw0KGgo=",
+              name: "shot.png",
+            },
+            {
+              type: "project_file",
+              path: "src/app.ts",
+              start_line: 10,
+              end_line: 25,
+            },
+          ],
+        },
+      })
+    );
+    expect(out).toBe(
+      `{"action":"send_prompt","issued_at":1796220010,"machine_id":"m-01","nonce":"nonce-att","payload":{"agent":"agy","attachments":[{"data_base64":"iVBORw0KGgo=","mime_type":"image/png","name":"shot.png","type":"image"},{"end_line":25,"path":"src/app.ts","start_line":10,"type":"project_file"}],"project_path":"/tmp/proj","session_id":"s-1","text":"check this"},"req_id":"req-att"}`
+    );
+  });
+
   it("matches Go byte-for-byte for HTML chars, control chars, line separators, and UTF-16 key order", () => {
     const htmlOut = new TextDecoder().decode(
       canonicalWriteBytes({

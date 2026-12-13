@@ -95,6 +95,27 @@ export interface ModeOption {
   description?: string;
 }
 
+export interface PromptCapabilities {
+  image: boolean;
+  embedded_context: boolean;
+}
+
+export interface PromptImageAttachment {
+  type: "image";
+  mime_type: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+  data_base64: string;
+  name?: string;
+}
+
+export interface PromptProjectFileAttachment {
+  type: "project_file";
+  path: string;
+  start_line?: number;
+  end_line?: number;
+}
+
+export type PromptAttachment = PromptImageAttachment | PromptProjectFileAttachment;
+
 export interface CLICatalog {
   agent_type: string;
   native_supported: boolean;
@@ -105,6 +126,7 @@ export interface CLICatalog {
   models: ModelOption[];
   efforts?: string[];
   modes?: ModeOption[];
+  prompt_capabilities?: PromptCapabilities;
   diagnostic?: string;
 }
 
@@ -117,6 +139,7 @@ export interface SessionConfigState {
   available_efforts?: string[];
   current_agent_mode?: string;
   available_agent_modes?: ModeOption[];
+  prompt_capabilities?: PromptCapabilities;
   runtime_active: boolean;
 }
 
@@ -215,6 +238,11 @@ export interface FileTreeEntry {
   path: string;
   is_dir: boolean;
   size?: number;
+}
+
+export interface FileSearchResponse {
+  entries: FileTreeEntry[];
+  truncated?: boolean;
 }
 
 export interface DirEntry {

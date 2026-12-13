@@ -256,12 +256,13 @@ func (d *CodexDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy) 
 	}
 
 	cat := &protocol.CLICatalog{
-		AgentType:       "codex",
-		NativeSupported: true,
-		DefaultModel:    defaultModel,
-		DefaultEffort:   defaultEffort,
-		Models:          models,
-		Efforts:         defaultEfforts,
+		AgentType:          "codex",
+		NativeSupported:    true,
+		DefaultModel:       defaultModel,
+		DefaultEffort:      defaultEffort,
+		Models:             models,
+		Efforts:            defaultEfforts,
+		PromptCapabilities: &protocol.PromptCapabilities{Image: true, EmbeddedContext: true},
 	}
 	d.mu.Lock()
 	d.catalog = cat
@@ -372,13 +373,14 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 	}
 
 	cfg := protocol.SessionConfigState{
-		PermissionMode:   permMode,
-		AllowFullAccess:  req.Policy.AllowFullAccess,
-		CurrentModel:     curModel,
-		AvailableModels:  models,
-		CurrentEffort:    curEffort,
-		AvailableEfforts: effortsForCodexModel(models, curModel),
-		RuntimeActive:    true,
+		PermissionMode:     permMode,
+		AllowFullAccess:    req.Policy.AllowFullAccess,
+		CurrentModel:       curModel,
+		AvailableModels:    models,
+		CurrentEffort:      curEffort,
+		AvailableEfforts:   effortsForCodexModel(models, curModel),
+		PromptCapabilities: &protocol.PromptCapabilities{Image: true, EmbeddedContext: true},
+		RuntimeActive:      true,
 	}
 
 	d.mu.Lock()
@@ -478,7 +480,10 @@ func (d *CodexDriver) UpdateConfig(ctx context.Context, sessionID string, patch 
 	return &out, nil
 }
 
-func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID, text string, patch *ConfigPatch, policy config.CLIPolicy) error {
+func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input PromptInput, patch *ConfigPatch, policy config.CLIPolicy) error {
+	if !input.HasContent() {
+		return fmt.Errorf("prompt text or attachments required")
+	}
 	conn, err := d.ensureConn(ctx, policy)
 	if err != nil {
 		return err
@@ -508,10 +513,8 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID, text string, pa
 
 	approvalPolicy, _, sandboxPolicy := codexPolicyArgs(permMode, policy.AllowFullAccess)
 	params := map[string]any{
-		"threadId": sessionID,
-		"input": []map[string]any{
-			{"type": "text", "text": text},
-		},
+		"threadId":       sessionID,
+		"input":          buildCodexInputItems(input),
 		"approvalPolicy": approvalPolicy,
 		"sandboxPolicy":  sandboxPolicy,
 	}
@@ -539,6 +542,67 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID, text string, pa
 	}
 	d.mu.Unlock()
 	return nil
+}
+
+func buildCodexInputItems(input PromptInput) []map[string]any {
+	items := make([]map[string]any, 0, 1+len(input.Images)+len(input.Files))
+	if strings.TrimSpace(input.Text) != "" {
+		items = append(items, map[string]any{
+			"type": "text",
+			"text": input.Text,
+		})
+	}
+	for _, img := range input.Images {
+		items = append(items, map[string]any{
+			"type": "image",
+			"url":  "data:" + img.MIMEType + ";base64," + img.DataBase64,
+		})
+	}
+	for _, f := range input.Files {
+		if f.Mode == "embedded" {
+			items = append(items, map[string]any{
+				"type": "text",
+				"text": formatCodexEmbeddedFile(f),
+			})
+		} else {
+			items = append(items, map[string]any{
+				"type": "mention",
+				"name": f.RelPath,
+				"path": f.AbsPath,
+			})
+		}
+	}
+	return items
+}
+
+func escapeXMLAttr(s string) string {
+	return strings.NewReplacer(
+		"&", "&amp;",
+		`"`, "&quot;",
+		"<", "&lt;",
+		">", "&gt;",
+	).Replace(s)
+}
+
+func formatCodexEmbeddedFile(f ResolvedFile) string {
+	var header strings.Builder
+	header.WriteString("<file path=\"")
+	header.WriteString(escapeXMLAttr(f.RelPath))
+	header.WriteString("\"")
+	if f.StartLine > 0 {
+		if f.EndLine > f.StartLine {
+			fmt.Fprintf(&header, " lines=\"%d-%d\"", f.StartLine, f.EndLine)
+		} else {
+			fmt.Fprintf(&header, " lines=\"%d\"", f.StartLine)
+		}
+	}
+	header.WriteString(">\n")
+	header.WriteString(f.Content)
+	if !strings.HasSuffix(f.Content, "\n") {
+		header.WriteByte('\n')
+	}
+	header.WriteString("</file>")
+	return header.String()
 }
 
 func (d *CodexDriver) RespondInteraction(_ context.Context, _ string, resp InteractionResponse) error {

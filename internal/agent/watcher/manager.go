@@ -2,9 +2,11 @@ package watcher
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"github.com/cory/actrls/internal/agent/adapters"
 	"github.com/cory/actrls/internal/agent/client"
 	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/agent/files"
 	"github.com/cory/actrls/internal/agent/presence"
 	"github.com/cory/actrls/internal/agent/runtime"
 	"github.com/cory/actrls/internal/agent/store"
@@ -31,7 +34,19 @@ const (
 	fsDebounceInterval     = 250 * time.Millisecond
 	fallbackScanInterval   = 5 * time.Second
 	pendingCreateExitGrace = 2 * time.Minute
+
+	maxPromptImages         = 4
+	maxSingleImageBytes     = 2 << 20
+	maxTotalImageBytes      = 6 << 20
+	maxPromptFiles          = 10
+	maxSingleFileEmbedBytes = files.DefaultContextEmbedBytes
+	maxTotalFileEmbedBytes  = 256 << 10
 )
+
+// ContextFileResolver validates and prepares project files for prompt context injection.
+type ContextFileResolver interface {
+	ResolveContextFile(projectPath, relPath string, startLine, endLine int, maxEmbedBytes int) (*files.ContextFile, *protocol.RPCError)
+}
 
 var (
 	_ client.SessionProvider = (*Manager)(nil)
@@ -97,6 +112,7 @@ type Manager struct {
 	runs     *adapters.RunManager
 	adapters map[string]adapters.AgentAdapter
 	rt       *runtime.Manager
+	files    ContextFileResolver
 	emit     EventSink
 
 	sampleDesktopIdle func(ctx context.Context) (int64, bool)
@@ -183,6 +199,20 @@ func (m *Manager) SetRuntime(rt *runtime.Manager) {
 	m.lifeMu.Lock()
 	m.rt = rt
 	m.lifeMu.Unlock()
+}
+
+// SetFileResolver attaches the read-only ContextFileResolver used to validate project file attachments.
+func (m *Manager) SetFileResolver(r ContextFileResolver) {
+	m.lifeMu.Lock()
+	m.files = r
+	m.lifeMu.Unlock()
+}
+
+func (m *Manager) fileResolver() ContextFileResolver {
+	m.lifeMu.Lock()
+	r := m.files
+	m.lifeMu.Unlock()
+	return r
 }
 
 func (m *Manager) runtimeMgr() *runtime.Manager {
@@ -1827,7 +1857,165 @@ func (m *Manager) TakeoverNative(ctx context.Context, agentType, sessionID, proj
 	return &summary, nil
 }
 
-func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text string, patch runtime.ConfigPatch) *protocol.RPCError {
+var allowedImageMIMEs = map[string]bool{
+	"image/png":  true,
+	"image/jpeg": true,
+	"image/webp": true,
+	"image/gif":  true,
+}
+
+func (m *Manager) resolvePromptInput(projectPath, text string, attachments []protocol.PromptAttachment) (runtime.PromptInput, *protocol.RPCError) {
+	input := runtime.PromptInput{Text: text}
+	if strings.TrimSpace(text) == "" && len(attachments) == 0 {
+		return input, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "prompt text or attachments required"}
+	}
+	if len(attachments) == 0 {
+		return input, nil
+	}
+
+	resolver := m.fileResolver()
+	imgCount := 0
+	totalImgBytes := 0
+	fileCount := 0
+	remainingEmbed := maxTotalFileEmbedBytes
+
+	for _, att := range attachments {
+		switch strings.ToLower(strings.TrimSpace(att.Type)) {
+		case "image":
+			imgCount++
+			if imgCount > maxPromptImages {
+				return runtime.PromptInput{}, &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: fmt.Sprintf("too many image attachments (max %d)", maxPromptImages),
+				}
+			}
+			mime := strings.ToLower(strings.TrimSpace(att.MIMEType))
+			if !allowedImageMIMEs[mime] {
+				return runtime.PromptInput{}, &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: fmt.Sprintf("unsupported image mime_type %q", att.MIMEType),
+				}
+			}
+			b64 := strings.TrimSpace(att.DataBase64)
+			if b64 == "" {
+				return runtime.PromptInput{}, &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: "image attachment data_base64 is required",
+				}
+			}
+			if strings.ContainsAny(b64, "\r\n\t ") {
+				return runtime.PromptInput{}, &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: "image attachment data_base64 must not contain whitespace or newlines",
+				}
+			}
+			if base64.StdEncoding.DecodedLen(len(b64)) > maxSingleImageBytes+2 {
+				return runtime.PromptInput{}, &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: fmt.Sprintf("image attachment exceeds %d bytes limit", maxSingleImageBytes),
+				}
+			}
+			decoded, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil || len(decoded) == 0 {
+				return runtime.PromptInput{}, &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: "image attachment contains invalid base64 data",
+				}
+			}
+			if len(decoded) > maxSingleImageBytes {
+				return runtime.PromptInput{}, &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: fmt.Sprintf("image attachment exceeds %d bytes limit", maxSingleImageBytes),
+				}
+			}
+			totalImgBytes += len(decoded)
+			if totalImgBytes > maxTotalImageBytes {
+				return runtime.PromptInput{}, &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: fmt.Sprintf("total image attachments exceed %d bytes limit", maxTotalImageBytes),
+				}
+			}
+			detected := http.DetectContentType(decoded)
+			if detected != mime {
+				return runtime.PromptInput{}, &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: fmt.Sprintf("image content type mismatch: declared %q, detected %q", mime, detected),
+				}
+			}
+			input.Images = append(input.Images, runtime.ResolvedImage{
+				MIMEType:   mime,
+				DataBase64: base64.StdEncoding.EncodeToString(decoded),
+				Name:       strings.TrimSpace(att.Name),
+				SizeBytes:  len(decoded),
+			})
+
+		case "project_file":
+			fileCount++
+			if fileCount > maxPromptFiles {
+				return runtime.PromptInput{}, &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: fmt.Sprintf("too many project file attachments (max %d)", maxPromptFiles),
+				}
+			}
+			if resolver == nil {
+				return runtime.PromptInput{}, &protocol.RPCError{
+					Code:    protocol.ErrInternal,
+					Message: "file context resolver not configured",
+				}
+			}
+			budget := maxSingleFileEmbedBytes
+			if remainingEmbed < budget {
+				budget = remainingEmbed
+			}
+			cf, rpcErr := resolver.ResolveContextFile(projectPath, att.Path, att.StartLine, att.EndLine, budget)
+			if rpcErr != nil {
+				return runtime.PromptInput{}, rpcErr
+			}
+			if cf.Mode == "embedded" {
+				remainingEmbed -= len(cf.Content)
+				if remainingEmbed < 0 {
+					remainingEmbed = 0
+				}
+			}
+			input.Files = append(input.Files, runtime.ResolvedFile{
+				RelPath:   cf.RelPath,
+				AbsPath:   cf.AbsPath,
+				URI:       cf.URI,
+				MIMEType:  cf.MIMEType,
+				StartLine: cf.StartLine,
+				EndLine:   cf.EndLine,
+				Mode:      cf.Mode,
+				Content:   cf.Content,
+				SizeBytes: cf.SizeBytes,
+			})
+
+		default:
+			return runtime.PromptInput{}, &protocol.RPCError{
+				Code:    protocol.ErrBadRequest,
+				Message: fmt.Sprintf("unsupported attachment type %q", att.Type),
+			}
+		}
+	}
+	return input, nil
+}
+
+func derivePromptTitle(input runtime.PromptInput) string {
+	if strings.TrimSpace(input.Text) != "" {
+		return adapters.TruncatePreview(input.Text, 60)
+	}
+	if len(input.Images) == 1 && len(input.Files) == 0 {
+		return "[Image]"
+	}
+	if len(input.Images) > 1 && len(input.Files) == 0 {
+		return fmt.Sprintf("[%d images]", len(input.Images))
+	}
+	if len(input.Files) > 0 {
+		return adapters.TruncatePreview("@"+input.Files[0].RelPath, 60)
+	}
+	return "New Session"
+}
+
+func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) *protocol.RPCError {
 	adapter, ok := m.adapters[agentType]
 	if !ok {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
@@ -1879,6 +2067,9 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "tmux pane working directory outside allowed_roots"}
 			}
 			if matched {
+				if len(attachments) > 0 {
+					return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "attachments require native interactive runtime; switch to Native Takeover first"}
+				}
 				m.cancelGraceTimer(key)
 				if err := m.tmux.SendPrompt(ctx, cs.paneID, text); err != nil {
 					return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
@@ -1892,12 +2083,23 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 
 	// Primary path: persistent native interactive runtime (ACP / Codex app-server).
 	if rt := m.runtimeMgr(); rt != nil && rt.HasNativeDriver(agentType) {
-		m.cancelGraceTimer(key)
-		if rpcErr := rt.SendPrompt(ctx, agentType, sessionID, cs.rec.ProjectPath, text, patch); rpcErr != nil {
+		input, rpcErr := m.resolvePromptInput(cs.rec.ProjectPath, text, attachments)
+		if rpcErr != nil {
 			return rpcErr
+		}
+		m.cancelGraceTimer(key)
+		if rpcErr := rt.SendPrompt(ctx, agentType, sessionID, cs.rec.ProjectPath, input, patch); rpcErr != nil {
+			return rpcErr
+		}
+		if len(input.Images) > 0 || len(input.Files) > 0 {
+			m.recordAudit("send_prompt_attachments", "ok", fmt.Sprintf("agent=%s session=%s images=%d files=%d", agentType, sessionID, len(input.Images), len(input.Files)))
 		}
 		m.clearStaleRunning(key)
 		return nil
+	}
+
+	if len(attachments) > 0 {
+		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "attachments require native interactive runtime"}
 	}
 
 	// Fallback path: legacy one-shot CLI execution when native runtime is unavailable/disabled.
@@ -1947,7 +2149,7 @@ func (m *Manager) markSessionRunning(ctx context.Context, key string) {
 	}
 }
 
-func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, text string, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError) {
+func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError) {
 	adapter, ok := m.adapters[agentType]
 	if !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
@@ -1992,9 +2194,16 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 
 	// Primary path: native interactive runtime creates the session directly with real sessionID.
 	if rt := m.runtimeMgr(); rt != nil && rt.HasNativeDriver(agentType) {
-		sessionID, cfgState, rpcErr := rt.CreateSession(ctx, agentType, canonicalPath, text, patch)
+		input, rpcErr := m.resolvePromptInput(canonicalPath, text, attachments)
 		if rpcErr != nil {
 			return nil, rpcErr
+		}
+		sessionID, cfgState, rpcErr := rt.CreateSession(ctx, agentType, canonicalPath, input, patch)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		if len(input.Images) > 0 || len(input.Files) > 0 {
+			m.recordAudit("create_session_attachments", "ok", fmt.Sprintf("agent=%s session=%s images=%d files=%d", agentType, sessionID, len(input.Images), len(input.Files)))
 		}
 		if m.state != nil {
 			_ = m.state.MarkCreatedRemotely(agentType, sessionID)
@@ -2003,7 +2212,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 		rec := adapters.SessionRecord{
 			AgentType:   agentType,
 			SessionID:   sessionID,
-			Title:       adapters.TruncatePreview(text, 60),
+			Title:       derivePromptTitle(input),
 			ProjectPath: canonicalPath,
 			Status:      "running",
 			UpdatedAt:   nowUnix,
@@ -2027,6 +2236,10 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 		}
 		m.emitSessionUpdated(ctx, cs, nil)
 		return &summary, nil
+	}
+
+	if len(attachments) > 0 {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "attachments require native interactive runtime"}
 	}
 
 	// Fallback path: legacy one-shot CLI execution.

@@ -594,6 +594,10 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID,
 			if cfg.CurrentEffort == "" {
 				cfg.CurrentEffort = cat.DefaultEffort
 			}
+			if cat.PromptCapabilities != nil {
+				cp := *cat.PromptCapabilities
+				cfg.PromptCapabilities = &cp
+			}
 		}
 	}
 	return &protocol.SessionLiveState{
@@ -629,7 +633,10 @@ func (m *Manager) snapshotLiveStateLocked(ms *managedSession) *protocol.SessionL
 }
 
 // CreateSession opens a brand-new native interactive session and sends its initial prompt.
-func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, text string, patch ConfigPatch) (string, *protocol.SessionConfigState, *protocol.RPCError) {
+func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath string, input PromptInput, patch ConfigPatch) (string, *protocol.SessionConfigState, *protocol.RPCError) {
+	if !input.HasContent() {
+		return "", nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "prompt text or attachments required"}
+	}
 	if rpcErr := m.validatePatch(agentType, patch); rpcErr != nil {
 		return "", nil, rpcErr
 	}
@@ -697,7 +704,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 	}
 	m.persistConfig(agentType, sessionID, effectivePersist)
 
-	if err := d.SendPrompt(ctx, sessionID, text, &patch, policy); err != nil {
+	if err := d.SendPrompt(ctx, sessionID, input, &patch, policy); err != nil {
 		m.mu.Lock()
 		delete(m.sessions, key)
 		m.mu.Unlock()
@@ -714,7 +721,10 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 }
 
 // SendPrompt dispatches a user prompt to an existing session via its native driver.
-func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectPath, text string, patch ConfigPatch) *protocol.RPCError {
+func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectPath string, input PromptInput, patch ConfigPatch) *protocol.RPCError {
+	if !input.HasContent() {
+		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "prompt text or attachments required"}
+	}
 	if rpcErr := m.validatePatch(agentType, patch); rpcErr != nil {
 		return rpcErr
 	}
@@ -773,7 +783,7 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectP
 	}
 	m.mu.Unlock()
 
-	if err := d.SendPrompt(ctx, sessionID, text, &patch, policy); err != nil {
+	if err := d.SendPrompt(ctx, sessionID, input, &patch, policy); err != nil {
 		m.mu.Lock()
 		ms.status = "error"
 		ms.activity = nil

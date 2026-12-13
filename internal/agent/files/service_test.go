@@ -777,3 +777,176 @@ func TestListDirsTruncationAndGitDiffExcludesSensitiveDirs(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchFilesRankingAndSecurity(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "repo")
+	outside := t.TempDir()
+
+	for _, d := range []string{
+		"src/components",
+		"docs",
+		"node_modules/pkg",
+		".git/objects",
+		".ssh",
+		"credentials",
+	} {
+		if err := os.MkdirAll(filepath.Join(proj, d), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	filesToWrite := map[string]string{
+		"README.md":                      "hello",
+		"src/app.ts":                     "export const a = 1;",
+		"src/components/AppBar.tsx":      "export const AppBar = () => null;",
+		"docs/app-guide.md":              "guide",
+		".env":                           "SECRET=1",
+		"src/server.key":                 "KEY",
+		".ssh/id_rsa":                    "SSH",
+		"credentials/tok.json":           "{}",
+		"node_modules/pkg/app.ts":        "ignored",
+		".git/objects/app":               "ignored",
+	}
+	for rel, body := range filesToWrite {
+		if err := os.WriteFile(filepath.Join(proj, rel), []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(outside, "leak.ts"), []byte("leak"), 0o644); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	_ = os.Symlink(filepath.Join(outside, "leak.ts"), filepath.Join(proj, "src", "escape.ts"))
+	_ = os.Symlink(filepath.Join(proj, ".env"), filepath.Join(proj, "src", "env-alias.txt"))
+
+	svc := newTestService(t, root)
+
+	// Query matching "app" ranks basename prefix/contains ahead of deeper/substring paths,
+	// and never leaks secrets, ignored dirs, or symlink escapes.
+	res, rpcErr := svc.SearchFiles(proj, "app", 10)
+	if rpcErr != nil {
+		t.Fatalf("SearchFiles: %v", rpcErr)
+	}
+	if len(res.Entries) != 3 {
+		t.Fatalf("expected 3 matches for 'app', got %+v", res.Entries)
+	}
+	if res.Entries[0].Path != "src/app.ts" {
+		t.Fatalf("expected src/app.ts ranked first, got %+v", res.Entries)
+	}
+
+	// Empty query lists all safe project files but excludes every secret/ignored/escape file.
+	all, rpcErr := svc.SearchFiles(proj, "", 50)
+	if rpcErr != nil {
+		t.Fatalf("SearchFiles empty: %v", rpcErr)
+	}
+	for _, e := range all.Entries {
+		for _, forbidden := range []string{".env", "server.key", "id_rsa", "credentials", "node_modules", ".git", "escape.ts", "env-alias.txt"} {
+			if strings.Contains(e.Path, forbidden) {
+				t.Fatalf("SearchFiles leaked forbidden file %q in %+v", e.Path, all.Entries)
+			}
+		}
+	}
+	if len(all.Entries) != 4 {
+		t.Fatalf("expected 4 safe files, got %+v", all.Entries)
+	}
+
+	// Limit truncation sets Truncated=true.
+	lim, rpcErr := svc.SearchFiles(proj, "", 2)
+	if rpcErr != nil {
+		t.Fatalf("SearchFiles limit=2: %v", rpcErr)
+	}
+	if !lim.Truncated || len(lim.Entries) != 2 {
+		t.Fatalf("expected truncated=true len=2, got %+v", lim)
+	}
+}
+
+func TestResolveContextFileHybridAndGuards(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "repo")
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(proj, "src"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	smallBody := "line1\nline2\nline3\nline4\nline5"
+	if err := os.WriteFile(filepath.Join(proj, "src", "small.go"), []byte(smallBody), 0o644); err != nil {
+		t.Fatalf("write small.go: %v", err)
+	}
+	largeBody := strings.Repeat("abcdef0123456789\n", 5000) // ~85 KiB > 64 KiB
+	if err := os.WriteFile(filepath.Join(proj, "src", "large.txt"), []byte(largeBody), 0o644); err != nil {
+		t.Fatalf("write large.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "src", "bin.dat"), []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0xff}, 0o644); err != nil {
+		t.Fatalf("write bin.dat: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, ".env"), []byte("TOKEN=secret"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "ext.txt"), []byte("outside"), 0o644); err != nil {
+		t.Fatalf("write ext.txt: %v", err)
+	}
+	_ = os.Symlink(filepath.Join(outside, "ext.txt"), filepath.Join(proj, "src", "escape.txt"))
+
+	svc := newTestService(t, root)
+
+	// 1. Small file auto-embeds with text MIME and file:// URI.
+	cf, rpcErr := svc.ResolveContextFile(proj, "src/small.go", 0, 0, DefaultContextEmbedBytes)
+	if rpcErr != nil {
+		t.Fatalf("ResolveContextFile small.go: %v", rpcErr)
+	}
+	if cf.Mode != "embedded" || cf.Content != smallBody || cf.MIMEType != "text/x-go" || !strings.HasPrefix(cf.URI, "file://") {
+		t.Fatalf("unexpected small context file: %+v", cf)
+	}
+
+	// 2. Line range embeds only requested lines with #Lstart-Lend URI fragment.
+	sliceCF, rpcErr := svc.ResolveContextFile(proj, "src/small.go", 2, 4, DefaultContextEmbedBytes)
+	if rpcErr != nil {
+		t.Fatalf("ResolveContextFile line slice: %v", rpcErr)
+	}
+	if sliceCF.Mode != "embedded" || sliceCF.Content != "line2\nline3\nline4" || !strings.HasSuffix(sliceCF.URI, "#L2-L4") {
+		t.Fatalf("unexpected line slice context file: %+v", sliceCF)
+	}
+
+	// 3. Large file (>64 KiB) auto-downgrades to link without embedding content.
+	largeCF, rpcErr := svc.ResolveContextFile(proj, "src/large.txt", 0, 0, DefaultContextEmbedBytes)
+	if rpcErr != nil {
+		t.Fatalf("ResolveContextFile large.txt: %v", rpcErr)
+	}
+	if largeCF.Mode != "link" || largeCF.Content != "" {
+		t.Fatalf("expected large.txt downgraded to link, got %+v", largeCF)
+	}
+
+	// 4. Line slice inside a large file still embeds when slice <= 64 KiB.
+	largeSlice, rpcErr := svc.ResolveContextFile(proj, "src/large.txt", 10, 12, DefaultContextEmbedBytes)
+	if rpcErr != nil {
+		t.Fatalf("ResolveContextFile large.txt slice: %v", rpcErr)
+	}
+	if largeSlice.Mode != "embedded" || strings.Count(largeSlice.Content, "\n") != 2 || !strings.HasSuffix(largeSlice.URI, "#L10-L12") {
+		t.Fatalf("expected large.txt small line slice embedded, got %+v", largeSlice)
+	}
+
+	// 5. maxEmbedBytes == 0 forces link mode (used when total prompt embed budget exhausted).
+	forcedLink, rpcErr := svc.ResolveContextFile(proj, "src/small.go", 0, 0, 0)
+	if rpcErr != nil {
+		t.Fatalf("ResolveContextFile forced link: %v", rpcErr)
+	}
+	if forcedLink.Mode != "link" || forcedLink.Content != "" {
+		t.Fatalf("expected link mode when maxEmbedBytes=0, got %+v", forcedLink)
+	}
+
+	// 6. Security & validation errors: secret, symlink escape, binary, invalid line range.
+	if _, rpcErr := svc.ResolveContextFile(proj, ".env", 0, 0, DefaultContextEmbedBytes); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for .env, got %v", rpcErr)
+	}
+	if _, rpcErr := svc.ResolveContextFile(proj, "src/escape.txt", 0, 0, DefaultContextEmbedBytes); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for symlink escape, got %v", rpcErr)
+	}
+	if _, rpcErr := svc.ResolveContextFile(proj, "src/bin.dat", 0, 0, DefaultContextEmbedBytes); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for binary file, got %v", rpcErr)
+	}
+	if _, rpcErr := svc.ResolveContextFile(proj, "src/small.go", 10, 12, DefaultContextEmbedBytes); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for start_line > line count, got %v", rpcErr)
+	}
+	if _, rpcErr := svc.ResolveContextFile(proj, "src/small.go", 4, 2, DefaultContextEmbedBytes); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for end_line < start_line, got %v", rpcErr)
+	}
+}

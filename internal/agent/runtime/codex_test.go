@@ -257,7 +257,7 @@ func TestCodexDriverCatalogConfigApprovalsAndUserInput(t *testing.T) {
 	}
 
 	// Verify turn/start receives updated policy/model/effort.
-	if err := drv.SendPrompt(ctx, snap.SessionID, "check settings", nil, policy); err != nil {
+	if err := drv.SendPrompt(ctx, snap.SessionID, PromptInput{Text: "check settings"}, nil, policy); err != nil {
 		t.Fatalf("SendPrompt: %v", err)
 	}
 	if err := <-doneCh; err != nil {
@@ -272,7 +272,7 @@ func TestCodexDriverCatalogConfigApprovalsAndUserInput(t *testing.T) {
 	}
 
 	// 3. Command approval server request round-trip.
-	if err := drv.SendPrompt(ctx, snap.SessionID, "ask_cmd", nil, policy); err != nil {
+	if err := drv.SendPrompt(ctx, snap.SessionID, PromptInput{Text: "ask_cmd"}, nil, policy); err != nil {
 		t.Fatalf("SendPrompt ask_cmd: %v", err)
 	}
 	req1 := <-reqCh
@@ -297,7 +297,7 @@ func TestCodexDriverCatalogConfigApprovalsAndUserInput(t *testing.T) {
 	}
 
 	// 4. ask_user_question (item/tool/requestUserInput) round-trip.
-	if err := drv.SendPrompt(ctx, snap.SessionID, "ask_question", nil, policy); err != nil {
+	if err := drv.SendPrompt(ctx, snap.SessionID, PromptInput{Text: "ask_question"}, nil, policy); err != nil {
 		t.Fatalf("SendPrompt ask_question: %v", err)
 	}
 	req2 := <-reqCh
@@ -318,5 +318,31 @@ func TestCodexDriverCatalogConfigApprovalsAndUserInput(t *testing.T) {
 	mu.Unlock()
 	if !strings.Contains(out3, `"q_env":{"answers":["Staging"]}`) {
 		t.Fatalf("expected structured Codex answers echoed, got %q", out3)
+	}
+}
+
+func TestCodexBuildInputItemsMultimodal(t *testing.T) {
+	items := buildCodexInputItems(PromptInput{
+		Text: "review",
+		Images: []ResolvedImage{
+			{MIMEType: "image/jpeg", DataBase64: "/9j/4AAQ"},
+		},
+		Files: []ResolvedFile{
+			{RelPath: "src/x.go", AbsPath: "/repo/src/x.go", StartLine: 5, EndLine: 8, Mode: "embedded", Content: "func x() {}"},
+			{RelPath: "src/huge.go", AbsPath: "/repo/src/huge.go", Mode: "link"},
+		},
+	})
+	if len(items) != 4 {
+		t.Fatalf("expected 4 Codex input items, got %d: %+v", len(items), items)
+	}
+	if items[0]["type"] != "text" || items[1]["type"] != "image" || items[1]["url"] != "data:image/jpeg;base64,/9j/4AAQ" {
+		t.Fatalf("unexpected text/image items: %+v", items[:2])
+	}
+	embeddedText, _ := items[2]["text"].(string)
+	if items[2]["type"] != "text" || !strings.Contains(embeddedText, `path="src/x.go" lines="5-8"`) || !strings.Contains(embeddedText, "func x() {}") {
+		t.Fatalf("unexpected embedded file item: %+v", items[2])
+	}
+	if items[3]["type"] != "mention" || items[3]["name"] != "src/huge.go" || items[3]["path"] != "/repo/src/huge.go" {
+		t.Fatalf("unexpected mention item: %+v", items[3])
 	}
 }
