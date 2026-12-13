@@ -14,7 +14,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cory/actrls/internal/agent/adapters"
@@ -234,13 +236,26 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 		if !e.IsDir() {
 			continue
 		}
-		tp := filepath.Join(a.brainRoot, e.Name(), ".system_generated", "logs", "transcript.jsonl")
+		logsDir := filepath.Join(a.brainRoot, e.Name(), ".system_generated", "logs")
+		tp := filepath.Join(logsDir, "transcript.jsonl")
 		if !adapters.IsUnderAnyRoot(tp, []string{a.brainRoot}) {
 			continue
 		}
 		info, err := os.Stat(tp)
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				fullTP := filepath.Join(logsDir, "transcript_full.jsonl")
+				if !adapters.IsUnderAnyRoot(fullTP, []string{a.brainRoot}) {
+					continue
+				}
+				info, err = os.Stat(fullTP)
+				if err != nil {
+					continue
+				}
+				tp = fullTP
+			} else {
+				continue
+			}
 		}
 		rec, err := a.ParseSessionFile(tp)
 		if err != nil || rec == nil {
@@ -278,14 +293,48 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 	return out, nil
 }
 
+func (a *Adapter) openRegularUnderBrain(filePath string) (*os.File, os.FileInfo, error) {
+	brainClean := filepath.Clean(a.brainRoot)
+	brainReal, err := filepath.EvalSymlinks(brainClean)
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanTarget := filepath.Clean(filePath)
+	rel, err := filepath.Rel(brainClean, cleanTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		rel, err = filepath.Rel(brainReal, cleanTarget)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, nil, os.ErrPermission
+		}
+	}
+	root, err := os.OpenRoot(brainReal)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("transcript path is not a regular file")
+	}
+	return f, fi, nil
+}
+
 func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, error) {
-	f, err := os.Open(filePath)
+	f, info, err := a.openRegularUnderBrain(filePath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-
-	info, _ := f.Stat()
 	// Derive conversation ID from .../<conv-id>/.system_generated/logs/transcript.jsonl
 	convID := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Clean(filePath)))))
 	if convID == "." || convID == "/" || convID == string(filepath.Separator) {
@@ -301,23 +350,41 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 		rec.UpdatedAt = info.ModTime().Unix()
 	}
 
+	type parsedEntry struct {
+		lineNum       int
+		hasStepIndex  bool
+		stepIndex     int
+		rowType       string
+		content       string
+		ts            int64
+		imgCount      int
+		needsFullText bool
+	}
+
 	reader := bufio.NewReaderSize(f, readBufSize)
-	var seq int64
+	var entries []parsedEntry
+	needHydration := false
+	lineNum := 0
 	for {
 		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
+		if len(rawLine) > 0 || oversized || readErr == nil {
+			lineNum++
+		}
 		if !oversized && len(rawLine) > 0 {
 			line := bytes.TrimSpace(rawLine)
 			if len(line) > 0 {
 				var row struct {
-					Type        string            `json:"type"`
-					Content     string            `json:"content"`
-					CreatedAt   string            `json:"created_at"`
-					Status      string            `json:"status"`
-					ProjectPath string            `json:"project_path"`
-					CWD         string            `json:"cwd"`
-					Workspace   string            `json:"workspace"`
-					Images      []json.RawMessage `json:"images"`
-					Attachments []struct {
+					StepIndex       *int              `json:"step_index"`
+					Type            string            `json:"type"`
+					Content         string            `json:"content"`
+					TruncatedFields []string          `json:"truncated_fields"`
+					CreatedAt       string            `json:"created_at"`
+					Status          string            `json:"status"`
+					ProjectPath     string            `json:"project_path"`
+					CWD             string            `json:"cwd"`
+					Workspace       string            `json:"workspace"`
+					Images          []json.RawMessage `json:"images"`
+					Attachments     []struct {
 						Type     string `json:"type"`
 						MIMEType string `json:"mime_type"`
 						MimeType string `json:"mimeType"`
@@ -349,35 +416,42 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 								imgCount++
 							}
 						}
-						c := adapters.AppendImageMarker(cleanAgyUserInput(row.Content), imgCount)
-						if c != "" {
-							seq++
-							rec.Messages = append(rec.Messages, protocol.ContentMessage{
-								Seq:       seq,
-								Role:      "user",
-								Markdown:  c,
-								Timestamp: ts,
-								Origin:    "local",
-							})
-							rec.LatestUserSeq = seq
-							if rec.Title == "" {
-								rec.Title = adapters.TruncatePreview(c, 60)
-							}
+						needsFull := needsContentHydration(row.TruncatedFields, row.Content)
+						if needsFull {
+							needHydration = true
 						}
+						entry := parsedEntry{
+							lineNum:       lineNum,
+							rowType:       row.Type,
+							content:       row.Content,
+							ts:            ts,
+							imgCount:      imgCount,
+							needsFullText: needsFull,
+						}
+						if row.StepIndex != nil {
+							entry.hasStepIndex = true
+							entry.stepIndex = *row.StepIndex
+						}
+						entries = append(entries, entry)
 					case "PLANNER_RESPONSE":
 						// Strictly read Content only; thinking and tool_calls are intentionally excluded.
-						c := strings.TrimSpace(row.Content)
-						if c != "" {
-							seq++
-							rec.Messages = append(rec.Messages, protocol.ContentMessage{
-								Seq:       seq,
-								Role:      "assistant",
-								Markdown:  c,
-								Timestamp: ts,
-								Origin:    "local",
-							})
-							rec.LatestAssistantSeq = seq
-							rec.LatestAssistantMarkdown = c
+						needsFull := needsContentHydration(row.TruncatedFields, row.Content)
+						if needsFull {
+							needHydration = true
+						}
+						if strings.TrimSpace(row.Content) != "" || needsFull {
+							entry := parsedEntry{
+								lineNum:       lineNum,
+								rowType:       row.Type,
+								content:       row.Content,
+								ts:            ts,
+								needsFullText: needsFull,
+							}
+							if row.StepIndex != nil {
+								entry.hasStepIndex = true
+								entry.stepIndex = *row.StepIndex
+							}
+							entries = append(entries, entry)
 						}
 					}
 				}
@@ -390,7 +464,314 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 			return nil, readErr
 		}
 	}
+
+	if needHydration && filepath.Base(filePath) != "transcript_full.jsonl" {
+		fullTargets := make([]fullHydrationTarget, 0, len(entries))
+		for i := range entries {
+			if entries[i].needsFullText {
+				fullTargets = append(fullTargets, fullHydrationTarget{
+					entryIdx:       i,
+					lineNum:        entries[i].lineNum,
+					hasStepIndex:   entries[i].hasStepIndex,
+					stepIndex:      entries[i].stepIndex,
+					rowType:        entries[i].rowType,
+					compactContent: entries[i].content,
+				})
+			}
+		}
+		if hydrated := a.hydrateFullContents(filePath, fullTargets); len(hydrated) > 0 {
+			for idx, fullContent := range hydrated {
+				if strings.TrimSpace(fullContent) != "" {
+					entries[idx].content = fullContent
+				}
+			}
+		}
+	}
+
+	var seq int64
+	for _, entry := range entries {
+		switch entry.rowType {
+		case "USER_INPUT":
+			c := adapters.AppendImageMarker(cleanAgyUserInput(entry.content), entry.imgCount)
+			if c != "" {
+				seq++
+				rec.Messages = append(rec.Messages, protocol.ContentMessage{
+					Seq:       seq,
+					Role:      "user",
+					Markdown:  c,
+					Timestamp: entry.ts,
+					Origin:    "local",
+				})
+				rec.LatestUserSeq = seq
+				if rec.Title == "" {
+					rec.Title = adapters.TruncatePreview(c, 60)
+				}
+			}
+		case "PLANNER_RESPONSE":
+			c := strings.TrimSpace(entry.content)
+			if c != "" {
+				seq++
+				rec.Messages = append(rec.Messages, protocol.ContentMessage{
+					Seq:       seq,
+					Role:      "assistant",
+					Markdown:  c,
+					Timestamp: entry.ts,
+					Origin:    "local",
+				})
+				rec.LatestAssistantSeq = seq
+				rec.LatestAssistantMarkdown = c
+			}
+		}
+	}
 	return rec, nil
+}
+
+type fullHydrationTarget struct {
+	entryIdx       int
+	lineNum        int
+	hasStepIndex   bool
+	stepIndex      int
+	rowType        string
+	compactContent string
+}
+
+func needsContentHydration(truncatedFields []string, content string) bool {
+	if slices.Contains(truncatedFields, "content") {
+		return true
+	}
+	return hasAgyTruncationMarker(content)
+}
+
+func findAgyTruncationMarker(s string) (start, end int, ok bool) {
+	const prefix = "<truncated "
+	const suffix = " bytes>"
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], prefix)
+		if idx < 0 {
+			return 0, 0, false
+		}
+		mStart := offset + idx
+		afterIdx := mStart + len(prefix)
+		digits := 0
+		for afterIdx+digits < len(s) && s[afterIdx+digits] >= '0' && s[afterIdx+digits] <= '9' {
+			digits++
+		}
+		if digits > 0 && strings.HasPrefix(s[afterIdx+digits:], suffix) {
+			return mStart, afterIdx + digits + len(suffix), true
+		}
+		offset = afterIdx
+	}
+}
+
+func hasAgyTruncationMarker(s string) bool {
+	_, _, ok := findAgyTruncationMarker(s)
+	return ok
+}
+
+// fullContentMatchesCompact verifies that a candidate full transcript content
+// aligns with the compact truncated preview, preventing cross-wiring unrelated
+// turns if step indices were reset or lines drifted.
+func fullContentMatchesCompact(compact, full string) bool {
+	if strings.TrimSpace(full) == "" {
+		return false
+	}
+	foundMarker := false
+	offset := 0
+	for offset < len(compact) {
+		relStart, relEnd, ok := findAgyTruncationMarker(compact[offset:])
+		if !ok {
+			break
+		}
+		foundMarker = true
+		mStart := offset + relStart
+		mEnd := offset + relEnd
+		prefix := strings.TrimSuffix(compact[:mStart], "\n")
+		suffix := strings.TrimPrefix(compact[mEnd:], "\n")
+		prefixOK := prefix == "" || strings.HasPrefix(full, prefix)
+		suffixOK := prefix != "" || suffix == "" || strings.HasSuffix(full, suffix)
+		if prefixOK && suffixOK {
+			return true
+		}
+		offset = mEnd
+	}
+	// If compact had truncated_fields=["content"] without the literal marker,
+	// accept non-empty full content matched by line/step_index + type.
+	return !foundMarker
+}
+
+func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydrationTarget) map[int]string {
+	if len(targets) == 0 {
+		return nil
+	}
+	fullPath := filepath.Join(filepath.Dir(compactPath), "transcript_full.jsonl")
+	f, _, err := a.openRegularUnderBrain(fullPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	byLine := make(map[int]fullHydrationTarget, len(targets))
+	byStep := make(map[int][]fullHydrationTarget, len(targets))
+	maxNeededLine := 0
+	for _, tgt := range targets {
+		byLine[tgt.lineNum] = tgt
+		if tgt.lineNum > maxNeededLine {
+			maxNeededLine = tgt.lineNum
+		}
+		if tgt.hasStepIndex {
+			byStep[tgt.stepIndex] = append(byStep[tgt.stepIndex], tgt)
+		}
+	}
+
+	hydrated := make(map[int]string, len(targets))
+	reader := bufio.NewReaderSize(f, readBufSize)
+	lineAligned := true
+	rewound := false
+	lineNum := 0
+
+	removeStepTarget := func(stepIdx, entryIdx int) {
+		cands := byStep[stepIdx]
+		if len(cands) == 0 {
+			return
+		}
+		var rest []fullHydrationTarget
+		for _, tgt := range cands {
+			if tgt.entryIdx != entryIdx {
+				rest = append(rest, tgt)
+			}
+		}
+		if len(rest) == 0 {
+			delete(byStep, stepIdx)
+		} else {
+			byStep[stepIdx] = rest
+		}
+	}
+
+	resolveOneByStep := func(stepIdx int, rowType, content string) {
+		cands := byStep[stepIdx]
+		if len(cands) == 0 {
+			return
+		}
+		matched := false
+		var rest []fullHydrationTarget
+		for _, tgt := range cands {
+			if _, already := hydrated[tgt.entryIdx]; already {
+				continue
+			}
+			if !matched && tgt.rowType == rowType && fullContentMatchesCompact(tgt.compactContent, content) {
+				hydrated[tgt.entryIdx] = content
+				delete(byLine, tgt.lineNum)
+				matched = true
+				continue
+			}
+			rest = append(rest, tgt)
+		}
+		if len(rest) == 0 {
+			delete(byStep, stepIdx)
+		} else {
+			byStep[stepIdx] = rest
+		}
+	}
+
+	for len(hydrated) < len(targets) {
+		if lineAligned {
+			lineNum++
+			if lineNum > maxNeededLine {
+				break
+			}
+			tgt, wanted := byLine[lineNum]
+			if !wanted {
+				if derr := discardLine(reader); derr != nil {
+					break
+				}
+				continue
+			}
+			rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
+			if !oversized && len(rawLine) > 0 {
+				line := bytes.TrimSpace(rawLine)
+				if len(line) > 0 {
+					var row struct {
+						StepIndex *int   `json:"step_index"`
+						Type      string `json:"type"`
+						Content   string `json:"content"`
+					}
+					if json.Unmarshal(line, &row) == nil {
+						stepMatches := (!tgt.hasStepIndex && row.StepIndex == nil) ||
+							(tgt.hasStepIndex && row.StepIndex != nil && *row.StepIndex == tgt.stepIndex)
+						if row.Type == tgt.rowType && stepMatches && fullContentMatchesCompact(tgt.compactContent, row.Content) {
+							hydrated[tgt.entryIdx] = row.Content
+							delete(byLine, lineNum)
+							if tgt.hasStepIndex {
+								removeStepTarget(tgt.stepIndex, tgt.entryIdx)
+							}
+						} else {
+							lineAligned = false
+						}
+					} else {
+						lineAligned = false
+					}
+				} else {
+					lineAligned = false
+				}
+			}
+			if !lineAligned {
+				if len(byStep) == 0 {
+					break
+				}
+				if !rewound {
+					rewound = true
+					if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+						break
+					}
+					reader.Reset(f)
+					continue
+				}
+			}
+			if readErr != nil {
+				break
+			}
+			continue
+		}
+
+		// Fallback when compact and full line numbers drifted: match remaining targets by step_index + type.
+		if len(byStep) == 0 {
+			break
+		}
+		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
+		if !oversized && len(rawLine) > 0 {
+			if bytes.Contains(rawLine, []byte(`"USER_INPUT"`)) || bytes.Contains(rawLine, []byte(`"PLANNER_RESPONSE"`)) {
+				line := bytes.TrimSpace(rawLine)
+				if len(line) > 0 {
+					var row struct {
+						StepIndex *int   `json:"step_index"`
+						Type      string `json:"type"`
+						Content   string `json:"content"`
+					}
+					if json.Unmarshal(line, &row) == nil && row.StepIndex != nil {
+						resolveOneByStep(*row.StepIndex, row.Type, row.Content)
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	return hydrated
+}
+
+func discardLine(r *bufio.Reader) error {
+	for {
+		_, err := r.ReadSlice('\n')
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return err
+	}
 }
 
 func cleanAgyUserInput(raw string) string {

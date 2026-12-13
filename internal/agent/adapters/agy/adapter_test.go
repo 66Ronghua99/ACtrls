@@ -462,3 +462,220 @@ func TestAgyUserImageMarkerParsing(t *testing.T) {
 		t.Fatalf("unexpected agy image marker messages: %+v", rec.Messages)
 	}
 }
+
+func TestAgyHydratesTruncatedEntriesFromFullTranscript(t *testing.T) {
+	root := t.TempDir()
+	logDir := filepath.Join(root, "conv-trunc", ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	compactPath := filepath.Join(logDir, "transcript.jsonl")
+	fullPath := filepath.Join(logDir, "transcript_full.jsonl")
+
+	fullUserBody := "Intro prompt: " + strings.Repeat("u", 5000) + " :end prompt"
+	fullAssistantBody := "Detailed analysis: " + strings.Repeat("a", 6000) + " :conclusion"
+	fullMarkerOnlyBody := "Second answer without truncated_fields: " + strings.Repeat("b", 4500) + " :done"
+	hugeGeneric := strings.Repeat("G", adapters.MaxJSONLLineBytes+512*1024)
+
+	compactLines := []string{
+		`{"step_index":0,"type":"USER_INPUT","cwd":"/tmp/proj","content":"<USER_REQUEST>\nIntro prompt:\n<truncated 4900 bytes>\n:end prompt","truncated_fields":["content"],"created_at":"2026-12-13T10:00:00Z"}`,
+		`{"step_index":1,"type":"GENERIC","content":"short tool out\n<truncated 17000000 bytes>\ntail","truncated_fields":["content"]}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","thinking":"hidden","content":"Detailed analysis:\n<truncated 1827 bytes>\n:conclusion","truncated_fields":["content"],"created_at":"2026-12-13T10:00:05Z"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","content":"Second answer without truncated_fields:\n<truncated 4200 bytes>\n:done","created_at":"2026-12-13T10:00:10Z"}`,
+	}
+	if err := os.WriteFile(compactPath, []byte(strings.Join(compactLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write compact: %v", err)
+	}
+
+	ff, err := os.Create(fullPath)
+	if err != nil {
+		t.Fatalf("create full: %v", err)
+	}
+	fullLines := []string{
+		`{"step_index":0,"type":"USER_INPUT","cwd":"/tmp/proj","content":"<USER_REQUEST>\n` + fullUserBody + `\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>","created_at":"2026-12-13T10:00:00Z"}`,
+		`{"step_index":1,"type":"GENERIC","content":"` + hugeGeneric + `"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","thinking":"hidden","content":"` + fullAssistantBody + `","created_at":"2026-12-13T10:00:05Z"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","content":"` + fullMarkerOnlyBody + `","created_at":"2026-12-13T10:00:10Z"}`,
+	}
+	for _, l := range fullLines {
+		if _, err := ff.WriteString(l + "\n"); err != nil {
+			_ = ff.Close()
+			t.Fatalf("write full line: %v", err)
+		}
+	}
+	if err := ff.Close(); err != nil {
+		t.Fatalf("close full: %v", err)
+	}
+
+	a := New(root, "agy")
+	rec, err := a.ParseSessionFile(compactPath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if len(rec.Messages) != 3 {
+		t.Fatalf("expected 3 messages, got %d: %+v", len(rec.Messages), rec.Messages)
+	}
+	if rec.Messages[0].Markdown != fullUserBody {
+		t.Fatalf("user message not hydrated: len=%d want=%d", len(rec.Messages[0].Markdown), len(fullUserBody))
+	}
+	if rec.Messages[1].Markdown != fullAssistantBody {
+		t.Fatalf("first assistant message not hydrated: len=%d want=%d", len(rec.Messages[1].Markdown), len(fullAssistantBody))
+	}
+	if rec.Messages[2].Markdown != fullMarkerOnlyBody {
+		t.Fatalf("marker-only assistant message not hydrated: len=%d want=%d", len(rec.Messages[2].Markdown), len(fullMarkerOnlyBody))
+	}
+	if rec.LatestAssistantMarkdown != fullMarkerOnlyBody {
+		t.Fatalf("LatestAssistantMarkdown was not updated from hydrated full content")
+	}
+}
+
+func TestAgyHydratesTruncatedEntriesWhenLineNumbersDrift(t *testing.T) {
+	root := t.TempDir()
+	logDir := filepath.Join(root, "conv-drift", ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	compactPath := filepath.Join(logDir, "transcript.jsonl")
+	fullPath := filepath.Join(logDir, "transcript_full.jsonl")
+
+	fullReply1 := "Recovered reply one " + strings.Repeat("x", 4500)
+	fullReply2 := "Recovered reply two " + strings.Repeat("y", 4500)
+
+	// Compact has an extra blank line and a dropped GENERIC line compared to full.
+	compactLines := []string{
+		`{"step_index":0,"type":"USER_INPUT","content":"hello"}`,
+		``,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","content":"Recovered\n<truncated 4400 bytes>","truncated_fields":["content"]}`,
+		`{"step_index":5,"type":"PLANNER_RESPONSE","content":"Recovered\n<truncated 4400 bytes>","truncated_fields":["content"]}`,
+	}
+	fullLines := []string{
+		`{"step_index":0,"type":"USER_INPUT","content":"hello"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","content":"` + fullReply1 + `"}`,
+		`{"step_index":3,"type":"GENERIC","content":"extra tool line"}`,
+		`{"step_index":4,"type":"GENERIC","content":"another tool line"}`,
+		`{"step_index":5,"type":"PLANNER_RESPONSE","content":"` + fullReply2 + `"}`,
+	}
+	if err := os.WriteFile(compactPath, []byte(strings.Join(compactLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write compact: %v", err)
+	}
+	if err := os.WriteFile(fullPath, []byte(strings.Join(fullLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write full: %v", err)
+	}
+
+	a := New(root, "agy")
+	rec, err := a.ParseSessionFile(compactPath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if len(rec.Messages) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(rec.Messages))
+	}
+	if rec.Messages[1].Markdown != fullReply1 || rec.Messages[2].Markdown != fullReply2 {
+		t.Fatalf("failed step_index fallback hydration: msg1=%d msg2=%d", len(rec.Messages[1].Markdown), len(rec.Messages[2].Markdown))
+	}
+}
+
+func TestAgyHydrationRejectsSymlinkEscapeAndFallsBackWhenMissing(t *testing.T) {
+	base := t.TempDir()
+	brainRoot := filepath.Join(base, "brain")
+	outsideDir := filepath.Join(base, "outside")
+	logDir := filepath.Join(brainRoot, "conv-sym", ".system_generated", "logs")
+	for _, d := range []string{logDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	outsideFull := filepath.Join(outsideDir, "secret-full.jsonl")
+	if err := os.WriteFile(outsideFull, []byte(`{"step_index":0,"type":"PLANNER_RESPONSE","content":"SECRET_FROM_OUTSIDE"}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write outsideFull: %v", err)
+	}
+
+	compactPath := filepath.Join(logDir, "transcript.jsonl")
+	compactContent := `{"step_index":0,"type":"PLANNER_RESPONSE","content":"safe compact\n<truncated 100 bytes>\ntail","truncated_fields":["content"]}` + "\n"
+	if err := os.WriteFile(compactPath, []byte(compactContent), 0o644); err != nil {
+		t.Fatalf("write compact: %v", err)
+	}
+	if err := os.Symlink(outsideFull, filepath.Join(logDir, "transcript_full.jsonl")); err != nil {
+		t.Fatalf("symlink full: %v", err)
+	}
+
+	a := New(brainRoot, "agy")
+	rec, err := a.ParseSessionFile(compactPath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if len(rec.Messages) != 1 || strings.Contains(rec.Messages[0].Markdown, "SECRET_FROM_OUTSIDE") {
+		t.Fatalf("symlinked transcript_full.jsonl outside brainRoot must never be read, got: %+v", rec.Messages)
+	}
+	if !strings.Contains(rec.Messages[0].Markdown, "safe compact") {
+		t.Fatalf("expected fallback to compact content, got: %q", rec.Messages[0].Markdown)
+	}
+
+	// Remove transcript_full.jsonl completely: should still return compact content cleanly.
+	if err := os.Remove(filepath.Join(logDir, "transcript_full.jsonl")); err != nil {
+		t.Fatalf("remove symlink: %v", err)
+	}
+	rec2, err := a.ParseSessionFile(compactPath)
+	if err != nil || len(rec2.Messages) != 1 || !strings.Contains(rec2.Messages[0].Markdown, "safe compact") {
+		t.Fatalf("expected clean fallback when transcript_full.jsonl is missing, got rec=%+v err=%v", rec2, err)
+	}
+}
+
+func TestAgyDiscoverFallsBackToFullTranscriptWhenCompactMissing(t *testing.T) {
+	base := t.TempDir()
+	allowedRoot := filepath.Join(base, "codes")
+	proj := filepath.Join(allowedRoot, "app")
+	brainRoot := filepath.Join(base, "brain")
+	logDir := filepath.Join(brainRoot, "conv-only-full", ".system_generated", "logs")
+	for _, d := range []string{proj, logDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	fullPath := filepath.Join(logDir, "transcript_full.jsonl")
+	if err := os.WriteFile(fullPath, []byte(`{"step_index":0,"type":"USER_INPUT","cwd":"`+proj+`","content":"only full transcript"}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write full: %v", err)
+	}
+
+	a := New(brainRoot, "agy")
+	recs, err := a.Discover(context.Background(), []string{allowedRoot})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(recs) != 1 || recs[0].SessionID != "conv-only-full" || len(recs[0].Messages) != 1 || recs[0].Messages[0].Markdown != "only full transcript" {
+		t.Fatalf("expected fallback discovery of transcript_full.jsonl, got %+v", recs)
+	}
+}
+
+func TestAgyHydrationDoesNotCrossWireMismatchedFullContent(t *testing.T) {
+	root := t.TempDir()
+	logDir := filepath.Join(root, "conv-mismatch", ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	compactPath := filepath.Join(logDir, "transcript.jsonl")
+	fullPath := filepath.Join(logDir, "transcript_full.jsonl")
+
+	compactLines := []string{
+		`{"step_index":0,"type":"PLANNER_RESPONSE","content":"Expected answer prefix\n<truncated 1000 bytes>\nend","truncated_fields":["content"]}`,
+	}
+	fullLines := []string{
+		`{"step_index":0,"type":"PLANNER_RESPONSE","content":"Completely unrelated stale turn content"}`,
+	}
+	if err := os.WriteFile(compactPath, []byte(strings.Join(compactLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write compact: %v", err)
+	}
+	if err := os.WriteFile(fullPath, []byte(strings.Join(fullLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write full: %v", err)
+	}
+
+	a := New(root, "agy")
+	rec, err := a.ParseSessionFile(compactPath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if len(rec.Messages) != 1 || !strings.HasPrefix(rec.Messages[0].Markdown, "Expected answer prefix") {
+		t.Fatalf("mismatched full transcript must not overwrite compact preview, got: %+v", rec.Messages)
+	}
+}
