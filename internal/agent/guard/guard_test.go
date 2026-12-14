@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -642,5 +643,97 @@ func TestValidateModelPolicy(t *testing.T) {
 	}
 	if rpcErr := g.ValidateAgentMode("codex", "auto"); rpcErr != nil {
 		t.Fatalf("expected agent_mode=auto allowed when allow_full_access=true, got %v", rpcErr)
+	}
+}
+
+func TestControlGuardSelfUpdateVerificationAndAudit(t *testing.T) {
+	ownerPub, ownerPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	_, wrongPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair wrong: %v", err)
+	}
+
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	g, err := New(&config.Config{
+		MachineID:   "m_upd",
+		OwnerPubKey: crypto.EncodePublicKey(ownerPub),
+		Mode:        config.ModeControl,
+	}, auditPath)
+	if err != nil {
+		t.Fatalf("New guard: %v", err)
+	}
+
+	now := time.Unix(1796220000, 0)
+	payload, _ := json.Marshal(protocol.SelfUpdateRequest{
+		Channel:  "release",
+		Version:  "v0.3.0",
+		Commit:   "1234567abcdef",
+		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.3.0/actrls-agent.tar.gz",
+		SHA256:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	})
+	sign := func(priv []byte, nonce string) protocol.SignedWriteEnvelope {
+		env := protocol.SignedWriteEnvelope{
+			ReqID:     "req-" + nonce,
+			MachineID: "m_upd",
+			Action:    protocol.ActionSelfUpdate,
+			IssuedAt:  now.Unix(),
+			Nonce:     nonce,
+			Payload:   payload,
+		}
+		canon, err := protocol.CanonicalWriteBytes(env)
+		if err != nil {
+			t.Fatalf("CanonicalWriteBytes: %v", err)
+		}
+		env.OwnerSig = crypto.SignBytes(priv, canon)
+		return env
+	}
+
+	if !protocol.IsControlWriteAction(protocol.ActionSelfUpdate) {
+		t.Fatalf("expected ActionSelfUpdate to be a control write action")
+	}
+
+	// Wrong signature fails.
+	if rpcErr := g.VerifyWrite(sign(wrongPriv, "n-wrong"), now); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected ERR_INVALID_SIGNATURE, got %v", rpcErr)
+	}
+
+	// Valid signature succeeds in control mode.
+	good := sign(ownerPriv, "n-ok")
+	if rpcErr := g.VerifyWrite(good, now); rpcErr != nil {
+		t.Fatalf("expected valid self_update accepted, got %v", rpcErr)
+	}
+
+	// Replay fails.
+	if rpcErr := g.VerifyWrite(good, now); rpcErr == nil || rpcErr.Code != protocol.ErrReplayNonce {
+		t.Fatalf("expected ERR_REPLAY_NONCE, got %v", rpcErr)
+	}
+
+	// Read-only mode blocks self_update.
+	if err := g.SetMode(config.ModeReadOnly); err != nil {
+		t.Fatalf("SetMode readonly: %v", err)
+	}
+	if rpcErr := g.VerifyWrite(sign(ownerPriv, "n-ro"), now); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+		t.Fatalf("expected ERR_MACHINE_READONLY in readonly mode, got %v", rpcErr)
+	}
+
+	rawAudit, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit.jsonl: %v", err)
+	}
+	auditText := string(rawAudit)
+	for _, want := range []string{
+		`"action":"self_update"`,
+		`version=v0.3.0`,
+		`commit=1234567abcdef`,
+		`sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`,
+		`machine_readonly`,
+		`replay_nonce`,
+	} {
+		if !strings.Contains(auditText, want) {
+			t.Fatalf("expected audit log to contain %q, got:\n%s", want, auditText)
+		}
 	}
 }

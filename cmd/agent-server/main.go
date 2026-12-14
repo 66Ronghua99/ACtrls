@@ -29,6 +29,7 @@ import (
 	"github.com/cory/actrls/internal/agent/tmux"
 	"github.com/cory/actrls/internal/agent/watcher"
 	"github.com/cory/actrls/internal/protocol"
+	"github.com/cory/actrls/internal/updater"
 	"github.com/cory/actrls/internal/version"
 )
 
@@ -322,6 +323,13 @@ func runServe(args []string) {
 	tc.SetTaskHub(thMgr)
 	tc.SetSkillsManager(skillsmgr.NewManager(cfg, skillsmgr.Options{
 		ManagedDir: filepath.Join(*dir, "skills"),
+	}))
+	tc.SetUpdater(updater.New(updater.Options{
+		Role:         updater.RoleAgent,
+		Repo:         cfg.UpdateRepo,
+		ServiceLabel: cfg.ServiceLabel,
+		ServiceName:  cfg.ServiceName,
+		LogPath:      filepath.Join(*dir, "logs", "self-update.log"),
 	}))
 	udsSrv := taskhub.NewUDSServer(sockPath, thMgr)
 	runUdsSrv := taskhub.NewRunUDSServer(runSockPath, thMgr)

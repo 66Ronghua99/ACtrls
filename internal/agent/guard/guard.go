@@ -277,7 +277,20 @@ func (g *Guard) VerifyWrite(env protocol.SignedWriteEnvelope, now time.Time) *pr
 		g.RecordAudit(env.Action, "rejected", "machine_readonly")
 		return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
 	}
-	g.RecordAudit(env.Action, "accepted", "req_id="+env.ReqID)
+	detail := "req_id=" + env.ReqID
+	if env.Action == protocol.ActionSelfUpdate {
+		var req protocol.SelfUpdateRequest
+		if err := json.Unmarshal(env.Payload, &req); err == nil {
+			detail = fmt.Sprintf("req_id=%s channel=%s version=%s commit=%s sha256=%s",
+				env.ReqID,
+				strings.TrimSpace(req.Channel),
+				strings.TrimSpace(req.Version),
+				strings.TrimSpace(req.Commit),
+				strings.TrimSpace(req.SHA256),
+			)
+		}
+	}
+	g.RecordAudit(env.Action, "accepted", detail)
 	return nil
 }
 

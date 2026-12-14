@@ -23,20 +23,22 @@ import (
 	"github.com/cory/actrls/internal/agent/tmux"
 	"github.com/cory/actrls/internal/crypto"
 	"github.com/cory/actrls/internal/protocol"
+	"github.com/cory/actrls/internal/updater"
 	"github.com/cory/actrls/internal/version"
 )
 
 const (
-	maxConcurrentRPCs = 32
-	dialTimeout       = 15 * time.Second
-	handshakeTimeout  = 10 * time.Second
-	writeTimeout      = 10 * time.Second
-	rpcTimeout        = 25 * time.Second
-	pingInterval      = 25 * time.Second
-	pingTimeout       = 10 * time.Second
-	agentReadLimit    = 16 << 20
-	initialBackoff    = time.Second
-	maxBackoff        = 30 * time.Second
+	maxConcurrentRPCs    = 32
+	dialTimeout          = 15 * time.Second
+	handshakeTimeout     = 10 * time.Second
+	writeTimeout         = 10 * time.Second
+	rpcTimeout           = 25 * time.Second
+	selfUpdateRPCTimeout = 120 * time.Second
+	pingInterval         = 25 * time.Second
+	pingTimeout          = 10 * time.Second
+	agentReadLimit       = 16 << 20
+	initialBackoff       = time.Second
+	maxBackoff           = 30 * time.Second
 )
 
 // TmuxController abstracts tmux pane inspection and bounded key injection (implemented by *tmux.Bridge).
@@ -64,6 +66,12 @@ type SessionProvider interface {
 	AbortSession(ctx context.Context, agentType, sessionID string) *protocol.RPCError
 }
 
+// SelfUpdater abstracts atomic self-update execution (implemented by *updater.Updater).
+type SelfUpdater interface {
+	Eligible() (bool, string)
+	Apply(ctx context.Context, params updater.ApplyParams) (*updater.Result, error)
+}
+
 type stateChangeNotifier interface {
 	NotifySessionStateChanged(ctx context.Context, agentType, sessionID string) bool
 }
@@ -88,6 +96,7 @@ type TunnelClient struct {
 	sessions SessionProvider
 	tasks    *taskhub.Manager
 	skills   *skillsmgr.Manager
+	updater  SelfUpdater
 
 	mu     sync.Mutex
 	active *activeConn
@@ -146,6 +155,20 @@ func (tc *TunnelClient) skillsManager() *skillsmgr.Manager {
 	sm := tc.skills
 	tc.spMu.RUnlock()
 	return sm
+}
+
+// SetUpdater binds or replaces the local self-updater safely at runtime.
+func (tc *TunnelClient) SetUpdater(upd SelfUpdater) {
+	tc.spMu.Lock()
+	tc.updater = upd
+	tc.spMu.Unlock()
+}
+
+func (tc *TunnelClient) selfUpdater() SelfUpdater {
+	tc.spMu.RLock()
+	upd := tc.updater
+	tc.spMu.RUnlock()
+	return upd
 }
 
 func toRPCError(err error) *protocol.RPCError {
@@ -404,7 +427,11 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 }
 
 func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req protocol.WireFrame) {
-	rpcCtx, rpcCancel := context.WithTimeout(connCtx, rpcTimeout)
+	timeout := rpcTimeout
+	if req.Action == protocol.ActionSelfUpdate {
+		timeout = selfUpdateRPCTimeout
+	}
+	rpcCtx, rpcCancel := context.WithTimeout(connCtx, timeout)
 	defer rpcCancel()
 
 	payload, rpcErr := tc.dispatch(rpcCtx, req.Action, req.Payload)
@@ -1437,6 +1464,57 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 			return nil, toRPCError(err)
 		}
 		return resp, nil
+
+	case protocol.ActionSelfUpdate:
+		upd := tc.selfUpdater()
+		if upd == nil {
+			tc.guard.RecordAudit(protocol.ActionSelfUpdate, "rejected", "updater_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrUpdateNotSupported, Message: "self-updater not configured"}
+		}
+		var req protocol.SelfUpdateRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(protocol.ActionSelfUpdate, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid self_update payload"}
+		}
+		req.Channel = strings.TrimSpace(req.Channel)
+		req.Version = strings.TrimSpace(req.Version)
+		req.Commit = strings.TrimSpace(req.Commit)
+		req.AssetURL = strings.TrimSpace(req.AssetURL)
+		req.SHA256 = strings.TrimSpace(req.SHA256)
+		if req.Channel == "" || req.Version == "" || req.AssetURL == "" || req.SHA256 == "" {
+			tc.guard.RecordAudit(protocol.ActionSelfUpdate, "failed", "missing_required_fields")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "channel, version, asset_url, and sha256 are required"}
+		}
+		if req.Channel != "release" && req.Channel != "dev" {
+			tc.guard.RecordAudit(protocol.ActionSelfUpdate, "failed", "invalid_channel="+req.Channel)
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "channel must be release or dev"}
+		}
+		res, err := upd.Apply(ctx, updater.ApplyParams{
+			Channel:  req.Channel,
+			Version:  req.Version,
+			Commit:   req.Commit,
+			AssetURL: req.AssetURL,
+			SHA256:   req.SHA256,
+		})
+		if err != nil {
+			switch {
+			case errors.Is(err, updater.ErrInProgress):
+				tc.guard.RecordAudit(protocol.ActionSelfUpdate, "rejected", fmt.Sprintf("in_progress version=%s", req.Version))
+				return nil, &protocol.RPCError{Code: protocol.ErrUpdateInProgress, Message: err.Error()}
+			case errors.Is(err, updater.ErrNotSupported):
+				tc.guard.RecordAudit(protocol.ActionSelfUpdate, "rejected", fmt.Sprintf("not_supported version=%s", req.Version))
+				return nil, &protocol.RPCError{Code: protocol.ErrUpdateNotSupported, Message: err.Error()}
+			default:
+				tc.guard.RecordAudit(protocol.ActionSelfUpdate, "failed", fmt.Sprintf("version=%s err=%s", req.Version, err.Error()))
+				return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+			}
+		}
+		tc.guard.RecordAudit(protocol.ActionSelfUpdate, "ok", fmt.Sprintf("previous=%s target=%s commit=%s sha256=%s", res.PreviousVersion, res.TargetVersion, req.Commit, req.SHA256))
+		return &protocol.SelfUpdateResponse{
+			Status:          res.Status,
+			PreviousVersion: res.PreviousVersion,
+			TargetVersion:   res.TargetVersion,
+		}, nil
 
 	default:
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "unsupported write action"}
