@@ -185,10 +185,6 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 									hasUnrecoveredErr = true
 									lastErr = protocol.ExtractSanitizedError(ev.Error, ev.Message, ev.Reason, "Agent turn failed")
 									lastErrAt = ts
-								} else {
-									hasUnrecoveredErr = false
-									lastErr = ""
-									lastErrAt = 0
 								}
 							case "turn_aborted":
 								hasOpenTask = false
