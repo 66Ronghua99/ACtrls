@@ -23,6 +23,7 @@ type ACPDriverOptions struct {
 	DefaultBinary  string
 	ACPArgs        []string // defaults to []string{"acp"}
 	ExtraEnv       []string
+	GeminiDir      string // optional override for ~/.gemini base when computing relative --app-data-dir (primarily for tests)
 	InitTimeout    time.Duration
 	RequestTimeout time.Duration
 }
@@ -32,9 +33,18 @@ type acpPendingReq struct {
 	ch        chan InteractionResponse
 }
 
+type acpConnEntry struct {
+	conn       *jsonrpcConn
+	appDataDir string
+	lastUsedAt time.Time
+	inUse      int
+}
+
 type acpSessionMeta struct {
 	sessionID        string
 	projectPath      string
+	appDataDir       string
+	conn             *jsonrpcConn
 	permissionMode   string
 	allowFull        bool
 	autoApproveTools bool
@@ -56,9 +66,8 @@ type ACPDriver struct {
 	connStartMu     sync.Mutex
 	mu              sync.Mutex
 	cb              DriverCallbacks
-	conn            *jsonrpcConn
+	conns           map[string]*acpConnEntry // "" = default app-data-dir; non-empty = clean abs isolated app-data-dir
 	connBin         string
-	lastUsedAt      time.Time
 	sessions        map[string]*acpSessionMeta
 	sessionCommands map[string][]protocol.SlashCommand
 	cachedCommands  []protocol.SlashCommand
@@ -83,6 +92,7 @@ func NewACPDriver(opts ACPDriverOptions) *ACPDriver {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ACPDriver{
 		opts:            opts,
+		conns:           make(map[string]*acpConnEntry),
 		sessions:        make(map[string]*acpSessionMeta),
 		sessionCommands: make(map[string][]protocol.SlashCommand),
 		pending:         make(map[string]*acpPendingReq),
@@ -123,18 +133,87 @@ func (d *ACPDriver) SetCallbacks(cb DriverCallbacks) {
 	d.mu.Unlock()
 }
 
-func (d *ACPDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (*jsonrpcConn, error) {
+func (d *ACPDriver) acquireConn(ctx context.Context, policy config.CLIPolicy) (*jsonrpcConn, func(), error) {
+	return d.acquireConnForDir(ctx, policy, "")
+}
+
+func normalizeAppDataDirKey(appDataDir string) (string, error) {
+	trimmed := strings.TrimSpace(appDataDir)
+	if trimmed == "" {
+		return "", nil
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("app_data_dir must be absolute: %q", appDataDir)
+	}
+	info, err := os.Lstat(clean)
+	if err != nil {
+		return "", fmt.Errorf("app_data_dir unavailable: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf("app_data_dir must be a real directory: %q", clean)
+	}
+	return clean, nil
+}
+
+func (d *ACPDriver) buildACPArgsForDir(appDataDir string) ([]string, error) {
+	args := append([]string(nil), d.opts.ACPArgs...)
+	if appDataDir == "" {
+		return args, nil
+	}
+	if d.opts.AgentType != "agy" {
+		return nil, fmt.Errorf("%s acp does not support isolated app_data_dir", d.opts.AgentType)
+	}
+	geminiDir := strings.TrimSpace(d.opts.GeminiDir)
+	if geminiDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return nil, fmt.Errorf("resolve home directory for agy app_data_dir: %w", err)
+		}
+		geminiDir = filepath.Join(home, ".gemini")
+	}
+	rel, err := filepath.Rel(filepath.Clean(geminiDir), filepath.Clean(appDataDir))
+	if err != nil || strings.TrimSpace(rel) == "" || rel == "." || strings.HasPrefix(rel, "-") || filepath.IsAbs(rel) {
+		return nil, fmt.Errorf("compute relative agy --app-data-dir for %q: %v", appDataDir, err)
+	}
+	return append(args, "--app-data-dir", rel), nil
+}
+
+func (d *ACPDriver) makeReleaseConnFn(entry *acpConnEntry) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			d.mu.Lock()
+			if entry.inUse > 0 {
+				entry.inUse--
+			}
+			entry.lastUsedAt = time.Now()
+			d.mu.Unlock()
+		})
+	}
+}
+
+func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPolicy, appDataDir string) (*jsonrpcConn, func(), error) {
+	dirKey, err := normalizeAppDataDirKey(appDataDir)
+	if err != nil {
+		return nil, nil, err
+	}
 	bin := d.resolveBinary(policy)
 	d.mu.Lock()
-	if d.conn != nil {
+	if d.baseCtx.Err() != nil {
+		d.mu.Unlock()
+		return nil, nil, d.baseCtx.Err()
+	}
+	if entry := d.conns[dirKey]; entry != nil && entry.conn != nil {
 		select {
-		case <-d.conn.Done():
-			d.conn = nil
+		case <-entry.conn.Done():
+			delete(d.conns, dirKey)
 		default:
-			c := d.conn
-			d.lastUsedAt = time.Now()
+			entry.inUse++
+			entry.lastUsedAt = time.Now()
+			c := entry.conn
 			d.mu.Unlock()
-			return c, nil
+			return c, d.makeReleaseConnFn(entry), nil
 		}
 	}
 	d.mu.Unlock()
@@ -143,27 +222,38 @@ func (d *ACPDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (*j
 	defer d.connStartMu.Unlock()
 
 	d.mu.Lock()
-	if d.conn != nil {
+	if d.baseCtx.Err() != nil {
+		d.mu.Unlock()
+		return nil, nil, d.baseCtx.Err()
+	}
+	if entry := d.conns[dirKey]; entry != nil && entry.conn != nil {
 		select {
-		case <-d.conn.Done():
-			d.conn = nil
+		case <-entry.conn.Done():
+			delete(d.conns, dirKey)
 		default:
-			c := d.conn
-			d.lastUsedAt = time.Now()
+			entry.inUse++
+			entry.lastUsedAt = time.Now()
+			c := entry.conn
 			d.mu.Unlock()
-			return c, nil
+			return c, d.makeReleaseConnFn(entry), nil
 		}
 	}
 	d.mu.Unlock()
 
-	conn, err := startJSONRPCProcess(d.baseCtx, bin, d.opts.ACPArgs, "", d.opts.ExtraEnv, rpcHandlers{
+	args, err := d.buildACPArgsForDir(dirKey)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	connDirKey := dirKey
+	conn, err := startJSONRPCProcess(d.baseCtx, bin, args, "", d.opts.ExtraEnv, rpcHandlers{
 		OnRequest:      d.handleServerRequest,
 		OnNotification: d.handleNotification,
-		OnStderrLine:   d.handleStderrLine,
+		OnStderrLine:   func(line string) { d.handleStderrLineForDir(connDirKey, line) },
 		OnExit:         d.handleConnExit,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	initCtx, cancel := context.WithTimeout(ctx, d.opts.InitTimeout)
@@ -179,19 +269,38 @@ func (d *ACPDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (*j
 	var initRes json.RawMessage
 	if err := conn.Call(initCtx, "initialize", initParams, &initRes); err != nil {
 		_ = conn.Close(context.Background())
-		return nil, fmt.Errorf("%s acp initialize: %w", d.opts.AgentType, err)
+		return nil, nil, fmt.Errorf("%s acp initialize: %w", d.opts.AgentType, err)
 	}
 	parsedCaps := parseACPInitPromptCapabilities(initRes)
 	supportsFork := parseACPInitSupportsFork(initRes)
 
 	d.mu.Lock()
-	d.conn = conn
+	if d.baseCtx.Err() != nil {
+		d.mu.Unlock()
+		_ = conn.Close(context.Background())
+		return nil, nil, d.baseCtx.Err()
+	}
+	if d.conns == nil {
+		d.conns = make(map[string]*acpConnEntry)
+	}
+	entry := &acpConnEntry{
+		conn:       conn,
+		appDataDir: dirKey,
+		lastUsedAt: time.Now(),
+		inUse:      1,
+	}
+	d.conns[dirKey] = entry
 	d.connBin = bin
-	d.lastUsedAt = time.Now()
-	d.promptCaps = parsedCaps
-	d.supportsFork = supportsFork
+	if parsedCaps != nil || d.promptCaps == nil {
+		d.promptCaps = parsedCaps
+	}
+	if supportsFork {
+		d.supportsFork = true
+	} else if dirKey == "" {
+		d.supportsFork = false
+	}
 	d.mu.Unlock()
-	return conn, nil
+	return conn, d.makeReleaseConnFn(entry), nil
 }
 
 func parseACPInitSupportsFork(raw json.RawMessage) bool {
@@ -300,23 +409,46 @@ func (d *ACPDriver) promptCapabilitiesCopy() *protocol.PromptCapabilities {
 	return &cp
 }
 
+func (d *ACPDriver) countSessionsForConnLocked(target *jsonrpcConn) int {
+	if target == nil {
+		return 0
+	}
+	n := 0
+	for _, meta := range d.sessions {
+		if meta != nil && meta.conn == target {
+			n++
+		}
+	}
+	return n
+}
+
 func (d *ACPDriver) handleConnExit(exited *jsonrpcConn, err error) {
 	d.mu.Lock()
-	if d.conn != exited {
-		d.mu.Unlock()
-		return
+	for k, entry := range d.conns {
+		if entry != nil && entry.conn == exited {
+			delete(d.conns, k)
+			break
+		}
 	}
-	sids := make([]string, 0, len(d.sessions))
-	for sid := range d.sessions {
-		sids = append(sids, sid)
+
+	// Always clean up any sessions/pending requests bound to exited, even if d.conns
+	// already dropped the entry concurrently (e.g. during CloseSession/EvictIdleProcess).
+	var sids []string
+	exitedSet := make(map[string]struct{})
+	for sid, meta := range d.sessions {
+		if meta != nil && meta.conn == exited {
+			sids = append(sids, sid)
+			exitedSet[sid] = struct{}{}
+			delete(d.sessions, sid)
+			delete(d.sessionCommands, sid)
+		}
 	}
-	d.sessions = make(map[string]*acpSessionMeta)
-	d.sessionCommands = make(map[string][]protocol.SlashCommand)
 	for id, pr := range d.pending {
-		close(pr.ch)
-		delete(d.pending, id)
+		if _, affected := exitedSet[pr.sessionID]; affected {
+			close(pr.ch)
+			delete(d.pending, id)
+		}
 	}
-	d.conn = nil
 	cb := d.cb
 	d.mu.Unlock()
 
@@ -326,15 +458,27 @@ func (d *ACPDriver) handleConnExit(exited *jsonrpcConn, err error) {
 }
 
 func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration) {
+	var toClose []*jsonrpcConn
+	now := time.Now()
 	d.mu.Lock()
-	if d.conn == nil || len(d.sessions) > 0 || time.Since(d.lastUsedAt) < idleTTL {
-		d.mu.Unlock()
-		return
+	for k, entry := range d.conns {
+		if entry == nil || entry.conn == nil {
+			delete(d.conns, k)
+			continue
+		}
+		if entry.inUse > 0 || d.countSessionsForConnLocked(entry.conn) > 0 {
+			continue
+		}
+		if now.Sub(entry.lastUsedAt) < idleTTL {
+			continue
+		}
+		toClose = append(toClose, entry.conn)
+		delete(d.conns, k)
 	}
-	conn := d.conn
-	d.conn = nil
 	d.mu.Unlock()
-	_ = conn.Close(ctx)
+	for _, conn := range toClose {
+		_ = conn.Close(ctx)
+	}
 }
 
 // ListCatalog discovers available models/efforts/modes for this ACP CLI without creating stray sessions.
@@ -372,10 +516,11 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, _ 
 	}
 
 	// Probe an existing session via session/list + read-only session/resume + immediate session/close.
-	conn, err := d.ensureConn(ctx, policy)
+	conn, releaseConn, err := d.acquireConn(ctx, policy)
 	if err != nil {
 		return nil, err
 	}
+	defer releaseConn()
 	listCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	var listRes struct {
@@ -583,10 +728,15 @@ func parseACPSessionConfig(res acpSessionResponse, permMode string, allowFull bo
 }
 
 func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error) {
-	conn, err := d.ensureConn(ctx, req.Policy)
+	dirKey, err := normalizeAppDataDirKey(req.AppDataDir)
 	if err != nil {
 		return nil, err
 	}
+	conn, releaseConn, err := d.acquireConnForDir(ctx, req.Policy, dirKey)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseConn()
 
 	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
 	defer cancel()
@@ -631,6 +781,8 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 	meta := &acpSessionMeta{
 		sessionID:        sid,
 		projectPath:      req.ProjectPath,
+		appDataDir:       dirKey,
+		conn:             conn,
 		permissionMode:   permMode,
 		allowFull:        req.Policy.AllowFullAccess,
 		autoApproveTools: req.Patch.AutoApproveTools,
@@ -676,10 +828,12 @@ func (d *ACPDriver) SupportsMidHistoryFork() bool { return false }
 
 // ForkSession invokes native ACP v1 `session/fork` at the current end of sessionID.
 func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ string, _ int, policy config.CLIPolicy) (string, error) {
-	conn, err := d.ensureConn(ctx, policy)
+	conn, releaseConn, err := d.acquireConn(ctx, policy)
 	if err != nil {
 		return "", err
 	}
+	defer releaseConn()
+
 	d.mu.Lock()
 	canFork := d.supportsFork
 	srcPerm := normalizePermissionMode("", policy)
@@ -713,6 +867,8 @@ func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ s
 	d.sessions[newID] = &acpSessionMeta{
 		sessionID:      newID,
 		projectPath:    projectPath,
+		appDataDir:     "",
+		conn:           conn,
 		permissionMode: srcPerm,
 		allowFull:      policy.AllowFullAccess,
 		config:         cfg,
@@ -725,17 +881,13 @@ func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ s
 }
 
 func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error) {
-	conn, err := d.ensureConn(ctx, policy)
-	if err != nil {
-		return nil, err
-	}
-
 	d.mu.Lock()
 	meta, ok := d.sessions[sessionID]
 	if !ok {
 		d.mu.Unlock()
 		return nil, fmt.Errorf("acp session %q not open", sessionID)
 	}
+	conn := meta.conn
 	configIDs := make(map[string]string, len(meta.configIDs))
 	for k, v := range meta.configIDs {
 		configIDs[k] = v
@@ -743,6 +895,14 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 	hasConfigOpts := meta.hasConfigOpts
 	availableModes := append([]protocol.ModeOption(nil), meta.config.AvailableAgentModes...)
 	d.mu.Unlock()
+	if conn == nil {
+		return nil, fmt.Errorf("acp session %q has no active connection", sessionID)
+	}
+	select {
+	case <-conn.Done():
+		return nil, fmt.Errorf("acp connection for session %q exited", sessionID)
+	default:
+	}
 
 	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
 	defer cancel()
@@ -876,10 +1036,6 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 	if !input.HasContent() {
 		return fmt.Errorf("prompt text or attachments required")
 	}
-	conn, err := d.ensureConn(ctx, policy)
-	if err != nil {
-		return err
-	}
 
 	turnID := uuid.NewString()
 	d.mu.Lock()
@@ -887,6 +1043,20 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 	if !ok {
 		d.mu.Unlock()
 		return fmt.Errorf("acp session %q not open", sessionID)
+	}
+	conn := meta.conn
+	if conn == nil {
+		d.mu.Unlock()
+		return fmt.Errorf("acp session %q has no active connection", sessionID)
+	}
+	select {
+	case <-conn.Done():
+		d.mu.Unlock()
+		return fmt.Errorf("acp connection for session %q exited", sessionID)
+	default:
+	}
+	if entry := d.conns[meta.appDataDir]; entry != nil && entry.conn == conn {
+		entry.lastUsedAt = time.Now()
 	}
 	var caps *protocol.PromptCapabilities
 	if d.promptCaps != nil {
@@ -999,8 +1169,16 @@ func (d *ACPDriver) RespondInteraction(_ context.Context, _ string, resp Interac
 
 func (d *ACPDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	d.mu.Lock()
-	conn := d.conn
 	meta := d.sessions[sessionID]
+	var conn *jsonrpcConn
+	if meta != nil {
+		conn = meta.conn
+	}
+	if conn == nil {
+		if def := d.conns[""]; def != nil {
+			conn = def.conn
+		}
+	}
 	hasActiveTurn := meta != nil && meta.activeTurn
 	if hasActiveTurn {
 		meta.cancelledTurnID = meta.turnID
@@ -1025,7 +1203,13 @@ func (d *ACPDriver) CancelTurn(ctx context.Context, sessionID string) error {
 
 func (d *ACPDriver) CloseSession(ctx context.Context, sessionID string) error {
 	d.mu.Lock()
-	conn := d.conn
+	meta := d.sessions[sessionID]
+	var conn *jsonrpcConn
+	var dirKey string
+	if meta != nil {
+		conn = meta.conn
+		dirKey = meta.appDataDir
+	}
 	delete(d.sessions, sessionID)
 	delete(d.sessionCommands, sessionID)
 	for id, pr := range d.pending {
@@ -1042,9 +1226,10 @@ func (d *ACPDriver) CloseSession(ctx context.Context, sessionID string) error {
 		cancel()
 
 		d.mu.Lock()
-		shouldClose := d.conn == conn && len(d.sessions) == 0
+		entry := d.conns[dirKey]
+		shouldClose := entry != nil && entry.conn == conn && entry.inUse == 0 && d.countSessionsForConnLocked(conn) == 0
 		if shouldClose {
-			d.conn = nil
+			delete(d.conns, dirKey)
 		}
 		d.mu.Unlock()
 		if shouldClose {
@@ -1057,8 +1242,13 @@ func (d *ACPDriver) CloseSession(ctx context.Context, sessionID string) error {
 func (d *ACPDriver) Shutdown(ctx context.Context) error {
 	d.cancel()
 	d.mu.Lock()
-	conn := d.conn
-	d.conn = nil
+	var conns []*jsonrpcConn
+	for _, entry := range d.conns {
+		if entry != nil && entry.conn != nil {
+			conns = append(conns, entry.conn)
+		}
+	}
+	d.conns = make(map[string]*acpConnEntry)
 	for id, pr := range d.pending {
 		delete(d.pending, id)
 		close(pr.ch)
@@ -1066,10 +1256,13 @@ func (d *ACPDriver) Shutdown(ctx context.Context) error {
 	d.sessions = make(map[string]*acpSessionMeta)
 	d.sessionCommands = make(map[string][]protocol.SlashCommand)
 	d.mu.Unlock()
-	if conn != nil {
-		return conn.Close(ctx)
+	var firstErr error
+	for _, conn := range conns {
+		if err := conn.Close(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	return firstErr
 }
 
 type acpAvailableCommand struct {

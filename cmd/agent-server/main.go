@@ -260,7 +260,7 @@ func runServe(args []string) {
 		codex.New(os.Getenv("ACTRLS_CODEX_SESSIONS_DIR"), ""),
 		omp.New(os.Getenv("ACTRLS_OMP_SESSIONS_DIR"), ""),
 		kimi.New(os.Getenv("ACTRLS_KIMI_DIR"), ""),
-		agy.New(os.Getenv("ACTRLS_AGY_BRAIN_DIR"), ""),
+		agy.New(os.Getenv("ACTRLS_AGY_BRAIN_DIR"), "").WithOrcaSessionsRoot(os.Getenv("ACTRLS_ORCA_AGY_SESSIONS_DIR")),
 	}
 	mgr := watcher.NewManager(cfg, st, tb, adapterList, tc.EmitEvent)
 	mgr.SetAuditFunc(g.RecordAudit)
@@ -298,8 +298,9 @@ func runServe(args []string) {
 			}
 			mgr.TriggerScan(evCtx)
 		},
-		Audit:             g.RecordAudit,
-		LookupSessionMeta: mgr.LookupSessionMeta,
+		Audit:                   g.RecordAudit,
+		LookupSessionMeta:       mgr.LookupSessionMeta,
+		LookupSessionAppDataDir: mgr.LookupSessionAppDataDir,
 	})
 	mgr.SetRuntime(rtMgr)
 	tc.SetSessionProvider(mgr)

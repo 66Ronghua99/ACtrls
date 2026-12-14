@@ -136,4 +136,28 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
     expect(html).toContain("border-amber-500/35");
     expect(html).toContain("Stop");
   });
+
+  it("renders Orca source badge alongside full native interactive composer", () => {
+    const html = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({
+          control_mode: "native",
+          external_source: "orca",
+          title: "Benchmark and Baseline Planning",
+          status: "idle",
+        })}
+        pinnedSessions={[]}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(html).toContain(">Orca<");
+    expect(html).toContain('aria-label="Send"');
+    expect(html).not.toContain('data-testid="readonly-fork-banner"');
+  });
 });

@@ -577,6 +577,7 @@ export function SessionChatView({
     setRewindBusy(false);
     setRewindErr("");
     setForkBusySeq(null);
+    setSending(false);
     setPendingRewind(null);
     setUndoRestoreCheckpointId(null);
     setCopiedSeq(null);
@@ -1079,6 +1080,8 @@ export function SessionChatView({
   };
 
   const isNativeControl = session.control_mode === "native";
+  const externalSourceLabel =
+    session.external_source === "orca" ? "Orca" : session.external_source || "";
   const supportsImages =
     isNativeControl &&
     (liveConfig.prompt_capabilities ? liveConfig.prompt_capabilities.image : true);
@@ -1548,6 +1551,7 @@ export function SessionChatView({
       onRequestUnlock();
       return;
     }
+    const startedSessionKey = sessionKey;
     setForkBusySeq(atSeq ?? -1);
     setErr("");
     try {
@@ -1564,6 +1568,9 @@ export function SessionChatView({
         "fork_session",
         signed
       );
+      if (unmountedRef.current || activeSessionKeyRef.current !== startedSessionKey) {
+        return;
+      }
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
         return;
@@ -1573,9 +1580,13 @@ export function SessionChatView({
         onSelectSession(resp.payload.summary);
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to fork session");
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setErr(e instanceof Error ? e.message : "Failed to fork session");
+      }
     } finally {
-      setForkBusySeq(null);
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setForkBusySeq(null);
+      }
     }
   };
 
@@ -1671,6 +1682,11 @@ export function SessionChatView({
           {embeddedInTab ? (
             <div className="flex items-center gap-2 min-w-0 overflow-hidden text-[11px]">
               <AgentBadge agent={session.agent_type} compact />
+              {externalSourceLabel && (
+                <span className="rounded border border-sky-500/30 bg-sky-950/35 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 shrink-0">
+                  {externalSourceLabel}
+                </span>
+              )}
               <span className="truncate text-zinc-400 font-medium">{session.project_name}</span>
               <StatusIndicator session={effectiveSession} />
             </div>
@@ -1680,6 +1696,11 @@ export function SessionChatView({
                 <span className="text-[13px] font-semibold tracking-tight text-zinc-100 truncate">
                   {session.title || session.session_id}
                 </span>
+                {externalSourceLabel && (
+                  <span className="rounded border border-sky-500/30 bg-sky-950/35 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 shrink-0">
+                    {externalSourceLabel}
+                  </span>
+                )}
                 <StatusIndicator session={effectiveSession} />
               </div>
               <div className="flex items-center gap-1.5 text-[11px] text-zinc-500 min-w-0">

@@ -14,7 +14,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -36,54 +38,134 @@ var (
 )
 
 type Adapter struct {
-	brainRoot string
-	binary    string
-	nowFunc   func() time.Time
+	brainRoot        string
+	orcaSessionsRoot string
+	binary           string
+	nowFunc          func() time.Time
+}
+
+func defaultOrcaSessionsRoot() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(home, "Library", "Application Support", "orca", "agy-sessions")
+	case "linux":
+		if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+			return filepath.Join(xdg, "orca", "agy-sessions")
+		}
+		return filepath.Join(home, ".config", "orca", "agy-sessions")
+	default:
+		return ""
+	}
 }
 
 func New(brainRoot, binary string) *Adapter {
+	orcaRoot := ""
 	if brainRoot == "" {
 		home, _ := os.UserHomeDir()
 		brainRoot = filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+		orcaRoot = defaultOrcaSessionsRoot()
 	}
 	brainRoot = filepath.Clean(brainRoot)
 	if binary == "" {
 		binary = "agy"
 	}
-	return &Adapter{brainRoot: brainRoot, binary: binary}
+	return &Adapter{
+		brainRoot:        brainRoot,
+		orcaSessionsRoot: orcaRoot,
+		binary:           binary,
+	}
 }
 
-func (a *Adapter) Name() string         { return "agy" }
-func (a *Adapter) BinaryName() string   { return filepath.Base(a.binary) }
-func (a *Adapter) WatchRoots() []string { return []string{a.brainRoot} }
+// WithOrcaSessionsRoot overrides (or disables via "none"/"0"/"false"/"off") read-only discovery
+// of Orca-isolated agy session directories (e.g. ~/Library/Application Support/orca/agy-sessions).
+// An empty string preserves the existing default.
+func (a *Adapter) WithOrcaSessionsRoot(dir string) *Adapter {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return a
+	}
+	if strings.EqualFold(trimmed, "none") || trimmed == "0" || strings.EqualFold(trimmed, "false") || strings.EqualFold(trimmed, "off") {
+		a.orcaSessionsRoot = ""
+		return a
+	}
+	if abs, err := filepath.Abs(trimmed); err == nil {
+		trimmed = abs
+	}
+	a.orcaSessionsRoot = filepath.Clean(trimmed)
+	return a
+}
+
+func (a *Adapter) Name() string       { return "agy" }
+func (a *Adapter) BinaryName() string { return filepath.Base(a.binary) }
+func (a *Adapter) WatchRoots() []string {
+	if a.orcaSessionsRoot != "" {
+		return []string{a.brainRoot, a.orcaSessionsRoot}
+	}
+	return []string{a.brainRoot}
+}
 
 // ShouldWatchDir prunes agy's high-churn steps/, scratch/, and artifact subdirectories
-// so fsnotify only watches paths that can contain <conv-id>/.system_generated/logs/transcript.jsonl.
+// so fsnotify only watches paths that can contain <conv-id>/.system_generated/logs/transcript.jsonl
+// (and, under Orca's isolated agy-sessions root, <hash>/brain/<conv-id>/.system_generated/logs).
 func (a *Adapter) ShouldWatchDir(root, dir string) bool {
-	if filepath.Clean(root) != a.brainRoot {
-		return true
+	cleanRoot := filepath.Clean(root)
+	cleanDir := filepath.Clean(dir)
+	if cleanRoot == a.brainRoot {
+		rel, err := filepath.Rel(a.brainRoot, cleanDir)
+		if err != nil {
+			return false
+		}
+		if rel == "." {
+			return true
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return false
+		}
+		parts := strings.Split(rel, string(filepath.Separator))
+		switch len(parts) {
+		case 1:
+			return parts[0] != "" && !strings.HasPrefix(parts[0], ".")
+		case 2:
+			return parts[1] == ".system_generated"
+		case 3:
+			return parts[1] == ".system_generated" && parts[2] == "logs"
+		default:
+			return false
+		}
 	}
-	rel, err := filepath.Rel(a.brainRoot, filepath.Clean(dir))
-	if err != nil {
-		return false
+	if a.orcaSessionsRoot != "" && cleanRoot == a.orcaSessionsRoot {
+		rel, err := filepath.Rel(a.orcaSessionsRoot, cleanDir)
+		if err != nil {
+			return false
+		}
+		if rel == "." {
+			return true
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return false
+		}
+		parts := strings.Split(rel, string(filepath.Separator))
+		switch len(parts) {
+		case 1:
+			// <hash> (also watches <hash>/conversation_summaries.db and -wal)
+			return parts[0] != "" && !strings.HasPrefix(parts[0], ".")
+		case 2:
+			return parts[0] != "" && !strings.HasPrefix(parts[0], ".") && parts[1] == "brain"
+		case 3:
+			return parts[0] != "" && !strings.HasPrefix(parts[0], ".") && parts[1] == "brain" && parts[2] != "" && !strings.HasPrefix(parts[2], ".")
+		case 4:
+			return parts[0] != "" && !strings.HasPrefix(parts[0], ".") && parts[1] == "brain" && parts[2] != "" && !strings.HasPrefix(parts[2], ".") && parts[3] == ".system_generated"
+		case 5:
+			return parts[0] != "" && !strings.HasPrefix(parts[0], ".") && parts[1] == "brain" && parts[2] != "" && !strings.HasPrefix(parts[2], ".") && parts[3] == ".system_generated" && parts[4] == "logs"
+		default:
+			return false
+		}
 	}
-	if rel == "." {
-		return true
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return false
-	}
-	parts := strings.Split(rel, string(filepath.Separator))
-	switch len(parts) {
-	case 1:
-		return parts[0] != "" && !strings.HasPrefix(parts[0], ".")
-	case 2:
-		return parts[1] == ".system_generated"
-	case 3:
-		return parts[1] == ".system_generated" && parts[2] == "logs"
-	default:
-		return false
-	}
+	return true
 }
 
 // ExtraWatchFiles returns conversation_summaries.db and its WAL file so status
@@ -94,18 +176,39 @@ func (a *Adapter) ExtraWatchFiles() []string {
 }
 
 type summaryMeta struct {
-	Title        string
-	ProjectPath  string
-	Status       string
-	ParentID     string
-	NestingDepth int
-	UpdatedAt    int64
+	Title          string
+	ProjectPath    string
+	WorkspacePaths []string
+	Status         string
+	ParentID       string
+	NestingDepth   int
+	UpdatedAt      int64
 }
 
-func (a *Adapter) loadSummaryMetadata(ctx context.Context) map[string]summaryMeta {
-	dbPath := filepath.Join(filepath.Dir(a.brainRoot), "conversation_summaries.db")
-	if _, err := os.Stat(dbPath); err != nil {
+func (a *Adapter) loadSummaryMetadata(ctx context.Context, rootDir, dbPath string) map[string]summaryMeta {
+	if strings.TrimSpace(rootDir) == "" || strings.TrimSpace(dbPath) == "" {
 		return nil
+	}
+	// Verify dbPath is a non-symlink regular file confined inside rootDir before handing it to SQLite
+	// (prevents symlink escapes outside rootDir and blocks on FIFOs/special files).
+	f, _, err := openRegularUnderRoot(rootDir, dbPath)
+	if err != nil {
+		return nil
+	}
+	_ = f.Close()
+	// Also verify sibling SQLite WAL/SHM files (if present) are non-symlink regular files inside rootDir.
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		sib := dbPath + suffix
+		if info, lerr := os.Lstat(sib); lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return nil
+			}
+			sf, _, serr := openRegularUnderRoot(rootDir, sib)
+			if serr != nil {
+				return nil
+			}
+			_ = sf.Close()
+		}
 	}
 	// Try standard read-only mode first; fall back to immutable read-only when WAL exists without -shm.
 	queries := []string{
@@ -157,13 +260,19 @@ func querySummaryMetadata(ctx context.Context, uri string) (map[string]summaryMe
 		if convID == "" {
 			continue
 		}
+		wsPaths := workspacePaths(urisRaw)
+		firstPath := ""
+		if len(wsPaths) > 0 {
+			firstPath = wsPaths[0]
+		}
 		out[convID] = summaryMeta{
-			Title:        strings.TrimSpace(title),
-			ProjectPath:  firstWorkspacePath(urisRaw),
-			Status:       strings.TrimSpace(status),
-			ParentID:     strings.TrimSpace(parentID),
-			NestingDepth: depth,
-			UpdatedAt:    parseSQLiteTimestamp(modRaw),
+			Title:          strings.TrimSpace(title),
+			ProjectPath:    firstPath,
+			WorkspacePaths: wsPaths,
+			Status:         strings.TrimSpace(status),
+			ParentID:       strings.TrimSpace(parentID),
+			NestingDepth:   depth,
+			UpdatedAt:      parseSQLiteTimestamp(modRaw),
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -172,11 +281,12 @@ func querySummaryMetadata(ctx context.Context, uri string) (map[string]summaryMe
 	return out, nil
 }
 
-func firstWorkspacePath(urisRaw string) string {
+func workspacePaths(urisRaw string) []string {
 	var uris []string
 	if json.Unmarshal([]byte(urisRaw), &uris) != nil {
-		return ""
+		return nil
 	}
+	var out []string
 	for _, raw := range uris {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -184,12 +294,25 @@ func firstWorkspacePath(urisRaw string) string {
 		}
 		if strings.HasPrefix(raw, "file://") {
 			if u, err := url.Parse(raw); err == nil && u.Path != "" {
-				return filepath.Clean(u.Path)
+				out = append(out, filepath.Clean(u.Path))
 			}
+			continue
 		}
 		if filepath.IsAbs(raw) {
-			return filepath.Clean(raw)
+			out = append(out, filepath.Clean(raw))
 		}
+	}
+	return out
+}
+
+func selectWorkspacePath(ctx context.Context, paths []string, allowedRoots []string) string {
+	for _, p := range paths {
+		if adapters.IsProjectPathAllowedInContext(ctx, p, allowedRoots) {
+			return p
+		}
+	}
+	if len(paths) > 0 {
+		return paths[0]
 	}
 	return ""
 }
@@ -218,34 +341,104 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(a.brainRoot)
-	if err != nil {
-		return nil, nil
-	}
-	metas := a.loadSummaryMetadata(ctx)
 	now := time.Now()
 	if a.nowFunc != nil {
 		now = a.nowFunc()
 	}
 
+	primaryRoot := filepath.Dir(a.brainRoot)
+	primaryDB := filepath.Join(primaryRoot, "conversation_summaries.db")
+	out, err := a.discoverBrainRoot(ctx, primaryRoot, a.brainRoot, primaryDB, allowedRoots, now, "", "")
+	if err != nil {
+		return nil, err
+	}
+	if a.orcaSessionsRoot == "" {
+		return out, nil
+	}
+
+	seenPrimary := make(map[string]struct{}, len(out))
+	for _, rec := range out {
+		seenPrimary[rec.SessionID] = struct{}{}
+	}
+
+	orcaEntries, err := os.ReadDir(a.orcaSessionsRoot)
+	if err != nil {
+		return out, nil
+	}
+	orcaBest := make(map[string]adapters.SessionRecord)
+	for _, sub := range orcaEntries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !sub.IsDir() || sub.Type()&os.ModeSymlink != 0 || strings.HasPrefix(sub.Name(), ".") {
+			continue
+		}
+		subDir := filepath.Join(a.orcaSessionsRoot, sub.Name())
+		brainDir := filepath.Join(subDir, "brain")
+		dbPath := filepath.Join(subDir, "conversation_summaries.db")
+		recs, derr := a.discoverBrainRoot(ctx, subDir, brainDir, dbPath, allowedRoots, now, subDir, "orca")
+		if derr != nil {
+			return nil, derr
+		}
+		for _, rec := range recs {
+			if _, dup := seenPrimary[rec.SessionID]; dup {
+				continue
+			}
+			if prev, exists := orcaBest[rec.SessionID]; !exists ||
+				rec.UpdatedAt > prev.UpdatedAt ||
+				(rec.UpdatedAt == prev.UpdatedAt && rec.FilePath < prev.FilePath) {
+				orcaBest[rec.SessionID] = rec
+			}
+		}
+	}
+	if len(orcaBest) > 0 {
+		orcaIDs := make([]string, 0, len(orcaBest))
+		for id := range orcaBest {
+			orcaIDs = append(orcaIDs, id)
+		}
+		sort.Strings(orcaIDs)
+		for _, id := range orcaIDs {
+			out = append(out, orcaBest[id])
+		}
+	}
+	return out, nil
+}
+
+func (a *Adapter) discoverBrainRoot(
+	ctx context.Context,
+	summaryRootDir, brainDir, dbPath string,
+	allowedRoots []string,
+	now time.Time,
+	appDataDir string,
+	externalSource string,
+) ([]adapters.SessionRecord, error) {
+	brainInfo, lerr := os.Lstat(brainDir)
+	if lerr != nil || !brainInfo.IsDir() || brainInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(brainDir)
+	if err != nil {
+		return nil, nil
+	}
+	metas := a.loadSummaryMetadata(ctx, summaryRootDir, dbPath)
 	var out []adapters.SessionRecord
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !e.IsDir() {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		logsDir := filepath.Join(a.brainRoot, e.Name(), ".system_generated", "logs")
+		logsDir := filepath.Join(brainDir, e.Name(), ".system_generated", "logs")
 		tp := filepath.Join(logsDir, "transcript.jsonl")
-		if !adapters.IsUnderAnyRoot(tp, []string{a.brainRoot}) {
+		if !adapters.IsUnderAnyRoot(tp, []string{brainDir}) {
 			continue
 		}
 		info, err := os.Stat(tp)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				fullTP := filepath.Join(logsDir, "transcript_full.jsonl")
-				if !adapters.IsUnderAnyRoot(fullTP, []string{a.brainRoot}) {
+				if !adapters.IsUnderAnyRoot(fullTP, []string{brainDir}) {
 					continue
 				}
 				info, err = os.Stat(fullTP)
@@ -262,9 +455,17 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 			continue
 		}
 		rec.SessionID = e.Name()
+		if appDataDir != "" {
+			rec.AppDataDir = filepath.Clean(appDataDir)
+			rec.ExternalSource = externalSource
+		}
 		if meta, ok := metas[e.Name()]; ok {
-			if strings.TrimSpace(rec.ProjectPath) == "" && meta.ProjectPath != "" {
-				rec.ProjectPath = meta.ProjectPath
+			selectedPath := selectWorkspacePath(ctx, meta.WorkspacePaths, allowedRoots)
+			if selectedPath == "" {
+				selectedPath = meta.ProjectPath
+			}
+			if selectedPath != "" && (strings.TrimSpace(rec.ProjectPath) == "" || !adapters.IsProjectPathAllowedInContext(ctx, rec.ProjectPath, allowedRoots)) {
+				rec.ProjectPath = selectedPath
 			}
 			if meta.Title != "" {
 				rec.Title = meta.Title
@@ -305,21 +506,21 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 	return out, nil
 }
 
-func (a *Adapter) openRegularUnderBrain(filePath string) (*os.File, os.FileInfo, error) {
-	brainClean := filepath.Clean(a.brainRoot)
-	brainReal, err := filepath.EvalSymlinks(brainClean)
+func openRegularUnderRoot(rootDir, filePath string) (*os.File, os.FileInfo, error) {
+	rootClean := filepath.Clean(rootDir)
+	rootReal, err := filepath.EvalSymlinks(rootClean)
 	if err != nil {
 		return nil, nil, err
 	}
 	cleanTarget := filepath.Clean(filePath)
-	rel, err := filepath.Rel(brainClean, cleanTarget)
+	rel, err := filepath.Rel(rootClean, cleanTarget)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		rel, err = filepath.Rel(brainReal, cleanTarget)
+		rel, err = filepath.Rel(rootReal, cleanTarget)
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return nil, nil, os.ErrPermission
 		}
 	}
-	root, err := os.OpenRoot(brainReal)
+	root, err := os.OpenRoot(rootReal)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -341,8 +542,21 @@ func (a *Adapter) openRegularUnderBrain(filePath string) (*os.File, os.FileInfo,
 	return f, fi, nil
 }
 
+func (a *Adapter) openRegularUnderBrain(filePath string) (*os.File, os.FileInfo, bool, error) {
+	f, fi, err := openRegularUnderRoot(a.brainRoot, filePath)
+	if err == nil {
+		return f, fi, false, nil
+	}
+	if a.orcaSessionsRoot != "" {
+		if of, ofi, oerr := openRegularUnderRoot(a.orcaSessionsRoot, filePath); oerr == nil {
+			return of, ofi, true, nil
+		}
+	}
+	return nil, nil, false, err
+}
+
 func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, error) {
-	f, info, err := a.openRegularUnderBrain(filePath)
+	f, info, fromOrca, err := a.openRegularUnderBrain(filePath)
 	if err != nil {
 		return nil, err
 	}
@@ -357,6 +571,18 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 		SessionID: convID,
 		FilePath:  filePath,
 		Status:    "idle",
+	}
+	if fromOrca {
+		rec.ExternalSource = "orca"
+		// Derive immediate <orcaSessionsRoot>/<hash> from .../<hash>/brain/<conv-id>/.system_generated/logs/transcript*.jsonl
+		brainDir := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Clean(filePath)))))
+		if filepath.Base(brainDir) == "brain" {
+			candidate := filepath.Clean(filepath.Dir(brainDir))
+			orcaClean := filepath.Clean(a.orcaSessionsRoot)
+			if filepath.Dir(candidate) == orcaClean && adapters.IsUnderAnyRoot(candidate, []string{orcaClean}) {
+				rec.AppDataDir = candidate
+			}
+		}
 	}
 	if info != nil {
 		rec.UpdatedAt = info.ModTime().Unix()
@@ -649,7 +875,7 @@ func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydratio
 		return nil
 	}
 	fullPath := filepath.Join(filepath.Dir(compactPath), "transcript_full.jsonl")
-	f, _, err := a.openRegularUnderBrain(fullPath)
+	f, _, _, err := a.openRegularUnderBrain(fullPath)
 	if err != nil {
 		return nil
 	}

@@ -278,6 +278,11 @@ export function ProjectDetailView({
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       <AgentBadge agent={s.agent_type} compact />
+                      {s.external_source && (
+                        <span className="rounded border border-sky-500/30 bg-sky-950/35 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 shrink-0">
+                          {s.external_source === "orca" ? "Orca" : s.external_source}
+                        </span>
+                      )}
                       {s.is_automated && (
                         <span className="rounded border border-white/[0.08] bg-white/[0.03] px-1.5 py-0.5 text-[10px] font-mono text-zinc-400 shrink-0">
                           auto

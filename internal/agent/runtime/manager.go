@@ -16,21 +16,23 @@ import (
 )
 
 const (
-	defaultStreamThrottle  = 100 * time.Millisecond
-	defaultIdleCheckPeriod = 60 * time.Second
-	defaultCatalogCacheTTL = 5 * time.Minute
-	maxStreamingBytes      = 512 * 1024
+	defaultStreamThrottle     = 100 * time.Millisecond
+	defaultIdleCheckPeriod    = 60 * time.Second
+	defaultCatalogCacheTTL    = 5 * time.Minute
+	isolatedAppDataMaxIdleTTL = 3 * time.Minute
+	maxStreamingBytes         = 512 * 1024
 )
 
 // ManagerCallbacks bridges runtime events into watcher.Manager and TunnelClient.
 type ManagerCallbacks struct {
-	OnSessionUpdated       func(ctx context.Context, agentType, sessionID string)
-	OnInteractionRequested func(ctx context.Context, ev protocol.InteractionRequestedEvent)
-	OnInteractionResolved  func(ctx context.Context, ev protocol.InteractionResolvedEvent)
-	OnLiveUpdate           func(ctx context.Context, ev protocol.SessionLiveUpdateEvent)
-	OnTurnFinished         func(ctx context.Context, agentType, sessionID string, err error)
-	Audit                  func(action, status, detail string)
-	LookupSessionMeta      func(agentType, sessionID string) (projectName, title string)
+	OnSessionUpdated        func(ctx context.Context, agentType, sessionID string)
+	OnInteractionRequested  func(ctx context.Context, ev protocol.InteractionRequestedEvent)
+	OnInteractionResolved   func(ctx context.Context, ev protocol.InteractionResolvedEvent)
+	OnLiveUpdate            func(ctx context.Context, ev protocol.SessionLiveUpdateEvent)
+	OnTurnFinished          func(ctx context.Context, agentType, sessionID string, err error)
+	Audit                   func(action, status, detail string)
+	LookupSessionMeta       func(agentType, sessionID string) (projectName, title string)
+	LookupSessionAppDataDir func(agentType, sessionID string) string
 }
 
 // SessionOverlay supplies live runtime state to SessionSummary construction.
@@ -51,6 +53,7 @@ type SessionOverlay struct {
 type managedSession struct {
 	key             SessionKey
 	projectPath     string
+	appDataDir      string
 	config          protocol.SessionConfigState
 	commands        []protocol.SlashCommand
 	status          string // "idle" | "running" | "waiting_input" | "error"
@@ -455,6 +458,17 @@ func mergePatches(base, override ConfigPatch) ConfigPatch {
 	return out
 }
 
+func (m *Manager) lookupSessionAppDataDir(agentType, sessionID string) string {
+	if m.callbacks.LookupSessionAppDataDir == nil || strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	dir := strings.TrimSpace(m.callbacks.LookupSessionAppDataDir(agentType, sessionID))
+	if dir == "" {
+		return ""
+	}
+	return filepath.Clean(dir)
+}
+
 func (m *Manager) persistConfig(agentType, sessionID string, patch ConfigPatch) {
 	if m.state == nil || sessionID == "" || patch.IsEmpty() {
 		return
@@ -540,10 +554,12 @@ func (m *Manager) ensureOpenSession(ctx context.Context, agentType, sessionID, p
 			merged.AgentMode = nil
 		}
 
+		appDataDir := m.lookupSessionAppDataDir(agentType, sessionID)
 		snap, err := d.OpenSession(ctx, OpenSessionRequest{
 			AgentType:   agentType,
 			SessionID:   sessionID,
 			ProjectPath: projectPath,
+			AppDataDir:  appDataDir,
 			CreateNew:   false,
 			Patch:       merged,
 			Policy:      policy,
@@ -563,6 +579,7 @@ func (m *Manager) ensureOpenSession(ctx context.Context, agentType, sessionID, p
 		ms := &managedSession{
 			key:          key,
 			projectPath:  projectPath,
+			appDataDir:   appDataDir,
 			config:       cfg,
 			commands:     cloneSlashCommands(snap.Commands),
 			status:       status,
@@ -1292,7 +1309,11 @@ func (m *Manager) EvictIdleSessions(ctx context.Context) int {
 		if ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0 {
 			continue
 		}
-		if now.Sub(ms.lastActiveAt) < ttl {
+		effectiveTTL := ttl
+		if ms.appDataDir != "" && effectiveTTL > isolatedAppDataMaxIdleTTL {
+			effectiveTTL = isolatedAppDataMaxIdleTTL
+		}
+		if now.Sub(ms.lastActiveAt) < effectiveTTL {
 			continue
 		}
 		if ms.streamTimer != nil {

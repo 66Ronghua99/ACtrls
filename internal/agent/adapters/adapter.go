@@ -35,6 +35,8 @@ type SessionRecord struct {
 	ProjectPath             string
 	FilePath                string
 	Status                  string // "idle" | "running" | "waiting_input" | "error"
+	AppDataDir              string // optional isolated CLI app-data dir (e.g. Orca agy-sessions/<hash>) for in-place runtime routing
+	ExternalSource          string // e.g. "orca" for external isolated sessions
 	IsAutomated             bool
 	UpdatedAt               int64
 	Messages                []protocol.ContentMessage

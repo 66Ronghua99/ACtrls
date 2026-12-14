@@ -426,6 +426,19 @@ func (m *Manager) LookupSessionMeta(agentType, sessionID string) (string, string
 	return projectName(cs.rec.ProjectPath), cs.rec.Title
 }
 
+// LookupSessionAppDataDir returns any isolated CLI app-data directory associated with a session
+// (e.g. Orca's ~/Library/Application Support/orca/agy-sessions/<hash>), or "" for the default dir.
+func (m *Manager) LookupSessionAppDataDir(agentType, sessionID string) string {
+	key := m.runs.Key(agentType, sessionID)
+	m.mu.RLock()
+	cs, ok := m.sessions[key]
+	m.mu.RUnlock()
+	if !ok {
+		return ""
+	}
+	return cs.rec.AppDataDir
+}
+
 func (m *Manager) suppressStaleRunningLocked(key string, updatedAt int64, status string) {
 	if m.staleRunning == nil {
 		m.staleRunning = make(map[string]staleRunningSuppression)
@@ -1131,7 +1144,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			wasChildAuto := m.childAutomated[key]
 			m.mu.RUnlock()
 
-			if !initialBaseline && !hadPrevBefore {
+			if !initialBaseline && !hadPrevBefore && rec.AppDataDir == "" {
 				if matched := m.correlatePendingCreate(rec); matched {
 					if m.state != nil {
 						_ = m.state.MarkCreatedRemotely(rec.AgentType, rec.SessionID)
@@ -1154,6 +1167,12 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			var hasOverlay bool
 			if rt := m.runtimeMgr(); rt != nil {
 				ov, hasOverlay = rt.OverlaySummary(rec.AgentType, rec.SessionID)
+				// If an external isolated host (e.g. Orca) started a newer turn on disk while ACtrls
+				// still held a stale idle handle, release ACtrls's idle handle and honor disk "running".
+				if rec.AppDataDir != "" && hasOverlay && ov.Status == "idle" && rec.Status == "running" && rec.UpdatedAt > ov.LastActivityAt {
+					rt.CloseSession(ctx, rec.AgentType, rec.SessionID)
+					hasOverlay = false
+				}
 			}
 			isRunning := m.isSessionRunning(rec.AgentType, rec.SessionID)
 			switch {
@@ -1247,6 +1266,9 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			if p.BoundSessionID != "" {
 				usedPane[p.PaneID] = true
 				for _, item := range prepared {
+					if item.rec.AppDataDir != "" {
+						continue
+					}
 					if _, alreadyBound := paneBySession[item.key]; alreadyBound {
 						continue
 					}
@@ -1274,6 +1296,9 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			}
 			bestIdx := -1
 			for idx, item := range prepared {
+				if item.rec.AppDataDir != "" {
+					continue
+				}
 				if _, alreadyBound := paneBySession[item.key]; alreadyBound {
 					continue
 				}
@@ -1311,7 +1336,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			key := item.key
 			effectiveAutomated := item.effectiveAutomated
 			matchedPane := paneBySession[key]
-			if !initialBaseline && !item.hadPrevBefore && !item.isBot && !item.everRemote && !item.createdRemotely && !item.hasOverlay && !item.isRunning && matchedPane == nil {
+			if !initialBaseline && !item.hadPrevBefore && rec.AppDataDir == "" && !item.isBot && !item.everRemote && !item.createdRemotely && !item.hasOverlay && !item.isRunning && matchedPane == nil {
 				if matchesAnyActiveRuntimePath(activeRuntimePaths, rec.ProjectPath) {
 					m.mu.Lock()
 					m.childAutomated[key] = true
@@ -1709,6 +1734,9 @@ func (m *Manager) markPendingCreateExited(target *pendingCreate) {
 }
 
 func (m *Manager) correlatePendingCreate(rec adapters.SessionRecord) bool {
+	if rec.AppDataDir != "" {
+		return false
+	}
 	now := m.now()
 	m.pendingMu.Lock()
 	defer m.pendingMu.Unlock()
@@ -1853,7 +1881,9 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 					lastErrorAt = ov.LastErrorAt
 				}
 			case "idle":
-				if ov.HasExecutedTurn {
+				if cs.rec.AppDataDir != "" && status == "running" && cs.rec.UpdatedAt > ov.LastActivityAt {
+					// External host (e.g. Orca) started a newer turn on disk; do not mask with stale idle overlay.
+				} else if ov.HasExecutedTurn {
 					status = "idle"
 					lastError = ""
 					lastErrorAt = 0
@@ -1924,6 +1954,7 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		Title:                   title,
 		Status:                  status,
 		ControlMode:             controlMode,
+		ExternalSource:          cs.rec.ExternalSource,
 		PaneID:                  cs.paneID,
 		PermissionMode:          permMode,
 		Model:                   model,
@@ -2186,17 +2217,22 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 			LastErrorAt:         cs.rec.LastErrorAt,
 		}), nil
 	}
-	openIfInactive := cs.mode != "local_tmux" && !m.isBotSession(agentType, sessionID)
+	// Do not eagerly spawn an isolated CLI process (e.g. Orca agy-sessions/<hash>) merely
+	// to view or monitor a session; attach lazily only when the user actually sends a write RPC.
+	openIfInactive := cs.mode != "local_tmux" && cs.rec.AppDataDir == "" && !m.isBotSession(agentType, sessionID)
 	live, rpcErr := rt.GetSessionLiveState(ctx, agentType, sessionID, cs.rec.ProjectPath, openIfInactive)
 	if rpcErr == nil && live != nil {
 		ov, hasOv := rt.OverlaySummary(agentType, sessionID)
 		preserveDiskErr := cs.rec.Status == "error" && live.Status == "idle" && (!hasOv || !ov.HasExecutedTurn)
+		preserveDiskRunning := cs.rec.Status == "running" && live.Status == "idle" && !live.Config.RuntimeActive && !hasOv
 		if preserveDiskErr {
 			live.Status = "error"
 			if live.LastError == "" {
 				live.LastError = cs.rec.LastError
 				live.LastErrorAt = cs.rec.LastErrorAt
 			}
+		} else if preserveDiskRunning {
+			live.Status = "running"
 		} else {
 			if live.Status == "error" && live.LastError == "" && cs.rec.LastError != "" {
 				live.LastError = cs.rec.LastError
@@ -2217,6 +2253,11 @@ func (m *Manager) SetSessionConfig(ctx context.Context, agentType, sessionID, pr
 	}
 	if cs.mode == "local_tmux" {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "session is controlled by local tmux; switch to native takeover first"}
+	}
+	if cs.rec.AppDataDir != "" {
+		if busyErr := m.checkSessionIdle(agentType, sessionID, cs); busyErr != nil {
+			return nil, busyErr
+		}
 	}
 	effectivePath := cs.rec.ProjectPath
 	if effectivePath == "" {
@@ -2265,6 +2306,9 @@ func (m *Manager) TakeoverNative(ctx context.Context, agentType, sessionID, proj
 	m.mu.RUnlock()
 	if !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "session not found"}
+	}
+	if cs.rec.AppDataDir != "" {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "external isolated session already uses native ACP directly"}
 	}
 	effectivePath := cs.rec.ProjectPath
 	if effectivePath == "" {
@@ -2807,10 +2851,13 @@ func (m *Manager) AbortSession(ctx context.Context, agentType, sessionID string)
 		m.clearStaleTmuxPane(key, cs.paneID)
 	}
 	if ok && cs.rec.Status == "running" {
+		if cs.rec.AppDataDir != "" {
+			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running externally (Orca); stop it in Orca first"}
+		}
 		var emitCS cachedSession
 		var cleared bool
 		m.mu.Lock()
-		if cur, exists := m.sessions[key]; exists && cur.rec.Status == "running" {
+		if cur, exists := m.sessions[key]; exists && cur.rec.AppDataDir == "" && cur.rec.Status == "running" {
 			m.suppressStaleRunningLocked(key, cur.rec.UpdatedAt, "idle")
 			cur.rec.Status = "idle"
 			m.sessions[key] = cur

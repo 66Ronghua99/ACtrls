@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/cory/actrls/internal/agent/adapters"
 	"github.com/cory/actrls/internal/agent/checkpoint"
@@ -243,6 +242,9 @@ func (m *Manager) checkSessionIdle(agentType, sessionID string, cs cachedSession
 				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is waiting for interaction response; answer or abort first"}
 			}
 			if ov.Status == "running" {
+				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
+			}
+			if cs.rec.AppDataDir != "" && cs.rec.Status == "running" && cs.rec.UpdatedAt > ov.LastActivityAt {
 				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
 			}
 		} else if rt.IsSessionWaitingInput(agentType, sessionID) {
@@ -849,9 +851,15 @@ func (m *Manager) ForkSession(ctx context.Context, req protocol.ForkSessionPaylo
 	}
 
 	// Attempt native driver fork first (Codex tail/mid-history, ACP tail).
-	newID, native, rpcErr := rt.ForkSession(ctx, agentType, sessionID, cs.rec.ProjectPath, targetTurnID, userTurnIdx, midHistory)
-	if rpcErr != nil {
-		return nil, rpcErr
+	// For external isolated sessions (e.g. Orca agy-sessions), use the context-seeded fork path
+	// so explicit forks land cleanly in ACtrls's default CLI data dir without stranding an isolated subprocess.
+	var newID string
+	var native bool
+	if cs.rec.AppDataDir == "" {
+		newID, native, rpcErr = rt.ForkSession(ctx, agentType, sessionID, cs.rec.ProjectPath, targetTurnID, userTurnIdx, midHistory)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
 	}
 
 	if native && newID != "" {
@@ -967,7 +975,7 @@ func (m *Manager) ForkSession(ctx context.Context, req protocol.ForkSessionPaylo
 	}
 
 	forkCS := m.syntheticCachedSession(newState)
-	forkCS.rec.UpdatedAt = time.Now().Unix()
+	forkCS.rec.UpdatedAt = m.now().Unix()
 	m.mu.Lock()
 	m.sessions[m.runs.Key(agentType, newID)] = forkCS
 	m.mu.Unlock()

@@ -77,6 +77,7 @@ type OpenSessionRequest struct {
 	AgentType   string
 	SessionID   string // empty when CreateNew is true
 	ProjectPath string
+	AppDataDir  string // optional isolated CLI app-data dir (e.g. Orca agy-sessions/<hash>)
 	CreateNew   bool
 	Patch       ConfigPatch
 	Policy      config.CLIPolicy

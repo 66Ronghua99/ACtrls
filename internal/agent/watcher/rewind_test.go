@@ -69,6 +69,8 @@ type stubRewindDriver struct {
 	reverts            []string
 	forks              []string
 	closed             []string
+	openedAppDataDirs  map[string]string
+	openCalls          int
 	onRevertTruncateFn func(sessionID string, userTurnIdx int)
 	onSendRecordFn     func(sessionID string, input runtime.PromptInput)
 }
@@ -92,11 +94,16 @@ func (d *stubRewindDriver) ListCatalog(_ context.Context, _ config.CLIPolicy, _ 
 func (d *stubRewindDriver) OpenSession(_ context.Context, req runtime.OpenSessionRequest) (*runtime.ActiveSessionSnapshot, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.openCalls++
 	sid := req.SessionID
 	if req.CreateNew || sid == "" {
 		d.nextID++
 		sid = d.agentType + "-new-" + string(rune('0'+d.nextID))
 	}
+	if d.openedAppDataDirs == nil {
+		d.openedAppDataDirs = make(map[string]string)
+	}
+	d.openedAppDataDirs[sid] = req.AppDataDir
 	return &runtime.ActiveSessionSnapshot{
 		SessionID: sid,
 		Config:    protocol.SessionConfigState{PermissionMode: "default", RuntimeActive: true},
@@ -512,5 +519,166 @@ func TestCodexNativeRevertAndMidHistoryFork(t *testing.T) {
 	msgs, _ := mgr.ReadMessages(ctx, "codex", "c1", 0, 50)
 	if len(msgs) != 2 {
 		t.Fatalf("expected 2 messages after native codex revert, got %+v", msgs)
+	}
+}
+
+func TestOrcaSessionLazyMonitorBlocksWhileRunningAndControlsInPlaceWhenIdle(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "CoResidentAgents")
+	orcaAppDataDir := filepath.Join(root, "orca-agy-sessions", "hash-1")
+	_ = os.MkdirAll(proj, 0o755)
+	_ = os.MkdirAll(orcaAppDataDir, 0o755)
+	orcaFile := filepath.Join(orcaAppDataDir, "orca-s1.jsonl")
+	_ = os.WriteFile(orcaFile, []byte("stub"), 0o644)
+
+	st, err := store.Open(filepath.Join(root, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m-orca",
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"agy"},
+	}
+	adp := &stubRewindAdapter{
+		name:       "agy",
+		watchRoots: []string{filepath.Join(root, "orca-agy-sessions")},
+		records: map[string]adapters.SessionRecord{
+			orcaFile: {
+				AgentType:               "agy",
+				SessionID:               "orca-s1",
+				Title:                   "Benchmark and Baseline Planning",
+				ProjectPath:             proj,
+				FilePath:                orcaFile,
+				Status:                  "running", // Orca is actively executing right now
+				AppDataDir:              orcaAppDataDir,
+				ExternalSource:          "orca",
+				UpdatedAt:               1700000100,
+				LatestUserSeq:           1,
+				LatestAssistantSeq:      2,
+				LatestAssistantMarkdown: "Running benchmark step 1...",
+				Messages: []protocol.ContentMessage{
+					{Seq: 1, Role: "user", Markdown: "Help me plan benchmarks", Timestamp: 1700000090},
+					{Seq: 2, Role: "assistant", Markdown: "Running benchmark step 1...", Timestamp: 1700000100},
+				},
+			},
+		},
+	}
+
+	mgr := NewManager(cfg, st, nil, []adapters.AgentAdapter{adp}, nil)
+	drv := &stubRewindDriver{agentType: "agy"}
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{
+		LookupSessionAppDataDir: mgr.LookupSessionAppDataDir,
+	})
+	defer rtMgr.Shutdown(context.Background())
+	mgr.SetRuntime(rtMgr)
+
+	ctx := context.Background()
+	mgr.InitBaseline(ctx)
+
+	// 1. Summary exposes native control mode + external_source="orca" and running status.
+	list, err := mgr.ListSessions(ctx)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListSessions: len=%d err=%v", len(list), err)
+	}
+	if list[0].ControlMode != "native" || list[0].ExternalSource != "orca" || list[0].Status != "running" {
+		t.Fatalf("expected native + orca + running summary, got %+v", list[0])
+	}
+
+	// 2. Monitoring via GetSessionLiveState does NOT eagerly spawn an ACP process on Orca's dir,
+	// and preserves Orca's live "running" status from disk.
+	live, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "orca-s1")
+	if rpcErr != nil || live == nil || live.Status != "running" || live.Config.RuntimeActive {
+		t.Fatalf("expected lazy monitor live state (status=running, runtime_active=false), got live=%+v err=%v", live, rpcErr)
+	}
+	drv.mu.Lock()
+	opensWhileMonitoring := drv.openCalls
+	drv.mu.Unlock()
+	if opensWhileMonitoring != 0 {
+		t.Fatalf("monitoring Orca session must not eagerly open ACP process, got %d opens", opensWhileMonitoring)
+	}
+
+	// 3. While Orca is running, write RPCs, TakeoverNative, and AbortSession are blocked without
+	// falsely marking the external Orca session as idle.
+	if _, rpcErr := mgr.SendPrompt(ctx, "agy", "orca-s1", "don't clobber", nil, runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected SendPrompt blocked while Orca is running, got %v", rpcErr)
+	}
+	perm := "full-access"
+	if _, rpcErr := mgr.SetSessionConfig(ctx, "agy", "orca-s1", proj, runtime.ConfigPatch{PermissionMode: &perm}); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected SetSessionConfig blocked while Orca is running, got %v", rpcErr)
+	}
+	if _, rpcErr := mgr.TakeoverNative(ctx, "agy", "orca-s1", proj); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected TakeoverNative rejected on isolated Orca session, got %v", rpcErr)
+	}
+	if rpcErr := mgr.AbortSession(ctx, "agy", "orca-s1"); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected AbortSession to refuse clearing externally running Orca session, got %v", rpcErr)
+	}
+	if _, rpcErr := mgr.SendPrompt(ctx, "agy", "orca-s1", "still blocked after abort", nil, runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected SendPrompt still blocked after external AbortSession attempt, got %v", rpcErr)
+	}
+
+	// 4. Once Orca finishes (disk status becomes idle), ACtrls controls the session IN PLACE
+	// by passing the Orca AppDataDir to OpenSession and dispatching the prompt directly.
+	adp.mu.Lock()
+	rec := adp.records[orcaFile]
+	rec.Status = "idle"
+	adp.records[orcaFile] = rec
+	adp.mu.Unlock()
+	mgr.scanAll(ctx, false)
+
+	if _, rpcErr := mgr.SendPrompt(ctx, "agy", "orca-s1", "Continue step 2 in place", nil, runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt in-place on idle Orca session failed: %v", rpcErr)
+	}
+	drv.mu.Lock()
+	gotAppDir := drv.openedAppDataDirs["orca-s1"]
+	sent := drv.prompts["orca-s1"]
+	drv.mu.Unlock()
+	if gotAppDir != orcaAppDataDir {
+		t.Fatalf("expected OpenSession routed to Orca AppDataDir %q, got %q", orcaAppDataDir, gotAppDir)
+	}
+	if len(sent) != 1 || sent[0].Text != "Continue step 2 in place" {
+		t.Fatalf("expected prompt sent directly in-place to orca-s1, got %+v", sent)
+	}
+
+	// 5. Explicit ForkSession on an Orca session uses context-seeded fork into default dir
+	// (never stranding an untracked session on the isolated Orca connection).
+	fk, rpcErr := mgr.ForkSession(ctx, protocol.ForkSessionPayload{Agent: "agy", SessionID: "orca-s1"})
+	if rpcErr != nil || !fk.OK || fk.Native {
+		t.Fatalf("expected context-seeded fork for Orca session, got %+v err=%v", fk, rpcErr)
+	}
+	drv.mu.Lock()
+	nativeForks := len(drv.forks)
+	drv.mu.Unlock()
+	if nativeForks != 0 {
+		t.Fatalf("expected native ForkSession skipped for Orca session, got %d calls", nativeForks)
+	}
+
+	// 6. If Orca starts a newer external turn on disk while ACtrls holds an idle overlay,
+	// scanAll releases ACtrls's stale handle, surfaces "running", and re-blocks concurrent writes.
+	adp.mu.Lock()
+	rec = adp.records[orcaFile]
+	rec.Status = "running"
+	rec.UpdatedAt = time.Now().Unix() + 60
+	adp.records[orcaFile] = rec
+	adp.mu.Unlock()
+	mgr.scanAll(ctx, false)
+
+	listAfter, err := mgr.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions after external Orca turn: %v", err)
+	}
+	foundRunning := false
+	for _, s := range listAfter {
+		if s.SessionID == "orca-s1" && s.Status == "running" {
+			foundRunning = true
+		}
+	}
+	if !foundRunning {
+		t.Fatalf("expected orca-s1 to reflect newer external Orca running turn, got %+v", listAfter)
+	}
+	if _, rpcErr := mgr.SendPrompt(ctx, "agy", "orca-s1", "blocked by newer orca turn", nil, runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected SendPrompt blocked when Orca starts a newer turn, got %v", rpcErr)
 	}
 }

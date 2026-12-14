@@ -134,6 +134,10 @@ func classifyACPRetryStderr(line string) (string, bool) {
 }
 
 func (d *ACPDriver) handleStderrLine(line string) {
+	d.handleStderrLineForDir("", line)
+}
+
+func (d *ACPDriver) handleStderrLineForDir(dirKey, line string) {
 	label, ok := classifyACPRetryStderr(line)
 	if !ok {
 		return
@@ -147,7 +151,7 @@ func (d *ACPDriver) handleStderrLine(line string) {
 	}
 	var active []*acpSessionMeta
 	for _, meta := range d.sessions {
-		if meta != nil && meta.activeTurn {
+		if meta != nil && meta.activeTurn && meta.appDataDir == dirKey {
 			active = append(active, meta)
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,19 @@ import (
 func TestHelperACPServer(t *testing.T) {
 	if os.Getenv("GO_WANT_ACP_HELPER") != "1" {
 		return
+	}
+	if logFile := strings.TrimSpace(os.Getenv("ACP_ARGS_LOG")); logFile != "" {
+		appDirFlag := ""
+		for i := 0; i < len(os.Args)-1; i++ {
+			if os.Args[i] == "--app-data-dir" {
+				appDirFlag = os.Args[i+1]
+			}
+		}
+		f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err == nil {
+			_, _ = f.WriteString(appDirFlag + "\n")
+			_ = f.Close()
+		}
 	}
 	flavor := os.Getenv("ACP_FLAVOR") // "agy" | "kimi" | "omp"
 	scanner := bufio.NewScanner(os.Stdin)
@@ -686,5 +700,107 @@ func TestACPAutoApproveToolsAndCodexPolicy(t *testing.T) {
 	<-qDone
 	if gotReq == nil || gotReq.Kind != "question" {
 		t.Fatalf("expected interactive question to trigger PendingInteraction even with autoApproveTools=true, got %+v", gotReq)
+	}
+}
+
+func TestACPDriverIsolatedAppDataDirRoutingAndLifecycle(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	root := t.TempDir()
+	geminiDir := filepath.Join(root, ".gemini")
+	orcaHashDir := filepath.Join(root, "Library", "Application Support", "orca", "agy-sessions", "hash-abc")
+	projDir := filepath.Join(root, "codes", "CoResidentAgents")
+	for _, d := range []string{geminiDir, orcaHashDir, projDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	argsLog := filepath.Join(root, "acp-args.log")
+
+	drv := NewACPDriver(ACPDriverOptions{
+		AgentType:      "agy",
+		DefaultBinary:  exe,
+		ACPArgs:        []string{"-test.run=TestHelperACPServer", "--"},
+		ExtraEnv:       []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy", "ACP_ARGS_LOG=" + argsLog},
+		GeminiDir:      geminiDir,
+		InitTimeout:    5 * time.Second,
+		RequestTimeout: 5 * time.Second,
+	})
+	defer drv.Shutdown(context.Background())
+
+	policy := config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true}
+	ctx := context.Background()
+
+	// 1. Open default session (no --app-data-dir).
+	if _, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "agy",
+		SessionID:   "default-s1",
+		ProjectPath: projDir,
+		Policy:      policy,
+	}); err != nil {
+		t.Fatalf("OpenSession default: %v", err)
+	}
+
+	// 2. Open Orca isolated session (spawns separate process with relative --app-data-dir).
+	if _, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "agy",
+		SessionID:   "orca-s1",
+		ProjectPath: projDir,
+		AppDataDir:  orcaHashDir,
+		Policy:      policy,
+	}); err != nil {
+		t.Fatalf("OpenSession orca: %v", err)
+	}
+
+	// Verify two distinct connections were spawned, and the Orca one passed a relative --app-data-dir.
+	expectedRel, err := filepath.Rel(geminiDir, orcaHashDir)
+	if err != nil || filepath.IsAbs(expectedRel) {
+		t.Fatalf("expected relative path, got %q err=%v", expectedRel, err)
+	}
+	rawArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("read args log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(rawArgs), "\n"), "\n")
+	if len(lines) != 2 || lines[0] != "" || lines[1] != expectedRel {
+		t.Fatalf("expected 2 spawns (default '', orca %q), got %q", expectedRel, lines)
+	}
+
+	// 3. Reject relative or symlinked app_data_dir.
+	if _, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "agy",
+		SessionID:   "bad-rel",
+		ProjectPath: projDir,
+		AppDataDir:  "relative/path",
+		Policy:      policy,
+	}); err == nil {
+		t.Fatalf("expected relative app_data_dir rejected")
+	}
+	symDir := filepath.Join(root, "sym-orca")
+	if err := os.Symlink(orcaHashDir, symDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "agy",
+		SessionID:   "bad-sym",
+		ProjectPath: projDir,
+		AppDataDir:  symDir,
+		Policy:      policy,
+	}); err == nil {
+		t.Fatalf("expected symlinked app_data_dir rejected")
+	}
+
+	// 4. Closing Orca session closes its isolated conn while keeping the default conn intact.
+	if err := drv.CloseSession(ctx, "orca-s1"); err != nil {
+		t.Fatalf("CloseSession orca: %v", err)
+	}
+	drv.mu.Lock()
+	_, hasDefault := drv.conns[""]
+	_, hasOrca := drv.conns[orcaHashDir]
+	drv.mu.Unlock()
+	if !hasDefault || hasOrca {
+		t.Fatalf("expected default conn alive and orca conn closed, hasDefault=%v hasOrca=%v", hasDefault, hasOrca)
 	}
 }

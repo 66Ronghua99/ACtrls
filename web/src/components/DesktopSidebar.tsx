@@ -225,6 +225,18 @@ export function DesktopSidebar({
                     <span className="flex-1 text-[11.5px] truncate">
                       {s.title || s.session_id}
                     </span>
+                    {s.external_source && (
+                      <span
+                        title={
+                          s.external_source === "orca"
+                            ? "Orca session (in-place)"
+                            : `${s.external_source} session`
+                        }
+                        className="rounded border border-sky-500/30 bg-sky-950/35 px-1 py-0.25 text-[9.5px] font-medium text-sky-300 shrink-0"
+                      >
+                        {s.external_source === "orca" ? "Orca" : s.external_source}
+                      </span>
+                    )}
                     {rel && (
                       <span className="text-[10px] tabular-nums text-zinc-600 shrink-0">
                         {rel}

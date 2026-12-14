@@ -679,3 +679,220 @@ func TestAgyHydrationDoesNotCrossWireMismatchedFullContent(t *testing.T) {
 		t.Fatalf("mismatched full transcript must not overwrite compact preview, got: %+v", rec.Messages)
 	}
 }
+
+func writeSummaryDBForTest(t *testing.T, dbPath string, rows []struct {
+	id, title, uris, status, parent string
+	depth                           int
+	mod                             string
+}) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite %s: %v", dbPath, err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`CREATE TABLE conversation_summaries (
+		conversation_id TEXT PRIMARY KEY,
+		title TEXT,
+		workspace_uris TEXT,
+		status TEXT,
+		parent_conversation_id TEXT,
+		nesting_depth INTEGER,
+		last_modified_time TEXT
+	)`)
+	if err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	for _, r := range rows {
+		if _, err := db.Exec(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			r.id, r.title, r.uris, r.status, r.parent, r.depth, r.mod); err != nil {
+			t.Fatalf("insert row %s: %v", r.id, err)
+		}
+	}
+}
+
+func TestAgyDiscoverOrcaSessionsReadOnlyDedupAndWatchPruning(t *testing.T) {
+	base := t.TempDir()
+	allowedRoot := filepath.Join(base, "codes")
+	proj := filepath.Join(allowedRoot, "CoResidentAgents")
+	scratchDir := filepath.Join(base, "orca-scratch")
+	primaryApp := filepath.Join(base, "primary")
+	primaryBrain := filepath.Join(primaryApp, "brain")
+	orcaRoot := filepath.Join(base, "orca", "agy-sessions")
+	orcaHash1 := filepath.Join(orcaRoot, "hash-1")
+	orcaHash2 := filepath.Join(orcaRoot, "hash-2")
+	for _, d := range []string{
+		proj,
+		scratchDir,
+		filepath.Join(primaryBrain, "conv-shared", ".system_generated", "logs"),
+		filepath.Join(orcaHash1, "brain", "conv-shared", ".system_generated", "logs"),
+		filepath.Join(orcaHash1, "brain", "conv-orca-1", ".system_generated", "logs"),
+		filepath.Join(orcaHash2, "brain", "conv-orca-2", ".system_generated", "logs"),
+		filepath.Join(orcaHash1, "cache"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	// Primary session
+	if err := os.WriteFile(
+		filepath.Join(primaryBrain, "conv-shared", ".system_generated", "logs", "transcript.jsonl"),
+		[]byte(`{"step_index":0,"type":"USER_INPUT","content":"from primary"}`+"\n"),
+		0o644,
+	); err != nil {
+		t.Fatalf("write primary: %v", err)
+	}
+	writeSummaryDBForTest(t, filepath.Join(primaryApp, "conversation_summaries.db"), []struct {
+		id, title, uris, status, parent string
+		depth                           int
+		mod                             string
+	}{
+		{id: "conv-shared", title: "Primary Shared", uris: `["file://` + proj + `"]`, status: "IDLE", mod: "2026-12-14T10:00:00Z"},
+	})
+
+	// Orca hash-1 has a duplicate conv-shared (must lose to primary) + conv-orca-1 (with scratch URI first, allowed project second!)
+	if err := os.WriteFile(
+		filepath.Join(orcaHash1, "brain", "conv-shared", ".system_generated", "logs", "transcript.jsonl"),
+		[]byte(`{"step_index":0,"type":"USER_INPUT","content":"from orca dup"}`+"\n"),
+		0o644,
+	); err != nil {
+		t.Fatalf("write orca dup: %v", err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(orcaHash1, "brain", "conv-orca-1", ".system_generated", "logs", "transcript.jsonl"),
+		[]byte(`{"step_index":0,"type":"USER_INPUT","content":"hello from orca"}`+"\n"+`{"step_index":1,"type":"PLANNER_RESPONSE","content":"hi <truncated 50 bytes>","truncated_fields":["content"]}`+"\n"),
+		0o644,
+	); err != nil {
+		t.Fatalf("write orca-1 compact: %v", err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(orcaHash1, "brain", "conv-orca-1", ".system_generated", "logs", "transcript_full.jsonl"),
+		[]byte(`{"step_index":0,"type":"USER_INPUT","content":"hello from orca"}`+"\n"+`{"step_index":1,"type":"PLANNER_RESPONSE","content":"hi full hydrated response from orca"}`+"\n"),
+		0o644,
+	); err != nil {
+		t.Fatalf("write orca-1 full: %v", err)
+	}
+	writeSummaryDBForTest(t, filepath.Join(orcaHash1, "conversation_summaries.db"), []struct {
+		id, title, uris, status, parent string
+		depth                           int
+		mod                             string
+	}{
+		{id: "conv-shared", title: "Orca Dup", uris: `["file://` + proj + `"]`, status: "IDLE", mod: "2026-12-14T12:00:00Z"},
+		{id: "conv-orca-1", title: "Benchmark Planning", uris: `["file://` + scratchDir + `","file://` + proj + `"]`, status: "IDLE", mod: "2026-12-14T11:00:00Z"},
+	})
+
+	// Orca hash-2 has conv-orca-2
+	if err := os.WriteFile(
+		filepath.Join(orcaHash2, "brain", "conv-orca-2", ".system_generated", "logs", "transcript.jsonl"),
+		[]byte(`{"step_index":0,"type":"USER_INPUT","content":"second orca session"}`+"\n"),
+		0o644,
+	); err != nil {
+		t.Fatalf("write orca-2: %v", err)
+	}
+	writeSummaryDBForTest(t, filepath.Join(orcaHash2, "conversation_summaries.db"), []struct {
+		id, title, uris, status, parent string
+		depth                           int
+		mod                             string
+	}{
+		{id: "conv-orca-2", title: "Second Orca", uris: `["file://` + proj + `"]`, status: "IDLE", mod: "2026-12-14T11:30:00Z"},
+	})
+
+	// Symlink escape inside orca root must be ignored.
+	outside := filepath.Join(base, "outside-orca")
+	if err := os.MkdirAll(filepath.Join(outside, "brain", "conv-evil", ".system_generated", "logs"), 0o755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(outside, "brain", "conv-evil", ".system_generated", "logs", "transcript.jsonl"),
+		[]byte(`{"step_index":0,"type":"USER_INPUT","cwd":"`+proj+`","content":"escape"}`+"\n"),
+		0o644,
+	); err != nil {
+		t.Fatalf("write evil: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(orcaRoot, "hash-symlink")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	a := New(primaryBrain, "agy").WithOrcaSessionsRoot(orcaRoot)
+	roots := a.WatchRoots()
+	if len(roots) != 2 || roots[0] != primaryBrain || roots[1] != orcaRoot {
+		t.Fatalf("unexpected WatchRoots: %+v", roots)
+	}
+
+	// Verify ShouldWatchDir pruning under Orca root.
+	if !a.ShouldWatchDir(orcaRoot, orcaRoot) ||
+		!a.ShouldWatchDir(orcaRoot, orcaHash1) ||
+		!a.ShouldWatchDir(orcaRoot, filepath.Join(orcaHash1, "brain")) ||
+		!a.ShouldWatchDir(orcaRoot, filepath.Join(orcaHash1, "brain", "conv-orca-1")) ||
+		!a.ShouldWatchDir(orcaRoot, filepath.Join(orcaHash1, "brain", "conv-orca-1", ".system_generated")) ||
+		!a.ShouldWatchDir(orcaRoot, filepath.Join(orcaHash1, "brain", "conv-orca-1", ".system_generated", "logs")) {
+		t.Fatalf("expected valid Orca transcript path hierarchy to be watched")
+	}
+	if a.ShouldWatchDir(orcaRoot, filepath.Join(orcaHash1, "cache")) ||
+		a.ShouldWatchDir(orcaRoot, filepath.Join(orcaHash1, "conversations")) ||
+		a.ShouldWatchDir(orcaRoot, filepath.Join(orcaHash1, "brain", "conv-orca-1", "scratch")) ||
+		a.ShouldWatchDir(orcaRoot, filepath.Join(orcaHash1, "brain", "conv-orca-1", ".system_generated", "steps")) ||
+		a.ShouldWatchDir(orcaRoot, filepath.Join(orcaRoot, ".hidden", "brain", "conv-x", ".system_generated", "logs")) {
+		t.Fatalf("expected noisy/hidden Orca subdirectories to be pruned")
+	}
+
+	// Symlinked conversation_summaries.db and symlinked brain dir inside an Orca hash must be ignored.
+	orcaSymlinkInside := filepath.Join(orcaRoot, "hash-symlink-inside")
+	if err := os.MkdirAll(orcaSymlinkInside, 0o755); err != nil {
+		t.Fatalf("mkdir hash-symlink-inside: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "brain"), filepath.Join(orcaSymlinkInside, "brain")); err != nil {
+		t.Fatalf("symlink brain: %v", err)
+	}
+	outsideDB := filepath.Join(outside, "conversation_summaries.db")
+	writeSummaryDBForTest(t, outsideDB, []struct {
+		id, title, uris, status, parent string
+		depth                           int
+		mod                             string
+	}{
+		{id: "conv-evil", title: "Evil DB Title", uris: `["file://` + proj + `"]`, status: "IDLE", mod: "2026-12-14T12:00:00Z"},
+	})
+	if err := os.Symlink(outsideDB, filepath.Join(orcaSymlinkInside, "conversation_summaries.db")); err != nil {
+		t.Fatalf("symlink db: %v", err)
+	}
+
+	recs, err := a.Discover(context.Background(), []string{allowedRoot})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 discovered sessions (1 primary + 2 orca), got %d: %+v", len(recs), recs)
+	}
+	byID := make(map[string]adapters.SessionRecord, len(recs))
+	for _, r := range recs {
+		byID[r.SessionID] = r
+	}
+	if _, evil := byID["conv-evil"]; evil {
+		t.Fatalf("symlinked Orca subdir must not be discovered")
+	}
+	if shared := byID["conv-shared"]; shared.AppDataDir != "" || shared.ExternalSource != "" || shared.Title != "Primary Shared" {
+		t.Fatalf("primary session should take precedence over Orca duplicate, got %+v", shared)
+	}
+	o1 := byID["conv-orca-1"]
+	if o1.AppDataDir != orcaHash1 || o1.ExternalSource != "orca" || o1.ProjectPath != proj || o1.Title != "Benchmark Planning" {
+		t.Fatalf("unexpected conv-orca-1 metadata: %+v", o1)
+	}
+	if len(o1.Messages) != 2 || o1.Messages[1].Markdown != "hi full hydrated response from orca" {
+		t.Fatalf("expected Orca transcript_full.jsonl hydration to work, got %+v", o1.Messages)
+	}
+	o2 := byID["conv-orca-2"]
+	if o2.AppDataDir != orcaHash2 || o2.ExternalSource != "orca" || o2.Title != "Second Orca" {
+		t.Fatalf("unexpected conv-orca-2 metadata: %+v", o2)
+	}
+
+	// Verify WithOrcaSessionsRoot("none") disables Orca scanning.
+	a.WithOrcaSessionsRoot("none")
+	if len(a.WatchRoots()) != 1 {
+		t.Fatalf("expected WatchRoots len 1 when disabled, got %+v", a.WatchRoots())
+	}
+	recsDisabled, err := a.Discover(context.Background(), []string{allowedRoot})
+	if err != nil || len(recsDisabled) != 1 {
+		t.Fatalf("expected only primary session when Orca disabled, got %d err=%v", len(recsDisabled), err)
+	}
+}

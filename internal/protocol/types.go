@@ -173,6 +173,7 @@ type SessionSummary struct {
 	Title                   string `json:"title"`
 	Status                  string `json:"status"`
 	ControlMode             string `json:"control_mode"`
+	ExternalSource          string `json:"external_source,omitempty"`
 	PaneID                  string `json:"pane_id,omitempty"`
 	PermissionMode          string `json:"permission_mode,omitempty"`
 	Model                   string `json:"model,omitempty"`

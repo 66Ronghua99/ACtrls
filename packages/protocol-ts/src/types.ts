@@ -68,6 +68,7 @@ export interface SessionSummary {
   title: string;
   status: "idle" | "running" | "waiting_input" | "error";
   control_mode: "native" | "managed" | "local_tmux" | "local_readonly";
+  external_source?: string;
   pane_id?: string;
   permission_mode?: "default" | "full-access" | string;
   model?: string;
