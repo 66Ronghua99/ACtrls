@@ -20,7 +20,7 @@ import {
   type ProjectGroup,
 } from "./sorting.js";
 import { projectExpandKey } from "./workspaceState.js";
-import { AgentBadge, AgentDot, StatusDot } from "../components/AgentBadge.js";
+import { AgentBadge, AgentIcon, StatusDot } from "../components/AgentBadge.js";
 import { PinnedStrip } from "../components/PinnedStrip.js";
 
 interface Props {
@@ -108,20 +108,52 @@ export function WorkspaceView({
                 <span className="text-[13.5px] font-semibold tracking-tight text-zinc-100 truncate">
                   {group.projectName}
                 </span>
-                <span className="flex items-center gap-1 shrink-0">
-                  {group.agents.map((ag) => (
-                    <AgentDot key={ag} agent={ag} />
-                  ))}
-                </span>
-                {group.waitingCount > 0 && (
-                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                {group.agents.length > 0 && (
+                  <span
+                    role="group"
+                    aria-label="Project agents"
+                    className="inline-flex items-center gap-1 shrink-0 rounded-md border border-white/[0.06] bg-white/[0.03] px-1.5 py-0.5"
+                  >
+                    {group.agents.map((ag) => (
+                      <AgentIcon key={ag} agent={ag} size="xs" />
+                    ))}
+                  </span>
                 )}
-                {group.runningCount > 0 && (
-                  <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse shrink-0" />
-                )}
-                {group.unreadCount > 0 && (
-                  <span className="tabular-nums text-[10.5px] font-medium text-emerald-400 shrink-0">
-                    {group.unreadCount} unread
+                {(group.waitingCount > 0 || group.runningCount > 0 || group.unreadCount > 0) && (
+                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                    {group.waitingCount > 0 && (
+                      <span
+                        title={`${group.waitingCount} waiting for input`}
+                        className="inline-flex items-center shrink-0"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse"
+                        />
+                        <span className="sr-only">{group.waitingCount} waiting for input</span>
+                      </span>
+                    )}
+                    {group.runningCount > 0 && (
+                      <span
+                        title={`${group.runningCount} running`}
+                        className="inline-flex items-center shrink-0"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse"
+                        />
+                        <span className="sr-only">{group.runningCount} running</span>
+                      </span>
+                    )}
+                    {group.unreadCount > 0 && (
+                      <span className="inline-flex items-center gap-1 tabular-nums text-[10.5px] font-medium text-emerald-400 shrink-0">
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"
+                        />
+                        <span>{group.unreadCount} unread</span>
+                      </span>
+                    )}
                   </span>
                 )}
               </div>

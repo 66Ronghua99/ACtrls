@@ -2,7 +2,7 @@ import React from "react";
 import { Pin } from "lucide-react";
 import type { SessionSummary } from "@actrls/protocol";
 import { sessionCompositeKey } from "../views/sorting.js";
-import { shortAgentLabel, StatusDot } from "./AgentBadge.js";
+import { AgentIcon, shortAgentLabel, StatusDot } from "./AgentBadge.js";
 
 interface Props {
   pinnedSessions: SessionSummary[];
@@ -46,6 +46,7 @@ export function PinnedStrip({
             }`}
           >
             <StatusDot session={s} />
+            <AgentIcon agent={s.agent_type} size="xs" decorative />
             <span className="font-mono text-[10px] text-zinc-400 shrink-0">
               {shortAgentLabel(s.agent_type)}
             </span>

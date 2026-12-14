@@ -30,7 +30,7 @@ import { GlobalMachineSelector } from "./GlobalMachineSelector.js";
 import { RightFileTreeSidebar } from "./RightFileTreeSidebar.js";
 import { FileViewerContent } from "./FileViewerContent.js";
 import { GitDiffContent } from "./GitDiffContent.js";
-import { AgentDot, StatusDot } from "./AgentBadge.js";
+import { AgentIcon, StatusDot } from "./AgentBadge.js";
 import { InboxView } from "../views/InboxView.js";
 import { ProjectDetailView } from "../views/ProjectDetailView.js";
 import { SessionChatView, type ExternalFileAttachmentRequest } from "../views/SessionChatView.js";
@@ -502,9 +502,9 @@ export function DesktopWorkbench({
             s.session_id === tab.sessionId
         );
         return (
-          <span className="inline-flex items-center gap-1 shrink-0">
+          <span className="inline-flex items-center gap-1.5 shrink-0">
             {live && <StatusDot session={live} />}
-            <AgentDot agent={tab.agentType} />
+            <AgentIcon agent={tab.agentType} size="sm" />
           </span>
         );
       }

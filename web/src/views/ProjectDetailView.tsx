@@ -9,7 +9,7 @@ import {
   sessionCompositeKey,
   shortenPath,
 } from "./sorting.js";
-import { AgentBadge, StatusDot } from "../components/AgentBadge.js";
+import { AgentBadge, AgentIcon, StatusDot } from "../components/AgentBadge.js";
 
 interface Props {
   machine: MachineInfo | null;
@@ -182,13 +182,14 @@ export function ProjectDetailView({
                 key={ag}
                 type="button"
                 onClick={() => onChangeAgentFilter(ag)}
-                className={`shrink-0 min-h-9 rounded-lg px-3 py-1.5 text-xs font-mono transition ${
+                className={`shrink-0 min-h-9 inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-mono transition ${
                   effectiveAgentFilter === ag
                     ? "bg-white/[0.11] text-zinc-100"
                     : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
                 }`}
               >
-                {ag}
+                <AgentIcon agent={ag} size="sm" decorative />
+                <span>{ag}</span>
               </button>
             ))}
           </div>
