@@ -124,6 +124,7 @@ type Manager struct {
 	runsBySession    map[runtime.SessionKey]*RunTokenContext
 	activeWorktrees  map[string]string // canonical worktreePath -> runID (prevents concurrent inherit/retry/cleanup TOCTOU)
 	drainingSessions map[runtime.SessionKey]*drainingSession
+	resumingTasks    map[string]bool // serializes concurrent ResumeTask calls on the same taskID
 	untrustedAlert   map[string]string // scope|botID -> alerted hash
 	knownProjects    map[string]bool
 	started          bool
@@ -184,6 +185,7 @@ func NewManager(
 		runsBySession:    make(map[runtime.SessionKey]*RunTokenContext),
 		activeWorktrees:  make(map[string]string),
 		drainingSessions: make(map[runtime.SessionKey]*drainingSession),
+		resumingTasks:    make(map[string]bool),
 		untrustedAlert:   make(map[string]string),
 		knownProjects:    make(map[string]bool),
 		baseCtx:          baseCtx,
@@ -1083,6 +1085,9 @@ func (m *Manager) CancelTask(ctx context.Context, taskID, reason string) (*Task,
 	if updated != nil {
 		m.emitTaskUpdated(*updated)
 	}
+	if task.ActiveRunID != "" {
+		m.triggerSchedule()
+	}
 	return updated, nil
 }
 
@@ -1116,9 +1121,9 @@ func (m *Manager) RetryTask(ctx context.Context, taskID string) (*Task, error) {
 	return updated, nil
 }
 
-// ResumeTask continues an interrupted/failed/cancelled task in-place by sending a continuation
-// prompt to the prior native runtime session inside the existing worktree/workspace, preserving
-// half-finished edits and conversation context.
+// ResumeTask queues an interrupted/failed/cancelled/paused task for scheduled in-place resume
+// inside the prior native runtime session and worktree/workspace, enforcing bot max_concurrency
+// uniformly through the scheduler.
 func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, error) {
 	if err := m.checkWritable(); err != nil {
 		return nil, err
@@ -1126,6 +1131,20 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 	if m.rt == nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "native runtime is unavailable"}
 	}
+
+	m.mu.Lock()
+	if m.resumingTasks[taskID] {
+		m.mu.Unlock()
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task resume is already in progress"}
+	}
+	m.resumingTasks[taskID] = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.resumingTasks, taskID)
+		m.mu.Unlock()
+	}()
+
 	task, err := m.store.GetTask(ctx, taskID)
 	if err != nil {
 		return nil, mapStoreErr(err)
@@ -1135,6 +1154,9 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 	}
 	if task.Status == TaskStatusRunning || task.Status == TaskStatusGateChecking {
 		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task is currently running"}
+	}
+	if task.Status == TaskStatusReady {
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task is already queued"}
 	}
 
 	runs, err := m.store.ListRuns(ctx, task.ID)
@@ -1182,11 +1204,6 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 		}
 	}
 
-	workDir := ""
-	wtPath := ""
-	branchName := prevRun.BranchName
-	ephemeralDir := ""
-	wtInherited := prevRun.WorktreeInherited
 	switch eff.WorkspaceMode {
 	case WorkspaceWorktree:
 		if strings.TrimSpace(prevRun.WorktreePath) == "" {
@@ -1195,12 +1212,9 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 		if err := m.validateResumableWorktree(prevRun.WorktreePath); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 		}
-		if busy, bErr := m.isWorktreeBusy(ctx, prevRun.WorktreePath, ""); bErr != nil || busy {
+		if busy, bErr := m.isWorktreeBusy(ctx, prevRun.WorktreePath, task.ActiveRunID); bErr != nil || busy {
 			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "worktree is currently in use by another active run"}
 		}
-		wtPath = prevRun.WorktreePath
-		workDir = wtPath
-		wtInherited = false
 	case WorkspaceInheritWorktree:
 		if strings.TrimSpace(prevRun.WorktreePath) == "" {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "previous run had no worktree; use Retry instead"}
@@ -1208,151 +1222,53 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 		if err := m.validateResumableWorktree(prevRun.WorktreePath); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 		}
-		if busy, bErr := m.isWorktreeBusy(ctx, prevRun.WorktreePath, ""); bErr != nil || busy {
+		if busy, bErr := m.isWorktreeBusy(ctx, prevRun.WorktreePath, task.ActiveRunID); bErr != nil || busy {
 			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "parent worktree is currently in use by another active run"}
 		}
-		wtPath = prevRun.WorktreePath
-		workDir = wtPath
-	case WorkspaceNone:
-		ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
-		if err != nil {
-			return nil, fmt.Errorf("create ephemeral workspace: %w", err)
-		}
-		_ = os.Chmod(ephemeralDir, 0o700)
-		workDir = ephemeralDir
 	case WorkspaceReadOnly, WorkspaceDirect:
-		if task.ProjectRoot != "" {
-			if !m.isPathAllowed(task.ProjectRoot) {
-				return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project_root outside allowed_roots"}
-			}
-			workDir = task.ProjectRoot
-		} else {
-			ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
-			if err != nil {
-				return nil, fmt.Errorf("create ephemeral workspace: %w", err)
-			}
-			_ = os.Chmod(ephemeralDir, 0o700)
-			workDir = ephemeralDir
+		if task.ProjectRoot != "" && !m.isPathAllowed(task.ProjectRoot) {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project_root outside allowed_roots"}
 		}
 	}
 
 	if task.ActiveRunID != "" {
-		m.abortActiveRun(ctx, task.ActiveRunID, RunStatusCancelled, "superseded by resume")
-	}
-	updatedTask, newRun, err := m.store.StartResumedRun(ctx, task.ID, bot.ID, eff.CLI, prevRun.SessionID, wtPath, branchName, prevRun.WorktreeInherited)
-	if err != nil {
-		if ephemeralDir != "" {
-			_ = os.RemoveAll(ephemeralDir)
+		// Expire open asks first and re-check status so we do not abort a run just woken by ResolveAsk.
+		_ = m.store.ExpireOpenAsksForTask(ctx, task.ID)
+		cur, curErr := m.store.GetTask(ctx, task.ID)
+		if curErr != nil {
+			return nil, mapStoreErr(curErr)
 		}
+		if cur.Status == TaskStatusRunning || cur.Status == TaskStatusGateChecking || cur.Status == TaskStatusReady {
+			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task is currently running or already queued"}
+		}
+		if cur.ActiveRunID != "" {
+			m.abortActiveRun(ctx, cur.ActiveRunID, RunStatusCancelled, "superseded by resume")
+		}
+	}
+
+	updatedTask, err := m.store.QueueTaskForResume(ctx, task.ID, bot.ID, note)
+	if err != nil {
 		if errors.Is(err, ErrConflict) {
-			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task is currently running"}
+			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task is currently running or already queued"}
 		}
 		return nil, mapStoreErr(err)
 	}
-	_ = m.store.CancelStagedChildren(ctx, task.ID)
-	_ = m.store.ExpireOpenAsksForTask(ctx, task.ID)
 
-	token := mintRunToken()
-	tokenFile, err := m.writeRunTokenFile(newRun.ID, token)
-	if err != nil {
-		if ephemeralDir != "" {
-			_ = os.RemoveAll(ephemeralDir)
-		}
-		_ = m.store.FinishRun(ctx, newRun.ID, RunStatusFailed, err.Error())
-		_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusFailed)
-		return nil, err
+	detail := map[string]any{
+		"session_id": prevRun.SessionID,
+		"bot_id":     bot.ID,
 	}
-
-	allowedEmits := make(map[string]bool, len(bot.Emits))
-	for _, e := range bot.Emits {
-		allowedEmits[e] = true
+	if trimmedNote := strings.TrimSpace(note); trimmedNote != "" {
+		detail["note"] = truncateUTF8(trimmedNote, 600)
 	}
-	maxHops := bot.Budget.MaxHops
-	if maxHops <= 0 {
-		maxHops = defaultMaxHops
-	}
-
-	runCtx, cancelTimeout := context.WithTimeout(m.baseCtx, time.Duration(eff.TimeoutSec)*time.Second)
-	verifyClean, baseHEAD, baseStatus := captureReadOnlyBaseline(runCtx, eff.WorkspaceMode, workDir)
-	rc := &RunTokenContext{
-		Token:              token,
-		TokenFile:          tokenFile,
-		EphemeralDir:       ephemeralDir,
-		RunID:              newRun.ID,
-		TaskID:             updatedTask.ID,
-		BotID:              bot.ID,
-		ScopeRoot:          bot.ScopeRoot,
-		RootID:             updatedTask.RootID,
-		HopCount:           updatedTask.HopCount,
-		MaxHops:            maxHops,
-		CanEmit:            eff.EmitTasks,
-		AllowedEmits:       allowedEmits,
-		CanNotify:          eff.NotifyOwner,
-		WorkDir:            workDir,
-		WorkspaceMode:      eff.WorkspaceMode,
-		WorktreeInherited:  wtInherited,
-		VerifyCleanTree:    verifyClean,
-		BaselineGitHEAD:    baseHEAD,
-		BaselineGitStatus:  baseStatus,
-		ProjectRoot:        updatedTask.ProjectRoot,
-		BranchName:         branchName,
-		CLI:                eff.CLI,
-		SessionID:          prevRun.SessionID,
-		State:              runStateActive,
-		GateCommands:       append([]CommandGateSpec(nil), bot.Gates.Commands...),
-		ApprovalOnComplete: eff.ApprovalOnComplete,
-		MaxRetries:         bot.Budget.MaxRetries,
-		Attempt:            newRun.Attempt,
-		CancelTimeout:      cancelTimeout,
-	}
-
-	sKey := runtime.SessionKey{AgentType: eff.CLI, SessionID: prevRun.SessionID}
-	if wtPath != "" {
-		if !m.tryReserveWorktree(ctx, wtPath, newRun.ID) {
-			if ephemeralDir != "" {
-				_ = os.RemoveAll(ephemeralDir)
-			}
-			_ = os.Remove(tokenFile)
-			_ = m.store.FinishRun(ctx, newRun.ID, RunStatusFailed, "worktree concurrently acquired by another run")
-			_ = m.store.UpdateTaskStatus(ctx, updatedTask.ID, TaskStatusFailed)
-			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "worktree is currently in use by another active run"}
-		}
-	}
-	m.mu.Lock()
-	m.tokens[token] = rc
-	m.runsByID[newRun.ID] = rc
-	m.runsBySession[sKey] = rc
-	m.mu.Unlock()
-
-	patch := buildRuntimeConfigPatch(eff)
-
-	resumePrompt := m.buildResumePrompt(*updatedTask, *newRun, *prevRun, rc, note)
-	if rpcErr := m.rt.SendPrompt(runCtx, eff.CLI, prevRun.SessionID, workDir, runtime.PromptInput{Text: resumePrompt}, patch); rpcErr != nil {
-		m.revokeRun(newRun.ID, false)
-		_ = m.store.FinishRun(ctx, newRun.ID, RunStatusFailed, "resume SendPrompt failed: "+rpcErr.Message)
-		_ = m.store.UpdateTaskStatus(ctx, updatedTask.ID, TaskStatusFailed)
-		_, _ = m.store.AppendEvent(ctx, TaskEvent{
-			TaskID:  updatedTask.ID,
-			RunID:   newRun.ID,
-			Kind:    "error",
-			Summary: "In-place resume failed: " + truncateUTF8(rpcErr.Message, 240),
-		})
-		if failedTask, getErr := m.store.GetTask(ctx, updatedTask.ID); getErr == nil {
-			m.emitTaskUpdated(*failedTask)
-		}
-		return nil, rpcErr
-	}
-
 	_, _ = m.store.AppendEvent(ctx, TaskEvent{
 		TaskID:  updatedTask.ID,
-		RunID:   newRun.ID,
 		Kind:    "lifecycle",
-		Summary: fmt.Sprintf("Resumed in-place (attempt %d, session %s)", newRun.Attempt, prevRun.SessionID),
+		Summary: fmt.Sprintf("Queued for in-place resume (session %s)", prevRun.SessionID),
+		Detail:  detail,
 	})
 	m.emitTaskUpdated(*updatedTask)
-
-	m.startRunTimeoutWatchdog(runCtx, *updatedTask, *newRun, *bot, rc, eff.TimeoutSec)
-
+	m.triggerSchedule()
 	return updatedTask, nil
 }
 
@@ -2303,6 +2219,8 @@ func (m *Manager) tryLaunchResumeInPlace(
 	}
 
 	// Level 1: Reuse existing session + existing workspace.
+	manualResume := task.NextAttemptMode == RetryStrategyResume
+	resumeNote := strings.TrimSpace(task.ResumeNote)
 	if strings.TrimSpace(prevRun.SessionID) != "" && prevRun.AgentType == eff.CLI {
 		sKey := runtime.SessionKey{AgentType: eff.CLI, SessionID: prevRun.SessionID}
 		m.mu.Lock()
@@ -2310,19 +2228,43 @@ func (m *Manager) tryLaunchResumeInPlace(
 			m.mu.Unlock()
 			return true
 		}
+		var reclaimedDS *drainingSession
+		if ds := m.drainingSessions[sKey]; ds != nil {
+			delete(m.drainingSessions, sKey)
+			reclaimedDS = ds
+		}
 		rc.SessionID = prevRun.SessionID
 		m.runsBySession[sKey] = rc
 		m.mu.Unlock()
 
-		resumePrompt := m.buildResumePrompt(task, run, *prevRun, rc, "Automatic in-place resume after previous attempt ended")
+		if reclaimedDS != nil {
+			var oldEph string
+			reclaimedDS.closeOnce.Do(func() {
+				oldEph = reclaimedDS.ephDir
+			})
+			reclaimedDS.signal()
+			if oldEph != "" {
+				_ = os.RemoveAll(oldEph)
+			}
+		}
+
+		promptNote := resumeNote
+		if promptNote == "" && !manualResume {
+			promptNote = "Automatic in-place resume after previous attempt ended"
+		}
+		resumePrompt := m.buildResumePrompt(task, run, *prevRun, rc, promptNote)
 		if rpcErr := m.rt.SendPrompt(runCtx, eff.CLI, prevRun.SessionID, workDir, runtime.PromptInput{Text: resumePrompt}, patch); rpcErr == nil {
-			_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, prevRun.SessionID, wtPath, branchName, prevRun.WorktreeInherited)
+			_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, prevRun.SessionID, wtPath, branchName, wtInherited)
 			_ = m.store.UpdateTaskRunBinding(ctx, task.ID, run.ID, prevRun.SessionID, branchName, eff.CLI)
+			evSummary := fmt.Sprintf("Auto-resumed in-place (attempt %d, session %s)", run.Attempt, prevRun.SessionID)
+			if manualResume {
+				evSummary = fmt.Sprintf("Resumed in-place (attempt %d, session %s)", run.Attempt, prevRun.SessionID)
+			}
 			_, _ = m.store.AppendEvent(ctx, TaskEvent{
 				TaskID:  task.ID,
 				RunID:   run.ID,
 				Kind:    "lifecycle",
-				Summary: fmt.Sprintf("Auto-resumed in-place (attempt %d, session %s)", run.Attempt, prevRun.SessionID),
+				Summary: evSummary,
 				Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName, "session_id": prevRun.SessionID},
 			})
 			if updated, getErr := m.store.GetTask(ctx, task.ID); getErr == nil {
@@ -2339,6 +2281,9 @@ func (m *Manager) tryLaunchResumeInPlace(
 				rc.SessionID = ""
 			}
 			m.mu.Unlock()
+			if reclaimedDS != nil && m.rt != nil {
+				m.rt.CloseSession(context.WithoutCancel(m.baseCtx), eff.CLI, prevRun.SessionID)
+			}
 			_, _ = m.store.AppendEvent(ctx, TaskEvent{
 				TaskID:  task.ID,
 				RunID:   run.ID,
@@ -2360,6 +2305,9 @@ func (m *Manager) tryLaunchResumeInPlace(
 			"\n## Existing Worktree Continuation\n" +
 			"You are continuing inside the existing worktree from the prior attempt (the previous CLI session could not be resumed).\n" +
 			"Inspect `git status` and `git diff` first so you build directly on the existing edits instead of redoing work.\n"
+		if resumeNote != "" {
+			preamble += fmt.Sprintf("- Resume Note: %s\n", truncateUTF8(resumeNote, 600))
+		}
 		sessionID, _, rpcErr := m.rt.CreateSession(runCtx, eff.CLI, workDir, runtime.PromptInput{Text: preamble}, patch)
 		if rpcErr != nil {
 			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("runtime CreateSession failed: %s", rpcErr.Message))
@@ -2814,8 +2762,10 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 					m.emitAskOpened(*updated, *ask, rc.CanNotify)
 				}
 			}
+			m.triggerSchedule()
 			return updated, gateResults, nil
 		}
+		m.triggerSchedule()
 		updated, _ := m.store.GetTask(m.baseCtx, task.ID)
 		return updated, gateResults, nil
 	}
@@ -2845,8 +2795,10 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 					m.emitAskOpened(*updated, *ask, rc.CanNotify)
 				}
 			}
+			m.triggerSchedule()
 			return updated, gateResults, nil
 		}
+		m.triggerSchedule()
 		updated, _ := m.store.GetTask(m.baseCtx, task.ID)
 		return updated, gateResults, nil
 	}
@@ -3049,6 +3001,7 @@ func (m *Manager) failRunAndMaybeRetryWithStatus(ctx context.Context, task Task,
 		if ok, _ := m.store.UpdateTaskStatusIfNotCancelled(ctx, task.ID, TaskStatusFailed, ""); ok {
 			m.notifyChainDependentsBlocked(ctx, task, "failed")
 		}
+		m.triggerSchedule()
 	}
 	if updated, err := m.store.GetTask(ctx, task.ID); err == nil {
 		m.emitTaskUpdated(*updated)
@@ -3056,22 +3009,8 @@ func (m *Manager) failRunAndMaybeRetryWithStatus(ctx context.Context, task Task,
 }
 
 func (m *Manager) abortActiveRun(ctx context.Context, runID, runStatus, reason string) {
-	m.mu.Lock()
-	rc := m.runsByID[runID]
-	var cli, sessID string
-	var gateCancel context.CancelFunc
-	if rc != nil {
-		cli = rc.CLI
-		sessID = rc.SessionID
-		gateCancel = rc.GateCancel
-	}
-	m.mu.Unlock()
-
-	if gateCancel != nil {
-		gateCancel()
-	}
-	m.revokeRun(runID, false)
-	if sessID != "" && m.rt != nil {
+	cli, sessID, existed := m.revokeRunInternal(runID, false)
+	if existed && sessID != "" && m.rt != nil {
 		_ = m.rt.CancelTurn(ctx, cli, sessID)
 		m.rt.CloseSession(ctx, cli, sessID)
 	}
@@ -3079,9 +3018,14 @@ func (m *Manager) abortActiveRun(ctx context.Context, runID, runStatus, reason s
 }
 
 func (m *Manager) revokeRun(runID string, closeSession bool) {
+	_, _, _ = m.revokeRunInternal(runID, closeSession)
+}
+
+func (m *Manager) revokeRunInternal(runID string, closeSession bool) (string, string, bool) {
 	m.mu.Lock()
 	rc := m.runsByID[runID]
 	var cli, sessID, tokFile, ephDir, wtDir string
+	existed := rc != nil
 	if rc != nil {
 		rc.State = runStateClosed
 		delete(m.runsByID, runID)
@@ -3116,6 +3060,7 @@ func (m *Manager) revokeRun(runID string, closeSession bool) {
 	if closeSession && sessID != "" && m.rt != nil {
 		m.rt.CloseSession(context.WithoutCancel(m.baseCtx), cli, sessID)
 	}
+	return cli, sessID, existed
 }
 
 func (m *Manager) finishDrainingSession(ctx context.Context, key runtime.SessionKey, ds *drainingSession, cancelTurn bool) {
@@ -3205,8 +3150,15 @@ func (m *Manager) revokeRunGraceful(runID string) {
 		if m.drainingSessions[key] == ds {
 			delete(m.drainingSessions, key)
 		}
+		reclaimed := m.runsBySession[key] != nil
 		m.mu.Unlock()
-		m.finishDrainingSession(context.Background(), key, ds, false)
+		if !reclaimed {
+			m.finishDrainingSession(context.Background(), key, ds, false)
+		} else if ds.ephDir != "" {
+			ds.closeOnce.Do(func() {
+				_ = os.RemoveAll(ds.ephDir)
+			})
+		}
 	}()
 }
 

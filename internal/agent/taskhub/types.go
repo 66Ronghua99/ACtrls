@@ -239,6 +239,7 @@ type Task struct {
 	DependsOn       []string                      `json:"depends_on,omitempty"`
 	DependsMode     string                        `json:"depends_mode,omitempty"`
 	NextAttemptMode string                        `json:"-"`
+	ResumeNote      string                        `json:"-"`
 	Superseded      bool                          `json:"-"`
 	ResultSummary   string                        `json:"result_summary,omitempty"`
 	Deliverables    map[string]string             `json:"deliverables,omitempty"`

@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { ACtrlsClient, MachineInfo, VaultKeyManager } from "@actrls/protocol";
 import { TasksView } from "./TasksView.js";
-import { deriveBotSessionStatus } from "../components/TaskDetailDrawer.js";
+import { canResumeTask, deriveBotSessionStatus, statusBadgeClass } from "../components/TaskDetailDrawer.js";
 
 function mockClient(): ACtrlsClient {
   return {
@@ -103,5 +103,32 @@ describe("deriveBotSessionStatus", () => {
   it("returns error for failed or interrupted runs", () => {
     expect(deriveBotSessionStatus("failed", "failed")).toBe("error");
     expect(deriveBotSessionStatus("interrupted", "ready")).toBe("error");
+  });
+});
+
+describe("canResumeTask & queued statusBadgeClass", () => {
+  const withSession = [{ session_id: "sess-1" }];
+
+  it("blocks duplicate resume when task is already queued in ready", () => {
+    expect(canResumeTask("ready", "pr.merge", withSession)).toBe(false);
+  });
+
+  it("blocks resume when task is running, gate_checking, finish, or has no prior session", () => {
+    expect(canResumeTask("running", "pr.merge", withSession)).toBe(false);
+    expect(canResumeTask("gate_checking", "pr.merge", withSession)).toBe(false);
+    expect(canResumeTask("failed", "finish", withSession)).toBe(false);
+    expect(canResumeTask("failed", "pr.merge", [{ session_id: "" }])).toBe(false);
+    expect(canResumeTask("failed", "pr.merge", [])).toBe(false);
+  });
+
+  it("allows resume for paused or terminal tasks with a prior session", () => {
+    expect(canResumeTask("failed", "pr.merge", withSession)).toBe(true);
+    expect(canResumeTask("cancelled", "pr.merge", withSession)).toBe(true);
+    expect(canResumeTask("completed", "pr.merge", withSession)).toBe(true);
+    expect(canResumeTask("needs_you", "pr.merge", withSession)).toBe(true);
+  });
+
+  it("styles ready queued tasks distinctly", () => {
+    expect(statusBadgeClass("ready")).toContain("indigo");
   });
 });

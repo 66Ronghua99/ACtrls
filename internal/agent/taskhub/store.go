@@ -90,6 +90,7 @@ func (s *Store) migrate() error {
 			depends_on_json TEXT NOT NULL DEFAULT '[]',
 			depends_mode TEXT NOT NULL DEFAULT 'task',
 			next_attempt_mode TEXT NOT NULL DEFAULT '',
+			resume_note TEXT NOT NULL DEFAULT '',
 			superseded INTEGER NOT NULL DEFAULT 0,
 			result_summary TEXT NOT NULL DEFAULT '',
 			deliverables_json TEXT NOT NULL DEFAULT '{}',
@@ -187,6 +188,7 @@ func (s *Store) migrate() error {
 	}{
 		{"tasks", "depends_mode", "TEXT NOT NULL DEFAULT 'task'"},
 		{"tasks", "next_attempt_mode", "TEXT NOT NULL DEFAULT ''"},
+		{"tasks", "resume_note", "TEXT NOT NULL DEFAULT ''"},
 		{"tasks", "superseded", "INTEGER NOT NULL DEFAULT 0"},
 		{"task_runs", "worktree_inherited", "INTEGER NOT NULL DEFAULT 0"},
 	}
@@ -291,13 +293,13 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (*Task, error) {
 			id, root_id, parent_id, hop_count, type, title, project_root, group_id,
 			target_bot_id, assigned_bot_id, assigned_cli, status,
 			fields_json, body_md, permission_grant_json, runtime_override_json,
-			depends_on_json, depends_mode, next_attempt_mode, superseded, result_summary, deliverables_json,
+			depends_on_json, depends_mode, next_attempt_mode, resume_note, superseded, result_summary, deliverables_json,
 			active_run_id, active_session_id, branch_name, created_by, archived, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.RootID, t.ParentID, t.HopCount, t.Type, t.Title, t.ProjectRoot, t.GroupID,
 		t.TargetBotID, t.AssignedBotID, t.AssignedCLI, t.Status,
 		fieldsJSON, t.BodyMD, grantJSON, overrideJSON,
-		depsJSON, t.DependsMode, t.NextAttemptMode, boolToInt(t.Superseded), t.ResultSummary, delivJSON,
+		depsJSON, t.DependsMode, t.NextAttemptMode, t.ResumeNote, boolToInt(t.Superseded), t.ResultSummary, delivJSON,
 		t.ActiveRunID, t.ActiveSessionID, t.BranchName, t.CreatedBy, boolToInt(t.Archived), t.CreatedAt, t.UpdatedAt,
 	)
 	if err != nil {
@@ -322,7 +324,7 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 		&t.ID, &t.RootID, &t.ParentID, &t.HopCount, &t.Type, &t.Title, &t.ProjectRoot, &t.GroupID,
 		&t.TargetBotID, &t.AssignedBotID, &t.AssignedCLI, &t.Status,
 		&fieldsJSON, &t.BodyMD, &grantJSON, &overrideJSON,
-		&depsJSON, &t.DependsMode, &t.NextAttemptMode, &supersededInt, &t.ResultSummary, &delivJSON,
+		&depsJSON, &t.DependsMode, &t.NextAttemptMode, &t.ResumeNote, &supersededInt, &t.ResultSummary, &delivJSON,
 		&t.ActiveRunID, &t.ActiveSessionID, &t.BranchName, &t.CreatedBy, &archivedInt, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
@@ -361,7 +363,7 @@ const taskSelectCols = `
 	id, root_id, parent_id, hop_count, type, title, project_root, group_id,
 	target_bot_id, assigned_bot_id, assigned_cli, status,
 	fields_json, body_md, permission_grant_json, runtime_override_json,
-	depends_on_json, depends_mode, next_attempt_mode, superseded, result_summary, deliverables_json,
+	depends_on_json, depends_mode, next_attempt_mode, resume_note, superseded, result_summary, deliverables_json,
 	active_run_id, active_session_id, branch_name, created_by, archived, created_at, updated_at
 `
 
@@ -770,13 +772,13 @@ func (s *Store) QueueTaskForRetry(ctx context.Context, taskID, expectedStatus, n
 	)
 	if expectedStatus != "" {
 		res, err = s.db.ExecContext(ctx, `
-			UPDATE tasks SET status = ?, next_attempt_mode = ?, result_summary = '', deliverables_json = '{}', active_run_id = '', updated_at = ?
+			UPDATE tasks SET status = ?, next_attempt_mode = ?, resume_note = '', result_summary = '', deliverables_json = '{}', active_run_id = '', updated_at = ?
 			WHERE id = ? AND status = ?`,
 			TaskStatusReady, nextAttemptMode, now, taskID, expectedStatus,
 		)
 	} else {
 		res, err = s.db.ExecContext(ctx, `
-			UPDATE tasks SET status = ?, next_attempt_mode = ?, active_run_id = '', updated_at = ?
+			UPDATE tasks SET status = ?, next_attempt_mode = ?, resume_note = '', active_run_id = '', updated_at = ?
 			WHERE id = ?`,
 			TaskStatusReady, nextAttemptMode, now, taskID,
 		)
@@ -790,7 +792,7 @@ func (s *Store) QueueTaskForRetry(ctx context.Context, taskID, expectedStatus, n
 
 func (s *Store) UpdateTaskStatusIfNotCancelled(ctx context.Context, taskID, status, nextAttemptMode string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE tasks SET status = ?, next_attempt_mode = ?, active_run_id = '', updated_at = ?
+		UPDATE tasks SET status = ?, next_attempt_mode = ?, resume_note = '', active_run_id = '', updated_at = ?
 		WHERE id = ? AND status NOT IN (?, ?)`,
 		status, nextAttemptMode, time.Now().Unix(), taskID, TaskStatusCancelled, TaskStatusCompleted,
 	)
@@ -964,7 +966,7 @@ func (s *Store) ClaimNextReady(
 	chosen.UpdatedAt = now
 
 	_, err = tx.ExecContext(ctx, `
-		UPDATE tasks SET status = ?, assigned_bot_id = ?, active_run_id = ?, group_id = ?, next_attempt_mode = '', updated_at = ?
+		UPDATE tasks SET status = ?, assigned_bot_id = ?, active_run_id = ?, group_id = ?, next_attempt_mode = '', resume_note = '', updated_at = ?
 		WHERE id = ?`,
 		chosen.Status, chosen.AssignedBotID, chosen.ActiveRunID, chosen.GroupID, chosen.UpdatedAt, chosen.ID,
 	)
@@ -978,80 +980,70 @@ func (s *Store) ClaimNextReady(
 	return chosen, &run, nil
 }
 
-// StartResumedRun atomically verifies the task is not already running/gate_checking,
-// creates a new TaskRun reusing the previous session and worktree metadata, and marks
-// the task running.
-func (s *Store) StartResumedRun(
-	ctx context.Context,
-	taskID, botID, agentType, sessionID, worktreePath, branchName string,
-	worktreeInherited bool,
-) (*Task, *TaskRun, error) {
+// QueueTaskForResume atomically verifies the task is not running, gate_checking, or already
+// queued as ready, then transitions it to ready with next_attempt_mode='resume', bot affinity,
+// and an optional operator resume note while clearing staged children and open asks.
+func (s *Store) QueueTaskForResume(ctx context.Context, taskID, botID, note string) (*Task, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	row := tx.QueryRowContext(ctx, `SELECT `+taskSelectCols+` FROM tasks WHERE id = ?`, taskID)
 	t, err := scanTask(row)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil, ErrNotFound
+		return nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if t.Status == TaskStatusRunning || t.Status == TaskStatusGateChecking {
-		return nil, nil, ErrConflict
-	}
-
-	var prevAttempts int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE task_id = ?`, taskID).Scan(&prevAttempts); err != nil {
-		return nil, nil, err
+	if t.Status == TaskStatusRunning || t.Status == TaskStatusGateChecking || t.Status == TaskStatusReady {
+		return nil, ErrConflict
 	}
 
 	now := time.Now().Unix()
-	run := TaskRun{
-		ID:                "run-" + uuid.NewString()[:8],
-		TaskID:            taskID,
-		BotID:             botID,
-		Attempt:           prevAttempts + 1,
-		AgentType:         agentType,
-		SessionID:         sessionID,
-		WorktreePath:      worktreePath,
-		WorktreeInherited: worktreeInherited,
-		BranchName:        branchName,
-		Status:            RunStatusRunning,
-		StartedAt:         now,
+	t.Status = TaskStatusReady
+	t.NextAttemptMode = RetryStrategyResume
+	t.ResumeNote = strings.TrimSpace(note)
+	if botID != "" {
+		t.TargetBotID = botID
+		t.AssignedBotID = botID
 	}
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO task_runs (id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, worktree_inherited, branch_name, status, started_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		run.ID, run.TaskID, run.BotID, run.Attempt, run.AgentType, run.SessionID, run.WorktreePath, boolToInt(run.WorktreeInherited), run.BranchName, run.Status, run.StartedAt,
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	t.Status = TaskStatusRunning
-	t.AssignedBotID = botID
-	t.AssignedCLI = agentType
-	t.ActiveRunID = run.ID
-	t.ActiveSessionID = sessionID
-	t.BranchName = branchName
+	t.ActiveRunID = ""
+	t.ResultSummary = ""
+	t.Deliverables = nil
+	t.Archived = false
 	t.UpdatedAt = now
 
 	_, err = tx.ExecContext(ctx, `
-		UPDATE tasks SET status = ?, assigned_bot_id = ?, assigned_cli = ?, active_run_id = ?, active_session_id = ?, branch_name = ?, next_attempt_mode = '', updated_at = ?
+		UPDATE tasks
+		SET status = ?, next_attempt_mode = ?, resume_note = ?, target_bot_id = ?, assigned_bot_id = ?,
+		    active_run_id = '', result_summary = '', deliverables_json = '{}', archived = 0, updated_at = ?
 		WHERE id = ?`,
-		t.Status, t.AssignedBotID, t.AssignedCLI, t.ActiveRunID, t.ActiveSessionID, t.BranchName, t.UpdatedAt, t.ID,
+		t.Status, t.NextAttemptMode, t.ResumeNote, t.TargetBotID, t.AssignedBotID, t.UpdatedAt, t.ID,
 	)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET status = ?, superseded = 1, updated_at = ?
+		WHERE parent_id = ? AND status = ?`,
+		TaskStatusCancelled, now, t.ID, TaskStatusStaged,
+	); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE task_asks SET status = ?, resolved_at = ?
+		WHERE task_id = ? AND status = ?`,
+		AskStatusExpired, now, t.ID, AskStatusOpen,
+	); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return &t, &run, nil
+	return &t, nil
 }
 
 func depsAllCompletedTx(ctx context.Context, tx *sql.Tx, deps []string, dependsMode string) (bool, error) {
