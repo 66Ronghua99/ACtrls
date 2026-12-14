@@ -1102,9 +1102,13 @@ func TestFleetRolloutHappyPathAgentsFirstThenHubLast(t *testing.T) {
 		t.Fatalf("unexpected initial snapshot: %+v", initialSnap)
 	}
 
-	waitForCondition(t, 3*time.Second, "happy path rollout completion", func() bool {
+	waitForCondition(t, 3*time.Second, "happy path rollout completion and final broadcast", func() bool {
 		snap := coord.Snapshot()
-		return snap != nil && snap.Status == "restarting_hub"
+		if snap == nil || snap.Status != "restarting_hub" {
+			return false
+		}
+		bcasts := env.router.Broadcasts()
+		return len(bcasts) > 0 && bcasts[len(bcasts)-1].snapshot.Status == "restarting_hub"
 	})
 
 	if hubSawCompleted != 2 {

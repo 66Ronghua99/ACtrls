@@ -645,9 +645,8 @@ func (m *Manager) Start(ctx context.Context) error {
 		m.bgWG.Wait()
 	}()
 
-	// 1. Initial baseline scan so existing sessions never flood unread badges.
-	m.scanAllOrBaseline(runCtx)
-
+	// 1. Register fsnotify watches BEFORE the initial baseline scan so changes
+	// written while the baseline scan completes are never missed in the gap.
 	roots := m.collectWatchRoots()
 	extraFiles := m.collectExtraWatchFiles()
 	extraParentNames := buildExtraParentFilters(extraFiles)
@@ -662,6 +661,9 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 		syncExtraWatchFiles(fw, extraFiles, watched, watchedExtra)
 	}
+
+	// 2. Initial baseline scan so existing sessions never flood unread badges.
+	m.scanAllOrBaseline(runCtx)
 
 	debounceInterval := m.debounceInterval
 	if debounceInterval <= 0 {

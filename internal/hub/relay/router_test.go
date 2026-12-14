@@ -848,19 +848,35 @@ func TestRevokeDeviceDisconnectsClientWSAndReenablesPush(t *testing.T) {
 	if err := agentConn.Write(ctx, websocket.MessageText, evBytes); err != nil {
 		t.Fatalf("write live event: %v", err)
 	}
-	if _, _, err := clientA.Read(ctx); err != nil {
-		t.Fatalf("expected Device A to receive live event: %v", err)
+	readDeadline := time.Now().Add(3 * time.Second)
+	gotLiveEvent := false
+	for !gotLiveEvent {
+		readCtx, readCancel := context.WithDeadline(ctx, readDeadline)
+		_, data, err := clientA.Read(readCtx)
+		readCancel()
+		if err != nil {
+			t.Fatalf("expected Device A to receive live event: %v", err)
+		}
+		var frame protocol.WireFrame
+		if json.Unmarshal(data, &frame) == nil && frame.Action == "session.turn_completed" {
+			gotLiveEvent = true
+		}
 	}
 	time.Sleep(100 * time.Millisecond)
 	if env.pushHits.Load() != 0 {
 		t.Fatalf("expected 0 offline pushes while Device A connected, got %d", env.pushHits.Load())
 	}
 
-	// Start reading from Device A to detect server-initiated disconnect
+	// Start reading from Device A to detect server-initiated disconnect (drain any buffered frames first)
 	clientAClosed := make(chan error, 1)
 	go func() {
-		_, _, rErr := clientA.Read(ctx)
-		clientAClosed <- rErr
+		for {
+			_, _, rErr := clientA.Read(ctx)
+			if rErr != nil {
+				clientAClosed <- rErr
+				return
+			}
+		}
 	}()
 
 	// Revoke Device A using Device B
