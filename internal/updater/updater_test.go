@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -977,4 +979,707 @@ grep -q "HEALTHY_HUB" %s
 			t.Fatalf("expected ROLLBACK SUCCEEDED in log, got:\n%s", string(logData))
 		}
 	})
+}
+
+func makeLargeTestArchive(t *testing.T, marker string) ([]byte, []byte, string) {
+	t.Helper()
+	// Include deterministic high-entropy comment lines so the gzip archive is multi-kilobyte
+	// and splits cleanly across Range chunks.
+	var buf bytes.Buffer
+	buf.Write(fakeExecutableScript(marker, 0))
+	seed := sha256.Sum256([]byte(marker))
+	for i := 0; i < 64; i++ {
+		seed = sha256.Sum256(seed[:])
+		buf.WriteString("# ")
+		buf.WriteString(hex.EncodeToString(seed[:]))
+		buf.WriteByte('\n')
+	}
+	script := buf.Bytes()
+	archive, sha := makeTarGz(t, []tarItem{
+		{Name: "hub", Body: script},
+	})
+	if len(archive) < 1024 {
+		t.Fatalf("expected archive >= 1024 bytes, got %d", len(archive))
+	}
+	return script, archive, sha
+}
+
+func TestUpdaterRangeResume206AfterDisconnect(t *testing.T) {
+	binDir := t.TempDir()
+	hubBin := filepath.Join(binDir, "hub")
+	writeFakeBinary(t, hubBin, fakeExecutableScript("old-hub", 0))
+
+	newBin, archiveBytes, archiveSHA := makeLargeTestArchive(t, "resumed-hub")
+	splitAt := len(archiveBytes) / 2
+	const etag = `"actrls-test-etag-v1"`
+
+	var attempts atomic.Int32
+	var gotRangeHeader atomic.Value
+	var gotIfRangeHeader atomic.Value
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 {
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(archiveBytes[:splitAt])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			panic(http.ErrAbortHandler)
+		}
+
+		gotRangeHeader.Store(r.Header.Get("Range"))
+		gotIfRangeHeader.Store(r.Header.Get("If-Range"))
+		wantRange := fmt.Sprintf("bytes=%d-", splitAt)
+		if r.Header.Get("Range") != wantRange {
+			http.Error(w, "unexpected range: "+r.Header.Get("Range"), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", splitAt, len(archiveBytes)-1, len(archiveBytes)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)-splitAt))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(archiveBytes[splitAt:])
+	}))
+	defer srv.Close()
+
+	upd := New(Options{
+		Role:                 RoleHub,
+		BinaryPath:           hubBin,
+		HTTPClient:           srv.Client(),
+		AllowedURLPrefixes:   []string{srv.URL + "/releases/download/"},
+		AllowedRedirectHosts: []string{"127.0.0.1"},
+		SkipServiceCheck:     true,
+		RetryBackoff:         5 * time.Millisecond,
+		RestartFn:            func(ctx context.Context, plan RestartPlan) error { return nil },
+	})
+
+	if _, err := upd.Apply(context.Background(), ApplyParams{
+		Channel:  "release",
+		Version:  "v0.3.0",
+		AssetURL: srv.URL + "/releases/download/v0.3.0/hub.tar.gz",
+		SHA256:   archiveSHA,
+	}); err != nil {
+		t.Fatalf("Apply with Range resume failed: %v", err)
+	}
+
+	if attempts.Load() != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts.Load())
+	}
+	if gotRangeHeader.Load() != fmt.Sprintf("bytes=%d-", splitAt) {
+		t.Fatalf("unexpected Range header: %v", gotRangeHeader.Load())
+	}
+	if gotIfRangeHeader.Load() != etag {
+		t.Fatalf("expected If-Range=%q, got %v", etag, gotIfRangeHeader.Load())
+	}
+	got, _ := os.ReadFile(hubBin)
+	if !bytes.Equal(got, newBin) {
+		t.Fatalf("expected resumed hub binary installed")
+	}
+}
+
+func TestUpdaterStallDetectionTriggersRangeResume(t *testing.T) {
+	binDir := t.TempDir()
+	hubBin := filepath.Join(binDir, "hub")
+	writeFakeBinary(t, hubBin, fakeExecutableScript("old-hub", 0))
+
+	newBin, archiveBytes, archiveSHA := makeLargeTestArchive(t, "stall-recovered-hub")
+	splitAt := len(archiveBytes) / 3
+
+	var attempts atomic.Int32
+	stallCancelled := make(chan struct{})
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+			w.Header().Set("Last-Modified", "Mon, 14 Dec 2026 00:00:00 GMT")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(archiveBytes[:splitAt])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			// Stall until the client cancels this attempt via ReadStallTimeout.
+			<-r.Context().Done()
+			close(stallCancelled)
+			return
+		}
+
+		wantRange := fmt.Sprintf("bytes=%d-", splitAt)
+		if r.Header.Get("Range") != wantRange {
+			http.Error(w, "bad range", http.StatusBadRequest)
+			return
+		}
+		if r.Header.Get("If-Range") != "Mon, 14 Dec 2026 00:00:00 GMT" {
+			http.Error(w, "missing If-Range Last-Modified", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", splitAt, len(archiveBytes)-1, len(archiveBytes)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)-splitAt))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(archiveBytes[splitAt:])
+	}))
+	defer srv.Close()
+
+	upd := New(Options{
+		Role:                 RoleHub,
+		BinaryPath:           hubBin,
+		HTTPClient:           srv.Client(),
+		AllowedURLPrefixes:   []string{srv.URL + "/releases/download/"},
+		AllowedRedirectHosts: []string{"127.0.0.1"},
+		SkipServiceCheck:     true,
+		ReadStallTimeout:     120 * time.Millisecond,
+		RetryBackoff:         5 * time.Millisecond,
+		RestartFn:            func(ctx context.Context, plan RestartPlan) error { return nil },
+	})
+
+	start := time.Now()
+	if _, err := upd.Apply(context.Background(), ApplyParams{
+		Channel:  "release",
+		Version:  "v0.3.0",
+		AssetURL: srv.URL + "/releases/download/v0.3.0/hub.tar.gz",
+		SHA256:   archiveSHA,
+	}); err != nil {
+		t.Fatalf("Apply after stall failed: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 5*time.Second {
+		t.Fatalf("expected prompt stall recovery, took %v", elapsed)
+	}
+
+	select {
+	case <-stallCancelled:
+	case <-time.After(time.Second):
+		t.Fatalf("expected stalled server handler context to be cancelled")
+	}
+
+	if attempts.Load() != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts.Load())
+	}
+	got, _ := os.ReadFile(hubBin)
+	if !bytes.Equal(got, newBin) {
+		t.Fatalf("expected stall-recovered hub binary installed")
+	}
+}
+
+func TestUpdaterServerIgnoresRangeAndReturns200TruncatesCleanly(t *testing.T) {
+	binDir := t.TempDir()
+	hubBin := filepath.Join(binDir, "hub")
+	writeFakeBinary(t, hubBin, fakeExecutableScript("old-hub", 0))
+
+	newBin, archiveBytes, archiveSHA := makeLargeTestArchive(t, "reset-200-hub")
+	splitAt := len(archiveBytes) / 2
+
+	var attempts atomic.Int32
+	var sawRangeOnAttempt2 atomic.Bool
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(archiveBytes[:splitAt])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			panic(http.ErrAbortHandler)
+		}
+		if r.Header.Get("Range") != "" {
+			sawRangeOnAttempt2.Store(true)
+		}
+		// Ignore Range and return full 200 OK body.
+		w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(archiveBytes)
+	}))
+	defer srv.Close()
+
+	upd := New(Options{
+		Role:                 RoleHub,
+		BinaryPath:           hubBin,
+		HTTPClient:           srv.Client(),
+		AllowedURLPrefixes:   []string{srv.URL + "/releases/download/"},
+		AllowedRedirectHosts: []string{"127.0.0.1"},
+		SkipServiceCheck:     true,
+		RetryBackoff:         5 * time.Millisecond,
+		RestartFn:            func(ctx context.Context, plan RestartPlan) error { return nil },
+	})
+
+	if _, err := upd.Apply(context.Background(), ApplyParams{
+		Channel:  "release",
+		Version:  "v0.3.0",
+		AssetURL: srv.URL + "/releases/download/v0.3.0/hub.tar.gz",
+		SHA256:   archiveSHA,
+	}); err != nil {
+		t.Fatalf("Apply after 200 reset failed: %v", err)
+	}
+	if !sawRangeOnAttempt2.Load() {
+		t.Fatalf("expected Range header on attempt 2")
+	}
+	got, _ := os.ReadFile(hubBin)
+	if !bytes.Equal(got, newBin) {
+		t.Fatalf("expected 200-reset hub binary installed without doubled bytes")
+	}
+}
+
+func TestUpdaterCorruptedResumedChunkFailsFullSHA256AndCleansTempFile(t *testing.T) {
+	binDir := t.TempDir()
+	hubBin := filepath.Join(binDir, "hub")
+	origBin := fakeExecutableScript("old-hub", 0)
+	writeFakeBinary(t, hubBin, origBin)
+
+	_, archiveBytes, archiveSHA := makeLargeTestArchive(t, "corrupted-resume-hub")
+	splitAt := len(archiveBytes) / 2
+
+	corruptedTail := append([]byte(nil), archiveBytes[splitAt:]...)
+	corruptedTail[len(corruptedTail)/2] ^= 0xFF
+
+	var attempts atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(archiveBytes[:splitAt])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			panic(http.ErrAbortHandler)
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", splitAt, len(archiveBytes)-1, len(archiveBytes)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(corruptedTail)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(corruptedTail)
+	}))
+	defer srv.Close()
+
+	upd := New(Options{
+		Role:                 RoleHub,
+		BinaryPath:           hubBin,
+		HTTPClient:           srv.Client(),
+		AllowedURLPrefixes:   []string{srv.URL + "/releases/download/"},
+		AllowedRedirectHosts: []string{"127.0.0.1"},
+		SkipServiceCheck:     true,
+		RetryBackoff:         5 * time.Millisecond,
+		RestartFn:            func(ctx context.Context, plan RestartPlan) error { return nil },
+	})
+
+	_, err := upd.Apply(context.Background(), ApplyParams{
+		Channel:  "release",
+		Version:  "v0.3.0",
+		AssetURL: srv.URL + "/releases/download/v0.3.0/hub.tar.gz",
+		SHA256:   archiveSHA,
+	})
+	if err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("expected sha256 mismatch error, got %v", err)
+	}
+
+	got, _ := os.ReadFile(hubBin)
+	if !bytes.Equal(got, origBin) {
+		t.Fatalf("existing binary must remain untouched on SHA-256 mismatch")
+	}
+	entries, _ := os.ReadDir(binDir)
+	if len(entries) != 1 || entries[0].Name() != "hub" {
+		t.Fatalf("expected temp archive cleaned up, remaining entries: %d", len(entries))
+	}
+}
+
+func TestUpdater416ResetAndPermanent404NoRetry(t *testing.T) {
+	t.Run("416 resets to offset 0 and succeeds", func(t *testing.T) {
+		binDir := t.TempDir()
+		hubBin := filepath.Join(binDir, "hub")
+		writeFakeBinary(t, hubBin, fakeExecutableScript("old-hub", 0))
+
+		newBin, archiveBytes, archiveSHA := makeLargeTestArchive(t, "416-recovered-hub")
+		splitAt := len(archiveBytes) / 2
+
+		var attempts atomic.Int32
+		var thirdAttemptRange atomic.Value
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch attempts.Add(1) {
+			case 1:
+				w.Header().Set("ETag", `"etag-1"`)
+				w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(archiveBytes[:splitAt])
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				panic(http.ErrAbortHandler)
+			case 2:
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			default:
+				thirdAttemptRange.Store(r.Header.Get("Range"))
+				w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(archiveBytes)
+			}
+		}))
+		defer srv.Close()
+
+		upd := New(Options{
+			Role:                 RoleHub,
+			BinaryPath:           hubBin,
+			HTTPClient:           srv.Client(),
+			AllowedURLPrefixes:   []string{srv.URL + "/releases/download/"},
+			AllowedRedirectHosts: []string{"127.0.0.1"},
+			SkipServiceCheck:     true,
+			RetryBackoff:         5 * time.Millisecond,
+			RestartFn:            func(ctx context.Context, plan RestartPlan) error { return nil },
+		})
+
+		if _, err := upd.Apply(context.Background(), ApplyParams{
+			Channel:  "release",
+			Version:  "v0.3.0",
+			AssetURL: srv.URL + "/releases/download/v0.3.0/hub.tar.gz",
+			SHA256:   archiveSHA,
+		}); err != nil {
+			t.Fatalf("Apply after 416 reset failed: %v", err)
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("expected 3 attempts, got %d", attempts.Load())
+		}
+		if thirdAttemptRange.Load() != "" {
+			t.Fatalf("expected Range cleared after 416 reset, got %q", thirdAttemptRange.Load())
+		}
+		got, _ := os.ReadFile(hubBin)
+		if !bytes.Equal(got, newBin) {
+			t.Fatalf("expected binary installed after 416 recovery")
+		}
+	})
+
+	t.Run("non-contiguous 206 resets to offset 0 and succeeds", func(t *testing.T) {
+		binDir := t.TempDir()
+		hubBin := filepath.Join(binDir, "hub")
+		writeFakeBinary(t, hubBin, fakeExecutableScript("old-hub", 0))
+
+		newBin, archiveBytes, archiveSHA := makeLargeTestArchive(t, "bad206-recovered-hub")
+		splitAt := len(archiveBytes) / 2
+
+		var attempts atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch attempts.Add(1) {
+			case 1:
+				w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(archiveBytes[:splitAt])
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				panic(http.ErrAbortHandler)
+			case 2:
+				// Return wrong start offset (0 instead of splitAt).
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(archiveBytes)-1, len(archiveBytes)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(archiveBytes)
+			default:
+				w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(archiveBytes)
+			}
+		}))
+		defer srv.Close()
+
+		upd := New(Options{
+			Role:                 RoleHub,
+			BinaryPath:           hubBin,
+			HTTPClient:           srv.Client(),
+			AllowedURLPrefixes:   []string{srv.URL + "/releases/download/"},
+			AllowedRedirectHosts: []string{"127.0.0.1"},
+			SkipServiceCheck:     true,
+			RetryBackoff:         5 * time.Millisecond,
+			RestartFn:            func(ctx context.Context, plan RestartPlan) error { return nil },
+		})
+
+		if _, err := upd.Apply(context.Background(), ApplyParams{
+			Channel:  "release",
+			Version:  "v0.3.0",
+			AssetURL: srv.URL + "/releases/download/v0.3.0/hub.tar.gz",
+			SHA256:   archiveSHA,
+		}); err != nil {
+			t.Fatalf("Apply after non-contiguous 206 failed: %v", err)
+		}
+		got, _ := os.ReadFile(hubBin)
+		if !bytes.Equal(got, newBin) {
+			t.Fatalf("expected binary installed cleanly")
+		}
+	})
+
+	t.Run("permanent 404 fails immediately without retrying", func(t *testing.T) {
+		binDir := t.TempDir()
+		hubBin := filepath.Join(binDir, "hub")
+		writeFakeBinary(t, hubBin, fakeExecutableScript("old-hub", 0))
+
+		_, _, archiveSHA := makeLargeTestArchive(t, "not-found-hub")
+		var attempts atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		upd := New(Options{
+			Role:                 RoleHub,
+			BinaryPath:           hubBin,
+			HTTPClient:           srv.Client(),
+			AllowedURLPrefixes:   []string{srv.URL + "/releases/download/"},
+			AllowedRedirectHosts: []string{"127.0.0.1"},
+			SkipServiceCheck:     true,
+			RetryBackoff:         5 * time.Millisecond,
+			RestartFn:            func(ctx context.Context, plan RestartPlan) error { return nil },
+		})
+
+		_, err := upd.Apply(context.Background(), ApplyParams{
+			Channel:  "release",
+			Version:  "v0.3.0",
+			AssetURL: srv.URL + "/releases/download/v0.3.0/hub.tar.gz",
+			SHA256:   archiveSHA,
+		})
+		if err == nil || !strings.Contains(err.Error(), "404") {
+			t.Fatalf("expected 404 error, got %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("expected 404 to fail immediately in 1 attempt, got %d", attempts.Load())
+		}
+	})
+}
+
+func TestUpdaterProxyModeSucceedsWhileDirectModeBlocksLoopback(t *testing.T) {
+	binDir := t.TempDir()
+	hubBin := filepath.Join(binDir, "hub")
+	writeFakeBinary(t, hubBin, fakeExecutableScript("old-hub", 0))
+
+	newBin, archiveBytes, archiveSHA := makeLargeTestArchive(t, "proxied-hub")
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/releases/download/v0.3.0/hub.tar.gz" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(archiveBytes)
+	}))
+	defer originSrv.Close()
+
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		// Forward HTTP proxy request to originSrv.
+		outReq, err := http.NewRequestWithContext(r.Context(), r.Method, r.RequestURI, nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp, err := originSrv.Client().Do(outReq)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxySrv.Close()
+
+	assetURL := originSrv.URL + "/releases/download/v0.3.0/hub.tar.gz"
+
+	// Note: HTTPClient is nil so Updater builds the real NewHTTPTransport.
+	upd := New(Options{
+		Role:                 RoleHub,
+		BinaryPath:           hubBin,
+		AllowedURLPrefixes:   []string{originSrv.URL + "/releases/download/"},
+		AllowedRedirectHosts: []string{"127.0.0.1"},
+		SkipServiceCheck:     true,
+		RetryBackoff:         5 * time.Millisecond,
+		NetworkConfig: NetworkConfig{
+			Mode:     NetworkModeProxy,
+			ProxyURL: proxySrv.URL,
+		},
+		RestartFn: func(ctx context.Context, plan RestartPlan) error { return nil },
+	})
+
+	if _, err := upd.Apply(context.Background(), ApplyParams{
+		Channel:  "release",
+		Version:  "v0.3.0",
+		AssetURL: assetURL,
+		SHA256:   archiveSHA,
+	}); err != nil {
+		t.Fatalf("Apply via local proxy failed: %v", err)
+	}
+	if proxyHits.Load() != 1 {
+		t.Fatalf("expected request routed through local proxy once, got %d hits", proxyHits.Load())
+	}
+	got, _ := os.ReadFile(hubBin)
+	if !bytes.Equal(got, newBin) {
+		t.Fatalf("expected proxied hub binary installed")
+	}
+
+	// Switch to direct mode on the same Updater: loopback MUST still be blocked by SafePublicDialContext.
+	if err := upd.SetNetworkConfig(NetworkConfig{Mode: NetworkModeDirect}); err != nil {
+		t.Fatalf("SetNetworkConfig direct failed: %v", err)
+	}
+	_, err := upd.Apply(context.Background(), ApplyParams{
+		Channel:  "release",
+		Version:  "v0.3.0",
+		AssetURL: assetURL,
+		SHA256:   archiveSHA,
+	})
+	if err == nil || !strings.Contains(err.Error(), "non-public") {
+		t.Fatalf("expected direct mode to block loopback IP via SafePublicDialContext, got %v", err)
+	}
+}
+
+func TestUpdaterMirrorModeRewritesAndVerifiesIntegrity(t *testing.T) {
+	newBin, archiveBytes, archiveSHA := makeLargeTestArchive(t, "mirrored-hub")
+	tamperedArchive := append([]byte(nil), archiveBytes...)
+	tamperedArchive[len(tamperedArchive)/2] ^= 0xFF
+
+	officialURL := "https://github.com/66Ronghua99/ACtrls/releases/download/v0.3.0/hub.tar.gz"
+	tamperedURL := "https://github.com/66Ronghua99/ACtrls/releases/download/v0.3.0/hub-tampered.tar.gz"
+
+	var sawPath atomic.Value
+	mirrorSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawPath.Store(r.URL.Path)
+		switch r.URL.Path {
+		case "/" + officialURL:
+			w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(archiveBytes)
+		case "/" + tamperedURL:
+			w.Header().Set("Content-Length", strconv.Itoa(len(tamperedArchive)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tamperedArchive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mirrorSrv.Close()
+
+	// Route "example.com:443" (included in httptest TLS cert SANs) to mirrorSrv so
+	// allowInsecureTestHTTP remains false and official HTTPS validation stays active.
+	mirrorClient := mirrorSrv.Client()
+	baseTransport := mirrorClient.Transport.(*http.Transport).Clone()
+	baseTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, mirrorSrv.Listener.Addr().String())
+	}
+	mirrorClient.Transport = baseTransport
+
+	binDir := t.TempDir()
+	hubBin := filepath.Join(binDir, "hub")
+	origBin := fakeExecutableScript("old-hub", 0)
+	writeFakeBinary(t, hubBin, origBin)
+
+	upd := New(Options{
+		Role:             RoleHub,
+		BinaryPath:       hubBin,
+		HTTPClient:       mirrorClient,
+		SkipServiceCheck: true,
+		RetryBackoff:     5 * time.Millisecond,
+		NetworkConfig: NetworkConfig{
+			Mode:      NetworkModeMirror,
+			MirrorURL: "https://example.com/",
+		},
+		RestartFn: func(ctx context.Context, plan RestartPlan) error { return nil },
+	})
+
+	// 1. Valid mirrored download succeeds.
+	if _, err := upd.Apply(context.Background(), ApplyParams{
+		Channel:  "release",
+		Version:  "v0.3.0",
+		AssetURL: officialURL,
+		SHA256:   archiveSHA,
+	}); err != nil {
+		t.Fatalf("Apply via mirror failed: %v", err)
+	}
+	if sawPath.Load() != "/"+officialURL {
+		t.Fatalf("expected mirror path %q, got %v", "/"+officialURL, sawPath.Load())
+	}
+	got, _ := os.ReadFile(hubBin)
+	if !bytes.Equal(got, newBin) {
+		t.Fatalf("expected mirrored binary installed")
+	}
+
+	// 2. Mirror returning tampered bytes fails full-file SHA-256 verification and preserves binary.
+	writeFakeBinary(t, hubBin, origBin)
+	_, err := upd.Apply(context.Background(), ApplyParams{
+		Channel:  "release",
+		Version:  "v0.3.0",
+		AssetURL: tamperedURL,
+		SHA256:   archiveSHA,
+	})
+	if err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("expected sha256 mismatch on tampered mirror bytes, got %v", err)
+	}
+	gotAfterTamper, _ := os.ReadFile(hubBin)
+	if !bytes.Equal(gotAfterTamper, origBin) {
+		t.Fatalf("existing binary must be preserved when mirror returns tampered bytes")
+	}
+
+	// 3. Malicious mirror configurations are rejected by SetNetworkConfig.
+	badMirrors := []string{
+		"http://example.com",
+		"https://user:pass@example.com",
+		"https://example.com/a/../b",
+		"https://127.0.0.1:8443",
+		"https://10.0.0.1",
+		"https://[::1]",
+	}
+	for _, bad := range badMirrors {
+		if err := upd.SetNetworkConfig(NetworkConfig{
+			Mode:      NetworkModeMirror,
+			MirrorURL: bad,
+		}); err == nil {
+			t.Fatalf("expected SetNetworkConfig to reject malicious mirror %q", bad)
+		}
+	}
+}
+
+func TestUpdaterSetNetworkConfigConcurrentSafety(t *testing.T) {
+	upd := New(Options{
+		Role:             RoleAgent,
+		BinaryPath:       filepath.Join(t.TempDir(), "agent-server"),
+		SkipServiceCheck: true,
+	})
+
+	configs := []NetworkConfig{
+		{Mode: NetworkModeDirect},
+		{Mode: NetworkModeProxy, ProxyURL: "http://127.0.0.1:17890"},
+		{Mode: NetworkModeMirror, MirrorURL: "https://mirror.example.com/"},
+		{Mode: NetworkModeProxy, ProxyURL: "socks5h://user:pass@127.0.0.1:1080", NoProxy: "localhost"},
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				cfg := configs[(id+j)%len(configs)]
+				if err := upd.SetNetworkConfig(cfg); err != nil {
+					t.Errorf("SetNetworkConfig failed: %v", err)
+				}
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				got := upd.NetworkConfig()
+				switch got.Mode {
+				case NetworkModeDirect, NetworkModeProxy, NetworkModeMirror:
+				default:
+					t.Errorf("unexpected mode %q", got.Mode)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
