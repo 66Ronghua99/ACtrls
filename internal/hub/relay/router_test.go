@@ -1509,3 +1509,178 @@ func TestRouterCallMachineRPCAndBroadcastEvent(t *testing.T) {
 		t.Fatalf("unexpected snapshot payload: %+v", snap)
 	}
 }
+
+func TestNetworkConfigActionGatingAndRelay(t *testing.T) {
+	if !isKnownAction(protocol.ActionGetMachineNetworkConfig) {
+		t.Fatalf("expected Hub router allowlist to accept %q", protocol.ActionGetMachineNetworkConfig)
+	}
+	if !isKnownAction(protocol.ActionSetMachineNetworkConfig) {
+		t.Fatalf("expected Hub router allowlist to accept %q", protocol.ActionSetMachineNetworkConfig)
+	}
+	if isKnownAction(protocol.ActionSetHubNetworkConfig) {
+		t.Fatalf("expected Hub router allowlist to reject hub-only action %q on machine RPC", protocol.ActionSetHubNetworkConfig)
+	}
+
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "net-box")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	defer agentConn.CloseNow()
+
+	var receivedSetPayload atomic.Value
+	go func() {
+		for {
+			_, raw, err := agentConn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var req protocol.WireFrame
+			if err := json.Unmarshal(raw, &req); err != nil || req.Type != protocol.FrameTypeRPCRequest {
+				continue
+			}
+			var respPayload json.RawMessage
+			switch req.Action {
+			case protocol.ActionGetMachineNetworkConfig:
+				respPayload, _ = json.Marshal(protocol.NetworkAccelConfigView{
+					Mode:            "direct",
+					EffectiveSource: "default",
+				})
+			case protocol.ActionSetMachineNetworkConfig:
+				receivedSetPayload.Store(string(req.Payload))
+				var signedEnv protocol.SignedWriteEnvelope
+				if err := json.Unmarshal(req.Payload, &signedEnv); err != nil {
+					respPayload = json.RawMessage(`{"error":"bad envelope"}`)
+				} else if canon, err := protocol.CanonicalWriteBytes(signedEnv); err == nil && crypto.VerifyBytes(env.ownerPub, canon, signedEnv.OwnerSig) {
+					respPayload, _ = json.Marshal(protocol.NetworkAccelConfigView{
+						Mode:                "proxy",
+						ProxyURL:            "http://proxy.example.com:8080",
+						HasProxyCredentials: true,
+						ApplyToRuntimes:     true,
+						EffectiveSource:     "config",
+						UpdatedAt:           1796220200,
+					})
+				} else {
+					respPayload = json.RawMessage(`{"error":"invalid signature"}`)
+				}
+			default:
+				respPayload = json.RawMessage(`{}`)
+			}
+			respBytes, _ := json.Marshal(protocol.WireFrame{
+				Type:      protocol.FrameTypeRPCResponse,
+				ID:        req.ID,
+				Action:    req.Action,
+				MachineID: machineID,
+				Payload:   respPayload,
+			})
+			if err := agentConn.Write(ctx, websocket.MessageText, respBytes); err != nil {
+				return
+			}
+		}
+	}()
+
+	doRPC := func(body []byte) (*http.Response, protocol.WireFrame) {
+		req, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/api/machines/"+machineID+"/rpc", bytes.NewReader(body))
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("rpc request: %v", err)
+		}
+		defer resp.Body.Close()
+		var wf protocol.WireFrame
+		_ = json.NewDecoder(resp.Body).Decode(&wf)
+		return resp, wf
+	}
+
+	// 1. Hub-only action must be rejected by machine RPC router.
+	hubOnlyBody, _ := json.Marshal(rpcHTTPRequest{
+		Action:  protocol.ActionSetHubNetworkConfig,
+		Payload: json.RawMessage(`{}`),
+	})
+	hubResp, hubFrame := doRPC(hubOnlyBody)
+	if hubResp.StatusCode != http.StatusBadRequest || hubFrame.Error == nil || hubFrame.Error.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected 400 ERR_BAD_REQUEST for %s on machine RPC, got status=%d frame=%+v", protocol.ActionSetHubNetworkConfig, hubResp.StatusCode, hubFrame)
+	}
+
+	// 2. Read RPC get_machine_network_config succeeds without a signed envelope.
+	getBody, _ := json.Marshal(rpcHTTPRequest{
+		Action:  protocol.ActionGetMachineNetworkConfig,
+		Payload: json.RawMessage(`{}`),
+	})
+	getResp, getFrame := doRPC(getBody)
+	if getResp.StatusCode != http.StatusOK || getFrame.Error != nil {
+		t.Fatalf("get_machine_network_config failed: status=%d frame=%+v", getResp.StatusCode, getFrame)
+	}
+	var gotView protocol.NetworkAccelConfigView
+	if err := json.Unmarshal(getFrame.Payload, &gotView); err != nil {
+		t.Fatalf("unmarshal get_machine_network_config payload: %v", err)
+	}
+	if gotView.Mode != "direct" || gotView.EffectiveSource != "default" {
+		t.Fatalf("unexpected get_machine_network_config view: %+v", gotView)
+	}
+
+	// 3. Unsigned set_machine_network_config must be rejected with ERR_INVALID_SIGNATURE.
+	unsignedBody, _ := json.Marshal(rpcHTTPRequest{
+		Action:  protocol.ActionSetMachineNetworkConfig,
+		Payload: json.RawMessage(`{"mode":"proxy","proxy_url":"http://proxy.example.com:8080","apply_to_runtimes":true}`),
+	})
+	unsignedResp, unsignedFrame := doRPC(unsignedBody)
+	if unsignedResp.StatusCode != http.StatusBadRequest || unsignedFrame.Error == nil || unsignedFrame.Error.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected 400 ERR_INVALID_SIGNATURE for unsigned %s, got status=%d frame=%+v", protocol.ActionSetMachineNetworkConfig, unsignedResp.StatusCode, unsignedFrame)
+	}
+
+	// 4. Signed envelope with wrong machine_id or missing signature must be rejected.
+	wrongMachineBody, _ := json.Marshal(rpcHTTPRequest{
+		Action:  protocol.ActionSetMachineNetworkConfig,
+		Payload: json.RawMessage(`{"req_id":"r1","machine_id":"m_other","action":"set_machine_network_config","issued_at":1796220200,"nonce":"n1","owner_sig":"sig","payload":{"mode":"direct","apply_to_runtimes":false}}`),
+	})
+	wrongResp, wrongFrame := doRPC(wrongMachineBody)
+	if wrongResp.StatusCode != http.StatusBadRequest || wrongFrame.Error == nil || wrongFrame.Error.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected 400 ERR_INVALID_SIGNATURE for wrong machine_id, got status=%d frame=%+v", wrongResp.StatusCode, wrongFrame)
+	}
+
+	// 5. Valid signed set_machine_network_config is relayed verbatim without re-marshaling.
+	payloadRaw := json.RawMessage(`{"proxy_url":"http://proxy.example.com:8080","apply_to_runtimes":true,"mode":"proxy"}`)
+	signedEnv := protocol.SignedWriteEnvelope{
+		ReqID:     "req-net-relay",
+		MachineID: machineID,
+		Action:    protocol.ActionSetMachineNetworkConfig,
+		IssuedAt:  time.Now().Unix(),
+		Nonce:     "nonce-net-relay",
+		Payload:   payloadRaw,
+	}
+	canon, err := protocol.CanonicalWriteBytes(signedEnv)
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes: %v", err)
+	}
+	signedEnv.OwnerSig = crypto.SignBytes(env.ownerPriv, canon)
+
+	rawVerbatim := `{"owner_sig":"` + signedEnv.OwnerSig + `","nonce":"` + signedEnv.Nonce + `","issued_at":` +
+		jsonNumber(signedEnv.IssuedAt) + `,"action":"` + protocol.ActionSetMachineNetworkConfig + `","machine_id":"` +
+		machineID + `","req_id":"req-net-relay","payload":` + string(payloadRaw) + `}`
+	setHTTPBody := []byte(`{"action":"` + protocol.ActionSetMachineNetworkConfig + `","payload":` + rawVerbatim + `}`)
+
+	setResp, setFrame := doRPC(setHTTPBody)
+	if setResp.StatusCode != http.StatusOK || setFrame.Error != nil {
+		t.Fatalf("signed set_machine_network_config failed: status=%d frame=%+v", setResp.StatusCode, setFrame)
+	}
+	var updatedView protocol.NetworkAccelConfigView
+	if err := json.Unmarshal(setFrame.Payload, &updatedView); err != nil {
+		t.Fatalf("unmarshal set_machine_network_config payload: %v", err)
+	}
+	if updatedView.Mode != "proxy" || !updatedView.HasProxyCredentials || !updatedView.ApplyToRuntimes {
+		t.Fatalf("unexpected updated NetworkAccelConfigView: %+v", updatedView)
+	}
+	gotVerbatim, _ := receivedSetPayload.Load().(string)
+	if gotVerbatim != rawVerbatim {
+		t.Fatalf("signed write payload was mutated during relay:\ngot:  %s\nwant: %s", gotVerbatim, rawVerbatim)
+	}
+}

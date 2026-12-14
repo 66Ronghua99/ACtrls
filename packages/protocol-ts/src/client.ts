@@ -1,13 +1,19 @@
-import type {
-  CachedSnapshot,
-  ErrorCode,
-  FleetUpdateRequest,
-  FleetUpdateSnapshot,
-  MachineInfo,
-  SessionSummary,
-  SystemUpdatesResponse,
-  SystemVersionResponse,
-  WireFrame,
+import {
+  ActionGetMachineNetworkConfig,
+  ActionSetMachineNetworkConfig,
+  type CachedSnapshot,
+  type ErrorCode,
+  type FleetUpdateRequest,
+  type FleetUpdateSnapshot,
+  type MachineInfo,
+  type NetworkAccelConfigView,
+  type SessionSummary,
+  type SetHubNetworkConfigPayload,
+  type SetMachineNetworkConfigPayload,
+  type SignedWriteEnvelope,
+  type SystemUpdatesResponse,
+  type SystemVersionResponse,
+  type WireFrame,
 } from "./types.js";
 
 const CACHE_IDB_NAME = "actrls_cache_v1";
@@ -271,6 +277,37 @@ export class ACtrlsClient {
     });
     if (!resp.ok) throw new Error(await extractErrorText(resp));
     return (await resp.json()) as FleetUpdateSnapshot | null;
+  }
+
+  async getHubNetworkConfig(signal?: AbortSignal): Promise<NetworkAccelConfigView> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/system/network-config`, {
+      signal,
+    });
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return resp.json();
+  }
+
+  async setHubNetworkConfig(
+    envelope: SignedWriteEnvelope<SetHubNetworkConfigPayload>
+  ): Promise<NetworkAccelConfigView> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/system/network-config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(envelope),
+    });
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return resp.json();
+  }
+
+  async getMachineNetworkConfig(machineId: string): Promise<WireFrame<NetworkAccelConfigView>> {
+    return this.rpc<NetworkAccelConfigView>(machineId, ActionGetMachineNetworkConfig, {});
+  }
+
+  async setMachineNetworkConfig(
+    machineId: string,
+    envelope: SignedWriteEnvelope<SetMachineNetworkConfigPayload>
+  ): Promise<WireFrame<NetworkAccelConfigView>> {
+    return this.rpc<NetworkAccelConfigView>(machineId, ActionSetMachineNetworkConfig, envelope);
   }
 
   async checkHealthz(signal?: AbortSignal): Promise<boolean> {

@@ -877,3 +877,39 @@ export interface FleetUpdateSnapshot {
   hub?: FleetNodeProgress;
   machines: FleetNodeProgress[];
 }
+
+// ---- Network Acceleration Config ----
+
+export const ActionGetMachineNetworkConfig = "get_machine_network_config" as const;
+export const ActionSetMachineNetworkConfig = "set_machine_network_config" as const;
+export const ActionSetHubNetworkConfig = "set_hub_network_config" as const;
+
+export type NetworkAccelMode = "direct" | "proxy" | "mirror";
+export type NetworkAccelSource = "config" | "store" | "flag" | "env" | "default";
+
+export interface NetworkAccelConfigView {
+  mode: NetworkAccelMode;
+  proxy_url?: string;
+  has_proxy_credentials?: boolean;
+  mirror_url?: string;
+  no_proxy?: string;
+  apply_to_runtimes?: boolean;
+  effective_source?: NetworkAccelSource;
+  updated_at?: number;
+}
+
+export interface SetMachineNetworkConfigPayload {
+  mode: NetworkAccelMode;
+  proxy_url?: string;
+  preserve_proxy_credentials?: boolean;
+  mirror_url?: string;
+  no_proxy?: string;
+  apply_to_runtimes: boolean;
+}
+
+export interface SetHubNetworkConfigPayload {
+  mode: NetworkAccelMode;
+  proxy_url?: string;
+  preserve_proxy_credentials?: boolean;
+  mirror_url?: string;
+}

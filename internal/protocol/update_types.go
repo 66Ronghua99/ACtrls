@@ -135,3 +135,37 @@ type FleetUpdateSnapshot struct {
 	Hub                  *FleetNodeProgress  `json:"hub,omitempty"`
 	Machines             []FleetNodeProgress `json:"machines"`
 }
+
+// NetworkAccelConfigView is the redacted, safe-to-display network acceleration
+// configuration returned by both Hub (GET/PUT /api/system/network-config) and
+// agent-server (get_machine_network_config / set_machine_network_config).
+// Stored proxy credentials are never returned in plaintext.
+type NetworkAccelConfigView struct {
+	Mode                string `json:"mode"` // "direct" | "proxy" | "mirror"
+	ProxyURL            string `json:"proxy_url,omitempty"`
+	HasProxyCredentials bool   `json:"has_proxy_credentials,omitempty"`
+	MirrorURL           string `json:"mirror_url,omitempty"`
+	NoProxy             string `json:"no_proxy,omitempty"`
+	ApplyToRuntimes     bool   `json:"apply_to_runtimes,omitempty"`
+	EffectiveSource     string `json:"effective_source,omitempty"` // "config" | "store" | "flag" | "env" | "default"
+	UpdatedAt           int64  `json:"updated_at,omitempty"`
+}
+
+// SetMachineNetworkConfigPayload is the Ed25519-signed write payload for ActionSetMachineNetworkConfig.
+type SetMachineNetworkConfigPayload struct {
+	Mode                     string `json:"mode"`
+	ProxyURL                 string `json:"proxy_url,omitempty"`
+	PreserveProxyCredentials bool   `json:"preserve_proxy_credentials,omitempty"`
+	MirrorURL                string `json:"mirror_url,omitempty"`
+	NoProxy                  string `json:"no_proxy,omitempty"`
+	ApplyToRuntimes          bool   `json:"apply_to_runtimes"`
+}
+
+// SetHubNetworkConfigPayload is the Ed25519-signed write payload for ActionSetHubNetworkConfig
+// (signed with machine_id="hub" and action="set_hub_network_config").
+type SetHubNetworkConfigPayload struct {
+	Mode                     string `json:"mode"`
+	ProxyURL                 string `json:"proxy_url,omitempty"`
+	PreserveProxyCredentials bool   `json:"preserve_proxy_credentials,omitempty"`
+	MirrorURL                string `json:"mirror_url,omitempty"`
+}
