@@ -44,6 +44,9 @@ type acpSessionMeta struct {
 	commands         []protocol.SlashCommand
 	activeTurn       bool
 	turnID           string
+	cancelledTurnID  string
+	lastRetryEmit    time.Time
+	lastRetryLabel   string
 }
 
 // ACPDriver implements Driver for any ACP v1 stdio JSON-RPC CLI (agy, omp, kimi-code).
@@ -156,6 +159,7 @@ func (d *ACPDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (*j
 	conn, err := startJSONRPCProcess(d.baseCtx, bin, d.opts.ACPArgs, "", d.opts.ExtraEnv, rpcHandlers{
 		OnRequest:      d.handleServerRequest,
 		OnNotification: d.handleNotification,
+		OnStderrLine:   d.handleStderrLine,
 		OnExit:         d.handleConnExit,
 	})
 	if err != nil {
@@ -895,6 +899,8 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 	}
 	meta.activeTurn = true
 	meta.turnID = turnID
+	meta.cancelledTurnID = ""
+	meta.lastRetryLabel = ""
 	d.mu.Unlock()
 
 	promptBlocks := buildACPPromptBlocks(input, caps)
@@ -910,15 +916,26 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 
 		d.mu.Lock()
 		isCurrent := false
+		wasCancelled := false
 		if cur, exists := d.sessions[sessionID]; exists && cur.turnID == turnID {
 			cur.activeTurn = false
 			isCurrent = true
+			wasCancelled = cur.cancelledTurnID == turnID
 		}
 		cb := d.cb
 		d.mu.Unlock()
 
+		var turnErr error
+		if !wasCancelled {
+			if callErr != nil {
+				turnErr = enrichACPJSONRPCError(callErr)
+			} else if resErr := parseACPPromptResultError(promptRes); resErr != nil {
+				turnErr = resErr
+			}
+		}
+
 		if isCurrent && cb.OnTurnFinished != nil {
-			cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, turnID, callErr)
+			cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, turnID, turnErr)
 		}
 	}()
 	return nil
@@ -985,6 +1002,9 @@ func (d *ACPDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	conn := d.conn
 	meta := d.sessions[sessionID]
 	hasActiveTurn := meta != nil && meta.activeTurn
+	if hasActiveTurn {
+		meta.cancelledTurnID = meta.turnID
+	}
 	for id, pr := range d.pending {
 		if pr.sessionID == sessionID {
 			delete(d.pending, id)
@@ -1183,6 +1203,50 @@ func (d *ACPDriver) bestCachedCommandsLocked() []protocol.SlashCommand {
 // --- Incoming ACP Notifications & Server Requests ---
 
 func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
+	if method == "session/error" || method == "error" {
+		var p struct {
+			SessionID      string          `json:"sessionId"`
+			SessionIDSnake string          `json:"session_id"`
+			WillRetry      *bool           `json:"willRetry"`
+			WillRetrySnake *bool           `json:"will_retry"`
+			Message        string          `json:"message"`
+			Reason         string          `json:"reason"`
+			Error          json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(params, &p) != nil {
+			return
+		}
+		sid := strings.TrimSpace(firstNonEmpty(p.SessionID, p.SessionIDSnake))
+		if sid == "" {
+			return
+		}
+		d.mu.Lock()
+		cb := d.cb
+		d.mu.Unlock()
+		if cb.OnActivity == nil {
+			return
+		}
+		willRetry := false
+		if p.WillRetry != nil {
+			willRetry = *p.WillRetry
+		} else if p.WillRetrySnake != nil {
+			willRetry = *p.WillRetrySnake
+		}
+		detail := protocol.ExtractSanitizedError(p.Error, p.Message, p.Reason)
+		phase := "error"
+		label := detail
+		if willRetry {
+			phase = "retrying"
+			label = formatRetryActivityLabel(detail)
+		} else if label == "" {
+			label = "Agent encountered an error"
+		}
+		cb.OnActivity(SessionKey{AgentType: d.opts.AgentType, SessionID: sid}, protocol.LiveActivity{
+			Phase: phase,
+			Label: label,
+		})
+		return
+	}
 	if method != "session/update" {
 		return
 	}
@@ -1197,6 +1261,13 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 			Title             string                `json:"title"`
 			Kind              string                `json:"kind"`
 			Status            string                `json:"status"`
+			Message           string                `json:"message"`
+			Reason            string                `json:"reason"`
+			Error             json.RawMessage       `json:"error"`
+			Attempt           int                   `json:"attempt"`
+			MaxAttempts       int                   `json:"maxAttempts"`
+			WillRetry         *bool                 `json:"willRetry"`
+			WillRetrySnake    *bool                 `json:"will_retry"`
 			CurrentModeID     string                `json:"currentModeId"`
 			ConfigOptions     []acpConfigOption     `json:"configOptions"`
 			AvailableCommands []acpAvailableCommand `json:"availableCommands"`
@@ -1238,6 +1309,53 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 				label = string([]rune(label)[:72]) + "..."
 			}
 			cb.OnActivity(key, protocol.LiveActivity{Phase: "tool", Label: label})
+		}
+	case "retry", "retrying":
+		if cb.OnActivity != nil {
+			detail := protocol.ExtractSanitizedError(payload.Update.Error, payload.Update.Message, payload.Update.Reason, payload.Update.Title)
+			if payload.Update.Attempt > 0 {
+				attemptTag := fmt.Sprintf("attempt %d", payload.Update.Attempt)
+				if payload.Update.MaxAttempts > 0 {
+					attemptTag = fmt.Sprintf("attempt %d/%d", payload.Update.Attempt, payload.Update.MaxAttempts)
+				}
+				if detail != "" {
+					detail = fmt.Sprintf("Retrying (%s): %s", attemptTag, detail)
+				} else {
+					detail = fmt.Sprintf("Network error, retrying (%s)...", attemptTag)
+				}
+			}
+			cb.OnActivity(key, protocol.LiveActivity{
+				Phase: "retrying",
+				Label: formatRetryActivityLabel(detail),
+			})
+		}
+	case "error", "turn_error", "agent_error", "status_update":
+		if cb.OnActivity != nil {
+			willRetry := false
+			if payload.Update.WillRetry != nil {
+				willRetry = *payload.Update.WillRetry
+			} else if payload.Update.WillRetrySnake != nil {
+				willRetry = *payload.Update.WillRetrySnake
+			}
+			statusLower := strings.ToLower(strings.TrimSpace(payload.Update.Status))
+			if statusLower == "retry" || statusLower == "retrying" {
+				willRetry = true
+			}
+			detail := protocol.ExtractSanitizedError(payload.Update.Error, payload.Update.Message, payload.Update.Reason, payload.Update.Title)
+			if willRetry {
+				cb.OnActivity(key, protocol.LiveActivity{
+					Phase: "retrying",
+					Label: formatRetryActivityLabel(detail),
+				})
+			} else if payload.Update.SessionUpdate != "status_update" || statusLower == "error" || statusLower == "failed" {
+				if detail == "" {
+					detail = "Agent encountered an error"
+				}
+				cb.OnActivity(key, protocol.LiveActivity{
+					Phase: "error",
+					Label: detail,
+				})
+			}
 		}
 	case "config_option_update":
 		if len(payload.Update.ConfigOptions) > 0 {

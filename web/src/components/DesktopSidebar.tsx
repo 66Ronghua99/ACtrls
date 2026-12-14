@@ -150,6 +150,16 @@ export function DesktopSidebar({
                     <span className="sr-only">{group.waitingCount} waiting for input</span>
                   </span>
                 )}
+                {group.errorCount > 0 && (
+                  <span
+                    title={`${group.errorCount} interrupted by error`}
+                    className="inline-flex items-center gap-0.5 tabular-nums text-[10px] font-medium text-rose-400"
+                  >
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-rose-400" />
+                    <span>{group.errorCount}</span>
+                    <span className="sr-only">error</span>
+                  </span>
+                )}
                 {group.runningCount > 0 && (
                   <span
                     title={`${group.runningCount} running`}
@@ -202,6 +212,7 @@ export function DesktopSidebar({
                   <button
                     key={sKey}
                     type="button"
+                    title={s.status === "error" && s.last_error ? s.last_error : undefined}
                     onClick={() => onSelectSession(s)}
                     className={`relative w-full flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left transition ${
                       isSelected
@@ -352,6 +363,7 @@ export function DesktopSidebar({
                   <button
                     key={key}
                     type="button"
+                    title={s.status === "error" && s.last_error ? s.last_error : undefined}
                     onClick={() => onSelectSession(s)}
                     className={`relative w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${
                       isSelected

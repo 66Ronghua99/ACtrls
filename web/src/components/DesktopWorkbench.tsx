@@ -355,7 +355,10 @@ export function DesktopWorkbench({
   const unreadByMachine = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const s of sessions) {
-      if (!s.is_automated && (s.has_unread || s.status === "waiting_input")) {
+      if (
+        !s.is_automated &&
+        (s.has_unread || s.status === "waiting_input" || s.status === "error")
+      ) {
         counts[s.machine_id] = (counts[s.machine_id] ?? 0) + 1;
       }
     }

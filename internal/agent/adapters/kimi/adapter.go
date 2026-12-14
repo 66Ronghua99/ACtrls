@@ -202,6 +202,10 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 	}
 	if state.hasOpenTurn && !rec.IsAutomated && info != nil && now.Sub(info.ModTime()) <= runningStaleWindow {
 		rec.Status = "running"
+	} else if state.hasUnrecoveredErr {
+		rec.Status = "error"
+		rec.LastError = state.lastErr
+		rec.LastErrorAt = state.lastErrAt
 	} else {
 		rec.Status = "idle"
 	}
@@ -209,9 +213,12 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 }
 
 type kimiParseState struct {
-	lastTurnPrompt   string
-	lastLoopStepUUID string
-	hasOpenTurn      bool
+	lastTurnPrompt    string
+	lastLoopStepUUID  string
+	hasOpenTurn       bool
+	hasUnrecoveredErr bool
+	lastErr           string
+	lastErrAt         int64
 }
 
 func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *kimiParseState) {
@@ -221,6 +228,8 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 		Input   json.RawMessage `json:"input"`
 		Message json.RawMessage `json:"message"`
 		Event   json.RawMessage `json:"event"`
+		Error   json.RawMessage `json:"error"`
+		Reason  string          `json:"reason"`
 	}
 	if json.Unmarshal([]byte(line), &row) != nil {
 		return
@@ -236,10 +245,19 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 		state.lastLoopStepUUID = ""
 		state.lastTurnPrompt = text
 		state.hasOpenTurn = true
+		state.hasUnrecoveredErr = false
+		state.lastErr = ""
+		state.lastErrAt = 0
 		appendKimiMessage(rec, seq, "user", text, ts)
 
-	case "turn.end", "turn.complete", "turn.aborted", "turn.error":
+	case "turn.end", "turn.complete", "turn.aborted":
 		state.hasOpenTurn = false
+
+	case "turn.error":
+		state.hasOpenTurn = false
+		state.hasUnrecoveredErr = true
+		state.lastErr = protocol.ExtractSanitizedError(row.Error, extractKimiErrorString(row.Message), row.Reason, "Agent turn failed")
+		state.lastErrAt = ts
 
 	case "context.append_message":
 		var msg struct {
@@ -263,6 +281,9 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 				return
 			}
 			state.hasOpenTurn = true
+			state.hasUnrecoveredErr = false
+			state.lastErr = ""
+			state.lastErrAt = 0
 			if state.lastTurnPrompt != "" && text == state.lastTurnPrompt {
 				state.lastTurnPrompt = ""
 				return // avoid duplicating prompt already emitted by turn.prompt
@@ -281,13 +302,19 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 		if text == "" {
 			return
 		}
+		state.hasUnrecoveredErr = false
+		state.lastErr = ""
+		state.lastErrAt = 0
 		state.lastLoopStepUUID = ""
 		appendKimiMessage(rec, seq, "assistant", text, ts)
 
 	case "context.append_loop_event":
 		var ev struct {
-			Type     string `json:"type"`
-			StepUUID string `json:"stepUuid"`
+			Type     string          `json:"type"`
+			StepUUID string          `json:"stepUuid"`
+			Error    json.RawMessage `json:"error"`
+			Message  string          `json:"message"`
+			Reason   string          `json:"reason"`
 			Part     struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
@@ -297,8 +324,14 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 			return
 		}
 		switch ev.Type {
-		case "turn.end", "turn.complete", "turn.aborted", "turn.error":
+		case "turn.end", "turn.complete", "turn.aborted":
 			state.hasOpenTurn = false
+			return
+		case "turn.error":
+			state.hasOpenTurn = false
+			state.hasUnrecoveredErr = true
+			state.lastErr = protocol.ExtractSanitizedError(ev.Error, ev.Message, ev.Reason, "Agent turn failed")
+			state.lastErrAt = ts
 			return
 		case "tool.call", "tool.result", "step.start":
 			state.hasOpenTurn = true
@@ -312,6 +345,9 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 				return
 			}
 			state.lastTurnPrompt = ""
+			state.hasUnrecoveredErr = false
+			state.lastErr = ""
+			state.lastErrAt = 0
 			if ev.StepUUID != "" && ev.StepUUID == state.lastLoopStepUUID && len(rec.Messages) > 0 && rec.Messages[len(rec.Messages)-1].Role == "assistant" {
 				last := &rec.Messages[len(rec.Messages)-1]
 				last.Markdown = strings.TrimSpace(last.Markdown + "\n\n" + text)
@@ -323,6 +359,14 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 			appendKimiMessage(rec, seq, "assistant", text, ts)
 		}
 	}
+}
+
+func extractKimiErrorString(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	return ""
 }
 
 func appendKimiMessage(rec *adapters.SessionRecord, seq *int64, role, text string, ts int64) {

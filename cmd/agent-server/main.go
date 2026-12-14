@@ -292,7 +292,9 @@ func runServe(args []string) {
 		},
 		OnTurnFinished: func(evCtx context.Context, agentType, sessionID string, turnErr error) {
 			if turnErr != nil {
-				mgr.MarkNativeTurnFailed(evCtx, agentType, sessionID)
+				mgr.MarkNativeTurnFailed(evCtx, agentType, sessionID, turnErr.Error())
+			} else {
+				mgr.ClearNativeTurnError(agentType, sessionID)
 			}
 			mgr.TriggerScan(evCtx)
 		},
