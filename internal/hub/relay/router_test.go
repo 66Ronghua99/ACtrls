@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -1507,5 +1508,317 @@ func TestRouterCallMachineRPCAndBroadcastEvent(t *testing.T) {
 	}
 	if snap.RolloutID != "rollout_test" || snap.Version != "v0.2.0" {
 		t.Fatalf("unexpected snapshot payload: %+v", snap)
+	}
+}
+
+func dialAndAuthAgentWithOpts(
+	t *testing.T,
+	ctx context.Context,
+	srvURL, machineID string,
+	priv ed25519.PrivateKey,
+	dialOpts *websocket.DialOptions,
+) (*websocket.Conn, *http.Response, error) {
+	t.Helper()
+	wsURL := "ws" + strings.TrimPrefix(srvURL, "http") + "/ws/agent"
+	conn, resp, err := websocket.Dial(ctx, wsURL, dialOpts)
+	if err != nil {
+		return nil, resp, err
+	}
+	conn.SetReadLimit(agentReadLimit)
+
+	_, rawChal, err := conn.Read(ctx)
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, resp, err
+	}
+	var chalFrame protocol.WireFrame
+	if err := json.Unmarshal(rawChal, &chalFrame); err != nil {
+		_ = conn.CloseNow()
+		return nil, resp, err
+	}
+	var chal protocol.AuthChallenge
+	if err := json.Unmarshal(chalFrame.Payload, &chal); err != nil {
+		_ = conn.CloseNow()
+		return nil, resp, err
+	}
+
+	sig := crypto.SignBytes(priv, crypto.ChallengeMessage(machineID, chal.Nonce, chal.Timestamp))
+	arPayload, _ := json.Marshal(protocol.AuthResponse{
+		MachineID: machineID,
+		Nonce:     chal.Nonce,
+		Timestamp: chal.Timestamp,
+		Signature: sig,
+	})
+	arBytes, _ := json.Marshal(protocol.WireFrame{Type: protocol.FrameTypeAuthResponse, Payload: arPayload})
+	if err := conn.Write(ctx, websocket.MessageText, arBytes); err != nil {
+		_ = conn.CloseNow()
+		return nil, resp, err
+	}
+
+	_, rawOK, err := conn.Read(ctx)
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, resp, err
+	}
+	var okFrame protocol.WireFrame
+	if err := json.Unmarshal(rawOK, &okFrame); err != nil {
+		_ = conn.CloseNow()
+		return nil, resp, err
+	}
+	if okFrame.Type != protocol.FrameTypeAuthOK || okFrame.MachineID != machineID {
+		_ = conn.CloseNow()
+		return nil, resp, context.Canceled
+	}
+	return conn, resp, nil
+}
+
+func TestAgentWSCompressionLargePayloadHeartbeatAndBackwardCompat(t *testing.T) {
+	if wsPingInterval != 25*time.Second || wsPingTimeout != 20*time.Second || agentWriteTimeout != 20*time.Second {
+		t.Fatalf("unexpected hub relay timeout constants: wsPingInterval=%v wsPingTimeout=%v agentWriteTimeout=%v", wsPingInterval, wsPingTimeout, agentWriteTimeout)
+	}
+
+	// Build a ~280KB JSON payload resembling a large list_sessions_summary response.
+	type sessionEntry struct {
+		SessionID string `json:"session_id"`
+		Title     string `json:"title"`
+		Status    string `json:"status"`
+	}
+	entries := make([]sessionEntry, 1200)
+	pad := strings.Repeat("compressible-hub-relay-payload-", 6)
+	for i := range entries {
+		entries[i] = sessionEntry{
+			SessionID: fmt.Sprintf("sess-%04d", i),
+			Title:     fmt.Sprintf("Task %d %s", i, pad),
+			Status:    "idle",
+		}
+	}
+	largePayload, err := json.Marshal(map[string]any{"sessions": entries})
+	if err != nil {
+		t.Fatalf("marshal large payload: %v", err)
+	}
+	if len(largePayload) < 260*1024 {
+		t.Fatalf("expected test payload >= 260KB, got %d", len(largePayload))
+	}
+
+	runCase := func(t *testing.T, mode websocket.CompressionMode, wantDeflate bool) {
+		env := newTestHubEnv(t)
+		env.rt.wsPingIntervalOverride = 60 * time.Millisecond
+		env.rt.wsPingTimeoutOverride = 500 * time.Millisecond
+
+		cookies := env.loginOwner(t)
+		machineID, _, mPriv := env.enrollMachine(t, cookies, "comp-agent")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		agentConn, resp, err := dialAndAuthAgentWithOpts(t, ctx, env.srv.URL, machineID, mPriv, &websocket.DialOptions{
+			CompressionMode: mode,
+		})
+		if err != nil {
+			t.Fatalf("dialAndAuthAgentWithOpts: %v", err)
+		}
+		defer agentConn.CloseNow()
+
+		ext := resp.Header.Get("Sec-WebSocket-Extensions")
+		gotDeflate := strings.Contains(ext, "permessage-deflate")
+		if gotDeflate != wantDeflate {
+			t.Fatalf("Sec-WebSocket-Extensions=%q: got deflate=%v, want %v", ext, gotDeflate, wantDeflate)
+		}
+		if wantDeflate && (!strings.Contains(ext, "server_no_context_takeover") || !strings.Contains(ext, "client_no_context_takeover")) {
+			t.Fatalf("expected no_context_takeover parameters in Sec-WebSocket-Extensions=%q", ext)
+		}
+
+		loopDone := make(chan error, 1)
+		go func() {
+			for {
+				_, raw, rErr := agentConn.Read(ctx)
+				if rErr != nil {
+					loopDone <- rErr
+					return
+				}
+				var req protocol.WireFrame
+				if err := json.Unmarshal(raw, &req); err != nil || req.Type != protocol.FrameTypeRPCRequest {
+					continue
+				}
+				respBytes, _ := json.Marshal(protocol.WireFrame{
+					Type:      protocol.FrameTypeRPCResponse,
+					ID:        req.ID,
+					Action:    req.Action,
+					MachineID: machineID,
+					Payload:   largePayload,
+				})
+				if wErr := agentConn.Write(ctx, websocket.MessageText, respBytes); wErr != nil {
+					loopDone <- wErr
+					return
+				}
+			}
+		}()
+
+		doLargeRPC := func() {
+			t.Helper()
+			body, _ := json.Marshal(rpcHTTPRequest{
+				Action:  protocol.ActionListSessions,
+				Payload: json.RawMessage(`{}`),
+			})
+			req, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/api/machines/"+machineID+"/rpc", bytes.NewReader(body))
+			for _, c := range cookies {
+				req.AddCookie(c)
+			}
+			httpResp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("RPC request: %v", err)
+			}
+			defer httpResp.Body.Close()
+			if httpResp.StatusCode != http.StatusOK {
+				t.Fatalf("RPC status: got %d, want 200", httpResp.StatusCode)
+			}
+			var wf protocol.WireFrame
+			if err := json.NewDecoder(httpResp.Body).Decode(&wf); err != nil {
+				t.Fatalf("decode RPC response: %v", err)
+			}
+			if wf.Error != nil || !bytes.Equal(wf.Payload, largePayload) {
+				t.Fatalf("large RPC payload mismatch: rpcErr=%+v gotLen=%d wantLen=%d", wf.Error, len(wf.Payload), len(largePayload))
+			}
+		}
+
+		doLargeRPC()
+		// Wait across multiple Hub heartbeat Ping/Pong cycles (60ms interval).
+		time.Sleep(200 * time.Millisecond)
+		doLargeRPC()
+
+		select {
+		case loopErr := <-loopDone:
+			t.Fatalf("agent websocket unexpectedly closed during heartbeat/large-payload test: %v", loopErr)
+		default:
+		}
+	}
+
+	t.Run("compressed_no_context_takeover", func(t *testing.T) {
+		runCase(t, websocket.CompressionNoContextTakeover, true)
+	})
+	t.Run("backward_compat_uncompressed_agent", func(t *testing.T) {
+		runCase(t, websocket.CompressionDisabled, false)
+	})
+	t.Run("compressed_pre_auth_read_limit_still_enforced", func(t *testing.T) {
+		env := newTestHubEnv(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		wsURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/agent"
+		conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			CompressionMode: websocket.CompressionNoContextTakeover,
+		})
+		if err != nil {
+			t.Fatalf("dial /ws/agent: %v", err)
+		}
+		defer conn.CloseNow()
+
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Fatalf("read challenge: %v", err)
+		}
+		// Highly compressible 8192-byte payload still exceeds 4096-byte decompressed pre-auth limit.
+		oversized := bytes.Repeat([]byte("A"), 8192)
+		_ = conn.Write(ctx, websocket.MessageText, oversized)
+		if _, _, err := conn.Read(ctx); err == nil {
+			t.Fatalf("expected compressed oversized pre-auth frame to be rejected")
+		}
+	})
+}
+
+func TestClientWSCompressionAndOriginEnforcement(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	clientWSURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/client"
+	makeHeader := func(origin string) http.Header {
+		h := http.Header{}
+		for _, c := range cookies {
+			h.Add("Cookie", c.Name+"="+c.Value)
+		}
+		if origin != "" {
+			h.Set("Origin", origin)
+		}
+		return h
+	}
+
+	// 1. Cross-origin and malformed Origin headers must still be rejected (403) even with compression requested.
+	for _, badOrigin := range []string{"https://evil.example", "://malformed-origin", "https://"} {
+		conn, resp, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{
+			HTTPHeader:      makeHeader(badOrigin),
+			CompressionMode: websocket.CompressionNoContextTakeover,
+		})
+		if err == nil {
+			_ = conn.CloseNow()
+			t.Fatalf("expected /ws/client with bad Origin %q to be rejected", badOrigin)
+		}
+		if resp == nil || resp.StatusCode != http.StatusForbidden {
+			var code int
+			if resp != nil {
+				code = resp.StatusCode
+			}
+			t.Fatalf("expected 403 Forbidden for Origin %q, got %d (err=%v)", badOrigin, code, err)
+		}
+	}
+
+	// 2. Valid same-origin client with CompressionNoContextTakeover negotiates permessage-deflate and receives large events.
+	compConn, compResp, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{
+		HTTPHeader:      makeHeader(env.srv.URL),
+		CompressionMode: websocket.CompressionNoContextTakeover,
+	})
+	if err != nil {
+		t.Fatalf("dial compressed /ws/client: %v", err)
+	}
+	defer compConn.CloseNow()
+	if ext := compResp.Header.Get("Sec-WebSocket-Extensions"); !strings.Contains(ext, "permessage-deflate") {
+		t.Fatalf("expected /ws/client to negotiate permessage-deflate, got %q", ext)
+	}
+
+	// 3. Valid same-origin legacy client with CompressionDisabled works cleanly without permessage-deflate.
+	plainConn, plainResp, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{
+		HTTPHeader:      makeHeader(env.srv.URL),
+		CompressionMode: websocket.CompressionDisabled,
+	})
+	if err != nil {
+		t.Fatalf("dial uncompressed /ws/client: %v", err)
+	}
+	defer plainConn.CloseNow()
+	if ext := plainResp.Header.Get("Sec-WebSocket-Extensions"); strings.Contains(ext, "permessage-deflate") {
+		t.Fatalf("expected uncompressed /ws/client not to negotiate permessage-deflate, got %q", ext)
+	}
+
+	// Wait for both clients to register.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		env.rt.mu.RLock()
+		n := len(env.rt.clients)
+		env.rt.mu.RUnlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Broadcast an event > 2KB (above the 512B permessage-deflate threshold) and verify both clients receive it intact.
+	largeMarker := strings.Repeat("compressed-client-event-", 120)
+	delivered := env.rt.BroadcastEvent("session.updated", map[string]any{"detail": largeMarker})
+	if delivered != 2 {
+		t.Fatalf("expected BroadcastEvent to deliver to 2 clients, got %d", delivered)
+	}
+
+	for name, c := range map[string]*websocket.Conn{"compressed": compConn, "uncompressed": plainConn} {
+		_, raw, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("%s client read failed: %v", name, err)
+		}
+		var ev protocol.WireFrame
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatalf("%s client unmarshal failed: %v", name, err)
+		}
+		if ev.Action != "session.updated" || !strings.Contains(string(ev.Payload), largeMarker) {
+			t.Fatalf("%s client received unexpected frame: action=%q payloadLen=%d", name, ev.Action, len(ev.Payload))
+		}
 	}
 }
