@@ -3,7 +3,17 @@ import { canonicalWriteBytes } from "./canonical.js";
 import { ACtrlsClient } from "./client.js";
 import { parseProjectFileLink } from "./markdownLinks.js";
 import { VaultKeyManager } from "./signer.js";
-import type { FleetUpdateRequest, SelfUpdateRequest } from "./types.js";
+import {
+  ActionHubSelfUpdate,
+  ActionSelfUpdate,
+  ErrUpdateInProgress,
+  EventFleetUpdateProgress,
+  type FleetUpdateRequest,
+  type FleetUpdateSnapshot,
+  type SelfUpdateRequest,
+  type SystemUpdatesResponse,
+  type SystemVersionResponse,
+} from "./types.js";
 
 // Cross-check vectors generated directly from Go internal/crypto/ed25519.go
 // DeriveOwnerKeyFromPassphrase("my-strong-vault-pass", []byte("0123456789abcdef"))
@@ -949,8 +959,8 @@ describe("self-update & fleet rollout signed write canonicalization", () => {
       false,
       GO_VECTOR_PUBKEY_B64
     );
-    const signedAgent = await vm.signWriteEnvelope("m-01", "self_update", agentPayload);
-    const signedHub = await vm.signWriteEnvelope("hub", "hub_self_update", hubPayload);
+    const signedAgent = await vm.signWriteEnvelope("m-01", ActionSelfUpdate, agentPayload);
+    const signedHub = await vm.signWriteEnvelope("hub", ActionHubSelfUpdate, hubPayload);
 
     const fleetReq: FleetUpdateRequest = {
       channel: "release",
@@ -966,6 +976,8 @@ describe("self-update & fleet rollout signed write canonicalization", () => {
     expect(roundTrip.hub_command?.machine_id).toBe("hub");
     expect(roundTrip.machine_commands?.[0].command.action).toBe("self_update");
     expect(roundTrip.machine_commands?.[0].command.owner_sig.length).toBeGreaterThan(20);
+    expect(EventFleetUpdateProgress).toBe("system.fleet_update");
+    expect(ErrUpdateInProgress).toBe("ERR_UPDATE_IN_PROGRESS");
 
     // Verify signed envelopes against Go vector Ed25519 public key
     const goPubKey = await crypto.subtle.importKey(
@@ -985,5 +997,194 @@ describe("self-update & fleet rollout signed write canonicalization", () => {
       );
       expect(verified).toBe(true);
     }
+  });
+});
+
+describe("ACtrlsClient system update & fleet rollout endpoints", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("fetches system version, release/dev updates, fleet rollout status, starts rollout, and checks healthz", async () => {
+    const client = new ACtrlsClient("https://hub.example.com");
+
+    const versionPayload: SystemVersionResponse = {
+      version: "v0.1.0",
+      channel: "release",
+      commit: "aaaa111122223333444455556666777788889999",
+      short_commit: "aaaa111",
+      build_time: "2026-12-14T00:00:00Z",
+      os: "linux",
+      arch: "amd64",
+      eligible: true,
+    };
+
+    const updatesPayload: SystemUpdatesResponse = {
+      channel: "dev",
+      available: true,
+      checked_at: 1796220200,
+      manifest: {
+        schema_version: 1,
+        channel: "dev",
+        version: "dev-20261214-bbbb222",
+        tag: "dev-latest",
+        commit: "bbbb222233334444555566667777888899990000",
+        short_commit: "bbbb222",
+        built_at: "2026-12-14T12:00:00Z",
+        artifacts: {},
+      },
+      commits_since_current: [
+        { sha: "bbbb222", type: "feat", subject: "feat(web): add fleet updates", date: "2026-12-14T11:00:00Z" },
+      ],
+      hub: {
+        role: "hub",
+        name: "Hub",
+        online: true,
+        version: "v0.1.0",
+        channel: "release",
+        os: "linux",
+        arch: "amd64",
+        update_available: true,
+        eligible: true,
+      },
+      machines: [],
+    };
+
+    const rolloutSnap: FleetUpdateSnapshot = {
+      rollout_id: "rollout_1234567890ab",
+      channel: "dev",
+      version: "dev-20261214-bbbb222",
+      commit: "bbbb222233334444555566667777888899990000",
+      status: "running",
+      continue_on_agent_error: true,
+      started_at: 1796220210,
+      updated_at: 1796220210,
+      hub: {
+        role: "hub",
+        name: "Hub",
+        status: "pending",
+        previous_version: "v0.1.0",
+        target_version: "dev-20261214-bbbb222",
+        updated_at: 1796220210,
+      },
+      machines: [],
+    };
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(versionPayload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(updatesPayload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(rolloutSnap), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(rolloutSnap), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response("null", {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }))
+      .mockResolvedValueOnce(new Response("down", { status: 503 }))
+      .mockRejectedValueOnce(new Error("ECONNREFUSED"));
+
+    await expect(client.getSystemVersion()).resolves.toEqual(versionPayload);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://hub.example.com/api/system/version");
+
+    await expect(client.getSystemUpdates("dev", true)).resolves.toEqual(updatesPayload);
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe(
+      "https://hub.example.com/api/system/updates?channel=dev&refresh=1"
+    );
+
+    const req: FleetUpdateRequest = {
+      channel: "dev",
+      version: "dev-20261214-bbbb222",
+      commit: "bbbb222233334444555566667777888899990000",
+      continue_on_agent_error: true,
+    };
+    await expect(client.startFleetUpdate(req)).resolves.toEqual(rolloutSnap);
+    expect(fetchSpy.mock.calls[2]?.[0]).toBe("https://hub.example.com/api/system/fleet-update");
+    expect(fetchSpy.mock.calls[2]?.[1]?.method).toBe("POST");
+
+    await expect(client.getFleetUpdateStatus()).resolves.toEqual(rolloutSnap);
+    expect(fetchSpy.mock.calls[3]?.[0]).toBe(
+      "https://hub.example.com/api/system/fleet-update/status"
+    );
+    await expect(client.getFleetUpdateStatus()).resolves.toBeNull();
+
+    await expect(client.checkHealthz()).resolves.toBe(true);
+    expect(fetchSpy.mock.calls[5]?.[0]).toBe("https://hub.example.com/healthz");
+    await expect(client.checkHealthz()).resolves.toBe(false);
+    await expect(client.checkHealthz()).resolves.toBe(false);
+  });
+
+  it("surfaces 409 ERR_UPDATE_IN_PROGRESS and structured RPC error codes cleanly", async () => {
+    const client = new ACtrlsClient("https://hub.example.com");
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: "ERR_UPDATE_IN_PROGRESS",
+            error: "a fleet update rollout is already in progress",
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: "conflict without explicit code",
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: "ERR_UPDATE_NOT_SUPPORTED",
+            error: "service manager not detected",
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+    await expect(
+      client.startFleetUpdate({
+        channel: "release",
+        version: "v0.2.0",
+        continue_on_agent_error: true,
+      })
+    ).rejects.toThrow("ERR_UPDATE_IN_PROGRESS: a fleet update rollout is already in progress");
+
+    const conflictRpc = await client.rpc("m-01", ActionSelfUpdate, {});
+    expect(conflictRpc.error).toEqual({
+      code: "ERR_UPDATE_IN_PROGRESS",
+      message: "conflict without explicit code",
+    });
+
+    const unsupportedRpc = await client.rpc("m-01", ActionSelfUpdate, {});
+    expect(unsupportedRpc.error).toEqual({
+      code: "ERR_UPDATE_NOT_SUPPORTED",
+      message: "service manager not detected",
+    });
   });
 });

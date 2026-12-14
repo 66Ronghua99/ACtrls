@@ -86,8 +86,9 @@ interface Props {
   onTogglePin: (s: SessionSummary) => void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
-  onOpenMachineSettings?: () => void;
+  onOpenSettings?: (section?: "machine_skills" | "system_updates") => void;
   skillsNeedsUpdate?: boolean;
+  releaseUpdateAvailable?: boolean;
   onOpenNewSession: (opts?: { machineId?: string; projectPath?: string; agent?: string }) => void;
   onToggleUnlock: () => void;
   onRequestUnlock: () => void;
@@ -124,8 +125,9 @@ export function DesktopWorkbench({
   onTogglePin,
   onToggleMode,
   onOpenAddMachine,
-  onOpenMachineSettings,
+  onOpenSettings,
   skillsNeedsUpdate = false,
+  releaseUpdateAvailable = false,
   onOpenNewSession,
   onToggleUnlock,
   onRequestUnlock,
@@ -547,7 +549,9 @@ export function DesktopWorkbench({
             selectedMachineId={activeMachineId}
             onRequestUnlock={onRequestUnlock}
             onNeedsYouCountChange={setTasksNeedsYouCount}
-            onOpenMachineSettings={onOpenMachineSettings}
+            onOpenMachineSettings={
+              onOpenSettings ? () => onOpenSettings("machine_skills") : undefined
+            }
             skillsNeedsUpdate={skillsNeedsUpdate}
             onOpenBotSession={(opts) => {
               const sKey = `${opts.machineId}:${opts.agentType}:${opts.sessionId}`;
@@ -760,8 +764,9 @@ export function DesktopWorkbench({
             onSelectMachine={onSelectMachine}
             onToggleMode={onToggleMode}
             onOpenAddMachine={onOpenAddMachine}
-            onOpenMachineSettings={onOpenMachineSettings}
+            onOpenSettings={onOpenSettings ? () => onOpenSettings() : undefined}
             skillsNeedsUpdate={skillsNeedsUpdate}
+            releaseUpdateAvailable={releaseUpdateAvailable}
           />
         </div>
 
