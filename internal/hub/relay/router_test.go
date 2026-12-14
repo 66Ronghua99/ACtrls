@@ -1193,10 +1193,185 @@ func TestIsKnownActionIncludesTaskHubActions(t *testing.T) {
 		protocol.ActionArchiveTasks,
 		protocol.ActionSyncMachineSkills,
 		protocol.ActionUninstallMachineSkills,
+		protocol.ActionSelfUpdate,
 	}
 	for _, a := range actions {
 		if !isKnownAction(a) {
 			t.Fatalf("expected Hub router allowlist to accept %q", a)
 		}
+	}
+	if isKnownAction(protocol.ActionHubSelfUpdate) {
+		t.Fatalf("expected Hub router allowlist to reject hub-only action %q on machine RPC", protocol.ActionHubSelfUpdate)
+	}
+}
+
+func dialAndAuthAgentWithMeta(t *testing.T, ctx context.Context, srvURL, machineID string, priv ed25519.PrivateKey, meta protocol.AuthResponse) (*websocket.Conn, error) {
+	t.Helper()
+	wsURL := "ws" + strings.TrimPrefix(srvURL, "http") + "/ws/agent"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	_, rawChal, err := conn.Read(ctx)
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	var chalFrame protocol.WireFrame
+	if err := json.Unmarshal(rawChal, &chalFrame); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	var chal protocol.AuthChallenge
+	if err := json.Unmarshal(chalFrame.Payload, &chal); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+
+	meta.MachineID = machineID
+	meta.Nonce = chal.Nonce
+	meta.Timestamp = chal.Timestamp
+	meta.Signature = crypto.SignBytes(priv, crypto.ChallengeMessage(machineID, chal.Nonce, chal.Timestamp))
+
+	arPayload, _ := json.Marshal(meta)
+	arBytes, _ := json.Marshal(protocol.WireFrame{Type: protocol.FrameTypeAuthResponse, Payload: arPayload})
+	if err := conn.Write(ctx, websocket.MessageText, arBytes); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+
+	_, rawOK, err := conn.Read(ctx)
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	var okFrame protocol.WireFrame
+	if err := json.Unmarshal(rawOK, &okFrame); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	if okFrame.Type != protocol.FrameTypeAuthOK || okFrame.MachineID != machineID {
+		_ = conn.CloseNow()
+		return nil, context.Canceled
+	}
+	return conn, nil
+}
+
+func TestHandshakeRuntimeMetaExposedInMemoryOnly(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "meta-box")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Report runtime metadata during handshake (including an oversized version string to test truncation).
+	longVer := "v0.2.0-" + strings.Repeat("x", maxMachineMetaLen+50)
+	agentConn, err := dialAndAuthAgentWithMeta(t, ctx, env.srv.URL, machineID, mPriv, protocol.AuthResponse{
+		Version: longVer,
+		Channel: "dev",
+		Commit:  "5026a8b91234567890abcdef1234567890abcdef",
+		OS:      "darwin",
+		Arch:    "arm64",
+		Mode:    "control",
+	})
+	if err != nil {
+		t.Fatalf("dialAndAuthAgentWithMeta: %v", err)
+	}
+
+	listMachines := func() []protocol.MachineInfo {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/api/machines", nil)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/machines: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/machines status=%d, want 200", resp.StatusCode)
+		}
+		var body struct {
+			Machines []protocol.MachineInfo `json:"machines"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("decode machines: %v", err)
+		}
+		return body.Machines
+	}
+
+	machines := listMachines()
+	if len(machines) != 1 {
+		t.Fatalf("expected 1 machine, got %d", len(machines))
+	}
+	m := machines[0]
+	if !m.Online || m.OS != "darwin" || m.Arch != "arm64" || m.Mode != "control" || m.Channel != "dev" || m.Commit != "5026a8b91234567890abcdef1234567890abcdef" {
+		t.Fatalf("unexpected online MachineInfo metadata: %+v", m)
+	}
+	if len(m.Version) != maxMachineMetaLen {
+		t.Fatalf("expected truncated Version len=%d, got %d", maxMachineMetaLen, len(m.Version))
+	}
+
+	// Verify ListMachineRuntimeMeta returns a thread-safe in-memory snapshot.
+	runtimeMeta := env.rt.ListMachineRuntimeMeta()
+	rm, ok := runtimeMeta[machineID]
+	if !ok || !rm.Online || rm.OS != "darwin" || rm.Arch != "arm64" || rm.Channel != "dev" || rm.Mode != "control" {
+		t.Fatalf("unexpected ListMachineRuntimeMeta entry: %+v (ok=%v)", rm, ok)
+	}
+
+	// Live mode change event updates in-memory mode without writing to SQLite.
+	modePayload, _ := json.Marshal(map[string]any{"machine_id": machineID, "online": true, "mode": "readonly"})
+	modeFrame, _ := json.Marshal(protocol.WireFrame{
+		Type:      protocol.FrameTypeEvent,
+		Action:    "machine.status",
+		MachineID: machineID,
+		Payload:   modePayload,
+	})
+	if err := agentConn.Write(ctx, websocket.MessageText, modeFrame); err != nil {
+		t.Fatalf("write machine.status event: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if env.rt.ListMachineRuntimeMeta()[machineID].Mode == "readonly" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := env.rt.ListMachineRuntimeMeta()[machineID].Mode; got != "readonly" {
+		t.Fatalf("expected in-memory mode=readonly after machine.status event, got %q", got)
+	}
+
+	// Verify Hub SQLite store never persisted handshake runtime metadata (OS remains enrolled "linux").
+	rec, err := env.st.GetMachine(machineID)
+	if err != nil || rec == nil {
+		t.Fatalf("GetMachine(%s): %v", machineID, err)
+	}
+	if rec.OS != "linux" {
+		t.Fatalf("expected Hub SQLite MachineRecord.OS to remain enrolled value \"linux\", got %q", rec.OS)
+	}
+
+	// Once agent disconnects, ephemeral metadata must disappear cleanly from /api/machines and ListMachineRuntimeMeta.
+	_ = agentConn.CloseNow()
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(env.rt.ListMachineRuntimeMeta()) == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(env.rt.ListMachineRuntimeMeta()) != 0 {
+		t.Fatalf("expected empty ListMachineRuntimeMeta after disconnect, got %+v", env.rt.ListMachineRuntimeMeta())
+	}
+
+	offlineMachines := listMachines()
+	if len(offlineMachines) != 1 {
+		t.Fatalf("expected 1 machine after disconnect, got %d", len(offlineMachines))
+	}
+	om := offlineMachines[0]
+	if om.Online || om.Version != "" || om.Channel != "" || om.Commit != "" || om.Arch != "" || om.Mode != "" || om.OS != "linux" {
+		t.Fatalf("expected offline machine to contain zero persisted runtime metadata, got %+v", om)
 	}
 }

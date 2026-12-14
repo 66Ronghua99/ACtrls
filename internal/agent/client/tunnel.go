@@ -23,6 +23,7 @@ import (
 	"github.com/cory/actrls/internal/agent/tmux"
 	"github.com/cory/actrls/internal/crypto"
 	"github.com/cory/actrls/internal/protocol"
+	"github.com/cory/actrls/internal/version"
 )
 
 const (
@@ -294,11 +295,22 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 	}
 
 	sig := crypto.SignBytes(tc.privKey, crypto.ChallengeMessage(tc.cfg.MachineID, chal.Nonce, chal.Timestamp))
+	verInfo := version.Current()
+	mode := ""
+	if tc.guard != nil {
+		mode = tc.guard.Mode()
+	}
 	arPayload, err := json.Marshal(protocol.AuthResponse{
 		MachineID: tc.cfg.MachineID,
 		Nonce:     chal.Nonce,
 		Timestamp: chal.Timestamp,
 		Signature: sig,
+		Version:   verInfo.Version,
+		Channel:   verInfo.Channel,
+		Commit:    verInfo.Commit,
+		OS:        verInfo.OS,
+		Arch:      verInfo.Arch,
+		Mode:      mode,
 	})
 	if err != nil {
 		return false, err

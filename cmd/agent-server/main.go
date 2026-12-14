@@ -29,11 +29,12 @@ import (
 	"github.com/cory/actrls/internal/agent/tmux"
 	"github.com/cory/actrls/internal/agent/watcher"
 	"github.com/cory/actrls/internal/protocol"
+	"github.com/cory/actrls/internal/version"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatalf("usage: agent-server <enroll|serve|mode|bot-trust|skills> [flags]")
+		log.Fatalf("usage: agent-server <enroll|serve|mode|bot-trust|skills|version> [flags]")
 	}
 	switch os.Args[1] {
 	case "enroll":
@@ -46,8 +47,10 @@ func main() {
 		runBotTrust(os.Args[2:])
 	case "skills":
 		runSkills(os.Args[2:])
+	case "version", "--version", "-version":
+		fmt.Println(version.Current().String())
 	default:
-		log.Fatalf("unknown subcommand %q (expected enroll, serve, mode, bot-trust, or skills)", os.Args[1])
+		log.Fatalf("unknown subcommand %q (expected enroll, serve, mode, bot-trust, skills, or version)", os.Args[1])
 	}
 }
 

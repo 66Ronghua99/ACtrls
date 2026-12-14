@@ -9,7 +9,9 @@ export type ErrorCode =
   | "ERR_UNAUTHORIZED"
   | "ERR_BAD_REQUEST"
   | "ERR_NOT_FOUND"
-  | "ERR_INTERNAL";
+  | "ERR_INTERNAL"
+  | "ERR_UPDATE_IN_PROGRESS"
+  | "ERR_UPDATE_NOT_SUPPORTED";
 
 export interface RPCError {
   code: ErrorCode;
@@ -45,7 +47,11 @@ export interface MachineInfo {
   machine_id: string;
   name: string;
   os: string;
+  arch?: string;
   mode?: "control" | "readonly";
+  version?: string;
+  channel?: string;
+  commit?: string;
   online: boolean;
   last_seen_at: number;
   tmux_available?: boolean;
@@ -723,4 +729,140 @@ export interface SyncMachineSkillsRequest {
 
 export interface UninstallMachineSkillsRequest {
   agents?: string[];
+}
+
+// ---- System Updates & Fleet Rollout ----
+
+export type UpdateChannel = "release" | "dev" | "local";
+
+export interface ReleaseArtifact {
+  filename: string;
+  url: string;
+  sha256: string;
+  size: number;
+}
+
+export interface ReleaseCommit {
+  sha: string;
+  type: string;
+  subject: string;
+  date: string;
+}
+
+export interface UpdateManifest {
+  schema_version: number;
+  channel: UpdateChannel | string;
+  version: string;
+  tag: string;
+  commit: string;
+  short_commit?: string;
+  built_at: string;
+  release_url?: string;
+  base_tag?: string;
+  notes?: string;
+  commits?: ReleaseCommit[];
+  artifacts: Record<string, ReleaseArtifact>;
+}
+
+export interface SelfUpdateRequest {
+  channel: UpdateChannel | string;
+  version: string;
+  commit?: string;
+  asset_url: string;
+  sha256: string;
+}
+
+export interface SelfUpdateResponse {
+  status: string;
+  previous_version: string;
+  target_version: string;
+  message?: string;
+}
+
+export interface SystemVersionResponse {
+  version: string;
+  channel: UpdateChannel | string;
+  commit?: string;
+  short_commit?: string;
+  build_time?: string;
+  os: string;
+  arch: string;
+  eligible: boolean;
+  ineligible_reason?: string;
+}
+
+export interface UpdateNodeStatus {
+  role: "hub" | "agent" | string;
+  machine_id?: string;
+  name: string;
+  online: boolean;
+  mode?: "control" | "readonly" | string;
+  version?: string;
+  channel?: UpdateChannel | string;
+  commit?: string;
+  os?: string;
+  arch?: string;
+  update_available: boolean;
+  eligible: boolean;
+  ineligible_reason?: string;
+  artifact?: ReleaseArtifact;
+}
+
+export interface SystemUpdatesResponse {
+  channel: UpdateChannel | string;
+  available: boolean;
+  checked_at: number;
+  manifest?: UpdateManifest;
+  commits_since_current?: ReleaseCommit[];
+  hub: UpdateNodeStatus;
+  machines: UpdateNodeStatus[];
+  active_rollout?: FleetUpdateSnapshot;
+}
+
+export interface FleetMachineCommand {
+  machine_id: string;
+  command: SignedWriteEnvelope<SelfUpdateRequest>;
+}
+
+export interface FleetUpdateRequest {
+  channel: UpdateChannel | string;
+  version: string;
+  commit?: string;
+  continue_on_agent_error: boolean;
+  hub_command?: SignedWriteEnvelope<SelfUpdateRequest>;
+  machine_commands?: FleetMachineCommand[];
+}
+
+export interface FleetNodeProgress {
+  role: "hub" | "agent" | string;
+  machine_id?: string;
+  name: string;
+  status:
+    | "pending"
+    | "queued"
+    | "updating"
+    | "downloading"
+    | "verifying"
+    | "restarting"
+    | "completed"
+    | "failed"
+    | "skipped"
+    | string;
+  previous_version?: string;
+  target_version?: string;
+  error?: string;
+  updated_at: number;
+}
+
+export interface FleetUpdateSnapshot {
+  rollout_id: string;
+  channel: UpdateChannel | string;
+  version: string;
+  commit?: string;
+  status: "running" | "restarting_hub" | "completed" | "failed" | "aborted" | string;
+  continue_on_agent_error: boolean;
+  started_at: number;
+  updated_at: number;
+  hub?: FleetNodeProgress;
+  machines: FleetNodeProgress[];
 }

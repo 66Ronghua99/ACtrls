@@ -3,6 +3,7 @@ import { canonicalWriteBytes } from "./canonical.js";
 import { ACtrlsClient } from "./client.js";
 import { parseProjectFileLink } from "./markdownLinks.js";
 import { VaultKeyManager } from "./signer.js";
+import type { FleetUpdateRequest, SelfUpdateRequest } from "./types.js";
 
 // Cross-check vectors generated directly from Go internal/crypto/ed25519.go
 // DeriveOwnerKeyFromPassphrase("my-strong-vault-pass", []byte("0123456789abcdef"))
@@ -891,5 +892,98 @@ describe("taskhub signed write canonicalization", () => {
     expect(syncSkillsOut).toBe(
       `{"action":"sync_machine_skills","issued_at":1796220052,"machine_id":"m-01","nonce":"nonce-sk","payload":{"agents":["agy","codex"]},"req_id":"req-sk"}`
     );
+  });
+});
+
+describe("self-update & fleet rollout signed write canonicalization", () => {
+  it("matches Go byte-for-byte for self_update and hub_self_update envelopes", async () => {
+    const agentPayload: SelfUpdateRequest = {
+      version: "v0.2.0",
+      sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      asset_url:
+        "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz",
+      commit: "5026a8b91234567890abcdef1234567890abcdef",
+      channel: "release",
+    };
+    const agentOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-su-1",
+        machine_id: "m-01",
+        action: "self_update",
+        issued_at: 1796220100,
+        nonce: "nonce-su-1",
+        payload: agentPayload,
+      })
+    );
+    expect(agentOut).toBe(
+      `{"action":"self_update","issued_at":1796220100,"machine_id":"m-01","nonce":"nonce-su-1","payload":{"asset_url":"https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","version":"v0.2.0"},"req_id":"req-su-1"}`
+    );
+
+    const hubPayload: SelfUpdateRequest = {
+      version: "v0.2.0",
+      sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      asset_url:
+        "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+      commit: "5026a8b91234567890abcdef1234567890abcdef",
+      channel: "release",
+    };
+    const hubOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-hub-1",
+        machine_id: "hub",
+        action: "hub_self_update",
+        issued_at: 1796220101,
+        nonce: "nonce-hub-1",
+        payload: hubPayload,
+      })
+    );
+    expect(hubOut).toBe(
+      `{"action":"hub_self_update","issued_at":1796220101,"machine_id":"hub","nonce":"nonce-hub-1","payload":{"asset_url":"https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","version":"v0.2.0"},"req_id":"req-hub-1"}`
+    );
+
+    // Sign both envelopes via VaultKeyManager and assemble a typed FleetUpdateRequest
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const signedAgent = await vm.signWriteEnvelope("m-01", "self_update", agentPayload);
+    const signedHub = await vm.signWriteEnvelope("hub", "hub_self_update", hubPayload);
+
+    const fleetReq: FleetUpdateRequest = {
+      channel: "release",
+      version: "v0.2.0",
+      commit: agentPayload.commit,
+      continue_on_agent_error: true,
+      hub_command: signedHub,
+      machine_commands: [{ machine_id: "m-01", command: signedAgent }],
+    };
+
+    const roundTrip = JSON.parse(JSON.stringify(fleetReq)) as FleetUpdateRequest;
+    expect(roundTrip.hub_command?.action).toBe("hub_self_update");
+    expect(roundTrip.hub_command?.machine_id).toBe("hub");
+    expect(roundTrip.machine_commands?.[0].command.action).toBe("self_update");
+    expect(roundTrip.machine_commands?.[0].command.owner_sig.length).toBeGreaterThan(20);
+
+    // Verify signed envelopes against Go vector Ed25519 public key
+    const goPubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    for (const env of [signedAgent, signedHub]) {
+      const { owner_sig, ...unsigned } = env;
+      const verified = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        goPubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(verified).toBe(true);
+    }
   });
 });

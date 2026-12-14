@@ -41,9 +41,29 @@ const (
 
 var errMachineDisconnected = errors.New("machine disconnected")
 
+// MachineRuntimeMeta holds ephemeral in-memory runtime metadata reported by
+// an online agent-server during WebSocket handshake (never persisted to Hub DB).
+type MachineRuntimeMeta struct {
+	MachineID string
+	Name      string
+	Online    bool
+	Mode      string
+	Version   string
+	Channel   string
+	Commit    string
+	OS        string
+	Arch      string
+}
+
 type machineConn struct {
 	id        string
 	name      string
+	osName    string
+	arch      string
+	mode      string
+	version   string
+	channel   string
+	commit    string
 	conn      *websocket.Conn
 	connCtx   context.Context
 	writeMu   sync.Mutex
@@ -308,6 +328,28 @@ func (rt *Router) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ListMachineRuntimeMeta returns a thread-safe snapshot of in-memory runtime
+// metadata for all currently connected machines, keyed by machine_id.
+func (rt *Router) ListMachineRuntimeMeta() map[string]MachineRuntimeMeta {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	out := make(map[string]MachineRuntimeMeta, len(rt.machines))
+	for id, mc := range rt.machines {
+		out[id] = MachineRuntimeMeta{
+			MachineID: mc.id,
+			Name:      mc.name,
+			Online:    true,
+			Mode:      mc.mode,
+			Version:   mc.version,
+			Channel:   mc.channel,
+			Commit:    mc.commit,
+			OS:        mc.osName,
+			Arch:      mc.arch,
+		}
+	}
+	return out
+}
+
 func (rt *Router) handleListMachines(w http.ResponseWriter, r *http.Request) {
 	recs, err := rt.store.ListMachines()
 	if err != nil {
@@ -317,14 +359,25 @@ func (rt *Router) handleListMachines(w http.ResponseWriter, r *http.Request) {
 	rt.mu.RLock()
 	out := make([]protocol.MachineInfo, 0, len(recs))
 	for _, m := range recs {
-		_, online := rt.machines[m.ID]
-		out = append(out, protocol.MachineInfo{
+		mc, online := rt.machines[m.ID]
+		info := protocol.MachineInfo{
 			ID:         m.ID,
 			Name:       m.Name,
 			OS:         m.OS,
 			Online:     online,
 			LastSeenAt: m.LastSeenAt,
-		})
+		}
+		if online && mc != nil {
+			if mc.osName != "" {
+				info.OS = mc.osName
+			}
+			info.Arch = mc.arch
+			info.Mode = mc.mode
+			info.Version = mc.version
+			info.Channel = mc.channel
+			info.Commit = mc.commit
+		}
+		out = append(out, info)
 	}
 	rt.mu.RUnlock()
 	writeRelayJSON(w, http.StatusOK, map[string]any{"machines": out})
@@ -566,9 +619,19 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	connCtx, connCancel := context.WithCancel(r.Context())
 	defer connCancel()
 
+	mode := strings.TrimSpace(ar.Mode)
+	if mode != "control" && mode != "readonly" {
+		mode = ""
+	}
 	mc := &machineConn{
 		id:      rec.ID,
 		name:    rec.Name,
+		osName:  truncateString(strings.TrimSpace(ar.OS), maxMachineMetaLen),
+		arch:    truncateString(strings.TrimSpace(ar.Arch), maxMachineMetaLen),
+		mode:    mode,
+		version: truncateString(strings.TrimSpace(ar.Version), maxMachineMetaLen),
+		channel: truncateString(strings.TrimSpace(ar.Channel), maxMachineMetaLen),
+		commit:  truncateString(strings.TrimSpace(ar.Commit), maxMachineMetaLen),
 		conn:    conn,
 		connCtx: connCtx,
 		pending: make(map[string]chan protocol.WireFrame),
@@ -763,6 +826,21 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *Router) handleAgentEvent(frame protocol.WireFrame) {
+	if frame.Action == "machine.status" {
+		var st struct {
+			Mode string `json:"mode"`
+		}
+		if json.Unmarshal(frame.Payload, &st) == nil {
+			mode := strings.TrimSpace(st.Mode)
+			if mode == "control" || mode == "readonly" {
+				rt.mu.Lock()
+				if mc, ok := rt.machines[frame.MachineID]; ok {
+					mc.mode = mode
+				}
+				rt.mu.Unlock()
+			}
+		}
+	}
 	onlineClients := rt.broadcastToClients(frame)
 	if onlineClients > 0 || rt.notifier == nil {
 		return
@@ -952,7 +1030,8 @@ func isKnownAction(action string) bool {
 		protocol.ActionSaveBotMemory,
 		protocol.ActionArchiveTasks,
 		protocol.ActionSyncMachineSkills,
-		protocol.ActionUninstallMachineSkills:
+		protocol.ActionUninstallMachineSkills,
+		protocol.ActionSelfUpdate:
 		return true
 	default:
 		return false

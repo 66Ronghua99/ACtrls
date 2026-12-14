@@ -23,9 +23,11 @@ const (
 	ErrPathForbidden    ErrorCode = "ERR_PATH_FORBIDDEN"
 	ErrSessionBusy      ErrorCode = "ERR_SESSION_BUSY"
 	ErrUnauthorized     ErrorCode = "ERR_UNAUTHORIZED"
-	ErrBadRequest       ErrorCode = "ERR_BAD_REQUEST"
-	ErrNotFound         ErrorCode = "ERR_NOT_FOUND"
-	ErrInternal         ErrorCode = "ERR_INTERNAL"
+	ErrBadRequest         ErrorCode = "ERR_BAD_REQUEST"
+	ErrNotFound           ErrorCode = "ERR_NOT_FOUND"
+	ErrInternal           ErrorCode = "ERR_INTERNAL"
+	ErrUpdateInProgress   ErrorCode = "ERR_UPDATE_IN_PROGRESS"
+	ErrUpdateNotSupported ErrorCode = "ERR_UPDATE_NOT_SUPPORTED"
 )
 
 const (
@@ -94,6 +96,11 @@ const (
 	EventTaskAskOpened      = "task.ask"
 	EventTaskChainCompleted = "task.chain_completed"
 	EventBotRegistryUpdated = "bot.registry"
+
+	// Self-update & fleet rollout actions and events
+	ActionSelfUpdate         = "self_update"
+	ActionHubSelfUpdate      = "hub_self_update"
+	EventFleetUpdateProgress = "system.fleet_update"
 )
 
 type RPCError struct {
@@ -124,6 +131,12 @@ type AuthResponse struct {
 	Nonce     string `json:"nonce"`
 	Timestamp int64  `json:"timestamp"`
 	Signature string `json:"signature"`
+	Version   string `json:"version,omitempty"`
+	Channel   string `json:"channel,omitempty"`
+	Commit    string `json:"commit,omitempty"`
+	OS        string `json:"os,omitempty"`
+	Arch      string `json:"arch,omitempty"`
+	Mode      string `json:"mode,omitempty"`
 }
 
 type SignedWriteEnvelope struct {
@@ -140,7 +153,11 @@ type MachineInfo struct {
 	ID         string `json:"machine_id"`
 	Name       string `json:"name"`
 	OS         string `json:"os"`
-	Mode       string `json:"mode"`
+	Arch       string `json:"arch,omitempty"`
+	Mode       string `json:"mode,omitempty"`
+	Version    string `json:"version,omitempty"`
+	Channel    string `json:"channel,omitempty"`
+	Commit     string `json:"commit,omitempty"`
 	Online     bool   `json:"online"`
 	LastSeenAt int64  `json:"last_seen_at"`
 }
@@ -462,7 +479,8 @@ func IsControlWriteAction(action string) bool {
 		ActionSaveBotMemory,
 		ActionArchiveTasks,
 		ActionSyncMachineSkills,
-		ActionUninstallMachineSkills:
+		ActionUninstallMachineSkills,
+		ActionSelfUpdate:
 		return true
 	default:
 		return false

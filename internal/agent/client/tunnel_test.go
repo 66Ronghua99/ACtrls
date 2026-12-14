@@ -27,6 +27,7 @@ import (
 	"github.com/cory/actrls/internal/hub/relay"
 	hubstore "github.com/cory/actrls/internal/hub/store"
 	"github.com/cory/actrls/internal/protocol"
+	"github.com/cory/actrls/internal/version"
 )
 
 type mockPromptCall struct {
@@ -477,6 +478,32 @@ func TestHubToAgentServerEndToEnd(t *testing.T) {
 	}
 	if !connected {
 		t.Fatalf("agent-server did not come online within timeout")
+	}
+
+	// Verify TunnelClient handshake populated runtime version/platform/mode metadata in Hub memory
+	listMachinesReq, _ := http.NewRequest(http.MethodGet, hubSrv.URL+"/api/machines", nil)
+	for _, c := range cookies {
+		listMachinesReq.AddCookie(c)
+	}
+	listMachinesResp, err := http.DefaultClient.Do(listMachinesReq)
+	if err != nil {
+		t.Fatalf("GET /api/machines: %v", err)
+	}
+	var listedMachines struct {
+		Machines []protocol.MachineInfo `json:"machines"`
+	}
+	if err := json.NewDecoder(listMachinesResp.Body).Decode(&listedMachines); err != nil {
+		t.Fatalf("decode /api/machines: %v", err)
+	}
+	_ = listMachinesResp.Body.Close()
+	wantVer := version.Current()
+	if len(listedMachines.Machines) != 1 ||
+		listedMachines.Machines[0].Version != wantVer.Version ||
+		listedMachines.Machines[0].Channel != wantVer.Channel ||
+		listedMachines.Machines[0].OS != wantVer.OS ||
+		listedMachines.Machines[0].Arch != wantVer.Arch ||
+		listedMachines.Machines[0].Mode != config.ModeControl {
+		t.Fatalf("unexpected handshake MachineInfo from TunnelClient: got %+v, want version=%+v mode=%s", listedMachines.Machines, wantVer, config.ModeControl)
 	}
 
 	// 5. file_read on .env.local and symlink escape must fail with ERR_PATH_FORBIDDEN
