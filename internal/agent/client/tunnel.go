@@ -17,6 +17,7 @@ import (
 	"github.com/cory/actrls/internal/agent/files"
 	"github.com/cory/actrls/internal/agent/guard"
 	"github.com/cory/actrls/internal/agent/runtime"
+	"github.com/cory/actrls/internal/agent/skillsmgr"
 	"github.com/cory/actrls/internal/agent/store"
 	"github.com/cory/actrls/internal/agent/taskhub"
 	"github.com/cory/actrls/internal/agent/tmux"
@@ -85,6 +86,7 @@ type TunnelClient struct {
 	spMu     sync.RWMutex
 	sessions SessionProvider
 	tasks    *taskhub.Manager
+	skills   *skillsmgr.Manager
 
 	mu     sync.Mutex
 	active *activeConn
@@ -129,6 +131,20 @@ func (tc *TunnelClient) taskHub() *taskhub.Manager {
 	th := tc.tasks
 	tc.spMu.RUnlock()
 	return th
+}
+
+// SetSkillsManager binds or replaces the local bundled skills manager safely at runtime.
+func (tc *TunnelClient) SetSkillsManager(sm *skillsmgr.Manager) {
+	tc.spMu.Lock()
+	tc.skills = sm
+	tc.spMu.Unlock()
+}
+
+func (tc *TunnelClient) skillsManager() *skillsmgr.Manager {
+	tc.spMu.RLock()
+	sm := tc.skills
+	tc.spMu.RUnlock()
+	return sm
 }
 
 func toRPCError(err error) *protocol.RPCError {
@@ -838,6 +854,17 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 		}
 		return resp, nil
 
+	case protocol.ActionGetMachineSkillsStatus:
+		sm := tc.skillsManager()
+		if sm == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "skills manager not configured"}
+		}
+		resp, err := sm.Status()
+		if err != nil {
+			return nil, toRPCError(err)
+		}
+		return resp, nil
+
 	default:
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "unknown action: " + action}
 	}
@@ -1360,6 +1387,40 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid archive_tasks payload"}
 		}
 		resp, err := th.ArchiveTasks(ctx, req)
+		if err != nil {
+			return nil, toRPCError(err)
+		}
+		return resp, nil
+
+	case protocol.ActionSyncMachineSkills:
+		sm := tc.skillsManager()
+		if sm == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "skills manager not configured"}
+		}
+		var req protocol.SyncMachineSkillsRequest
+		if len(env.Payload) > 0 && string(bytes.TrimSpace(env.Payload)) != "null" {
+			if err := json.Unmarshal(env.Payload, &req); err != nil {
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid sync_machine_skills payload"}
+			}
+		}
+		resp, err := sm.Sync(req.Agents)
+		if err != nil {
+			return nil, toRPCError(err)
+		}
+		return resp, nil
+
+	case protocol.ActionUninstallMachineSkills:
+		sm := tc.skillsManager()
+		if sm == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "skills manager not configured"}
+		}
+		var req protocol.UninstallMachineSkillsRequest
+		if len(env.Payload) > 0 && string(bytes.TrimSpace(env.Payload)) != "null" {
+			if err := json.Unmarshal(env.Payload, &req); err != nil {
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid uninstall_machine_skills payload"}
+			}
+		}
+		resp, err := sm.Uninstall(req.Agents)
 		if err != nil {
 			return nil, toRPCError(err)
 		}

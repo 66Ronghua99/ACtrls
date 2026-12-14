@@ -65,25 +65,28 @@ const (
 	ActionGetSessionLiveState = "get_session_live_state"
 
 	// Task Hub read actions
-	ActionListBots       = "list_bots"
-	ActionListTasks      = "list_tasks"
-	ActionGetTaskDetail  = "get_task_detail"
-	ActionListWorktrees  = "list_worktrees"
-	ActionGetBotMemory   = "get_bot_memory"
-	ActionGetTaskMetrics = "get_task_metrics"
+	ActionListBots               = "list_bots"
+	ActionListTasks              = "list_tasks"
+	ActionGetTaskDetail          = "get_task_detail"
+	ActionListWorktrees          = "list_worktrees"
+	ActionGetBotMemory           = "get_bot_memory"
+	ActionGetTaskMetrics         = "get_task_metrics"
+	ActionGetMachineSkillsStatus = "get_machine_skills_status"
 
 	// Task Hub signed write actions
-	ActionCreateTask      = "create_task"
-	ActionCancelTask      = "cancel_task"
-	ActionRetryTask       = "retry_task"
-	ActionResumeTask      = "resume_task"
-	ActionResolveTaskAsk  = "resolve_task_ask"
-	ActionTrustBot        = "trust_bot"
-	ActionSetBotEnabled   = "set_bot_enabled"
-	ActionInitBotPack     = "init_bot_pack"
-	ActionCleanupWorktree = "cleanup_worktree"
-	ActionSaveBotMemory   = "save_bot_memory"
-	ActionArchiveTasks    = "archive_tasks"
+	ActionCreateTask             = "create_task"
+	ActionCancelTask             = "cancel_task"
+	ActionRetryTask              = "retry_task"
+	ActionResumeTask             = "resume_task"
+	ActionResolveTaskAsk         = "resolve_task_ask"
+	ActionTrustBot               = "trust_bot"
+	ActionSetBotEnabled          = "set_bot_enabled"
+	ActionInitBotPack            = "init_bot_pack"
+	ActionCleanupWorktree        = "cleanup_worktree"
+	ActionSaveBotMemory          = "save_bot_memory"
+	ActionArchiveTasks           = "archive_tasks"
+	ActionSyncMachineSkills      = "sync_machine_skills"
+	ActionUninstallMachineSkills = "uninstall_machine_skills"
 
 	// Task Hub ephemeral live events
 	EventTaskUpdated        = "task.updated"
@@ -457,7 +460,9 @@ func IsControlWriteAction(action string) bool {
 		ActionInitBotPack,
 		ActionCleanupWorktree,
 		ActionSaveBotMemory,
-		ActionArchiveTasks:
+		ActionArchiveTasks,
+		ActionSyncMachineSkills,
+		ActionUninstallMachineSkills:
 		return true
 	default:
 		return false

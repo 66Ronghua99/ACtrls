@@ -1179,6 +1179,7 @@ func TestIsKnownActionIncludesTaskHubActions(t *testing.T) {
 		protocol.ActionListWorktrees,
 		protocol.ActionGetBotMemory,
 		protocol.ActionGetTaskMetrics,
+		protocol.ActionGetMachineSkillsStatus,
 		protocol.ActionCreateTask,
 		protocol.ActionCancelTask,
 		protocol.ActionRetryTask,
@@ -1190,6 +1191,8 @@ func TestIsKnownActionIncludesTaskHubActions(t *testing.T) {
 		protocol.ActionCleanupWorktree,
 		protocol.ActionSaveBotMemory,
 		protocol.ActionArchiveTasks,
+		protocol.ActionSyncMachineSkills,
+		protocol.ActionUninstallMachineSkills,
 	}
 	for _, a := range actions {
 		if !isKnownAction(a) {

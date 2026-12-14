@@ -86,6 +86,8 @@ interface Props {
   onTogglePin: (s: SessionSummary) => void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
+  onOpenMachineSettings?: () => void;
+  skillsNeedsUpdate?: boolean;
   onOpenNewSession: (opts?: { machineId?: string; projectPath?: string; agent?: string }) => void;
   onToggleUnlock: () => void;
   onRequestUnlock: () => void;
@@ -122,6 +124,8 @@ export function DesktopWorkbench({
   onTogglePin,
   onToggleMode,
   onOpenAddMachine,
+  onOpenMachineSettings,
+  skillsNeedsUpdate = false,
   onOpenNewSession,
   onToggleUnlock,
   onRequestUnlock,
@@ -540,6 +544,8 @@ export function DesktopWorkbench({
             selectedMachineId={activeMachineId}
             onRequestUnlock={onRequestUnlock}
             onNeedsYouCountChange={setTasksNeedsYouCount}
+            onOpenMachineSettings={onOpenMachineSettings}
+            skillsNeedsUpdate={skillsNeedsUpdate}
             onOpenBotSession={(opts) => {
               const sKey = `${opts.machineId}:${opts.agentType}:${opts.sessionId}`;
               const existing = sessions.find((s) => sessionCompositeKey(s) === sKey);
@@ -751,6 +757,8 @@ export function DesktopWorkbench({
             onSelectMachine={onSelectMachine}
             onToggleMode={onToggleMode}
             onOpenAddMachine={onOpenAddMachine}
+            onOpenMachineSettings={onOpenMachineSettings}
+            skillsNeedsUpdate={skillsNeedsUpdate}
           />
         </div>
 

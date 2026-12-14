@@ -4,12 +4,14 @@ import {
   ACtrlsClient,
   VaultKeyManager,
   type MachineInfo,
+  type MachineSkillsStatusResponse,
   type SessionReboundEvent,
   type SessionSummary,
 } from "@actrls/protocol";
 import { LoginView } from "./components/LoginView.js";
 import { VaultUnlockModal } from "./components/VaultUnlockModal.js";
 import { NewSessionModal } from "./components/NewSessionModal.js";
+import { MachineSettingsModal } from "./components/MachineSettingsModal.js";
 import { DesktopWorkbench } from "./components/DesktopWorkbench.js";
 import { GlobalMachineSelector } from "./components/GlobalMachineSelector.js";
 import { InboxView } from "./views/InboxView.js";
@@ -89,6 +91,10 @@ export function App() {
   const [checkedAuth, setCheckedAuth] = useState(false);
   const [unlocked, setUnlocked] = useState(false);
   const [showUnlock, setShowUnlock] = useState(false);
+  const [showMachineSettings, setShowMachineSettings] = useState(false);
+  const [skillsNeedsUpdateByMachine, setSkillsNeedsUpdateByMachine] = useState<
+    Record<string, boolean>
+  >({});
   const [enrollModal, setEnrollModal] = useState<EnrollModalState | null>(null);
   const [copiedEnroll, setCopiedEnroll] = useState(false);
   const [newSessionDefaults, setNewSessionDefaults] = useState<NewSessionDefaults | null>(null);
@@ -612,6 +618,28 @@ export function App() {
     setTasksNeedsYouCount(0);
   }, [activeMachineId]);
 
+  useEffect(() => {
+    if (!authMeta || !activeMachineId || !activeMachine?.online) return;
+    let cancelled = false;
+    void client
+      .rpc<MachineSkillsStatusResponse>(activeMachineId, "get_machine_skills_status", {})
+      .then((resp) => {
+        if (cancelled || resp.error || !resp.payload) return;
+        setSkillsNeedsUpdateByMachine((prev) => ({
+          ...prev,
+          [activeMachineId]: Boolean(resp.payload?.needs_update),
+        }));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [authMeta, client, activeMachineId, activeMachine?.online, syncGeneration]);
+
+  const activeMachineSkillsNeedsUpdate = activeMachineId
+    ? Boolean(skillsNeedsUpdateByMachine[activeMachineId])
+    : false;
+
   const handleSelectMachine = useCallback((id: string) => {
     setNav((prev) => ({
       ...prev,
@@ -830,6 +858,8 @@ export function App() {
           onTogglePin={(s) => void handleTogglePin(s)}
           onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
           onOpenAddMachine={() => void openAddMachine()}
+          onOpenMachineSettings={() => setShowMachineSettings(true)}
+          skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
           onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
           onToggleUnlock={toggleUnlock}
           onRequestUnlock={() => setShowUnlock(true)}
@@ -865,6 +895,8 @@ export function App() {
                   onSelectMachine={handleSelectMachine}
                   onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
                   onOpenAddMachine={() => void openAddMachine()}
+                  onOpenMachineSettings={() => setShowMachineSettings(true)}
+                  skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
                   compact
                 />
               </div>
@@ -945,6 +977,8 @@ export function App() {
                   selectedMachineId={activeMachineId}
                   onRequestUnlock={() => setShowUnlock(true)}
                   onNeedsYouCountChange={setTasksNeedsYouCount}
+                  onOpenMachineSettings={() => setShowMachineSettings(true)}
+                  skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
                   onOpenBotSession={(opts) => {
                     const sKey = `${opts.machineId}:${opts.agentType}:${opts.sessionId}`;
                     const existing = allSessions.find((s) => sessionCompositeKey(s) === sKey);
@@ -1105,6 +1139,23 @@ export function App() {
               }
             }
           }}
+        />
+      )}
+
+      {showMachineSettings && activeMachine && (
+        <MachineSettingsModal
+          client={client}
+          vault={vault}
+          machine={activeMachine}
+          onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
+          onRequestUnlock={() => setShowUnlock(true)}
+          onStatusUpdated={(st) => {
+            setSkillsNeedsUpdateByMachine((prev) => ({
+              ...prev,
+              [activeMachine.machine_id]: Boolean(st.needs_update),
+            }));
+          }}
+          onClose={() => setShowMachineSettings(false)}
         />
       )}
 

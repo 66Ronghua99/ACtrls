@@ -49,6 +49,8 @@ interface Props {
   }) => void;
   onRequestUnlock: () => void;
   onNeedsYouCountChange?: (count: number) => void;
+  onOpenMachineSettings?: () => void;
+  skillsNeedsUpdate?: boolean;
 }
 
 type ProjectSubTab = "tasks" | "groups" | "worktrees";
@@ -112,6 +114,8 @@ export function TasksView({
   onOpenBotSession,
   onRequestUnlock,
   onNeedsYouCountChange,
+  onOpenMachineSettings,
+  skillsNeedsUpdate = false,
 }: Props) {
   const activeMachine = useMemo(() => {
     if (machines.length === 0) return null;
@@ -836,6 +840,23 @@ export function TasksView({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {onOpenMachineSettings && (
+            <button
+              type="button"
+              onClick={onOpenMachineSettings}
+              title="Install or update ACtrls Platform Skills on this machine"
+              className={`h-7 inline-flex items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition ${
+                skillsNeedsUpdate
+                  ? "border-amber-500/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                  : "border-white/[0.08] bg-white/[0.03] text-zinc-300 hover:bg-white/[0.07]"
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">
+                {skillsNeedsUpdate ? "Install / Update Skills" : "Skills"}
+              </span>
+            </button>
+          )}
           {confirmArchive ? (
             <div className="inline-flex items-center gap-1 rounded-md border border-amber-500/35 bg-amber-950/30 px-2 py-0.5 text-[11px] text-amber-200">
               <span>{isGlobalView ? "Archive ALL projects?" : "Archive done?"}</span>

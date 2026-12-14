@@ -23,6 +23,7 @@ import (
 	"github.com/cory/actrls/internal/agent/files"
 	"github.com/cory/actrls/internal/agent/guard"
 	"github.com/cory/actrls/internal/agent/runtime"
+	"github.com/cory/actrls/internal/agent/skillsmgr"
 	"github.com/cory/actrls/internal/agent/store"
 	"github.com/cory/actrls/internal/agent/taskhub"
 	"github.com/cory/actrls/internal/agent/tmux"
@@ -32,7 +33,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatalf("usage: agent-server <enroll|serve|mode|bot-trust> [flags]")
+		log.Fatalf("usage: agent-server <enroll|serve|mode|bot-trust|skills> [flags]")
 	}
 	switch os.Args[1] {
 	case "enroll":
@@ -43,8 +44,76 @@ func main() {
 		runMode(os.Args[2:])
 	case "bot-trust":
 		runBotTrust(os.Args[2:])
+	case "skills":
+		runSkills(os.Args[2:])
 	default:
-		log.Fatalf("unknown subcommand %q (expected enroll, serve, mode, or bot-trust)", os.Args[1])
+		log.Fatalf("unknown subcommand %q (expected enroll, serve, mode, bot-trust, or skills)", os.Args[1])
+	}
+}
+
+func runSkills(args []string) {
+	if len(args) < 1 {
+		log.Fatalf("usage: agent-server skills <status|sync|uninstall> [--dir <config-dir>] [--agents agy,codex,omp,kimi-code]")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("skills "+sub, flag.ExitOnError)
+	dir := fs.String("dir", config.DefaultConfigDir(), "ACtrls agent data directory")
+	agentsFlag := fs.String("agents", "", "Comma-separated target agents (agy,codex,omp,kimi-code)")
+	_ = fs.Parse(args[1:])
+
+	cfgPath := filepath.Join(*dir, "config.yaml")
+	cfg, cfgErr := config.Load(cfgPath)
+	if cfgErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not load %s (%v); defaulting to all known agents when --agents is omitted\n", cfgPath, cfgErr)
+	}
+	sm := skillsmgr.NewManager(cfg, skillsmgr.Options{
+		ManagedDir: filepath.Join(*dir, "skills"),
+	})
+	var agents []string
+	if strings.TrimSpace(*agentsFlag) != "" {
+		for _, a := range strings.Split(*agentsFlag, ",") {
+			if t := strings.TrimSpace(a); t != "" {
+				agents = append(agents, t)
+			}
+		}
+	}
+
+	var (
+		st  *protocol.MachineSkillsStatusResponse
+		err error
+	)
+	switch sub {
+	case "status":
+		st, err = sm.Status()
+	case "sync":
+		st, err = sm.Sync(agents)
+	case "uninstall":
+		st, err = sm.Uninstall(agents)
+	default:
+		log.Fatalf("unknown skills subcommand %q (expected status, sync, or uninstall)", sub)
+	}
+	if err != nil {
+		log.Fatalf("skills %s failed: %v", sub, err)
+	}
+	shortHash := st.BundleHash
+	if len(shortHash) > 12 {
+		shortHash = shortHash[:12]
+	}
+	fmt.Printf("Managed dir: %s (bundle=%s, needs_update=%v)\n", st.ManagedDir, shortHash, st.NeedsUpdate)
+	if st.ActrlCLIAvailable {
+		fmt.Printf("actrl CLI: %s\n", st.ActrlCLIPath)
+	} else {
+		fmt.Printf("actrl CLI: NOT FOUND in PATH\n")
+	}
+	for _, tg := range st.Targets {
+		note := ""
+		if tg.IsSymlinkDir {
+			note = fmt.Sprintf(" -> %s", tg.ResolvedDir)
+		}
+		fmt.Printf("  %-10s enabled=%-5v status=%-13s dir=%s%s\n", tg.Agent, tg.Enabled, tg.Status, tg.SkillsDir, note)
+	}
+	for _, c := range st.Conflicts {
+		fmt.Printf("  CONFLICT: %s\n", c)
 	}
 }
 
@@ -247,6 +316,9 @@ func runServe(args []string) {
 	})
 	mgr.SetBotSessionLookup(thMgr.IsBotSession)
 	tc.SetTaskHub(thMgr)
+	tc.SetSkillsManager(skillsmgr.NewManager(cfg, skillsmgr.Options{
+		ManagedDir: filepath.Join(*dir, "skills"),
+	}))
 	udsSrv := taskhub.NewUDSServer(sockPath, thMgr)
 	runUdsSrv := taskhub.NewRunUDSServer(runSockPath, thMgr)
 

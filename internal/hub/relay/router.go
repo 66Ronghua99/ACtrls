@@ -939,6 +939,7 @@ func isKnownAction(action string) bool {
 		protocol.ActionListWorktrees,
 		protocol.ActionGetBotMemory,
 		protocol.ActionGetTaskMetrics,
+		protocol.ActionGetMachineSkillsStatus,
 		protocol.ActionCreateTask,
 		protocol.ActionCancelTask,
 		protocol.ActionRetryTask,
@@ -949,7 +950,9 @@ func isKnownAction(action string) bool {
 		protocol.ActionInitBotPack,
 		protocol.ActionCleanupWorktree,
 		protocol.ActionSaveBotMemory,
-		protocol.ActionArchiveTasks:
+		protocol.ActionArchiveTasks,
+		protocol.ActionSyncMachineSkills,
+		protocol.ActionUninstallMachineSkills:
 		return true
 	default:
 		return false

@@ -875,5 +875,21 @@ describe("taskhub signed write canonicalization", () => {
     expect(askOut).toBe(
       `{"action":"resolve_task_ask","issued_at":1796220051,"machine_id":"m-01","nonce":"nonce-ask","payload":{"ask_id":"ask-1","decision":"approve","note":"Ship it"},"req_id":"req-ask"}`
     );
+
+    const syncSkillsOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-sk",
+        machine_id: "m-01",
+        action: "sync_machine_skills",
+        issued_at: 1796220052,
+        nonce: "nonce-sk",
+        payload: {
+          agents: ["agy", "codex"],
+        },
+      })
+    );
+    expect(syncSkillsOut).toBe(
+      `{"action":"sync_machine_skills","issued_at":1796220052,"machine_id":"m-01","nonce":"nonce-sk","payload":{"agents":["agy","codex"]},"req_id":"req-sk"}`
+    );
   });
 });

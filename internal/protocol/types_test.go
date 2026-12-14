@@ -530,6 +530,8 @@ func TestTaskHubActionClassification(t *testing.T) {
 		ActionCleanupWorktree,
 		ActionSaveBotMemory,
 		ActionArchiveTasks,
+		ActionSyncMachineSkills,
+		ActionUninstallMachineSkills,
 	}
 	for _, a := range writes {
 		if !IsControlWriteAction(a) {
@@ -543,6 +545,7 @@ func TestTaskHubActionClassification(t *testing.T) {
 		ActionListWorktrees,
 		ActionGetBotMemory,
 		ActionGetTaskMetrics,
+		ActionGetMachineSkillsStatus,
 	}
 	for _, a := range reads {
 		if IsControlWriteAction(a) {

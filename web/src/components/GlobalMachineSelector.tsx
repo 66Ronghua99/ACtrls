@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Plus, Server, Shield, ShieldOff } from "lucide-react";
+import { Check, ChevronDown, Plus, Server, Settings, Shield, ShieldOff } from "lucide-react";
 import type { MachineInfo } from "@actrls/protocol";
 
 interface Props {
@@ -9,6 +9,8 @@ interface Props {
   onSelectMachine: (machineId: string) => void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
+  onOpenMachineSettings?: () => void;
+  skillsNeedsUpdate?: boolean;
   compact?: boolean;
 }
 
@@ -19,6 +21,8 @@ export function GlobalMachineSelector({
   onSelectMachine,
   onToggleMode,
   onOpenAddMachine,
+  onOpenMachineSettings,
+  skillsNeedsUpdate = false,
   compact = false,
 }: Props) {
   const [open, setOpen] = useState(false);
@@ -266,6 +270,31 @@ export function GlobalMachineSelector({
         >
           {isRO ? <ShieldOff className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
           {!compact && <span className="hidden md:inline">{isRO ? "Read-Only" : "Control"}</span>}
+        </button>
+      )}
+
+      {activeMachine && onOpenMachineSettings && (
+        <button
+          type="button"
+          onClick={onOpenMachineSettings}
+          title={
+            skillsNeedsUpdate
+              ? "Machine Settings (ACtrls Platform Skills install/update available)"
+              : "Machine Settings & Platform Skills"
+          }
+          aria-label="Machine Settings"
+          className={`relative shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-white/[0.08] bg-[#13161E] text-zinc-400 hover:bg-[#191D28] hover:text-zinc-100 text-[11px] font-medium transition ${
+            compact ? "h-8 w-8" : "h-7 px-2"
+          }`}
+        >
+          <Settings className="h-3.5 w-3.5" />
+          {!compact && <span className="hidden xl:inline">Settings</span>}
+          {skillsNeedsUpdate && activeMachine.online && (
+            <span
+              aria-hidden="true"
+              className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-amber-400 ring-2 ring-[#0D0F14]"
+            />
+          )}
         </button>
       )}
     </div>

@@ -676,3 +676,51 @@ export interface ArchiveTasksResponse {
   archived: number;
   purged: number;
 }
+
+export interface BundledSkillStatus {
+  name: string;
+  description?: string;
+  sha256: string;
+  managed_status: "installed" | "outdated" | "missing" | string;
+}
+
+export interface AgentSkillLinkStatus {
+  skill: string;
+  status: "installed" | "outdated" | "missing" | "conflict" | string;
+  link_path: string;
+  existing_target?: string;
+}
+
+export interface AgentSkillsTargetStatus {
+  agent: "agy" | "codex" | "omp" | "kimi-code" | string;
+  label: string;
+  enabled: boolean;
+  skills_dir: string;
+  dir_exists: boolean;
+  is_symlink_dir: boolean;
+  resolved_dir: string;
+  shared_with?: string[];
+  status: "installed" | "partial" | "outdated" | "conflict" | "not_installed" | string;
+  skills: AgentSkillLinkStatus[];
+}
+
+export interface MachineSkillsStatusResponse {
+  managed_dir: string;
+  bundle_hash: string;
+  manifest_updated_at?: number;
+  actrl_cli_path?: string;
+  actrl_cli_available: boolean;
+  enabled_clis?: string[];
+  skills: BundledSkillStatus[];
+  targets: AgentSkillsTargetStatus[];
+  needs_update: boolean;
+  conflicts?: string[];
+}
+
+export interface SyncMachineSkillsRequest {
+  agents?: string[];
+}
+
+export interface UninstallMachineSkillsRequest {
+  agents?: string[];
+}
