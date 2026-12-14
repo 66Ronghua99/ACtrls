@@ -57,6 +57,20 @@ interface Props {
   onMutated: () => void;
 }
 
+export function canResumeTask(
+  taskStatus: string,
+  taskType: string,
+  runs: ReadonlyArray<{ session_id?: string }>
+): boolean {
+  return (
+    taskStatus !== "running" &&
+    taskStatus !== "gate_checking" &&
+    taskStatus !== "ready" &&
+    taskType !== "finish" &&
+    runs.some((r) => Boolean(r.session_id))
+  );
+}
+
 export function statusBadgeClass(status: string): string {
   switch (status) {
     case "completed":
@@ -64,6 +78,8 @@ export function statusBadgeClass(status: string): string {
     case "running":
     case "gate_checking":
       return "bg-sky-500/15 text-sky-300 border-sky-500/25";
+    case "ready":
+      return "bg-indigo-500/15 text-indigo-300 border-indigo-500/25";
     case "needs_you":
     case "pending_approval":
       return "bg-amber-500/15 text-amber-300 border-amber-500/30";
@@ -379,23 +395,29 @@ export function TaskDetailDrawer({
                     )}
                   </div>
                   <div className="flex items-center gap-1.5">
-                    {detail.task.status !== "running" &&
-                      detail.task.status !== "gate_checking" &&
-                      detail.task.type !== "finish" &&
-                      detail.runs.some((r) => Boolean(r.session_id)) && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          title="Continue in the same session and worktree"
-                          onClick={() =>
-                            void sendSigned("resume_task", { task_id: detail.task.id })
-                          }
-                          className="h-6 inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/15 hover:bg-emerald-500/25 px-2 text-[11px] font-medium text-emerald-200 disabled:opacity-50"
-                        >
-                          <Play className="h-3 w-3" />
-                          Resume
-                        </button>
-                      )}
+                    {detail.task.status === "ready" && detail.task.type !== "finish" && (
+                      <span
+                        title="Queued and waiting for an available bot concurrency slot"
+                        className="h-6 inline-flex items-center gap-1 rounded border border-indigo-500/25 bg-indigo-500/10 px-2 text-[11px] font-medium text-indigo-200"
+                      >
+                        <Clock className="h-3 w-3" />
+                        Queued
+                      </span>
+                    )}
+                    {canResumeTask(detail.task.status, detail.task.type, detail.runs) && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        title="Queue in-place resume in the same session and worktree"
+                        onClick={() =>
+                          void sendSigned("resume_task", { task_id: detail.task.id })
+                        }
+                        className="h-6 inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/15 hover:bg-emerald-500/25 px-2 text-[11px] font-medium text-emerald-200 disabled:opacity-50"
+                      >
+                        <Play className="h-3 w-3" />
+                        Resume
+                      </button>
+                    )}
                     {detail.task.status !== "running" &&
                       detail.task.status !== "gate_checking" &&
                       detail.task.type !== "finish" && (

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1765,5 +1766,490 @@ func TestInheritWorktreeConcurrentSiblingsNoCollisionAndParentRetryExclusion(t *
 		if rc, ok := mgr.LookupRunToken(tok); ok {
 			_, _, _ = mgr.CompleteRun(ctx, rc, "review ok", nil)
 		}
+	}
+}
+
+func setupSingleConcurrencyDirectMergeBot(t *testing.T, repo string) {
+	t.Helper()
+	actrlDir := filepath.Join(repo, ".actrl")
+	botDir := filepath.Join(actrlDir, "bots", "merge-bot")
+	if err := os.MkdirAll(botDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	taskTypesYAML := `version: 1
+types:
+  pr.merge:
+    description: Merge approved branch into dev
+    fields:
+      branch:
+        type: string
+        required: true
+`
+	botYAML := `id: merge-bot
+name: Merge Bot
+description: Serialized direct-repo merger
+accepts:
+  - pr.merge
+runtime:
+  cli: agy
+  timeout_sec: 120
+workspace:
+  mode: direct
+permissions:
+  cli_permission: workspace-write
+  actions:
+    emit_tasks: false
+    network: false
+    notify_owner: false
+  approval:
+    on_start: false
+    on_complete: false
+budget:
+  max_concurrency: 1
+  max_retries: 0
+  retry_strategy: resume
+`
+	if err := os.WriteFile(filepath.Join(actrlDir, "task-types.yaml"), []byte(taskTypesYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(botDir, "bot.yaml"), []byte(botYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(botDir, "SOUL.md"), []byte("# Merge Bot\nMerge safely.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerResumeTaskEnforcesMaxConcurrencyAndPreservesNote(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	setupSingleConcurrencyDirectMergeBot(t, repo)
+
+	rt := &fakeRuntime{}
+	mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+		GlobalDir:           globalDir,
+		WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+		SockPath:            filepath.Join(globalDir, "control.sock"),
+		RunSockPath:         filepath.Join(globalDir, "run.sock"),
+		TokenDir:            filepath.Join(globalDir, "tokens"),
+		SchedTick:           25 * time.Millisecond,
+		SessionDrainTimeout: -1,
+	})
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "merge-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu              sync.Mutex
+		origSessionByID = make(map[string]string)
+		inFlight        int
+		maxInFlight     int
+		resumePrompts   = make(map[string]string) // sessionID -> prompt
+		activeResumeCh  = make(chan string, 4)    // sends token of each launched resumed run
+	)
+
+	rt.onCreate = func(sid, agentType, _, prompt string, _ runtime.ConfigPatch) {
+		m := tokenFileExtractRe.FindStringSubmatch(prompt)
+		if len(m) != 2 {
+			return
+		}
+		tokBytes, err := os.ReadFile(m[1])
+		if err != nil {
+			return
+		}
+		tok := strings.TrimSpace(string(tokBytes))
+		rc, ok := mgr.LookupRunToken(tok)
+		if !ok {
+			return
+		}
+		mu.Lock()
+		origSessionByID[rc.TaskID] = sid
+		mu.Unlock()
+		// Wait briefly for runsBySession binding, then fail attempt 1 (max_retries=0 -> stays failed).
+		time.Sleep(25 * time.Millisecond)
+		rt.emitTurnFinished(agentType, sid, errors.New("merge conflict simulated"))
+	}
+
+	rt.onSendPrompt = func(_, sessionID, _, prompt string, _ runtime.ConfigPatch) *protocol.RPCError {
+		m := tokenFileExtractRe.FindStringSubmatch(prompt)
+		if len(m) != 2 {
+			t.Errorf("resume prompt missing token file: %s", prompt)
+			return nil
+		}
+		tokBytes, err := os.ReadFile(m[1])
+		if err != nil {
+			t.Errorf("read token file: %v", err)
+			return nil
+		}
+		tok := strings.TrimSpace(string(tokBytes))
+
+		mu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		resumePrompts[sessionID] = prompt
+		mu.Unlock()
+
+		activeResumeCh <- tok
+		return nil
+	}
+
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	// Create 3 tasks and wait until all 3 have completed attempt 1 as failed (with distinct sessions).
+	tasks := make([]*Task, 3)
+	for i := 0; i < 3; i++ {
+		tk, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "pr.merge",
+			Title:       fmt.Sprintf("Merge task %d", i+1),
+			ProjectRoot: repo,
+			Fields:      map[string]any{"branch": fmt.Sprintf("feat-%d", i+1)},
+		}, "owner")
+		if err != nil {
+			t.Fatalf("CreateTask %d: %v", i+1, err)
+		}
+		tasks[i] = tk
+	}
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		allFailed := true
+		for _, tk := range tasks {
+			cur, err := st.GetTask(ctx, tk.ID)
+			if err != nil || cur.Status != TaskStatusFailed {
+				allFailed = false
+				break
+			}
+		}
+		if allFailed {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	for _, tk := range tasks {
+		cur, err := st.GetTask(ctx, tk.ID)
+		if err != nil || cur.Status != TaskStatusFailed {
+			t.Fatalf("expected task %s to be failed before resume, got %+v", tk.ID, cur)
+		}
+	}
+
+	// Concurrently fire ResumeTask for all 3 tasks (plus duplicate calls on task 0) under -race.
+	notes := map[string]string{
+		tasks[0].ID: "merge note alpha",
+		tasks[1].ID: "merge note beta",
+		tasks[2].ID: "merge note gamma",
+	}
+	var (
+		resWG     sync.WaitGroup
+		dupMu     sync.Mutex
+		task0OK   int
+		task0Busy int
+	)
+	for i := 0; i < 3; i++ {
+		tk := tasks[i]
+		if i == 0 {
+			for dup := 0; dup < 3; dup++ {
+				resWG.Add(1)
+				go func() {
+					defer resWG.Done()
+					_, rErr := mgr.ResumeTask(ctx, tk.ID, notes[tk.ID])
+					dupMu.Lock()
+					defer dupMu.Unlock()
+					if rErr == nil {
+						task0OK++
+					} else {
+						var rpcErr *protocol.RPCError
+						if errors.As(rErr, &rpcErr) && rpcErr.Code == protocol.ErrSessionBusy {
+							task0Busy++
+						} else {
+							t.Errorf("unexpected error on duplicate ResumeTask: %v", rErr)
+						}
+					}
+				}()
+			}
+			continue
+		}
+		resWG.Add(1)
+		go func(id string) {
+			defer resWG.Done()
+			if _, rErr := mgr.ResumeTask(ctx, id, notes[id]); rErr != nil {
+				t.Errorf("ResumeTask(%s): %v", id, rErr)
+			}
+		}(tk.ID)
+	}
+	resWG.Wait()
+
+	if task0OK != 1 || task0Busy != 2 {
+		t.Fatalf("expected exactly 1 success and 2 ErrSessionBusy for concurrent duplicate ResumeTask, got ok=%d busy=%d", task0OK, task0Busy)
+	}
+
+	// Process the 3 resumed runs sequentially as they are scheduled one by one.
+	completedResumes := 0
+	for completedResumes < 3 {
+		var tok string
+		select {
+		case tok = <-activeResumeCh:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for resumed run %d/3", completedResumes+1)
+		}
+
+		// Give scheduler a few ticks to verify it NEVER launches a 2nd concurrent run.
+		time.Sleep(80 * time.Millisecond)
+
+		activeDBCount, err := st.CountActiveRunsForBot(ctx, "merge-bot", repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if activeDBCount != 1 {
+			t.Fatalf("expected strictly 1 active run for max_concurrency=1 bot, got %d", activeDBCount)
+		}
+
+		// Verify remaining unstarted tasks are queued as ready with next_attempt_mode=resume,
+		// and re-calling ResumeTask on a queued ready task is rejected with ErrSessionBusy.
+		readyCount := 0
+		for _, tk := range tasks {
+			cur, err := st.GetTask(ctx, tk.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cur.Status == TaskStatusReady {
+				readyCount++
+				if cur.NextAttemptMode != RetryStrategyResume {
+					t.Fatalf("expected queued task %s next_attempt_mode=resume, got %q", cur.ID, cur.NextAttemptMode)
+				}
+				if cur.ResumeNote != notes[cur.ID] {
+					t.Fatalf("expected queued task %s resume_note=%q, got %q", cur.ID, notes[cur.ID], cur.ResumeNote)
+				}
+				if _, dupErr := mgr.ResumeTask(ctx, cur.ID, "extra click"); dupErr == nil {
+					t.Fatalf("expected ResumeTask on already-ready task %s to fail", cur.ID)
+				} else {
+					var rpcErr *protocol.RPCError
+					if !errors.As(dupErr, &rpcErr) || rpcErr.Code != protocol.ErrSessionBusy {
+						t.Fatalf("expected ErrSessionBusy on ready task %s, got %v", cur.ID, dupErr)
+					}
+				}
+			}
+		}
+		wantReady := 3 - completedResumes - 1
+		if readyCount != wantReady {
+			t.Fatalf("expected %d tasks queued as ready while run %d is active, got %d", wantReady, completedResumes+1, readyCount)
+		}
+
+		// Complete the currently active resumed run to free the slot.
+		rc, ok := mgr.LookupRunToken(tok)
+		if !ok {
+			t.Fatalf("active resume token not found")
+		}
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		if _, _, err := mgr.CompleteRun(ctx, rc, "Merged cleanly after resume", nil); err != nil {
+			t.Fatalf("CompleteRun: %v", err)
+		}
+		completedResumes++
+	}
+
+	mu.Lock()
+	observedMax := maxInFlight
+	promptsCopy := make(map[string]string, len(resumePrompts))
+	for k, v := range resumePrompts {
+		promptsCopy[k] = v
+	}
+	origSessCopy := make(map[string]string, len(origSessionByID))
+	for k, v := range origSessionByID {
+		origSessCopy[k] = v
+	}
+	mu.Unlock()
+
+	if observedMax != 1 {
+		t.Fatalf("max_concurrency=1 violated: observed %d concurrent resumed runs", observedMax)
+	}
+
+	for _, tk := range tasks {
+		cur, err := st.GetTask(ctx, tk.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur.Status != TaskStatusCompleted {
+			t.Fatalf("expected task %s completed, got %s", tk.ID, cur.Status)
+		}
+		if cur.ResumeNote != "" || cur.NextAttemptMode != "" {
+			t.Fatalf("expected resume_note and next_attempt_mode cleared after completion for %s, got note=%q mode=%q", tk.ID, cur.ResumeNote, cur.NextAttemptMode)
+		}
+		sid := origSessCopy[tk.ID]
+		prompt, ok := promptsCopy[sid]
+		if !ok {
+			t.Fatalf("expected task %s to resume in-place on original session %q, got sessions %v", tk.ID, sid, promptsCopy)
+		}
+		if !strings.Contains(prompt, "- Resume Note: "+notes[tk.ID]) {
+			t.Fatalf("expected resume prompt for %s to include note %q, got:\n%s", tk.ID, notes[tk.ID], prompt)
+		}
+	}
+}
+
+func TestManagerResumeTaskRespectsNeedsYouConcurrencySlot(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	setupSingleConcurrencyDirectMergeBot(t, repo)
+
+	rt := &fakeRuntime{}
+	mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+		GlobalDir:           globalDir,
+		WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+		SockPath:            filepath.Join(globalDir, "control.sock"),
+		RunSockPath:         filepath.Join(globalDir, "run.sock"),
+		TokenDir:            filepath.Join(globalDir, "tokens"),
+		SchedTick:           25 * time.Millisecond,
+		SessionDrainTimeout: -1,
+	})
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "merge-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu            sync.Mutex
+		taskBID       string
+		taskBSess     string
+		resumedPrompt string
+		resumedCh     = make(chan string, 1)
+	)
+
+	rt.onCreate = func(sid, agentType, _, prompt string, _ runtime.ConfigPatch) {
+		m := tokenFileExtractRe.FindStringSubmatch(prompt)
+		if len(m) != 2 {
+			return
+		}
+		tokBytes, err := os.ReadFile(m[1])
+		if err != nil {
+			return
+		}
+		tok := strings.TrimSpace(string(tokBytes))
+		rc, ok := mgr.LookupRunToken(tok)
+		if !ok {
+			return
+		}
+		mu.Lock()
+		isB := rc.TaskID == taskBID
+		if isB {
+			taskBSess = sid
+		}
+		mu.Unlock()
+
+		time.Sleep(25 * time.Millisecond)
+		if isB {
+			rt.emitTurnFinished(agentType, sid, errors.New("initial failure"))
+			return
+		}
+		// Task A pauses in needs_you while keeping its active run open.
+		_, _ = mgr.RaiseAsk(ctx, rc, "Confirm force-merge?", []string{"Approve", "Cancel"})
+	}
+
+	rt.onSendPrompt = func(_, sessionID, _, prompt string, _ runtime.ConfigPatch) *protocol.RPCError {
+		mu.Lock()
+		resumedPrompt = prompt
+		mu.Unlock()
+		resumedCh <- sessionID
+		return nil
+	}
+
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	// Create Task B first and let it fail so it has a prior session.
+	taskB, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "pr.merge",
+		Title:       "Merge B",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"branch": "feat-b"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	taskBID = taskB.ID
+	mu.Unlock()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur, err := st.GetTask(ctx, taskB.ID); err == nil && cur.Status == TaskStatusFailed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Now create Task A and wait for it to pause in needs_you (still occupying the 1 slot).
+	taskA, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "pr.merge",
+		Title:       "Merge A (paused)",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"branch": "feat-a"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur, err := st.GetTask(ctx, taskA.ID); err == nil && cur.Status == TaskStatusNeedsYou {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if curA, _ := st.GetTask(ctx, taskA.ID); curA == nil || curA.Status != TaskStatusNeedsYou {
+		t.Fatalf("expected task A in needs_you, got %+v", curA)
+	}
+
+	// Resume Task B while Task A holds the slot in needs_you -> Task B MUST remain queued in ready!
+	if _, err := mgr.ResumeTask(ctx, taskB.ID, "resume after A clears"); err != nil {
+		t.Fatalf("ResumeTask(B): %v", err)
+	}
+	select {
+	case sid := <-resumedCh:
+		t.Fatalf("task B resumed prematurely (session %s) while task A held slot in needs_you", sid)
+	case <-time.After(120 * time.Millisecond):
+	}
+	curB, err := st.GetTask(ctx, taskB.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if curB.Status != TaskStatusReady || curB.NextAttemptMode != RetryStrategyResume {
+		t.Fatalf("expected task B queued in ready/resume while slot occupied, got status=%s mode=%s", curB.Status, curB.NextAttemptMode)
+	}
+
+	// Cancel Task A to free the slot -> Task B must automatically resume in-place with its note.
+	if _, err := mgr.CancelTask(ctx, taskA.ID, "cancelled to free slot"); err != nil {
+		t.Fatalf("CancelTask(A): %v", err)
+	}
+	select {
+	case sid := <-resumedCh:
+		mu.Lock()
+		wantSess := taskBSess
+		gotPrompt := resumedPrompt
+		mu.Unlock()
+		if sid != wantSess {
+			t.Fatalf("expected task B to reuse session %q, got %q", wantSess, sid)
+		}
+		if !strings.Contains(gotPrompt, "- Resume Note: resume after A clears") {
+			t.Fatalf("expected preserved resume note in prompt, got:\n%s", gotPrompt)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for queued task B to auto-resume after task A freed slot")
 	}
 }
