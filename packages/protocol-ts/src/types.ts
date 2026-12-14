@@ -84,6 +84,9 @@ export interface SessionSummary {
   is_automated?: boolean;
   last_completed_at?: number;
   running_since?: number;
+  last_activity_at?: number;
+  last_error?: string;
+  last_error_at?: number;
   preview?: string;
 }
 
@@ -188,7 +191,7 @@ export interface PendingInteraction {
 }
 
 export interface LiveActivity {
-  phase: "thinking" | "tool" | "streaming" | "waiting_input" | "idle";
+  phase: "thinking" | "tool" | "streaming" | "waiting_input" | "retrying" | "error" | "idle";
   label: string;
   updated_at: number;
 }
@@ -204,6 +207,8 @@ export interface SessionLiveState {
   available_commands?: SlashCommand[];
   pending_rewind_before_seq?: number;
   pending_rewind_prompt?: string;
+  last_error?: string;
+  last_error_at?: number;
 }
 
 export interface InteractionRequestedEvent extends PendingInteraction {

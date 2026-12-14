@@ -104,6 +104,14 @@ type staleRunningSuppression struct {
 	status    string // "idle" | "error"
 }
 
+type nativeSessionError struct {
+	message           string
+	occurredAt        int64
+	baselineUpdatedAt int64
+	baselineSeq       int64
+	baselineUserSeq   int64
+}
+
 // Manager discovers CLI agent sessions, watches transcript roots, correlates local tmux panes,
 // tracks server-aware unread/presence state, and coordinates native interactive & fallback runs.
 type Manager struct {
@@ -136,6 +144,7 @@ type Manager struct {
 	mu                 sync.RWMutex
 	sessions           map[string]cachedSession // key: agent:sessionID
 	staleRunning       map[string]staleRunningSuppression
+	nativeErrors       map[string]nativeSessionError
 	childAutomated     map[string]bool      // key: agent:sessionID spawned under an active managed runtime turn
 	recentRuntimePaths map[string]time.Time // clean projectPath -> last time a native/managed session was running there
 
@@ -198,6 +207,7 @@ func NewManager(
 		sessionOpBusy:     make(map[string]bool),
 		sessions:           make(map[string]cachedSession),
 		staleRunning:       make(map[string]staleRunningSuppression),
+		nativeErrors:       make(map[string]nativeSessionError),
 		childAutomated:     make(map[string]bool),
 		recentRuntimePaths: make(map[string]time.Time),
 		baseCtx:            baseCtx,
@@ -441,25 +451,88 @@ func (m *Manager) clearStaleRunning(key string) {
 	m.mu.Unlock()
 }
 
-// MarkNativeTurnFailed resets a cached session's status to "error" when a native turn/process fails
-// before the transcript on disk reflects completion.
-func (m *Manager) MarkNativeTurnFailed(ctx context.Context, agentType, sessionID string) {
+// ClearNativeTurnError clears any cached in-memory turn error for a session after a clean completion or retry.
+func (m *Manager) ClearNativeTurnError(agentType, sessionID string) {
 	key := m.runs.Key(agentType, sessionID)
+	m.mu.Lock()
+	delete(m.nativeErrors, key)
+	m.mu.Unlock()
+}
+
+// MarkNativeTurnFailed resets a cached session's status to "error" and records its sanitized
+// ephemeral diagnostic error when a native turn/process fails before disk reflects completion.
+func (m *Manager) MarkNativeTurnFailed(ctx context.Context, agentType, sessionID, errMsg string) {
+	key := m.runs.Key(agentType, sessionID)
+	cleanErr := protocol.SanitizeErrorSummary(errMsg)
+	if cleanErr == "" {
+		cleanErr = "Agent turn failed"
+	}
+	nowUnix := m.now().Unix()
 	var emitCS cachedSession
 	var found bool
 	m.mu.Lock()
-	var updatedAt int64
+	var updatedAt, baseSeq, baseUserSeq int64
 	if cur, ok := m.sessions[key]; ok {
 		updatedAt = cur.rec.UpdatedAt
+		baseSeq = cur.rec.LatestAssistantSeq
+		baseUserSeq = cur.rec.LatestUserSeq
 		cur.rec.Status = "error"
+		cur.rec.LastError = cleanErr
+		cur.rec.LastErrorAt = nowUnix
 		m.sessions[key] = cur
 		emitCS = cur
 		found = true
+	}
+	baselineUpdatedAt := nowUnix
+	if updatedAt > baselineUpdatedAt {
+		baselineUpdatedAt = updatedAt
+	}
+	if m.nativeErrors == nil {
+		m.nativeErrors = make(map[string]nativeSessionError)
+	}
+	m.nativeErrors[key] = nativeSessionError{
+		message:           cleanErr,
+		occurredAt:        nowUnix,
+		baselineUpdatedAt: baselineUpdatedAt,
+		baselineSeq:       baseSeq,
+		baselineUserSeq:   baseUserSeq,
 	}
 	m.suppressStaleRunningLocked(key, updatedAt, "error")
 	m.mu.Unlock()
 	if found {
 		m.emitSessionUpdated(ctx, emitCS, nil)
+	}
+}
+
+func (m *Manager) applyNativeErrorLocked(key string, rec *adapters.SessionRecord) {
+	ne, hasErr := m.nativeErrors[key]
+	if !hasErr {
+		return
+	}
+	if rec.Status == "running" {
+		delete(m.nativeErrors, key)
+		return
+	}
+	baselineUpdatedAt := ne.baselineUpdatedAt
+	if baselineUpdatedAt == 0 {
+		baselineUpdatedAt = ne.occurredAt
+	}
+	if rec.UpdatedAt <= baselineUpdatedAt {
+		if rec.LatestAssistantSeq > ne.baselineSeq {
+			ne.baselineSeq = rec.LatestAssistantSeq
+		}
+		if rec.LatestUserSeq > ne.baselineUserSeq {
+			ne.baselineUserSeq = rec.LatestUserSeq
+		}
+		m.nativeErrors[key] = ne
+	} else if rec.LatestAssistantSeq > ne.baselineSeq || rec.LatestUserSeq > ne.baselineUserSeq {
+		delete(m.nativeErrors, key)
+		return
+	}
+	rec.Status = "error"
+	if rec.LastError == "" {
+		rec.LastError = ne.message
+		rec.LastErrorAt = ne.occurredAt
 	}
 }
 
@@ -1087,17 +1160,47 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			isRunning := m.isSessionRunning(rec.AgentType, rec.SessionID)
 			switch {
 			case hasOverlay:
-				if ov.Status != "" {
+				switch ov.Status {
+				case "running", "waiting_input":
 					rec.Status = ov.Status
-				}
-				if ov.Status == "running" || ov.Status == "waiting_input" {
+					rec.LastError = ""
+					rec.LastErrorAt = 0
 					effectiveAutomated = false
 					m.clearStaleRunning(key)
+					m.ClearNativeTurnError(rec.AgentType, rec.SessionID)
+				case "error":
+					rec.Status = "error"
+					if ov.LastError != "" {
+						rec.LastError = ov.LastError
+						rec.LastErrorAt = ov.LastErrorAt
+					}
+				case "idle":
+					if ov.HasExecutedTurn {
+						rec.Status = "idle"
+						rec.LastError = ""
+						rec.LastErrorAt = 0
+						m.clearStaleRunning(key)
+						m.ClearNativeTurnError(rec.AgentType, rec.SessionID)
+					} else {
+						if rec.Status == "running" {
+							rec.Status = "idle"
+						}
+						m.mu.Lock()
+						m.applyNativeErrorLocked(key, &rec)
+						m.mu.Unlock()
+					}
+				default:
+					if ov.Status != "" {
+						rec.Status = ov.Status
+					}
 				}
 			case isRunning:
 				rec.Status = "running"
+				rec.LastError = ""
+				rec.LastErrorAt = 0
 				effectiveAutomated = false
 				m.clearStaleRunning(key)
+				m.ClearNativeTurnError(rec.AgentType, rec.SessionID)
 			default:
 				m.mu.Lock()
 				if sup, suppressed := m.staleRunning[key]; suppressed {
@@ -1107,6 +1210,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 						rec.Status = sup.status
 					}
 				}
+				m.applyNativeErrorLocked(key, &rec)
 				m.mu.Unlock()
 			}
 			if isBot {
@@ -1277,11 +1381,12 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 
 			if !initialBaseline {
 				statusChanged := !hadPrev || prev.rec.Status != rec.Status
+				errChanged := hadPrev && (prev.rec.LastError != rec.LastError || prev.rec.LastErrorAt != rec.LastErrorAt)
 				unreadChanged := hadPrev && prev.hasUnread != hasUnread
 				modeChanged := hadPrev && (prev.mode != mode || prev.paneID != cs.paneID)
 				userChanged := hadPrev && prev.rec.LatestUserSeq != rec.LatestUserSeq
 				hashChanged := hadPrev && prev.contentHash != st.LastContentHash
-				if hasNewContent || statusChanged || unreadChanged || modeChanged || userChanged || hashChanged {
+				if hasNewContent || statusChanged || errChanged || unreadChanged || modeChanged || userChanged || hashChanged {
 					m.emitSessionUpdated(ctx, cs, &st)
 				}
 				if shouldEvaluateTurn {
@@ -1306,6 +1411,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 		}
 		delete(m.sessions, key)
 		delete(m.staleRunning, key)
+		delete(m.nativeErrors, key)
 		delete(m.childAutomated, key)
 		prunedKeys = append(prunedKeys, key)
 	}
@@ -1726,14 +1832,39 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 	isBot := m.isBotSession(cs.rec.AgentType, cs.rec.SessionID)
 	effectiveAutomated := (cs.rec.IsAutomated || m.isChildAutomated(key)) && !everRemote
 	status := cs.rec.Status
+	lastError := cs.rec.LastError
+	lastErrorAt := cs.rec.LastErrorAt
+	lastActivityAt := cs.rec.UpdatedAt
 	controlMode := cs.mode
 	var pendingInteractionCount int
 	if rt := m.runtimeMgr(); rt != nil {
 		if ov, ok := rt.OverlaySummary(cs.rec.AgentType, cs.rec.SessionID); ok {
-			if ov.Status != "" {
+			if ov.LastActivityAt > 0 {
+				lastActivityAt = ov.LastActivityAt
+			}
+			switch ov.Status {
+			case "running", "waiting_input":
 				status = ov.Status
-				if ov.Status == "running" || ov.Status == "waiting_input" {
-					effectiveAutomated = false
+				lastError = ""
+				lastErrorAt = 0
+				effectiveAutomated = false
+			case "error":
+				status = "error"
+				if ov.LastError != "" {
+					lastError = ov.LastError
+					lastErrorAt = ov.LastErrorAt
+				}
+			case "idle":
+				if ov.HasExecutedTurn {
+					status = "idle"
+					lastError = ""
+					lastErrorAt = 0
+				} else if status != "error" {
+					status = "idle"
+				}
+			default:
+				if ov.Status != "" {
+					status = ov.Status
 				}
 			}
 			if ov.PermissionMode != "" {
@@ -1758,7 +1889,13 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 	}
 	if status != "waiting_input" && m.isSessionRunning(cs.rec.AgentType, cs.rec.SessionID) {
 		status = "running"
+		lastError = ""
+		lastErrorAt = 0
 		effectiveAutomated = false
+	}
+	if status != "error" {
+		lastError = ""
+		lastErrorAt = 0
 	}
 	if isBot {
 		effectiveAutomated = true
@@ -1805,6 +1942,9 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		IsAutomated:             effectiveAutomated,
 		LastCompletedAt:         cs.rec.UpdatedAt,
 		RunningSince:            runningSince,
+		LastActivityAt:          lastActivityAt,
+		LastError:               lastError,
+		LastErrorAt:             lastErrorAt,
 		Preview:                 adapters.TruncatePreview(cs.rec.LatestAssistantMarkdown, 160),
 	}
 }
@@ -1838,9 +1978,32 @@ func (m *Manager) NotifySessionStateChanged(ctx context.Context, agentType, sess
 			cur.hasUnread = st.HasUnread() && !cur.effectiveAutomated
 		}
 		if hasOverlay && overlay.Status != "" {
-			cur.rec.Status = overlay.Status
-			if (overlay.Status == "running" || overlay.Status == "waiting_input") && cur.rec.ProjectPath != "" {
-				m.recentRuntimePaths[filepath.Clean(cur.rec.ProjectPath)] = m.now()
+			switch overlay.Status {
+			case "running", "waiting_input":
+				cur.rec.Status = overlay.Status
+				cur.rec.LastError = ""
+				cur.rec.LastErrorAt = 0
+				delete(m.nativeErrors, key)
+				if cur.rec.ProjectPath != "" {
+					m.recentRuntimePaths[filepath.Clean(cur.rec.ProjectPath)] = m.now()
+				}
+			case "error":
+				cur.rec.Status = "error"
+				if overlay.LastError != "" {
+					cur.rec.LastError = overlay.LastError
+					cur.rec.LastErrorAt = overlay.LastErrorAt
+				}
+			case "idle":
+				if overlay.HasExecutedTurn {
+					cur.rec.Status = "idle"
+					cur.rec.LastError = ""
+					cur.rec.LastErrorAt = 0
+					delete(m.nativeErrors, key)
+				} else if cur.rec.Status != "error" {
+					cur.rec.Status = "idle"
+				}
+			default:
+				cur.rec.Status = overlay.Status
 			}
 		}
 		m.sessions[key] = cur
@@ -2021,12 +2184,30 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 				AvailableModels: []protocol.ModelOption{},
 			},
 			PendingInteractions: []protocol.PendingInteraction{},
+			LastError:           cs.rec.LastError,
+			LastErrorAt:         cs.rec.LastErrorAt,
 		}), nil
 	}
 	openIfInactive := cs.mode != "local_tmux"
 	live, rpcErr := rt.GetSessionLiveState(ctx, agentType, sessionID, cs.rec.ProjectPath, openIfInactive)
-	if rpcErr == nil && live != nil && live.Config.RuntimeActive && live.Status != "" && live.Status != cs.rec.Status {
-		m.NotifySessionStateChanged(ctx, agentType, sessionID)
+	if rpcErr == nil && live != nil {
+		ov, hasOv := rt.OverlaySummary(agentType, sessionID)
+		preserveDiskErr := cs.rec.Status == "error" && live.Status == "idle" && (!hasOv || !ov.HasExecutedTurn)
+		if preserveDiskErr {
+			live.Status = "error"
+			if live.LastError == "" {
+				live.LastError = cs.rec.LastError
+				live.LastErrorAt = cs.rec.LastErrorAt
+			}
+		} else {
+			if live.Status == "error" && live.LastError == "" && cs.rec.LastError != "" {
+				live.LastError = cs.rec.LastError
+				live.LastErrorAt = cs.rec.LastErrorAt
+			}
+			if live.Config.RuntimeActive && live.Status != "" && live.Status != cs.rec.Status {
+				m.NotifySessionStateChanged(ctx, agentType, sessionID)
+			}
+		}
 	}
 	return attachPendingRewind(live), rpcErr
 }
@@ -2341,6 +2522,7 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 					return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 				}
 				m.clearStaleRunning(key)
+				m.ClearNativeTurnError(agentType, sessionID)
 				return &protocol.SendPromptResponse{OK: true}, nil
 			}
 			m.clearStaleTmuxPane(key, cs.paneID)
@@ -2384,6 +2566,7 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 			m.recordAudit("send_prompt_attachments", "ok", fmt.Sprintf("agent=%s session=%s images=%d files=%d", agentType, sessionID, len(input.Images), len(input.Files)))
 		}
 		m.clearStaleRunning(key)
+		m.ClearNativeTurnError(agentType, sessionID)
 		return &protocol.SendPromptResponse{OK: true}, nil
 	}
 
@@ -2419,6 +2602,7 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 	}
 
 	m.clearStaleRunning(key)
+	m.ClearNativeTurnError(agentType, sessionID)
 	m.markSessionRunning(runCtx, key)
 	return &protocol.SendPromptResponse{OK: true}, nil
 }
@@ -2429,6 +2613,8 @@ func (m *Manager) markSessionRunning(ctx context.Context, key string) {
 	m.mu.Lock()
 	if cur, ok := m.sessions[key]; ok && m.isSessionRunning(cur.rec.AgentType, cur.rec.SessionID) {
 		cur.rec.Status = "running"
+		cur.rec.LastError = ""
+		cur.rec.LastErrorAt = 0
 		m.sessions[key] = cur
 		cs = cur
 		updated = true
@@ -2597,6 +2783,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 }
 
 func (m *Manager) AbortSession(ctx context.Context, agentType, sessionID string) *protocol.RPCError {
+	m.ClearNativeTurnError(agentType, sessionID)
 	if rt := m.runtimeMgr(); rt != nil && rt.IsSessionBusy(agentType, sessionID) {
 		return rt.CancelTurn(ctx, agentType, sessionID)
 	}

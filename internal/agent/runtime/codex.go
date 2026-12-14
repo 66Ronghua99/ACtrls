@@ -1300,6 +1300,41 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 			d.mu.Unlock()
 		}
 
+	case "error":
+		var p struct {
+			ThreadID       string          `json:"threadId"`
+			ThreadIDSnake  string          `json:"thread_id"`
+			WillRetry      *bool           `json:"willRetry"`
+			WillRetrySnake *bool           `json:"will_retry"`
+			Message        string          `json:"message"`
+			Error          json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(params, &p) == nil && cb.OnActivity != nil {
+			tid := strings.TrimSpace(firstNonEmpty(p.ThreadID, p.ThreadIDSnake))
+			if tid == "" {
+				return
+			}
+			willRetry := false
+			if p.WillRetry != nil {
+				willRetry = *p.WillRetry
+			} else if p.WillRetrySnake != nil {
+				willRetry = *p.WillRetrySnake
+			}
+			detail := protocol.ExtractSanitizedError(p.Error, p.Message)
+			phase := "error"
+			label := detail
+			if willRetry {
+				phase = "retrying"
+				label = formatRetryActivityLabel(detail)
+			} else if label == "" {
+				label = "Agent encountered an error"
+			}
+			cb.OnActivity(SessionKey{AgentType: "codex", SessionID: tid}, protocol.LiveActivity{
+				Phase: phase,
+				Label: label,
+			})
+		}
+
 	case "turn/completed":
 		var p struct {
 			ThreadID string `json:"threadId"`
@@ -1307,7 +1342,8 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				ID     string `json:"id"`
 				Status string `json:"status"`
 				Error  *struct {
-					Message string `json:"message"`
+					Message           string `json:"message"`
+					AdditionalDetails string `json:"additionalDetails"`
 				} `json:"error"`
 			} `json:"turn"`
 		}
@@ -1318,12 +1354,19 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 			}
 			d.mu.Unlock()
 			var turnErr error
-			if p.Turn.Status == "failed" {
+			if p.Turn.Status == "failed" || p.Turn.Status == "error" {
 				msg := "turn failed"
-				if p.Turn.Error != nil && p.Turn.Error.Message != "" {
-					msg = p.Turn.Error.Message
+				if p.Turn.Error != nil {
+					if m := strings.TrimSpace(p.Turn.Error.Message); m != "" {
+						msg = m
+						if extra := strings.TrimSpace(p.Turn.Error.AdditionalDetails); extra != "" && !strings.Contains(m, extra) {
+							msg = m + ": " + extra
+						}
+					} else if extra := strings.TrimSpace(p.Turn.Error.AdditionalDetails); extra != "" {
+						msg = extra
+					}
 				}
-				turnErr = fmt.Errorf("%s", msg)
+				turnErr = fmt.Errorf("%s", protocol.SanitizeErrorSummary(msg))
 			}
 			if cb.OnTurnFinished != nil {
 				cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: p.ThreadID}, p.Turn.ID, turnErr)

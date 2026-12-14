@@ -2162,7 +2162,9 @@ func TestWatcherStaleDiskRunningReconciledByRuntimeAndAbort(t *testing.T) {
 		},
 		OnTurnFinished: func(ctx context.Context, agentType, sessionID string, turnErr error) {
 			if turnErr != nil {
-				mgr.MarkNativeTurnFailed(ctx, agentType, sessionID)
+				mgr.MarkNativeTurnFailed(ctx, agentType, sessionID, turnErr.Error())
+			} else {
+				mgr.ClearNativeTurnError(agentType, sessionID)
 			}
 			mgr.TriggerScan(ctx)
 		},

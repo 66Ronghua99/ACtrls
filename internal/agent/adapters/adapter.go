@@ -41,6 +41,8 @@ type SessionRecord struct {
 	LatestUserSeq           int64
 	LatestAssistantSeq      int64
 	LatestAssistantMarkdown string
+	LastError               string
+	LastErrorAt             int64
 }
 
 type PromptOptions struct {

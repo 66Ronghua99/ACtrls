@@ -5,6 +5,7 @@ import type { MachineInfo, SessionSummary } from "@actrls/protocol";
 import { AgentBadge, AgentIcon, StatusDot, StatusIndicator } from "./AgentBadge.js";
 import { DesktopSidebar } from "./DesktopSidebar.js";
 import { PinnedStrip } from "./PinnedStrip.js";
+import { InboxView } from "../views/InboxView.js";
 import { ProjectDetailView } from "../views/ProjectDetailView.js";
 import { WorkspaceView } from "../views/WorkspaceView.js";
 
@@ -134,9 +135,17 @@ describe("StatusDot & StatusIndicator", () => {
     expect(
       renderToStaticMarkup(<StatusDot session={{ status: "waiting_input", has_unread: false }} />)
     ).toContain("bg-amber-400 animate-pulse");
-    expect(
-      renderToStaticMarkup(<StatusDot session={{ status: "error", has_unread: false }} />)
-    ).toContain("bg-rose-400");
+    const errDot = renderToStaticMarkup(
+      <StatusDot session={{ status: "error", has_unread: false, last_error: "API EOF" }} />
+    );
+    expect(errDot).toContain("bg-rose-400");
+    expect(errDot).toContain('title="API EOF"');
+    const errIndicator = renderToStaticMarkup(
+      <StatusIndicator session={{ status: "error", has_unread: false, last_error: "API EOF" }} />
+    );
+    expect(errIndicator).toContain("bg-rose-400");
+    expect(errIndicator).toContain('title="API EOF"');
+    expect(errIndicator).toContain("Error");
     expect(
       renderToStaticMarkup(<StatusDot session={{ status: "idle", has_unread: false }} />)
     ).toContain("bg-zinc-600");
@@ -255,5 +264,88 @@ describe("Web UI surfaces use AgentIcon and preserve status lights", () => {
     expect(html).toContain('data-agent-icon="omp"');
     expect(html).toContain("bg-sky-400 animate-pulse");
     expect(html).toContain("bg-emerald-400");
+  });
+
+  it("surfaces error counts and error snippets across WorkspaceView, DesktopSidebar, InboxView, and ProjectDetailView", () => {
+    const errSessions: SessionSummary[] = [
+      ...sessions,
+      makeSession({
+        session_id: "s-err",
+        agent_type: "kimi-code",
+        status: "error",
+        last_error: "API error (attempt 8/8): unexpected EOF",
+        last_error_at: Math.floor(Date.now() / 1000),
+      }),
+    ];
+
+    const workspaceHtml = renderToStaticMarkup(
+      <WorkspaceView
+        machines={[sampleMachine]}
+        sessions={errSessions}
+        selectedMachineId="m-1"
+        expandedProjectIds={{ "m-1:proj-1": true }}
+        activeSessionKey={null}
+        onToggleExpandProject={() => {}}
+        onOpenProjectHistory={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onOpenAddMachine={() => {}}
+        onOpenNewSession={() => {}}
+      />
+    );
+    expect(workspaceHtml).toContain("1 error");
+    expect(workspaceHtml).toContain("bg-rose-400");
+    expect(workspaceHtml).toContain("API error (attempt 8/8): unexpected EOF");
+
+    const sidebarHtml = renderToStaticMarkup(
+      <DesktopSidebar
+        machines={[sampleMachine]}
+        sessions={errSessions}
+        actionableCount={4}
+        section="workspace"
+        selectedMachineId="m-1"
+        expandedProjectIds={{ "m-1:proj-1": true }}
+        focusedProject={null}
+        activeSessionKey={null}
+        onOpenInbox={() => {}}
+        onOpenTasks={() => {}}
+        onToggleExpandProject={() => {}}
+        onOpenProjectHistory={() => {}}
+        onSelectSession={() => {}}
+      />
+    );
+    expect(sidebarHtml).toContain("1 interrupted by error");
+    expect(sidebarHtml).toContain("bg-rose-400");
+
+    const inboxHtml = renderToStaticMarkup(
+      <InboxView
+        machines={[sampleMachine]}
+        sessions={errSessions}
+        activeSessionKey={null}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+      />
+    );
+    expect(inboxHtml).toContain("Error");
+    expect(inboxHtml).toContain("API error (attempt 8/8): unexpected EOF");
+
+    const detailHtml = renderToStaticMarkup(
+      <ProjectDetailView
+        machine={sampleMachine}
+        sessions={errSessions}
+        machineId="m-1"
+        projectId="proj-1"
+        agentFilter="all"
+        showAutomated={false}
+        activeSessionKey={null}
+        onBack={() => {}}
+        onChangeAgentFilter={() => {}}
+        onToggleShowAutomated={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onOpenNewSession={() => {}}
+      />
+    );
+    expect(detailHtml).toContain("API error (attempt 8/8): unexpected EOF");
   });
 });

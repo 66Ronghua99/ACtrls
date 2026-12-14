@@ -49,6 +49,7 @@ type NotificationHandler func(method string, params json.RawMessage)
 type rpcHandlers struct {
 	OnRequest      ServerRequestHandler
 	OnNotification NotificationHandler
+	OnStderrLine   func(line string)
 	OnExit         func(conn *jsonrpcConn, err error)
 }
 
@@ -188,19 +189,46 @@ func (c *jsonrpcConn) StderrTail() string {
 }
 
 func (c *jsonrpcConn) readStderrLoop() {
+	const maxStderrLineBytes = 2048
 	buf := make([]byte, 4096)
+	var lineBuf []byte
+	emitLine := func() {
+		if c.handlers.OnStderrLine == nil || len(lineBuf) == 0 {
+			lineBuf = lineBuf[:0]
+			return
+		}
+		line := strings.TrimSpace(string(lineBuf))
+		lineBuf = lineBuf[:0]
+		if line != "" {
+			c.handlers.OnStderrLine(line)
+		}
+	}
 	for {
 		n, err := c.stderr.Read(buf)
 		if n > 0 {
+			chunk := buf[:n]
 			c.stderrMu.Lock()
-			c.stderrBuf.Write(buf[:n])
+			c.stderrBuf.Write(chunk)
 			if c.stderrBuf.Len() > maxStderrTailSize {
 				excess := c.stderrBuf.Len() - maxStderrTailSize
 				c.stderrBuf.Next(excess)
 			}
 			c.stderrMu.Unlock()
+
+			if c.handlers.OnStderrLine != nil {
+				for _, b := range chunk {
+					if b == '\n' || b == '\r' {
+						emitLine()
+						continue
+					}
+					if len(lineBuf) < maxStderrLineBytes {
+						lineBuf = append(lineBuf, b)
+					}
+				}
+			}
 		}
 		if err != nil {
+			emitLine()
 			return
 		}
 	}

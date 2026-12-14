@@ -283,6 +283,18 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 				strings.Contains(strings.ToUpper(meta.Status), "RUNNING") &&
 				now.Sub(latestMod) <= runningStaleWindow {
 				rec.Status = "running"
+				rec.LastError = ""
+				rec.LastErrorAt = 0
+			} else if !rec.IsAutomated &&
+				(strings.Contains(strings.ToUpper(meta.Status), "ERROR") ||
+					strings.Contains(strings.ToUpper(meta.Status), "FAILED")) {
+				rec.Status = "error"
+				if rec.LastError == "" {
+					rec.LastError = "Agent interrupted"
+				}
+				if rec.LastErrorAt == 0 {
+					rec.LastErrorAt = rec.UpdatedAt
+				}
 			}
 		}
 		if strings.TrimSpace(rec.ProjectPath) == "" || !adapters.IsProjectPathAllowed(rec.ProjectPath, allowedRoots) {
@@ -377,6 +389,8 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 					StepIndex       *int              `json:"step_index"`
 					Type            string            `json:"type"`
 					Content         string            `json:"content"`
+					Message         string            `json:"message"`
+					Error           json.RawMessage   `json:"error"`
 					TruncatedFields []string          `json:"truncated_fields"`
 					CreatedAt       string            `json:"created_at"`
 					Status          string            `json:"status"`
@@ -433,6 +447,17 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 							entry.stepIndex = *row.StepIndex
 						}
 						entries = append(entries, entry)
+					case "ERROR_MESSAGE":
+						errText := protocol.ExtractSanitizedError(row.Error, row.Content, row.Message)
+						if errText == "" {
+							errText = "Agent encountered an error"
+						}
+						entries = append(entries, parsedEntry{
+							lineNum: lineNum,
+							rowType: row.Type,
+							content: errText,
+							ts:      ts,
+						})
 					case "PLANNER_RESPONSE":
 						// Strictly read Content only; thinking and tool_calls are intentionally excluded.
 						needsFull := needsContentHydration(row.TruncatedFields, row.Content)
@@ -489,11 +514,17 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 	}
 
 	var seq int64
+	hasUnrecoveredErr := false
+	var lastErr string
+	var lastErrAt int64
 	for _, entry := range entries {
 		switch entry.rowType {
 		case "USER_INPUT":
 			c := adapters.AppendImageMarker(cleanAgyUserInput(entry.content), entry.imgCount)
 			if c != "" {
+				hasUnrecoveredErr = false
+				lastErr = ""
+				lastErrAt = 0
 				seq++
 				rec.Messages = append(rec.Messages, protocol.ContentMessage{
 					Seq:       seq,
@@ -510,6 +541,9 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 		case "PLANNER_RESPONSE":
 			c := strings.TrimSpace(entry.content)
 			if c != "" {
+				hasUnrecoveredErr = false
+				lastErr = ""
+				lastErrAt = 0
 				seq++
 				rec.Messages = append(rec.Messages, protocol.ContentMessage{
 					Seq:       seq,
@@ -521,7 +555,17 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 				rec.LatestAssistantSeq = seq
 				rec.LatestAssistantMarkdown = c
 			}
+		case "ERROR_MESSAGE":
+			// Content-Only Sync: never emit ERROR_MESSAGE into rec.Messages or advance seq.
+			hasUnrecoveredErr = true
+			lastErr = entry.content
+			lastErrAt = entry.ts
 		}
+	}
+	if hasUnrecoveredErr {
+		rec.Status = "error"
+		rec.LastError = lastErr
+		rec.LastErrorAt = lastErrAt
 	}
 	return rec, nil
 }

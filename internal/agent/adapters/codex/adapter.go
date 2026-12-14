@@ -102,6 +102,9 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 	reader := bufio.NewReaderSize(f, readBufSize)
 	var seq int64
 	hasOpenTask := false
+	hasUnrecoveredErr := false
+	var lastErr string
+	var lastErrAt int64
 	currentTurnID := ""
 	for {
 		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
@@ -151,21 +154,56 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 						}
 					case "event_msg":
 						var ev struct {
-							Type   string `json:"type"`
-							TurnID string `json:"turn_id"`
-							ID     string `json:"id"`
+							Type           string          `json:"type"`
+							TurnID         string          `json:"turn_id"`
+							ID             string          `json:"id"`
+							Status         string          `json:"status"`
+							Message        string          `json:"message"`
+							Reason         string          `json:"reason"`
+							Error          json.RawMessage `json:"error"`
+							WillRetry      *bool           `json:"willRetry"`
+							WillRetrySnake *bool           `json:"will_retry"`
 						}
 						if json.Unmarshal(env.Payload, &ev) == nil {
+							willRetry := (ev.WillRetry != nil && *ev.WillRetry) || (ev.WillRetrySnake != nil && *ev.WillRetrySnake)
 							switch ev.Type {
 							case "task_started":
 								hasOpenTask = true
+								hasUnrecoveredErr = false
+								lastErr = ""
+								lastErrAt = 0
 								if tid := strings.TrimSpace(ev.TurnID); tid != "" {
 									currentTurnID = tid
 								} else if tid := strings.TrimSpace(ev.ID); tid != "" {
 									currentTurnID = tid
 								}
-							case "task_complete", "turn_complete", "turn_aborted":
+							case "task_complete", "turn_complete":
 								hasOpenTask = false
+								if strings.EqualFold(strings.TrimSpace(ev.Status), "failed") ||
+									strings.EqualFold(strings.TrimSpace(ev.Status), "error") ||
+									(len(bytes.TrimSpace(ev.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(ev.Error), []byte("null"))) {
+									hasUnrecoveredErr = true
+									lastErr = protocol.ExtractSanitizedError(ev.Error, ev.Message, ev.Reason, "Agent turn failed")
+									lastErrAt = ts
+								} else {
+									hasUnrecoveredErr = false
+									lastErr = ""
+									lastErrAt = 0
+								}
+							case "turn_aborted":
+								hasOpenTask = false
+								if len(bytes.TrimSpace(ev.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(ev.Error), []byte("null")) {
+									hasUnrecoveredErr = true
+									lastErr = protocol.ExtractSanitizedError(ev.Error, ev.Message, "Agent turn failed")
+									lastErrAt = ts
+								}
+							case "error", "stream_error", "turn_failed", "task_failed":
+								if !willRetry {
+									hasOpenTask = false
+									hasUnrecoveredErr = true
+									lastErr = protocol.ExtractSanitizedError(ev.Error, ev.Message, ev.Reason, "Agent turn failed")
+									lastErrAt = ts
+								}
 							}
 						}
 					case "response_item":
@@ -203,6 +241,9 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 								joined = adapters.AppendImageMarker(joined, imageCount)
 							}
 							if joined != "" {
+								hasUnrecoveredErr = false
+								lastErr = ""
+								lastErrAt = 0
 								seq++
 								rec.Messages = append(rec.Messages, protocol.ContentMessage{
 									Seq:       seq,
@@ -241,6 +282,10 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 	}
 	if hasOpenTask && !rec.IsAutomated && info != nil && now.Sub(info.ModTime()) <= runningStaleWindow {
 		rec.Status = "running"
+	} else if hasUnrecoveredErr {
+		rec.Status = "error"
+		rec.LastError = lastErr
+		rec.LastErrorAt = lastErrAt
 	} else {
 		rec.Status = "idle"
 	}

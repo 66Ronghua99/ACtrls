@@ -199,7 +199,7 @@ export function StatusIndicator({
   session,
   showIdle = false,
 }: {
-  session: Pick<SessionSummary, "status" | "has_unread">;
+  session: Pick<SessionSummary, "status" | "has_unread" | "last_error">;
   showIdle?: boolean;
 }) {
   if (session.status === "waiting_input") {
@@ -220,7 +220,10 @@ export function StatusIndicator({
   }
   if (session.status === "error") {
     return (
-      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-rose-300 shrink-0">
+      <span
+        title={session.last_error || "Session interrupted by error"}
+        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-rose-300 shrink-0"
+      >
         <span className="h-1.5 w-1.5 rounded-full bg-rose-400" />
         <span>Error</span>
       </span>
@@ -246,7 +249,7 @@ export function StatusIndicator({
 export function StatusDot({
   session,
 }: {
-  session: Pick<SessionSummary, "status" | "has_unread">;
+  session: Pick<SessionSummary, "status" | "has_unread" | "last_error">;
 }) {
   if (session.status === "waiting_input") {
     return <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />;
@@ -255,7 +258,12 @@ export function StatusDot({
     return <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse shrink-0" />;
   }
   if (session.status === "error") {
-    return <span className="h-1.5 w-1.5 rounded-full bg-rose-400 shrink-0" />;
+    return (
+      <span
+        title={session.last_error || "Session interrupted by error"}
+        className="h-1.5 w-1.5 rounded-full bg-rose-400 shrink-0"
+      />
+    );
   }
   if (session.has_unread) {
     return <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0" />;

@@ -1,0 +1,139 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type { ACtrlsClient, SessionSummary, VaultKeyManager } from "@actrls/protocol";
+import { SessionChatView } from "./SessionChatView.js";
+import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
+
+const mockClient = {
+  rpc: async () => ({ type: "rpc_response", payload: {} }),
+  subscribeEvent: () => () => {},
+} as unknown as ACtrlsClient;
+
+const mockVault = {
+  isUnlocked: () => true,
+  signWriteEnvelope: async () => ({}),
+} as unknown as VaultKeyManager;
+
+function makeSession(overrides: Partial<SessionSummary>): SessionSummary {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    machine_id: "m-1",
+    agent_type: "agy",
+    project_id: "p-1",
+    project_name: "ACtrls",
+    project_path: "/tmp/ACtrls",
+    is_git_repo: true,
+    session_id: "sess-1",
+    title: "Fix network stall",
+    status: "idle",
+    control_mode: "native",
+    last_content_seq: 1,
+    last_read_seq: 1,
+    has_unread: false,
+    watched: false,
+    last_completed_at: now,
+    ...overrides,
+  };
+}
+
+describe("SessionChatView error, retrying, and stall alerts", () => {
+  it("renders prominent terminal error banner with sanitized detail and recovery actions", () => {
+    const now = Math.floor(Date.now() / 1000);
+    const html = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({
+          status: "error",
+          last_error: "API error (attempt 8/8): Post https://api.example.com: EOF",
+          last_error_at: now - 120,
+        })}
+        pinnedSessions={[]}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(html).toContain('data-testid="session-error-banner"');
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Agent interrupted");
+    expect(html).toContain("API error (attempt 8/8): Post https://api.example.com: EOF");
+    expect(html).toContain("Continue");
+    expect(html).toContain("Dismiss");
+  });
+
+  it("renders amber silence-stall warning at >=60s and escalates to rose critical at >=180s with Stop action", () => {
+    const now = Math.floor(Date.now() / 1000);
+
+    const warnHtml = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({
+          status: "running",
+          running_since: now - 75,
+          last_activity_at: now - 75,
+        })}
+        pinnedSessions={[]}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(warnHtml).toContain('data-testid="session-stall-banner"');
+    expect(warnHtml).toContain("No activity for 1m 15s");
+    expect(warnHtml).toContain("border-amber-500/35");
+    expect(warnHtml).toContain("Stop");
+
+    const criticalHtml = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({
+          status: "running",
+          running_since: now - 200,
+          last_activity_at: now - 200,
+        })}
+        pinnedSessions={[]}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(criticalHtml).toContain('data-testid="session-stall-banner"');
+    expect(criticalHtml).toContain("No activity for 3m 20s");
+    expect(criticalHtml).toContain("border-rose-500/40");
+    expect(criticalHtml).toContain("Stop");
+  });
+
+  it("renders amber retrying warning bar with Stop button when liveActivity phase is retrying", () => {
+    const html = renderToStaticMarkup(
+      <SessionAlertBanners
+        showTerminalError={false}
+        errorMessage=""
+        onContinue={() => {}}
+        onDismissError={() => {}}
+        hasPendingInteractions={false}
+        liveActivity={{
+          phase: "retrying",
+          label: "Retrying (attempt 3/8): unexpected EOF",
+          updated_at: 1700000000,
+        }}
+        stallState={{ level: "none", silentSec: 0 }}
+        abortBusy={false}
+        onAbort={() => {}}
+      />
+    );
+    expect(html).toContain('data-testid="session-retrying-banner"');
+    expect(html).toContain("Retrying (attempt 3/8): unexpected EOF");
+    expect(html).toContain("border-amber-500/35");
+    expect(html).toContain("Stop");
+  });
+});
