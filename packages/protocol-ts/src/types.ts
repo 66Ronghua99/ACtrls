@@ -738,6 +738,12 @@ export interface UninstallMachineSkillsRequest {
 
 // ---- System Updates & Fleet Rollout ----
 
+export const ActionSelfUpdate = "self_update" as const;
+export const ActionHubSelfUpdate = "hub_self_update" as const;
+export const EventFleetUpdateProgress = "system.fleet_update" as const;
+export const ErrUpdateInProgress: ErrorCode = "ERR_UPDATE_IN_PROGRESS";
+export const ErrUpdateNotSupported: ErrorCode = "ERR_UPDATE_NOT_SUPPORTED";
+
 export type UpdateChannel = "release" | "dev" | "local";
 
 export interface ReleaseArtifact {

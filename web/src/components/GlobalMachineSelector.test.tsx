@@ -60,6 +60,57 @@ describe("GlobalMachineSelector & single-source machine selection", () => {
     expect(html).not.toContain('aria-label="Select active machine"');
   });
 
+  it("renders a single Settings button with combined skills and release update dot", () => {
+    const noDotHtml = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[m1]}
+        activeMachine={m1}
+        unreadByMachine={{}}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+        onOpenSettings={() => {}}
+        skillsNeedsUpdate={false}
+        releaseUpdateAvailable={false}
+      />
+    );
+    expect(noDotHtml).toContain('aria-label="Settings"');
+    expect(noDotHtml).not.toContain('data-testid="settings-update-dot"');
+
+    const releaseDotHtml = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[]}
+        activeMachine={null}
+        unreadByMachine={{}}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+        onOpenSettings={() => {}}
+        skillsNeedsUpdate={false}
+        releaseUpdateAvailable={true}
+      />
+    );
+    expect(releaseDotHtml).toContain('aria-label="Settings"');
+    expect(releaseDotHtml).toContain('data-testid="settings-update-dot"');
+    expect(releaseDotHtml).toContain("System Update available");
+
+    const skillsDotHtml = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[m1]}
+        activeMachine={m1}
+        unreadByMachine={{}}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+        onOpenSettings={() => {}}
+        skillsNeedsUpdate={true}
+        releaseUpdateAvailable={false}
+      />
+    );
+    expect(skillsDotHtml).toContain('data-testid="settings-update-dot"');
+    expect(skillsDotHtml).toContain("Platform Skills");
+  });
+
   it("omits local machine selectors from DesktopSidebar and WorkspaceView", () => {
     const sidebarHtml = renderToStaticMarkup(
       <DesktopSidebar

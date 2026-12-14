@@ -9,8 +9,9 @@ interface Props {
   onSelectMachine: (machineId: string) => void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
-  onOpenMachineSettings?: () => void;
+  onOpenSettings?: () => void;
   skillsNeedsUpdate?: boolean;
+  releaseUpdateAvailable?: boolean;
   compact?: boolean;
 }
 
@@ -21,8 +22,9 @@ export function GlobalMachineSelector({
   onSelectMachine,
   onToggleMode,
   onOpenAddMachine,
-  onOpenMachineSettings,
+  onOpenSettings,
   skillsNeedsUpdate = false,
+  releaseUpdateAvailable = false,
   compact = false,
 }: Props) {
   const [open, setOpen] = useState(false);
@@ -106,19 +108,58 @@ export function GlobalMachineSelector({
   }, [machines, activeMachine, unreadByMachine]);
 
   const isRO = activeMachine?.mode === "readonly";
+  const showSkillsDot = Boolean(skillsNeedsUpdate && activeMachine?.online);
+  const showUpdateDot = showSkillsDot || Boolean(releaseUpdateAvailable);
+
+  const settingsTitle =
+    showSkillsDot && releaseUpdateAvailable
+      ? "Settings (Platform Skills & System Update available)"
+      : releaseUpdateAvailable
+      ? "Settings (System Update available)"
+      : showSkillsDot
+      ? "Settings (ACtrls Platform Skills install/update available)"
+      : "Settings";
+
+  const settingsButton = onOpenSettings ? (
+    <button
+      type="button"
+      onClick={onOpenSettings}
+      title={settingsTitle}
+      aria-label="Settings"
+      className={`relative shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-white/[0.08] bg-[#13161E] text-zinc-400 hover:bg-[#191D28] hover:text-zinc-100 text-[11px] font-medium transition ${
+        compact ? "h-8 w-8" : "h-7 px-2"
+      }`}
+    >
+      <Settings className="h-3.5 w-3.5" />
+      {!compact && <span className="hidden xl:inline">Settings</span>}
+      {showUpdateDot && (
+        <>
+          <span
+            data-testid="settings-update-dot"
+            aria-hidden="true"
+            className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-amber-400 ring-2 ring-[#0D0F14]"
+          />
+          <span className="sr-only">Update available</span>
+        </>
+      )}
+    </button>
+  ) : null;
 
   if (machines.length === 0) {
     return (
-      <button
-        type="button"
-        onClick={onOpenAddMachine}
-        className={`inline-flex items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.04] hover:bg-white/[0.08] px-2.5 text-xs font-medium text-zinc-200 transition shrink-0 ${
-          compact ? "h-8" : "h-7"
-        }`}
-      >
-        <Plus className="h-3.5 w-3.5" />
-        <span>Add Machine</span>
-      </button>
+      <div className="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={onOpenAddMachine}
+          className={`inline-flex items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.04] hover:bg-white/[0.08] px-2.5 text-xs font-medium text-zinc-200 transition shrink-0 ${
+            compact ? "h-8" : "h-7"
+          }`}
+        >
+          <Plus className="h-3.5 w-3.5" />
+          <span>Add Machine</span>
+        </button>
+        {settingsButton}
+      </div>
     );
   }
 
@@ -273,30 +314,7 @@ export function GlobalMachineSelector({
         </button>
       )}
 
-      {activeMachine && onOpenMachineSettings && (
-        <button
-          type="button"
-          onClick={onOpenMachineSettings}
-          title={
-            skillsNeedsUpdate
-              ? "Machine Settings (ACtrls Platform Skills install/update available)"
-              : "Machine Settings & Platform Skills"
-          }
-          aria-label="Machine Settings"
-          className={`relative shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-white/[0.08] bg-[#13161E] text-zinc-400 hover:bg-[#191D28] hover:text-zinc-100 text-[11px] font-medium transition ${
-            compact ? "h-8 w-8" : "h-7 px-2"
-          }`}
-        >
-          <Settings className="h-3.5 w-3.5" />
-          {!compact && <span className="hidden xl:inline">Settings</span>}
-          {skillsNeedsUpdate && activeMachine.online && (
-            <span
-              aria-hidden="true"
-              className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-amber-400 ring-2 ring-[#0D0F14]"
-            />
-          )}
-        </button>
-      )}
+      {settingsButton}
     </div>
   );
 }

@@ -11,9 +11,10 @@ import {
 import { LoginView } from "./components/LoginView.js";
 import { VaultUnlockModal } from "./components/VaultUnlockModal.js";
 import { NewSessionModal } from "./components/NewSessionModal.js";
-import { MachineSettingsModal } from "./components/MachineSettingsModal.js";
+import { SettingsModal, type SettingsSection } from "./components/SettingsModal.js";
 import { DesktopWorkbench } from "./components/DesktopWorkbench.js";
 import { GlobalMachineSelector } from "./components/GlobalMachineSelector.js";
+import { hasFleetUpdateAvailable } from "./utils/systemUpdates.js";
 import { InboxView } from "./views/InboxView.js";
 import { WorkspaceView } from "./views/WorkspaceView.js";
 import { ProjectDetailView } from "./views/ProjectDetailView.js";
@@ -91,7 +92,8 @@ export function App() {
   const [checkedAuth, setCheckedAuth] = useState(false);
   const [unlocked, setUnlocked] = useState(false);
   const [showUnlock, setShowUnlock] = useState(false);
-  const [showMachineSettings, setShowMachineSettings] = useState(false);
+  const [settingsModalSection, setSettingsModalSection] = useState<SettingsSection | null>(null);
+  const [releaseUpdateAvailable, setReleaseUpdateAvailable] = useState(false);
   const [skillsNeedsUpdateByMachine, setSkillsNeedsUpdateByMachine] = useState<
     Record<string, boolean>
   >({});
@@ -401,6 +403,8 @@ export function App() {
     void vault.lock(false).catch(() => {});
     setUnlocked(false);
     setShowUnlock(false);
+    setSettingsModalSection(null);
+    setReleaseUpdateAvailable(false);
     setEnrollModal(null);
     setNewSessionDefaults(null);
     setFallbackActiveSession(null);
@@ -498,10 +502,11 @@ export function App() {
         } else if (
           frame.action === "session.live_update" ||
           frame.action === "session.interaction_requested" ||
-          frame.action === "session.interaction_resolved"
+          frame.action === "session.interaction_resolved" ||
+          frame.action === "system.fleet_update"
         ) {
-          // Delivered directly to active SessionChatView subscribers via client.subscribeEvent;
-          // status changes arrive via session.updated so avoid redundant full refreshes.
+          // Delivered directly to active view/modal subscribers via client.subscribeEvent;
+          // avoid redundant full refreshes on high-frequency progress frames.
           return;
         } else if (frame.action === "session.turn_completed") {
           // session.updated already delivered the state transition; only fallback-refresh
@@ -643,6 +648,55 @@ export function App() {
     ? Boolean(skillsNeedsUpdateByMachine[activeMachineId])
     : false;
 
+  // Background Release update poll: once on authenticated load and every 30 minutes.
+  // Fails silently on network/GitHub errors without nagging the user.
+  useEffect(() => {
+    if (!authMeta) {
+      setReleaseUpdateAvailable(false);
+      return;
+    }
+    let cancelled = false;
+    let activeAbort: AbortController | null = null;
+
+    const checkRelease = () => {
+      activeAbort?.abort();
+      const ctrl = new AbortController();
+      activeAbort = ctrl;
+      void client
+        .getSystemUpdates("release", false, ctrl.signal)
+        .then((resp) => {
+          if (cancelled || ctrl.signal.aborted) return;
+          setReleaseUpdateAvailable(hasFleetUpdateAvailable(resp));
+        })
+        .catch(() => {
+          // Fail silently on transient network or GitHub API errors
+        });
+    };
+
+    checkRelease();
+    const timer = setInterval(checkRelease, 30 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      activeAbort?.abort();
+    };
+  }, [authMeta, client]);
+
+  const openSettings = useCallback(
+    (section?: SettingsSection) => {
+      if (section) {
+        setSettingsModalSection(section);
+        return;
+      }
+      if (releaseUpdateAvailable && (!activeMachine || !activeMachineSkillsNeedsUpdate)) {
+        setSettingsModalSection("system_updates");
+        return;
+      }
+      setSettingsModalSection("machine_skills");
+    },
+    [releaseUpdateAvailable, activeMachine, activeMachineSkillsNeedsUpdate]
+  );
+
   const handleSelectMachine = useCallback((id: string) => {
     setNav((prev) => ({
       ...prev,
@@ -732,6 +786,8 @@ export function App() {
     await vault.lock(true).catch(() => {});
     setUnlocked(false);
     setShowUnlock(false);
+    setSettingsModalSection(null);
+    setReleaseUpdateAvailable(false);
     setEnrollModal(null);
     setNewSessionDefaults(null);
     setFallbackActiveSession(null);
@@ -861,8 +917,9 @@ export function App() {
           onTogglePin={(s) => void handleTogglePin(s)}
           onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
           onOpenAddMachine={() => void openAddMachine()}
-          onOpenMachineSettings={() => setShowMachineSettings(true)}
+          onOpenSettings={openSettings}
           skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
+          releaseUpdateAvailable={releaseUpdateAvailable}
           onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
           onToggleUnlock={toggleUnlock}
           onRequestUnlock={() => setShowUnlock(true)}
@@ -898,8 +955,9 @@ export function App() {
                   onSelectMachine={handleSelectMachine}
                   onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
                   onOpenAddMachine={() => void openAddMachine()}
-                  onOpenMachineSettings={() => setShowMachineSettings(true)}
+                  onOpenSettings={() => openSettings()}
                   skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
+                  releaseUpdateAvailable={releaseUpdateAvailable}
                   compact
                 />
               </div>
@@ -980,7 +1038,7 @@ export function App() {
                   selectedMachineId={activeMachineId}
                   onRequestUnlock={() => setShowUnlock(true)}
                   onNeedsYouCountChange={setTasksNeedsYouCount}
-                  onOpenMachineSettings={() => setShowMachineSettings(true)}
+                  onOpenMachineSettings={() => openSettings("machine_skills")}
                   skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
                   onOpenBotSession={(opts) => {
                     const sKey = `${opts.machineId}:${opts.agentType}:${opts.sessionId}`;
@@ -1145,20 +1203,27 @@ export function App() {
         />
       )}
 
-      {showMachineSettings && activeMachine && (
-        <MachineSettingsModal
+      {settingsModalSection && (
+        <SettingsModal
           client={client}
           vault={vault}
-          machine={activeMachine}
+          machines={machines}
+          activeMachine={activeMachine}
+          sessions={allSessions}
+          initialSection={settingsModalSection}
+          skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
+          releaseUpdateAvailable={releaseUpdateAvailable}
           onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
           onRequestUnlock={() => setShowUnlock(true)}
-          onStatusUpdated={(st) => {
+          onSkillsStatusUpdated={(machineId, st) => {
             setSkillsNeedsUpdateByMachine((prev) => ({
               ...prev,
-              [activeMachine.machine_id]: Boolean(st.needs_update),
+              [machineId]: Boolean(st.needs_update),
             }));
           }}
-          onClose={() => setShowMachineSettings(false)}
+          onReleaseStatusChange={(avail) => setReleaseUpdateAvailable(avail)}
+          onFleetUpdated={() => void refreshAll()}
+          onClose={() => setSettingsModalSection(null)}
         />
       )}
 

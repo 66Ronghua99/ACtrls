@@ -1,14 +1,38 @@
 import type {
   CachedSnapshot,
   ErrorCode,
+  FleetUpdateRequest,
+  FleetUpdateSnapshot,
   MachineInfo,
   SessionSummary,
+  SystemUpdatesResponse,
+  SystemVersionResponse,
   WireFrame,
 } from "./types.js";
 
 const CACHE_IDB_NAME = "actrls_cache_v1";
 const CACHE_IDB_STORE = "snapshots";
 const CACHE_IDB_KEY = "latest";
+
+const KNOWN_ERROR_CODES = new Set<ErrorCode>([
+  "ERR_INVALID_SIGNATURE",
+  "ERR_CLOCK_SKEW",
+  "ERR_REPLAY_NONCE",
+  "ERR_MACHINE_READONLY",
+  "ERR_MACHINE_OFFLINE",
+  "ERR_PATH_FORBIDDEN",
+  "ERR_SESSION_BUSY",
+  "ERR_UNAUTHORIZED",
+  "ERR_BAD_REQUEST",
+  "ERR_NOT_FOUND",
+  "ERR_INTERNAL",
+  "ERR_UPDATE_IN_PROGRESS",
+  "ERR_UPDATE_NOT_SUPPORTED",
+]);
+
+function isErrorCode(v: unknown): v is ErrorCode {
+  return typeof v === "string" && KNOWN_ERROR_CODES.has(v as ErrorCode);
+}
 
 function mapStatusToErrorCode(status: number): ErrorCode {
   switch (status) {
@@ -19,6 +43,8 @@ function mapStatusToErrorCode(status: number): ErrorCode {
       return "ERR_UNAUTHORIZED";
     case 404:
       return "ERR_NOT_FOUND";
+    case 409:
+      return "ERR_UPDATE_IN_PROGRESS";
     case 503:
       return "ERR_MACHINE_OFFLINE";
     default:
@@ -29,9 +55,14 @@ function mapStatusToErrorCode(status: number): ErrorCode {
 async function extractErrorText(resp: Response): Promise<string> {
   const text = await resp.text();
   try {
-    const parsed = JSON.parse(text) as { error?: unknown };
-    if (typeof parsed.error === "string" && parsed.error.trim()) {
-      return parsed.error;
+    const parsed = JSON.parse(text) as { code?: unknown; error?: unknown };
+    const errText = typeof parsed.error === "string" ? parsed.error.trim() : "";
+    const codeText = typeof parsed.code === "string" ? parsed.code.trim() : "";
+    if (errText && codeText) {
+      return `${codeText}: ${errText}`;
+    }
+    if (errText) {
+      return errText;
     }
   } catch {
     // fall through to raw text
@@ -199,6 +230,62 @@ export class ACtrlsClient {
     return resp.json();
   }
 
+  async getSystemVersion(signal?: AbortSignal): Promise<SystemVersionResponse> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/system/version`, {
+      signal,
+    });
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return resp.json();
+  }
+
+  async getSystemUpdates(
+    channel: "release" | "dev",
+    refresh = false,
+    signal?: AbortSignal
+  ): Promise<SystemUpdatesResponse> {
+    const params = new URLSearchParams({
+      channel,
+      refresh: refresh ? "1" : "0",
+    });
+    const resp = await this.fetchWithAuth(
+      `${this.baseURL}/api/system/updates?${params.toString()}`,
+      { signal }
+    );
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return resp.json();
+  }
+
+  async startFleetUpdate(req: FleetUpdateRequest): Promise<FleetUpdateSnapshot> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/system/fleet-update`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    });
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return resp.json();
+  }
+
+  async getFleetUpdateStatus(signal?: AbortSignal): Promise<FleetUpdateSnapshot | null> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/system/fleet-update/status`, {
+      signal,
+    });
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return (await resp.json()) as FleetUpdateSnapshot | null;
+  }
+
+  async checkHealthz(signal?: AbortSignal): Promise<boolean> {
+    try {
+      const resp = await fetch(`${this.baseURL}/healthz`, {
+        method: "GET",
+        cache: "no-store",
+        signal,
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    }
+  }
+
   async rpc<T = unknown>(
     machineId: string,
     action: string,
@@ -232,20 +319,22 @@ export class ACtrlsClient {
 
     if (!resp.ok) {
       let message = text.trim() || `HTTP ${resp.status} ${resp.statusText}`.trim();
-      if (
-        parsed !== null &&
-        typeof parsed === "object" &&
-        "error" in parsed &&
-        typeof (parsed as { error?: unknown }).error === "string"
-      ) {
-        message = (parsed as { error: string }).error;
+      let code: ErrorCode = mapStatusToErrorCode(resp.status);
+      if (parsed !== null && typeof parsed === "object") {
+        const obj = parsed as { code?: unknown; error?: unknown };
+        if (typeof obj.error === "string" && obj.error.trim()) {
+          message = obj.error;
+        }
+        if (isErrorCode(obj.code)) {
+          code = obj.code;
+        }
       }
       return {
         type: "rpc_response",
         machine_id: machineId,
         action,
         error: {
-          code: mapStatusToErrorCode(resp.status),
+          code,
           message,
         },
       };
