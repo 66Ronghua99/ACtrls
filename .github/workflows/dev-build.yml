@@ -1,0 +1,143 @@
+name: Dev Build
+
+on:
+  push:
+    branches:
+      - dev
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-build
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Go & TypeScript Verification
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Test protocol-ts
+        run: pnpm --dir packages/protocol-ts test
+
+      - name: Test web
+        run: pnpm --dir web test
+
+      - name: Build web
+        run: pnpm --dir web build
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go test (with race detector)
+        run: go test -race ./...
+
+  publish-dev:
+    name: Build & Publish dev-latest Pre-release
+    needs: test
+    if: github.repository == '66Ronghua99/ACtrls'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build multi-platform dev artifacts
+        id: build
+        env:
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          VERSION="dev-$(date -u +%Y%m%d)-${SHORT_SHA}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          ./scripts/build-release.sh \
+            --channel dev \
+            --version "${VERSION}" \
+            --tag dev-latest \
+            --repo "${REPO_SLUG}" \
+            --out dist/dev
+
+      - name: Move dev-latest tag and update GitHub Pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.build.outputs.version }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f dev-latest HEAD
+          git push origin refs/tags/dev-latest --force
+
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${NOTES_FILE}"' EXIT
+          python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["notes"])' dist/dev/manifest.json > "${NOTES_FILE}"
+
+          if gh release view dev-latest >/dev/null 2>&1; then
+            gh release upload dev-latest dist/dev/*.tar.gz dist/dev/checksums.txt --clobber
+            gh release upload dev-latest dist/dev/manifest.json --clobber
+            gh release edit dev-latest \
+              --prerelease \
+              --title "Dev Build (${VERSION})" \
+              --notes-file "${NOTES_FILE}" \
+              --target "${TARGET_SHA}"
+          else
+            gh release create dev-latest \
+              dist/dev/*.tar.gz \
+              dist/dev/checksums.txt \
+              dist/dev/manifest.json \
+              --prerelease \
+              --title "Dev Build (${VERSION})" \
+              --notes-file "${NOTES_FILE}" \
+              --target "${TARGET_SHA}"
+          fi
