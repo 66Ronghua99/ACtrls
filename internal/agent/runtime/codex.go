@@ -34,12 +34,13 @@ type codexPendingReq struct {
 }
 
 type codexThreadMeta struct {
-	threadID       string
-	projectPath    string
-	permissionMode string
-	allowFull      bool
-	config         protocol.SessionConfigState
-	activeTurnID   string
+	threadID         string
+	projectPath      string
+	permissionMode   string
+	allowFull        bool
+	autoApproveTools bool
+	config           protocol.SessionConfigState
+	activeTurnID     string
 }
 
 type codexSkillEntry struct {
@@ -477,9 +478,12 @@ func (d *CodexDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, 
 	return cat, nil
 }
 
-func codexPolicyArgs(permMode string, allowFull bool) (approvalPolicy string, sandboxMode string, sandboxPolicy map[string]any) {
+func codexPolicyArgs(permMode string, allowFull bool, autoApproveTools bool) (approvalPolicy string, sandboxMode string, sandboxPolicy map[string]any) {
 	if permMode == "full-access" && allowFull {
 		return "never", "danger-full-access", map[string]any{"type": "dangerFullAccess"}
+	}
+	if autoApproveTools {
+		return "never", "workspace-write", map[string]any{"type": "workspaceWrite"}
 	}
 	return "on-request", "workspace-write", map[string]any{"type": "workspaceWrite"}
 }
@@ -516,7 +520,7 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 	if req.Patch.PermissionMode != nil {
 		permMode = normalizePermissionMode(*req.Patch.PermissionMode, req.Policy)
 	}
-	approvalPolicy, sandboxMode, _ := codexPolicyArgs(permMode, req.Policy.AllowFullAccess)
+	approvalPolicy, sandboxMode, _ := codexPolicyArgs(permMode, req.Policy.AllowFullAccess, req.Patch.AutoApproveTools)
 
 	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
 	defer cancel()
@@ -592,11 +596,12 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 
 	d.mu.Lock()
 	d.threads[tid] = &codexThreadMeta{
-		threadID:       tid,
-		projectPath:    req.ProjectPath,
-		permissionMode: permMode,
-		allowFull:      req.Policy.AllowFullAccess,
-		config:         cfg,
+		threadID:         tid,
+		projectPath:      req.ProjectPath,
+		permissionMode:   permMode,
+		allowFull:        req.Policy.AllowFullAccess,
+		autoApproveTools: req.Patch.AutoApproveTools,
+		config:           cfg,
 	}
 	d.mu.Unlock()
 
@@ -774,6 +779,7 @@ func (d *CodexDriver) UpdateConfig(ctx context.Context, sessionID string, patch 
 	if patch.PermissionMode != nil {
 		nextPerm = normalizePermissionMode(*patch.PermissionMode, policy)
 	}
+	nextAutoApprove := meta.autoApproveTools || patch.AutoApproveTools
 	nextModel := meta.config.CurrentModel
 	if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
 		nextModel = strings.TrimSpace(*patch.Model)
@@ -788,7 +794,7 @@ func (d *CodexDriver) UpdateConfig(ctx context.Context, sessionID string, patch 
 	}
 	d.mu.Unlock()
 
-	approvalPolicy, _, sandboxPolicy := codexPolicyArgs(nextPerm, policy.AllowFullAccess)
+	approvalPolicy, _, sandboxPolicy := codexPolicyArgs(nextPerm, policy.AllowFullAccess, nextAutoApprove)
 	params := map[string]any{
 		"threadId": sessionID,
 	}
@@ -798,7 +804,7 @@ func (d *CodexDriver) UpdateConfig(ctx context.Context, sessionID string, patch 
 	if nextEffort != "" && (patch.Effort != nil || patch.Model != nil) {
 		params["effort"] = nextEffort
 	}
-	if patch.PermissionMode != nil {
+	if patch.PermissionMode != nil || patch.AutoApproveTools {
 		params["approvalPolicy"] = approvalPolicy
 		params["sandboxPolicy"] = sandboxPolicy
 	}
@@ -824,6 +830,7 @@ func (d *CodexDriver) UpdateConfig(ctx context.Context, sessionID string, patch 
 	}
 	meta.permissionMode = nextPerm
 	meta.allowFull = policy.AllowFullAccess
+	meta.autoApproveTools = nextAutoApprove
 	meta.config.PermissionMode = nextPerm
 	meta.config.AllowFullAccess = policy.AllowFullAccess
 	meta.config.CurrentModel = nextModel
@@ -851,11 +858,15 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 	}
 	projectPath := meta.projectPath
 	permMode := meta.permissionMode
+	autoApprove := meta.autoApproveTools
 	model := meta.config.CurrentModel
 	effort := meta.config.CurrentEffort
 	if patch != nil {
 		if patch.PermissionMode != nil {
 			permMode = normalizePermissionMode(*patch.PermissionMode, policy)
+		}
+		if patch.AutoApproveTools {
+			autoApprove = true
 		}
 		if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
 			model = strings.TrimSpace(*patch.Model)
@@ -928,7 +939,7 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 		}
 	}
 
-	approvalPolicy, _, sandboxPolicy := codexPolicyArgs(permMode, policy.AllowFullAccess)
+	approvalPolicy, _, sandboxPolicy := codexPolicyArgs(permMode, policy.AllowFullAccess, autoApprove)
 	params := map[string]any{
 		"threadId":       sessionID,
 		"input":          buildCodexInputItems(effectiveInput, matchedSkills),

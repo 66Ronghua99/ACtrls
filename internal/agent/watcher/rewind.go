@@ -150,12 +150,30 @@ func (m *Manager) lookupSessionForAction(agentType, sessionID string) (cachedSes
 		if st != nil && !st.Hidden && strings.TrimSpace(st.SeededProjectPath) != "" {
 			cs = m.syntheticCachedSession(*st)
 			ok = true
+		} else if workDir, botOK := m.resolveAuthorizedBotSession(agentType, sessionID, ""); botOK {
+			mode := "managed"
+			if rt := m.runtimeMgr(); rt != nil && rt.HasNativeDriver(agentType) {
+				mode = "native"
+			}
+			cs = cachedSession{
+				rec: adapters.SessionRecord{
+					AgentType:   agentType,
+					SessionID:   sessionID,
+					ProjectPath: workDir,
+					Status:      "running",
+					UpdatedAt:   m.now().Unix(),
+					IsAutomated: true,
+				},
+				mode:               mode,
+				effectiveAutomated: true,
+			}
+			ok = true
 		}
 	}
 	if !ok {
 		return cachedSession{}, st, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "session not found"}
 	}
-	if strings.TrimSpace(cs.rec.ProjectPath) == "" || !adapters.IsProjectPathAllowed(cs.rec.ProjectPath, m.cfg.AllowedRoots) {
+	if strings.TrimSpace(cs.rec.ProjectPath) == "" || !m.isSessionPathAllowed(agentType, sessionID, cs.rec.ProjectPath) {
 		return cachedSession{}, st, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "session project path outside allowed_roots"}
 	}
 	return cs, st, nil

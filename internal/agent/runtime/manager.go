@@ -96,6 +96,7 @@ type Manager struct {
 	listenersMu           sync.RWMutex
 	activityListeners     []func(key SessionKey, act protocol.LiveActivity)
 	turnFinishedListeners []func(key SessionKey, err error)
+	interactionListeners  []func(key SessionKey, item protocol.PendingInteraction)
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -1386,6 +1387,16 @@ func (m *Manager) AddTurnFinishedListener(fn func(key SessionKey, err error)) {
 	m.listenersMu.Unlock()
 }
 
+// AddInteractionRequestedListener registers a callback invoked whenever a native session pauses for human approval/input.
+func (m *Manager) AddInteractionRequestedListener(fn func(key SessionKey, item protocol.PendingInteraction)) {
+	if fn == nil {
+		return
+	}
+	m.listenersMu.Lock()
+	m.interactionListeners = append(m.interactionListeners, fn)
+	m.listenersMu.Unlock()
+}
+
 func (m *Manager) handleContentDelta(key SessionKey, turnID, delta string) {
 	if delta == "" {
 		return
@@ -1530,6 +1541,14 @@ func (m *Manager) handleInteractionRequested(key SessionKey, item protocol.Pendi
 	}
 	if m.callbacks.OnSessionUpdated != nil {
 		m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
+	}
+
+	m.listenersMu.RLock()
+	listeners := make([]func(SessionKey, protocol.PendingInteraction), len(m.interactionListeners))
+	copy(listeners, m.interactionListeners)
+	m.listenersMu.RUnlock()
+	for _, fn := range listeners {
+		fn(key, item)
 	}
 }
 

@@ -576,6 +576,36 @@ func (s *Store) HasRunWithSession(ctx context.Context, agentType, sessionID stri
 	return count > 0, err
 }
 
+// GetRunSessionMeta returns the working directory (worktree_path or project_root) and owning
+// project_root for the most recent Bot run matching (agentType, sessionID).
+func (s *Store) GetRunSessionMeta(ctx context.Context, agentType, sessionID string) (workDir, projectRoot string, ok bool, err error) {
+	if strings.TrimSpace(agentType) == "" || strings.TrimSpace(sessionID) == "" {
+		return "", "", false, nil
+	}
+	var wtPath, projRoot string
+	err = s.db.QueryRowContext(ctx, `
+		SELECT r.worktree_path, t.project_root
+		FROM task_runs r
+		JOIN tasks t ON t.id = r.task_id
+		WHERE r.agent_type = ? AND r.session_id = ?
+		ORDER BY r.started_at DESC, r.id DESC
+		LIMIT 1`,
+		agentType, sessionID,
+	).Scan(&wtPath, &projRoot)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	wd := strings.TrimSpace(wtPath)
+	pr := strings.TrimSpace(projRoot)
+	if wd == "" {
+		wd = pr
+	}
+	return wd, pr, true, nil
+}
+
 func (s *Store) UpdateTaskResultIfStatus(ctx context.Context, taskID, expectedStatus, nextStatus, summary string, deliverables map[string]string) (bool, error) {
 	delivJSON, err := marshalJSONString(deliverables, "{}")
 	if err != nil {

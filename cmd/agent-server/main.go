@@ -315,6 +315,7 @@ func runServe(args []string) {
 		},
 	})
 	mgr.SetBotSessionLookup(thMgr.IsBotSession)
+	mgr.SetBotSessionResolver(thMgr.WorktreeDir(), thMgr.LookupBotSession)
 	tc.SetTaskHub(thMgr)
 	tc.SetSkillsManager(skillsmgr.NewManager(cfg, skillsmgr.Options{
 		ManagedDir: filepath.Join(*dir, "skills"),

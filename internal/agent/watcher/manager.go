@@ -117,12 +117,14 @@ type Manager struct {
 	checkpoints *checkpoint.Manager
 	emit        EventSink
 
-	sampleDesktopIdle func(ctx context.Context) (int64, bool)
-	auditFn           func(action, status, detail string)
-	nowFunc           func() time.Time
-	botSessionLookup  func(agentType, sessionID string) bool
-	debounceInterval  time.Duration
-	fallbackInterval  time.Duration
+	sampleDesktopIdle  func(ctx context.Context) (int64, bool)
+	auditFn            func(action, status, detail string)
+	nowFunc            func() time.Time
+	botSessionLookup   func(agentType, sessionID string) bool
+	botSessionResolver func(agentType, sessionID string) (workDir, projectRoot string, ok bool)
+	managedWorktreeDir string
+	debounceInterval   time.Duration
+	fallbackInterval   time.Duration
 
 	tmuxOpsMu     sync.Mutex
 	tmuxBusy      map[string]bool
@@ -219,14 +221,88 @@ func (m *Manager) SetBotSessionLookup(fn func(agentType, sessionID string) bool)
 	m.lifeMu.Unlock()
 }
 
+// SetBotSessionResolver attaches the managed worktree directory and Bot session metadata resolver
+// so watcher can safely inspect live/historical Bot sessions in managed worktrees while still
+// enforcing allowed_roots on each Bot's owning project root.
+func (m *Manager) SetBotSessionResolver(worktreeDir string, fn func(agentType, sessionID string) (workDir, projectRoot string, ok bool)) {
+	cleaned := strings.TrimSpace(worktreeDir)
+	if cleaned != "" {
+		cleaned = filepath.Clean(cleaned)
+		if eval, err := filepath.EvalSymlinks(cleaned); err == nil {
+			cleaned = filepath.Clean(eval)
+		}
+	}
+	m.lifeMu.Lock()
+	m.managedWorktreeDir = cleaned
+	m.botSessionResolver = fn
+	m.lifeMu.Unlock()
+}
+
 func (m *Manager) isBotSession(agentType, sessionID string) bool {
 	m.lifeMu.Lock()
 	fn := m.botSessionLookup
+	resolver := m.botSessionResolver
 	m.lifeMu.Unlock()
-	if fn == nil {
-		return false
+	if fn != nil && fn(agentType, sessionID) {
+		return true
 	}
-	return fn(agentType, sessionID)
+	if resolver != nil {
+		_, _, ok := resolver(agentType, sessionID)
+		return ok
+	}
+	return false
+}
+
+func (m *Manager) resolveAuthorizedBotSession(agentType, sessionID, sessionPath string) (string, bool) {
+	m.lifeMu.Lock()
+	resolver := m.botSessionResolver
+	wtDir := m.managedWorktreeDir
+	m.lifeMu.Unlock()
+	if resolver == nil {
+		return "", false
+	}
+	workDir, projectRoot, ok := resolver(agentType, sessionID)
+	if !ok {
+		return "", false
+	}
+	workDir = strings.TrimSpace(workDir)
+	projectRoot = strings.TrimSpace(projectRoot)
+	if projectRoot != "" && !adapters.IsProjectPathAllowed(projectRoot, m.cfg.AllowedRoots) {
+		return "", false
+	}
+	effectiveDir := workDir
+	if effectiveDir == "" {
+		effectiveDir = projectRoot
+	}
+	if effectiveDir == "" {
+		return "", false
+	}
+	// Defense-in-depth: even when projectRoot is allowed, effectiveDir must live under
+	// allowed_roots, the managed worktree directory, or os.TempDir() (with symlink + separator checks).
+	validWorkRoots := make([]string, 0, len(m.cfg.AllowedRoots)+2)
+	validWorkRoots = append(validWorkRoots, m.cfg.AllowedRoots...)
+	if wtDir != "" {
+		validWorkRoots = append(validWorkRoots, wtDir)
+	}
+	if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
+		validWorkRoots = append(validWorkRoots, tmpDir)
+	}
+	if !adapters.IsProjectPathAllowed(effectiveDir, validWorkRoots) {
+		return "", false
+	}
+	sp := strings.TrimSpace(sessionPath)
+	if sp != "" && !samePath(sp, effectiveDir) && !adapters.IsProjectPathAllowed(sp, m.cfg.AllowedRoots) {
+		return "", false
+	}
+	return effectiveDir, true
+}
+
+func (m *Manager) isSessionPathAllowed(agentType, sessionID, sessionPath string) bool {
+	if strings.TrimSpace(sessionPath) != "" && adapters.IsProjectPathAllowed(sessionPath, m.cfg.AllowedRoots) {
+		return true
+	}
+	_, ok := m.resolveAuthorizedBotSession(agentType, sessionID, sessionPath)
+	return ok
 }
 
 func (m *Manager) isChildAutomated(key string) bool {
@@ -937,11 +1013,19 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 	succeededAdapters := make(map[string]bool, len(m.adapters))
 	activeRuntimePaths := m.collectActiveRuntimePaths()
 
+	discoverRoots := append([]string(nil), m.cfg.AllowedRoots...)
+	m.lifeMu.Lock()
+	wtDir := m.managedWorktreeDir
+	m.lifeMu.Unlock()
+	if wtDir != "" {
+		discoverRoots = append(discoverRoots, wtDir)
+	}
+
 	for _, a := range m.adapters {
 		if ctx.Err() != nil {
 			return
 		}
-		recs, err := a.Discover(ctx, m.cfg.AllowedRoots)
+		recs, err := a.Discover(ctx, discoverRoots)
 		if err != nil {
 			continue
 		}
@@ -964,6 +1048,9 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 		for _, rec := range recs {
 			if ctx.Err() != nil {
 				return
+			}
+			if !m.isSessionPathAllowed(rec.AgentType, rec.SessionID, rec.ProjectPath) {
+				continue
 			}
 			key := m.runs.Key(rec.AgentType, rec.SessionID)
 			seen[key] = struct{}{}
@@ -1945,15 +2032,9 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 }
 
 func (m *Manager) SetSessionConfig(ctx context.Context, agentType, sessionID, projectPath string, patch runtime.ConfigPatch) (*protocol.SessionConfigState, *protocol.RPCError) {
-	if _, ok := m.adapters[agentType]; !ok {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
-	}
-	key := m.runs.Key(agentType, sessionID)
-	m.mu.RLock()
-	cs, ok := m.sessions[key]
-	m.mu.RUnlock()
-	if !ok {
-		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "session not found"}
+	cs, _, rpcErr := m.lookupSessionForAction(agentType, sessionID)
+	if rpcErr != nil {
+		return nil, rpcErr
 	}
 	if cs.mode == "local_tmux" {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "session is controlled by local tmux; switch to native takeover first"}
@@ -1962,7 +2043,7 @@ func (m *Manager) SetSessionConfig(ctx context.Context, agentType, sessionID, pr
 	if effectivePath == "" {
 		effectivePath = projectPath
 	}
-	if strings.TrimSpace(effectivePath) == "" || !adapters.IsProjectPathAllowed(effectivePath, m.cfg.AllowedRoots) {
+	if strings.TrimSpace(effectivePath) == "" || !m.isSessionPathAllowed(agentType, sessionID, effectivePath) {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "session project path outside allowed_roots"}
 	}
 	rt := m.runtimeMgr()

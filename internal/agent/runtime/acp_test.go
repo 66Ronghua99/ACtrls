@@ -585,3 +585,106 @@ func TestACPDriverForkSession(t *testing.T) {
 		t.Fatalf("ACP ForkSession failed: newID=%q err=%v", newID, err)
 	}
 }
+
+func TestACPAutoApproveToolsAndCodexPolicy(t *testing.T) {
+	// Security invariant: AutoApproveTools must never deserialize from wire JSON.
+	var patch ConfigPatch
+	if err := json.Unmarshal([]byte(`{"permission_mode":"default","auto_approve_tools":true,"AutoApproveTools":true}`), &patch); err != nil {
+		t.Fatalf("unmarshal ConfigPatch: %v", err)
+	}
+	if patch.AutoApproveTools {
+		t.Fatalf("AutoApproveTools must ignore wire JSON deserialization")
+	}
+
+	// Codex policy: workspace-write Bot auto-approves inside workspaceWrite sandbox even when allowFull=false.
+	ap, sm, _ := codexPolicyArgs("default", false, true)
+	if ap != "never" || sm != "workspace-write" {
+		t.Fatalf("expected never/workspace-write for autoApproveTools=true, got %q/%q", ap, sm)
+	}
+	apDef, smDef, _ := codexPolicyArgs("default", false, false)
+	if apDef != "on-request" || smDef != "workspace-write" {
+		t.Fatalf("expected on-request/workspace-write for interactive default, got %q/%q", apDef, smDef)
+	}
+
+	// ACP driver: workspace-write Bot (autoApproveTools=true, allowFull=false) auto-approves tool calls
+	// while still refusing to auto-answer interactive questions.
+	drv := NewACPDriver(ACPDriverOptions{AgentType: "agy"})
+	var (
+		cbMu          sync.Mutex
+		approvedTitle string
+		requestedItem *protocol.PendingInteraction
+	)
+	drv.SetCallbacks(DriverCallbacks{
+		OnAutoApproved: func(_ SessionKey, title, _ string) {
+			cbMu.Lock()
+			approvedTitle = title
+			cbMu.Unlock()
+		},
+		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
+			cp := item
+			cbMu.Lock()
+			requestedItem = &cp
+			cbMu.Unlock()
+		},
+	})
+	drv.mu.Lock()
+	drv.sessions["bot-s1"] = &acpSessionMeta{
+		sessionID:        "bot-s1",
+		permissionMode:   "default",
+		allowFull:        false,
+		autoApproveTools: true,
+	}
+	drv.mu.Unlock()
+
+	toolParams := json.RawMessage(`{
+		"sessionId": "bot-s1",
+		"toolCall": {"toolCallId": "tc-1", "title": "Run git status", "kind": "execute"},
+		"options": [
+			{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+			{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
+		]
+	}`)
+	res, err := drv.handleServerRequest(context.Background(), "session/request_permission", toolParams)
+	if err != nil {
+		t.Fatalf("handleServerRequest tool error: %v", err)
+	}
+	cbMu.Lock()
+	gotApproved := approvedTitle
+	gotReqBefore := requestedItem
+	cbMu.Unlock()
+	if gotApproved != "Run git status" {
+		t.Fatalf("expected OnAutoApproved for tool call, got %q (res=%+v)", gotApproved, res)
+	}
+	if gotReqBefore != nil {
+		t.Fatalf("expected no blocking interaction for auto-approved tool, got %+v", gotReqBefore)
+	}
+
+	// Interactive question must never be auto-approved even when autoApproveTools=true.
+	qCtx, cancel := context.WithCancel(context.Background())
+	qDone := make(chan struct{})
+	qParams := json.RawMessage(`{
+		"sessionId": "bot-s1",
+		"toolCall": {"toolCallId": "tc-q", "title": "Ask User Question", "kind": "ask_user_question", "rawInput": {"question": "Pick option?"}},
+		"options": [{"optionId": "opt-a", "name": "Option A", "kind": "allow_once"}]
+	}`)
+	go func() {
+		defer close(qDone)
+		_, _ = drv.handleServerRequest(qCtx, "session/request_permission", qParams)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	var gotReq *protocol.PendingInteraction
+	for time.Now().Before(deadline) {
+		cbMu.Lock()
+		gotReq = requestedItem
+		cbMu.Unlock()
+		if gotReq != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-qDone
+	if gotReq == nil || gotReq.Kind != "question" {
+		t.Fatalf("expected interactive question to trigger PendingInteraction even with autoApproveTools=true, got %+v", gotReq)
+	}
+}

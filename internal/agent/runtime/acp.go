@@ -33,16 +33,17 @@ type acpPendingReq struct {
 }
 
 type acpSessionMeta struct {
-	sessionID      string
-	projectPath    string
-	permissionMode string
-	allowFull      bool
-	config         protocol.SessionConfigState
-	configIDs      map[string]string // category -> configOption ID
-	hasConfigOpts  bool
-	commands       []protocol.SlashCommand
-	activeTurn     bool
-	turnID         string
+	sessionID        string
+	projectPath      string
+	permissionMode   string
+	allowFull        bool
+	autoApproveTools bool
+	config           protocol.SessionConfigState
+	configIDs        map[string]string // category -> configOption ID
+	hasConfigOpts    bool
+	commands         []protocol.SlashCommand
+	activeTurn       bool
+	turnID           string
 }
 
 // ACPDriver implements Driver for any ACP v1 stdio JSON-RPC CLI (agy, omp, kimi-code).
@@ -624,13 +625,14 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 	cfg.PromptCapabilities = d.promptCapabilitiesCopy()
 
 	meta := &acpSessionMeta{
-		sessionID:      sid,
-		projectPath:    req.ProjectPath,
-		permissionMode: permMode,
-		allowFull:      req.Policy.AllowFullAccess,
-		config:         cfg,
-		configIDs:      configIDs,
-		hasConfigOpts:  hasConfigOpts,
+		sessionID:        sid,
+		projectPath:      req.ProjectPath,
+		permissionMode:   permMode,
+		allowFull:        req.Policy.AllowFullAccess,
+		autoApproveTools: req.Patch.AutoApproveTools,
+		config:           cfg,
+		configIDs:        configIDs,
+		hasConfigOpts:    hasConfigOpts,
 	}
 
 	d.mu.Lock()
@@ -812,6 +814,9 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		return nil, fmt.Errorf("acp session %q closed during config update", sessionID)
 	}
 	meta.allowFull = policy.AllowFullAccess
+	if patch.AutoApproveTools {
+		meta.autoApproveTools = true
+	}
 	if patch.PermissionMode != nil {
 		meta.permissionMode = normalizePermissionMode(*patch.PermissionMode, policy)
 		meta.config.PermissionMode = meta.permissionMode
@@ -1306,7 +1311,7 @@ func (d *ACPDriver) handleServerRequest(ctx context.Context, method string, para
 
 	d.mu.Lock()
 	meta := d.sessions[req.SessionID]
-	autoApprove := !isQuestion && meta != nil && meta.permissionMode == "full-access" && meta.allowFull
+	autoApprove := !isQuestion && meta != nil && (meta.autoApproveTools || (meta.permissionMode == "full-access" && meta.allowFull))
 	cb := d.cb
 	d.mu.Unlock()
 

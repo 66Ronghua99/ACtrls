@@ -25,9 +25,10 @@ type fakeRuntime struct {
 	mu            sync.Mutex
 	nextSeq       int
 	sessions      map[string]string // sessionID -> prompt
-	actListeners  []func(runtime.SessionKey, protocol.LiveActivity)
-	turnListeners []func(runtime.SessionKey, error)
-	onCreate      func(sessionID, agentType, projectPath, prompt string, patch runtime.ConfigPatch)
+	actListeners         []func(runtime.SessionKey, protocol.LiveActivity)
+	turnListeners        []func(runtime.SessionKey, error)
+	interactionListeners []func(runtime.SessionKey, protocol.PendingInteraction)
+	onCreate             func(sessionID, agentType, projectPath, prompt string, patch runtime.ConfigPatch)
 	onSendPrompt  func(agentType, sessionID, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
 }
 
@@ -71,6 +72,21 @@ func (f *fakeRuntime) AddTurnFinishedListener(fn func(runtime.SessionKey, error)
 	f.mu.Lock()
 	f.turnListeners = append(f.turnListeners, fn)
 	f.mu.Unlock()
+}
+
+func (f *fakeRuntime) AddInteractionRequestedListener(fn func(runtime.SessionKey, protocol.PendingInteraction)) {
+	f.mu.Lock()
+	f.interactionListeners = append(f.interactionListeners, fn)
+	f.mu.Unlock()
+}
+
+func (f *fakeRuntime) emitInteractionRequested(agentType, sid string, item protocol.PendingInteraction) {
+	f.mu.Lock()
+	ls := append([]func(runtime.SessionKey, protocol.PendingInteraction){}, f.interactionListeners...)
+	f.mu.Unlock()
+	for _, fn := range ls {
+		fn(runtime.SessionKey{AgentType: agentType, SessionID: sid}, item)
+	}
 }
 
 func (f *fakeRuntime) emitTurnFinished(agentType, sid string, err error) {
@@ -623,5 +639,116 @@ func TestManagerResumeTaskInPlacePreservesSessionAndWorktree(t *testing.T) {
 	}
 	if _, err := mgr.ResumeTask(ctx, task.ID, "try after cleanup"); err == nil {
 		t.Fatalf("expected ResumeTask to fail when previous worktree no longer exists on disk")
+	}
+}
+
+func TestWorkspaceWriteAutoApproveLookupAndInteractionEvent(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	wtDir := filepath.Join(globalDir, "worktrees")
+	cfg, g := newTestGuard(t, []string{repo})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, []string{"agy"}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &fakeRuntime{}
+	mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: wtDir,
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		SchedTick:   25 * time.Millisecond,
+	})
+	mgr.RegisterProject(repo)
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu          sync.Mutex
+		gotPatch    runtime.ConfigPatch
+		gotSessID   string
+		gotWorktree string
+		capturedTok string
+	)
+	rt.onCreate = func(sid, agentType, projectPath, prompt string, patch runtime.ConfigPatch) {
+		mu.Lock()
+		gotPatch = patch
+		gotSessID = sid
+		gotWorktree = projectPath
+		if m := tokenFileExtractRe.FindStringSubmatch(prompt); len(m) == 2 {
+			if b, err := os.ReadFile(m[1]); err == nil {
+				capturedTok = strings.TrimSpace(string(b))
+			}
+		}
+		mu.Unlock()
+		time.Sleep(30 * time.Millisecond)
+		rt.emitInteractionRequested(agentType, sid, protocol.PendingInteraction{
+			InteractionID: "acp-1",
+			Kind:          "approval",
+			Title:         "Run go test",
+		})
+	}
+
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Verify workspace-write auto-approve",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"acceptance": []string{"auto approve set"}},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	var sawInteractionEvent bool
+	for time.Now().Before(deadline) {
+		detail, err := mgr.GetTaskDetail(ctx, task.ID)
+		if err == nil {
+			for _, ev := range detail.Events {
+				if ev.Kind == "ask" && strings.Contains(ev.Summary, "Run go test") {
+					sawInteractionEvent = true
+					break
+				}
+			}
+		}
+		if sawInteractionEvent {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !sawInteractionEvent {
+		t.Fatalf("expected runtime interaction request to be recorded as task ask event")
+	}
+
+	mu.Lock()
+	patch, sid, wt, tok := gotPatch, gotSessID, gotWorktree, capturedTok
+	mu.Unlock()
+	if !patch.AutoApproveTools {
+		t.Fatalf("expected dev-bot (workspace-write) to set patch.AutoApproveTools=true, got %+v", patch)
+	}
+	// Active Bot session lookup must resolve worktree + owning projectRoot.
+	wd, pr, ok := mgr.LookupBotSession("agy", sid)
+	if !ok || wd != wt || pr != repo {
+		t.Fatalf("active LookupBotSession mismatch: ok=%v wd=%q (want %q) pr=%q (want %q)", ok, wd, wt, pr, repo)
+	}
+	// Complete run and verify historical lookup via SQLite still resolves.
+	if rc, ok := mgr.LookupRunToken(tok); ok {
+		if _, _, err := mgr.CompleteRun(ctx, rc, "done", nil); err != nil {
+			t.Fatalf("CompleteRun: %v", err)
+		}
+	}
+	wd2, pr2, ok2 := mgr.LookupBotSession("agy", sid)
+	if !ok2 || wd2 != wt || pr2 != repo {
+		t.Fatalf("historical LookupBotSession mismatch: ok=%v wd=%q pr=%q", ok2, wd2, pr2)
 	}
 }

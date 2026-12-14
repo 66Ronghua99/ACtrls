@@ -53,14 +53,15 @@ func (k SessionKey) String() string {
 
 // ConfigPatch represents an incremental update to a session's runtime configuration.
 type ConfigPatch struct {
-	PermissionMode *string `json:"permission_mode,omitempty"`
-	Model          *string `json:"model,omitempty"`
-	Effort         *string `json:"effort,omitempty"`
-	AgentMode      *string `json:"agent_mode,omitempty"`
+	PermissionMode   *string `json:"permission_mode,omitempty"`
+	Model            *string `json:"model,omitempty"`
+	Effort           *string `json:"effort,omitempty"`
+	AgentMode        *string `json:"agent_mode,omitempty"`
+	AutoApproveTools bool    `json:"-"`
 }
 
 func (p ConfigPatch) IsEmpty() bool {
-	return p.PermissionMode == nil && p.Model == nil && p.Effort == nil && p.AgentMode == nil
+	return p.PermissionMode == nil && p.Model == nil && p.Effort == nil && p.AgentMode == nil && !p.AutoApproveTools
 }
 
 // InteractionResponse delivers the owner's decision or answers for a PendingInteraction.

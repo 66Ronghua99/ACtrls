@@ -167,6 +167,11 @@ func NewManager(
 	if rt != nil {
 		rt.AddActivityListener(m.onRuntimeActivity)
 		rt.AddTurnFinishedListener(m.onRuntimeTurnFinished)
+		if il, ok := rt.(interface {
+			AddInteractionRequestedListener(fn func(key runtime.SessionKey, item protocol.PendingInteraction))
+		}); ok {
+			il.AddInteractionRequestedListener(m.onRuntimeInteractionRequested)
+		}
 	}
 	return m
 }
@@ -236,6 +241,44 @@ func (m *Manager) IsBotSession(agentType, sessionID string) bool {
 	}
 	ok, err := m.store.HasRunWithSession(context.Background(), agentType, sessionID)
 	return err == nil && ok
+}
+
+// WorktreeDir returns the canonical managed worktree base directory.
+func (m *Manager) WorktreeDir() string {
+	if m == nil || m.wt == nil {
+		return ""
+	}
+	return m.wt.BaseDir()
+}
+
+// LookupBotSession returns the managed workDir and owning projectRoot for an active or historical
+// Bot session so watcher.Manager can safely expose managed worktree sessions without widening allowed_roots.
+func (m *Manager) LookupBotSession(agentType, sessionID string) (workDir, projectRoot string, ok bool) {
+	if m == nil {
+		return "", "", false
+	}
+	agentType = strings.TrimSpace(agentType)
+	sessionID = strings.TrimSpace(sessionID)
+	if agentType == "" || sessionID == "" {
+		return "", "", false
+	}
+	m.mu.Lock()
+	rc, active := m.runsBySession[runtime.SessionKey{AgentType: agentType, SessionID: sessionID}]
+	if active && rc != nil {
+		wd := rc.WorkDir
+		pr := rc.ProjectRoot
+		m.mu.Unlock()
+		return wd, pr, true
+	}
+	m.mu.Unlock()
+	if m.store == nil {
+		return "", "", false
+	}
+	wd, pr, found, err := m.store.GetRunSessionMeta(context.Background(), agentType, sessionID)
+	if err != nil || !found {
+		return "", "", false
+	}
+	return wd, pr, true
 }
 
 func (m *Manager) Start(ctx context.Context) {
@@ -1156,10 +1199,16 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 	m.mu.Unlock()
 
 	patch := runtime.ConfigPatch{}
-	if eff.CLIPermission == "full-access" {
+	switch eff.CLIPermission {
+	case "full-access":
 		v := "full-access"
 		patch.PermissionMode = &v
-	} else {
+		patch.AutoApproveTools = true
+	case "workspace-write":
+		v := "default"
+		patch.PermissionMode = &v
+		patch.AutoApproveTools = true
+	default:
 		v := "default"
 		patch.PermissionMode = &v
 	}
@@ -1718,11 +1767,17 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 
 	preamble := m.buildBotPreamble(task, run, bot, reg, rc)
 	patch := runtime.ConfigPatch{}
-	// Map bot.yaml cli_permission into runtime.Manager's accepted PermissionMode values ("default" | "full-access").
-	if eff.CLIPermission == "full-access" {
+	// Map bot.yaml cli_permission into runtime.Manager's PermissionMode + internal AutoApproveTools flag.
+	switch eff.CLIPermission {
+	case "full-access":
 		v := "full-access"
 		patch.PermissionMode = &v
-	} else {
+		patch.AutoApproveTools = true
+	case "workspace-write":
+		v := "default"
+		patch.PermissionMode = &v
+		patch.AutoApproveTools = true
+	default:
 		v := "default"
 		patch.PermissionMode = &v
 	}
@@ -2479,6 +2534,41 @@ func (m *Manager) onRuntimeActivity(key runtime.SessionKey, act protocol.LiveAct
 		Kind:    kind,
 		Summary: label,
 		Detail:  map[string]any{"phase": act.Phase},
+	})
+	if err == nil && ev != nil {
+		m.emitEvent(protocol.EventTaskEventAppended, ev)
+	}
+}
+
+func (m *Manager) onRuntimeInteractionRequested(key runtime.SessionKey, item protocol.PendingInteraction) {
+	m.mu.Lock()
+	rc := m.runsBySession[key]
+	if rc == nil || rc.State != runStateActive {
+		m.mu.Unlock()
+		return
+	}
+	taskID := rc.TaskID
+	runID := rc.RunID
+	m.mu.Unlock()
+
+	title := strings.TrimSpace(item.Title)
+	if title == "" {
+		title = "CLI permission approval"
+	}
+	summary := "Waiting for session approval: " + title
+	if item.Kind == "question" {
+		summary = "Waiting for session input: " + title
+	}
+	ev, err := m.store.AppendEvent(m.baseCtx, TaskEvent{
+		TaskID:  taskID,
+		RunID:   runID,
+		Kind:    "ask",
+		Summary: summary,
+		Detail: map[string]any{
+			"interaction_id": item.InteractionID,
+			"kind":           item.Kind,
+			"title":          title,
+		},
 	})
 	if err == nil && ev != nil {
 		m.emitEvent(protocol.EventTaskEventAppended, ev)
