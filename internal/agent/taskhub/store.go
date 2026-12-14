@@ -88,6 +88,9 @@ func (s *Store) migrate() error {
 			permission_grant_json TEXT NOT NULL DEFAULT '',
 			runtime_override_json TEXT NOT NULL DEFAULT '',
 			depends_on_json TEXT NOT NULL DEFAULT '[]',
+			depends_mode TEXT NOT NULL DEFAULT 'task',
+			next_attempt_mode TEXT NOT NULL DEFAULT '',
+			superseded INTEGER NOT NULL DEFAULT 0,
 			result_summary TEXT NOT NULL DEFAULT '',
 			deliverables_json TEXT NOT NULL DEFAULT '{}',
 			active_run_id TEXT NOT NULL DEFAULT '',
@@ -110,6 +113,7 @@ func (s *Store) migrate() error {
 			agent_type TEXT NOT NULL DEFAULT '',
 			session_id TEXT NOT NULL DEFAULT '',
 			worktree_path TEXT NOT NULL DEFAULT '',
+			worktree_inherited INTEGER NOT NULL DEFAULT 0,
 			branch_name TEXT NOT NULL DEFAULT '',
 			status TEXT NOT NULL,
 			error_msg TEXT NOT NULL DEFAULT '',
@@ -175,6 +179,53 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migrate tasks.db: %w", err)
 		}
 	}
+	// Idempotent column migrations for existing tasks.db installations.
+	migrations := []struct {
+		table  string
+		column string
+		def    string
+	}{
+		{"tasks", "depends_mode", "TEXT NOT NULL DEFAULT 'task'"},
+		{"tasks", "next_attempt_mode", "TEXT NOT NULL DEFAULT ''"},
+		{"tasks", "superseded", "INTEGER NOT NULL DEFAULT 0"},
+		{"task_runs", "worktree_inherited", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, mig := range migrations {
+		if err := s.ensureColumn(mig.table, mig.column, mig.def); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) ensureColumn(table, column, def string) error {
+	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return fmt.Errorf("pragma table_info(%s): %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return fmt.Errorf("scan table_info(%s): %w", table, err)
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, def)); err != nil {
+		return fmt.Errorf("alter table %s add column %s: %w", table, column, err)
+	}
 	return nil
 }
 
@@ -232,18 +283,21 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (*Task, error) {
 		return nil, err
 	}
 
+	if strings.TrimSpace(t.DependsMode) == "" {
+		t.DependsMode = DependsModeTask
+	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO tasks (
 			id, root_id, parent_id, hop_count, type, title, project_root, group_id,
 			target_bot_id, assigned_bot_id, assigned_cli, status,
 			fields_json, body_md, permission_grant_json, runtime_override_json,
-			depends_on_json, result_summary, deliverables_json,
+			depends_on_json, depends_mode, next_attempt_mode, superseded, result_summary, deliverables_json,
 			active_run_id, active_session_id, branch_name, created_by, archived, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.RootID, t.ParentID, t.HopCount, t.Type, t.Title, t.ProjectRoot, t.GroupID,
 		t.TargetBotID, t.AssignedBotID, t.AssignedCLI, t.Status,
 		fieldsJSON, t.BodyMD, grantJSON, overrideJSON,
-		depsJSON, t.ResultSummary, delivJSON,
+		depsJSON, t.DependsMode, t.NextAttemptMode, boolToInt(t.Superseded), t.ResultSummary, delivJSON,
 		t.ActiveRunID, t.ActiveSessionID, t.BranchName, t.CreatedBy, boolToInt(t.Archived), t.CreatedAt, t.UpdatedAt,
 	)
 	if err != nil {
@@ -255,25 +309,30 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (*Task, error) {
 
 func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 	var (
-		t            Task
-		fieldsJSON   string
-		grantJSON    string
-		overrideJSON string
-		depsJSON     string
-		delivJSON    string
-		archivedInt  int
+		t             Task
+		fieldsJSON    string
+		grantJSON     string
+		overrideJSON  string
+		depsJSON      string
+		delivJSON     string
+		supersededInt int
+		archivedInt   int
 	)
 	err := scanner.Scan(
 		&t.ID, &t.RootID, &t.ParentID, &t.HopCount, &t.Type, &t.Title, &t.ProjectRoot, &t.GroupID,
 		&t.TargetBotID, &t.AssignedBotID, &t.AssignedCLI, &t.Status,
 		&fieldsJSON, &t.BodyMD, &grantJSON, &overrideJSON,
-		&depsJSON, &t.ResultSummary, &delivJSON,
+		&depsJSON, &t.DependsMode, &t.NextAttemptMode, &supersededInt, &t.ResultSummary, &delivJSON,
 		&t.ActiveRunID, &t.ActiveSessionID, &t.BranchName, &t.CreatedBy, &archivedInt, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
 		return Task{}, err
 	}
+	t.Superseded = supersededInt != 0
 	t.Archived = archivedInt != 0
+	if strings.TrimSpace(t.DependsMode) == "" {
+		t.DependsMode = DependsModeTask
+	}
 	if fieldsJSON != "" && fieldsJSON != "{}" {
 		_ = json.Unmarshal([]byte(fieldsJSON), &t.Fields)
 	}
@@ -302,7 +361,7 @@ const taskSelectCols = `
 	id, root_id, parent_id, hop_count, type, title, project_root, group_id,
 	target_bot_id, assigned_bot_id, assigned_cli, status,
 	fields_json, body_md, permission_grant_json, runtime_override_json,
-	depends_on_json, result_summary, deliverables_json,
+	depends_on_json, depends_mode, next_attempt_mode, superseded, result_summary, deliverables_json,
 	active_run_id, active_session_id, branch_name, created_by, archived, created_at, updated_at
 `
 
@@ -459,10 +518,10 @@ func (s *Store) UpdateTaskRunBinding(ctx context.Context, taskID, runID, session
 	return err
 }
 
-func (s *Store) UpdateRunDetails(ctx context.Context, runID, agentType, sessionID, worktreePath, branchName string) error {
+func (s *Store) UpdateRunDetails(ctx context.Context, runID, agentType, sessionID, worktreePath, branchName string, worktreeInherited bool) error {
 	_, err := s.db.ExecContext(ctx, `
-		UPDATE task_runs SET agent_type = ?, session_id = ?, worktree_path = ?, branch_name = ? WHERE id = ?`,
-		agentType, sessionID, worktreePath, branchName, runID,
+		UPDATE task_runs SET agent_type = ?, session_id = ?, worktree_path = ?, worktree_inherited = ?, branch_name = ? WHERE id = ?`,
+		agentType, sessionID, worktreePath, boolToInt(worktreeInherited), branchName, runID,
 	)
 	return err
 }
@@ -478,22 +537,26 @@ func (s *Store) FinishRun(ctx context.Context, runID, status, errMsg string) err
 
 func (s *Store) GetRun(ctx context.Context, runID string) (*TaskRun, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, branch_name, status, error_msg, started_at, finished_at
+		SELECT id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, worktree_inherited, branch_name, status, error_msg, started_at, finished_at
 		FROM task_runs WHERE id = ?`, runID)
-	var r TaskRun
-	err := row.Scan(&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID, &r.WorktreePath, &r.BranchName, &r.Status, &r.ErrorMsg, &r.StartedAt, &r.FinishedAt)
+	var (
+		r      TaskRun
+		inhInt int
+	)
+	err := row.Scan(&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID, &r.WorktreePath, &inhInt, &r.BranchName, &r.Status, &r.ErrorMsg, &r.StartedAt, &r.FinishedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	r.WorktreeInherited = inhInt != 0
 	return &r, nil
 }
 
 func (s *Store) ListRuns(ctx context.Context, taskID string) ([]TaskRun, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, branch_name, status, error_msg, started_at, finished_at
+		SELECT id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, worktree_inherited, branch_name, status, error_msg, started_at, finished_at
 		FROM task_runs WHERE task_id = ? ORDER BY attempt ASC`, taskID)
 	if err != nil {
 		return nil, err
@@ -501,10 +564,14 @@ func (s *Store) ListRuns(ctx context.Context, taskID string) ([]TaskRun, error) 
 	defer rows.Close()
 	out := make([]TaskRun, 0)
 	for rows.Next() {
-		var r TaskRun
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID, &r.WorktreePath, &r.BranchName, &r.Status, &r.ErrorMsg, &r.StartedAt, &r.FinishedAt); err != nil {
+		var (
+			r      TaskRun
+			inhInt int
+		)
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID, &r.WorktreePath, &inhInt, &r.BranchName, &r.Status, &r.ErrorMsg, &r.StartedAt, &r.FinishedAt); err != nil {
 			return nil, err
 		}
+		r.WorktreeInherited = inhInt != 0
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -552,15 +619,104 @@ func (s *Store) HasActiveTaskByCreator(ctx context.Context, projectRoot, created
 	return count > 0, err
 }
 
-func (s *Store) HasActiveTaskUsingWorktree(ctx context.Context, worktreePath string) (bool, error) {
+// HasWorktreeActiveRefs reports whether any non-terminal task directly uses worktreePath
+// OR is a non-terminal child task of the worktree's owner (protecting queued/staged/needs_you
+// inherit_worktree children before their TaskRun row exists).
+func (s *Store) HasWorktreeActiveRefs(ctx context.Context, worktreePath string) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT (
+			SELECT COUNT(*) FROM task_runs r
+			JOIN tasks t ON t.id = r.task_id
+			WHERE r.worktree_path = ? AND t.status NOT IN (?, ?, ?)
+		) + (
+			SELECT COUNT(*) FROM tasks child
+			WHERE child.status NOT IN (?, ?, ?)
+			  AND child.parent_id IN (
+				SELECT DISTINCT r.task_id FROM task_runs r
+				WHERE r.worktree_path = ?
+			  )
+		)`,
+		worktreePath, TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled,
+		TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled,
+		worktreePath,
+	).Scan(&count)
+	return count > 0, err
+}
+
+// HasActiveRunUsingWorktree reports whether ANY other currently-running task run
+// (owned or inherited) is actively executing or gate-checking inside worktreePath.
+func (s *Store) HasActiveRunUsingWorktree(ctx context.Context, worktreePath, ignoreRunID string) (bool, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM task_runs r
 		JOIN tasks t ON t.id = r.task_id
-		WHERE r.worktree_path = ? AND t.status IN (?, ?)`,
-		worktreePath, TaskStatusRunning, TaskStatusGateChecking,
+		WHERE r.worktree_path = ?
+		  AND r.status = ?
+		  AND (? = '' OR r.id != ?)
+		  AND t.status IN (?, ?)`,
+		worktreePath, RunStatusRunning, ignoreRunID, ignoreRunID, TaskStatusRunning, TaskStatusGateChecking,
 	).Scan(&count)
 	return count > 0, err
+}
+
+// ListReadyChainDependentsByRoot finds ready tasks with depends_mode='chain' whose depends_on
+// references any task belonging to rootID.
+func (s *Store) ListReadyChainDependentsByRoot(ctx context.Context, rootID string) ([]Task, error) {
+	if strings.TrimSpace(rootID) == "" {
+		return nil, nil
+	}
+	chainRows, err := s.db.QueryContext(ctx, `SELECT id FROM tasks WHERE root_id = ?`, rootID)
+	if err != nil {
+		return nil, err
+	}
+	inRoot := make(map[string]bool)
+	for chainRows.Next() {
+		var id string
+		if chainRows.Scan(&id) == nil {
+			inRoot[id] = true
+		}
+	}
+	_ = chainRows.Close()
+	if len(inRoot) == 0 {
+		return nil, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+taskSelectCols+` FROM tasks
+		WHERE archived = 0 AND status = ? AND depends_mode = ? AND depends_on_json != '[]'`,
+		TaskStatusReady, DependsModeChain,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		for _, depID := range t.DependsOn {
+			if inRoot[depID] {
+				out = append(out, t)
+				break
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) LatestWorktreeActivityUnix(ctx context.Context, worktreePath string) (int64, error) {
+	var latest sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT MAX(CASE WHEN finished_at > started_at THEN finished_at ELSE started_at END)
+		FROM task_runs WHERE worktree_path = ?`, worktreePath,
+	).Scan(&latest)
+	if err != nil || !latest.Valid {
+		return 0, err
+	}
+	return latest.Int64, nil
 }
 
 func (s *Store) HasRunWithSession(ctx context.Context, agentType, sessionID string) (bool, error) {
@@ -604,6 +760,45 @@ func (s *Store) GetRunSessionMeta(ctx context.Context, agentType, sessionID stri
 		wd = pr
 	}
 	return wd, pr, true, nil
+}
+
+func (s *Store) QueueTaskForRetry(ctx context.Context, taskID, expectedStatus, nextAttemptMode string) (bool, error) {
+	now := time.Now().Unix()
+	var (
+		res sql.Result
+		err error
+	)
+	if expectedStatus != "" {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE tasks SET status = ?, next_attempt_mode = ?, result_summary = '', deliverables_json = '{}', active_run_id = '', updated_at = ?
+			WHERE id = ? AND status = ?`,
+			TaskStatusReady, nextAttemptMode, now, taskID, expectedStatus,
+		)
+	} else {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE tasks SET status = ?, next_attempt_mode = ?, active_run_id = '', updated_at = ?
+			WHERE id = ?`,
+			TaskStatusReady, nextAttemptMode, now, taskID,
+		)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *Store) UpdateTaskStatusIfNotCancelled(ctx context.Context, taskID, status, nextAttemptMode string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE tasks SET status = ?, next_attempt_mode = ?, active_run_id = '', updated_at = ?
+		WHERE id = ? AND status NOT IN (?, ?)`,
+		status, nextAttemptMode, time.Now().Unix(), taskID, TaskStatusCancelled, TaskStatusCompleted,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (s *Store) UpdateTaskResultIfStatus(ctx context.Context, taskID, expectedStatus, nextStatus, summary string, deliverables map[string]string) (bool, error) {
@@ -724,7 +919,7 @@ func (s *Store) ClaimNextReady(
 	var chosen *Task
 	for i := range candidates {
 		c := candidates[i]
-		ready, err := depsAllCompletedTx(ctx, tx, c.DependsOn)
+		ready, err := depsAllCompletedTx(ctx, tx, c.DependsOn, c.DependsMode)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -769,7 +964,7 @@ func (s *Store) ClaimNextReady(
 	chosen.UpdatedAt = now
 
 	_, err = tx.ExecContext(ctx, `
-		UPDATE tasks SET status = ?, assigned_bot_id = ?, active_run_id = ?, group_id = ?, updated_at = ?
+		UPDATE tasks SET status = ?, assigned_bot_id = ?, active_run_id = ?, group_id = ?, next_attempt_mode = '', updated_at = ?
 		WHERE id = ?`,
 		chosen.Status, chosen.AssignedBotID, chosen.ActiveRunID, chosen.GroupID, chosen.UpdatedAt, chosen.ID,
 	)
@@ -789,6 +984,7 @@ func (s *Store) ClaimNextReady(
 func (s *Store) StartResumedRun(
 	ctx context.Context,
 	taskID, botID, agentType, sessionID, worktreePath, branchName string,
+	worktreeInherited bool,
 ) (*Task, *TaskRun, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -815,21 +1011,22 @@ func (s *Store) StartResumedRun(
 
 	now := time.Now().Unix()
 	run := TaskRun{
-		ID:           "run-" + uuid.NewString()[:8],
-		TaskID:       taskID,
-		BotID:        botID,
-		Attempt:      prevAttempts + 1,
-		AgentType:    agentType,
-		SessionID:    sessionID,
-		WorktreePath: worktreePath,
-		BranchName:   branchName,
-		Status:       RunStatusRunning,
-		StartedAt:    now,
+		ID:                "run-" + uuid.NewString()[:8],
+		TaskID:            taskID,
+		BotID:             botID,
+		Attempt:           prevAttempts + 1,
+		AgentType:         agentType,
+		SessionID:         sessionID,
+		WorktreePath:      worktreePath,
+		WorktreeInherited: worktreeInherited,
+		BranchName:        branchName,
+		Status:            RunStatusRunning,
+		StartedAt:         now,
 	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO task_runs (id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, branch_name, status, started_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		run.ID, run.TaskID, run.BotID, run.Attempt, run.AgentType, run.SessionID, run.WorktreePath, run.BranchName, run.Status, run.StartedAt,
+		INSERT INTO task_runs (id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, worktree_inherited, branch_name, status, started_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		run.ID, run.TaskID, run.BotID, run.Attempt, run.AgentType, run.SessionID, run.WorktreePath, boolToInt(run.WorktreeInherited), run.BranchName, run.Status, run.StartedAt,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -844,7 +1041,7 @@ func (s *Store) StartResumedRun(
 	t.UpdatedAt = now
 
 	_, err = tx.ExecContext(ctx, `
-		UPDATE tasks SET status = ?, assigned_bot_id = ?, assigned_cli = ?, active_run_id = ?, active_session_id = ?, branch_name = ?, updated_at = ?
+		UPDATE tasks SET status = ?, assigned_bot_id = ?, assigned_cli = ?, active_run_id = ?, active_session_id = ?, branch_name = ?, next_attempt_mode = '', updated_at = ?
 		WHERE id = ?`,
 		t.Status, t.AssignedBotID, t.AssignedCLI, t.ActiveRunID, t.ActiveSessionID, t.BranchName, t.UpdatedAt, t.ID,
 	)
@@ -857,20 +1054,78 @@ func (s *Store) StartResumedRun(
 	return &t, &run, nil
 }
 
-func depsAllCompletedTx(ctx context.Context, tx *sql.Tx, deps []string) (bool, error) {
+func depsAllCompletedTx(ctx context.Context, tx *sql.Tx, deps []string, dependsMode string) (bool, error) {
 	if len(deps) == 0 {
 		return true, nil
 	}
+	chainMode := strings.EqualFold(strings.TrimSpace(dependsMode), DependsModeChain)
 	for _, depID := range deps {
-		var status string
-		err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = ?`, depID).Scan(&status)
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
+		if !chainMode {
+			var status string
+			err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = ?`, depID).Scan(&status)
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			if status != TaskStatusCompleted {
+				return false, nil
+			}
+			continue
 		}
+
+		// Chain-aware mode: hold dependent task until the entire causal subtree rooted at depID
+		// reaches successful terminal completion. Superseded staged children cancelled during a
+		// prior retry attempt are ignored, while any active, failed, or non-superseded cancelled
+		// descendant blocks unlocking.
+		rows, err := tx.QueryContext(ctx, `
+			WITH RECURSIVE subtree(id, status, superseded) AS (
+				SELECT id, status, superseded FROM tasks WHERE id = ?
+				UNION ALL
+				SELECT t.id, t.status, t.superseded
+				FROM tasks t
+				JOIN subtree s ON t.parent_id = s.id
+			)
+			SELECT id, status, superseded FROM subtree`, depID)
 		if err != nil {
 			return false, err
 		}
-		if status != TaskStatusCompleted {
+		rootFound := false
+		chainOK := true
+		for rows.Next() {
+			var (
+				id            string
+				status        string
+				supersededInt int
+			)
+			if scanErr := rows.Scan(&id, &status, &supersededInt); scanErr != nil {
+				_ = rows.Close()
+				return false, scanErr
+			}
+			if id == depID {
+				rootFound = true
+				if status != TaskStatusCompleted {
+					chainOK = false
+					break
+				}
+				continue
+			}
+			if status == TaskStatusCompleted {
+				continue
+			}
+			if status == TaskStatusCancelled && supersededInt != 0 {
+				continue
+			}
+			chainOK = false
+			break
+		}
+		rowErr := rows.Err()
+		_ = rows.Close()
+		if rowErr != nil {
+			return false, rowErr
+		}
+		if !rootFound || !chainOK {
 			return false, nil
 		}
 	}
@@ -942,7 +1197,7 @@ func (s *Store) PromoteStagedChildren(ctx context.Context, parentTaskID string, 
 
 func (s *Store) CancelStagedChildren(ctx context.Context, parentTaskID string) error {
 	_, err := s.db.ExecContext(ctx, `
-		UPDATE tasks SET status = ?, updated_at = ? WHERE parent_id = ? AND status = ?`,
+		UPDATE tasks SET status = ?, superseded = 1, updated_at = ? WHERE parent_id = ? AND status = ?`,
 		TaskStatusCancelled, time.Now().Unix(), parentTaskID, TaskStatusStaged,
 	)
 	return err
@@ -1286,18 +1541,22 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) ([]TaskRun, error) {
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, branch_name, status, error_msg, started_at, finished_at
+		SELECT id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, worktree_inherited, branch_name, status, error_msg, started_at, finished_at
 		FROM task_runs WHERE status = ?`, RunStatusRunning)
 	if err != nil {
 		return nil, err
 	}
 	stale := make([]TaskRun, 0)
 	for rows.Next() {
-		var r TaskRun
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID, &r.WorktreePath, &r.BranchName, &r.Status, &r.ErrorMsg, &r.StartedAt, &r.FinishedAt); err != nil {
+		var (
+			r      TaskRun
+			inhInt int
+		)
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID, &r.WorktreePath, &inhInt, &r.BranchName, &r.Status, &r.ErrorMsg, &r.StartedAt, &r.FinishedAt); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
+		r.WorktreeInherited = inhInt != 0
 		stale = append(stale, r)
 	}
 	_ = rows.Close()
@@ -1337,7 +1596,8 @@ func (s *Store) ListWorktreeRecords(ctx context.Context, projectRoot string) ([]
 		query += ` AND t.project_root = ?`
 		args = append(args, projectRoot)
 	}
-	query += ` ORDER BY r.started_at DESC`
+	// Prefer non-inherited owner runs first so child inherit_worktree runs do not mask owner metadata.
+	query += ` ORDER BY r.worktree_inherited ASC, r.started_at DESC`
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -1505,22 +1765,45 @@ func (s *Store) ArchiveTasks(ctx context.Context, projectRoot string, olderThanH
 
 	var purged int64
 	if purgeArchived {
-		// Collect task IDs referenced by any active task's depends_on so purging never blocks downstream tasks.
+		// Collect task IDs (and full subtrees for chain dependencies) referenced by any active task's depends_on
+		// so purging never blocks or corrupts downstream dependency checks.
 		depRefs := make(map[string]bool)
-		depRows, err := s.db.QueryContext(ctx, `SELECT depends_on_json FROM tasks WHERE archived = 0 AND depends_on_json != '[]'`)
+		var chainRoots []string
+		depRows, err := s.db.QueryContext(ctx, `SELECT depends_on_json, depends_mode FROM tasks WHERE archived = 0 AND depends_on_json != '[]'`)
 		if err == nil {
 			for depRows.Next() {
-				var raw string
-				if depRows.Scan(&raw) == nil {
+				var raw, mode string
+				if depRows.Scan(&raw, &mode) == nil {
 					var ids []string
 					if json.Unmarshal([]byte(raw), &ids) == nil {
 						for _, id := range ids {
 							depRefs[id] = true
+							if strings.EqualFold(strings.TrimSpace(mode), DependsModeChain) {
+								chainRoots = append(chainRoots, id)
+							}
 						}
 					}
 				}
 			}
 			_ = depRows.Close()
+		}
+		for _, rootDep := range chainRoots {
+			subRows, sErr := s.db.QueryContext(ctx, `
+				WITH RECURSIVE subtree(id) AS (
+					SELECT id FROM tasks WHERE id = ?
+					UNION ALL
+					SELECT t.id FROM tasks t JOIN subtree s ON t.parent_id = s.id
+				)
+				SELECT id FROM subtree`, rootDep)
+			if sErr == nil {
+				for subRows.Next() {
+					var subID string
+					if subRows.Scan(&subID) == nil && subID != "" {
+						depRefs[subID] = true
+					}
+				}
+				_ = subRows.Close()
+			}
 		}
 
 		pArgs := []any{}

@@ -63,6 +63,32 @@ func TestPolicyIntersectionAndEscalationRejection(t *testing.T) {
 	if _, err := ResolveEffectivePolicy(cfg, bot, nil, &protocol.TaskRuntimeOverride{Model: "forbidden-model"}); err == nil {
 		t.Fatalf("expected disallowed model error")
 	}
+
+	// inherit_worktree + readonly-auto must be preserved (not forced down to default).
+	reviewBot := BotSpec{
+		ID:        "review-bot",
+		Runtime:   BotRuntimeSpec{CLI: "agy", Model: "gemini-4-neon", Effort: "high"},
+		Workspace: BotWorkspaceSpec{Mode: WorkspaceInheritWorktree},
+		Permissions: BotPermissionsSpec{
+			CLIPermission: CLIPermReadOnlyAuto,
+			Actions:       BotActionsSpec{EmitTasks: true, Network: true, NotifyOwner: true},
+		},
+	}
+	effRev, err := ResolveEffectivePolicy(cfg, reviewBot, nil, nil)
+	if err != nil {
+		t.Fatalf("resolve review-bot policy: %v", err)
+	}
+	if effRev.WorkspaceMode != WorkspaceInheritWorktree || effRev.CLIPermission != CLIPermReadOnlyAuto {
+		t.Fatalf("expected inherit_worktree + readonly-auto preserved, got %+v", effRev)
+	}
+	// Escalating inherit_worktree -> worktree must fail.
+	if _, err := ResolveEffectivePolicy(cfg, reviewBot, &protocol.TaskPermissionGrant{WorkspaceMode: WorkspaceWorktree}, nil); err == nil {
+		t.Fatalf("expected inherit_worktree -> worktree escalation error")
+	}
+	// Escalating readonly-auto -> workspace-write must fail.
+	if _, err := ResolveEffectivePolicy(cfg, reviewBot, &protocol.TaskPermissionGrant{CLIPermission: CLIPermWorkspaceWrite}, nil); err == nil {
+		t.Fatalf("expected readonly-auto -> workspace-write escalation error")
+	}
 }
 
 func TestWorktreeProvisionSharedPathsEscapeAndCleanup(t *testing.T) {
@@ -108,6 +134,15 @@ func TestWorktreeProvisionSharedPathsEscapeAndCleanup(t *testing.T) {
 	// Refusing to cleanup unmanaged directory outside baseDir.
 	if err := wtMgr.Cleanup(ctx, repo, outside); err == nil {
 		t.Fatalf("expected cleanup of unmanaged dir to be rejected")
+	}
+
+	// Detached worktree fallback succeeds even for a branch already checked out in wtPath.
+	detPath, err := wtMgr.ProvisionDetached(ctx, repo, "tsk-review-fallback", branch, []string{"node_modules"})
+	if err != nil {
+		t.Fatalf("ProvisionDetached on checked-out branch: %v", err)
+	}
+	if err := wtMgr.Cleanup(ctx, repo, detPath); err != nil {
+		t.Fatalf("Cleanup detached: %v", err)
 	}
 
 	// Cleanup managed worktree succeeds.

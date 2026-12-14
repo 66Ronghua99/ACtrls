@@ -223,10 +223,10 @@ accepts: ["code.review"]
 emits: ["pr.merge", "dev.code"]
 %s
 workspace:
-  mode: "readonly"
+  mode: "inherit_worktree"
   retain_hours: 12
 permissions:
-  cli_permission: "default"
+  cli_permission: "readonly-auto"
   actions:
     emit_tasks: true
     network: true

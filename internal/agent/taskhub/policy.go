@@ -30,10 +30,12 @@ func workspaceRank(mode string) (int, bool) {
 		return 0, true
 	case WorkspaceReadOnly:
 		return 1, true
-	case WorkspaceWorktree:
+	case WorkspaceInheritWorktree:
 		return 2, true
-	case WorkspaceDirect:
+	case WorkspaceWorktree:
 		return 3, true
+	case WorkspaceDirect:
+		return 4, true
 	default:
 		return -1, false
 	}
@@ -41,12 +43,14 @@ func workspaceRank(mode string) (int, bool) {
 
 func cliPermRank(perm string) (int, bool) {
 	switch perm {
-	case "default":
+	case CLIPermDefault:
 		return 0, true
-	case "workspace-write":
+	case CLIPermReadOnlyAuto:
 		return 1, true
-	case "full-access":
+	case CLIPermWorkspaceWrite:
 		return 2, true
+	case CLIPermFullAccess:
+		return 3, true
 	default:
 		return -1, false
 	}
@@ -167,9 +171,11 @@ func ResolveEffectivePolicy(
 		}
 	}
 
-	// Readonly/none workspaces never allow elevated write CLI permissions.
-	if (eff.WorkspaceMode == WorkspaceNone || eff.WorkspaceMode == WorkspaceReadOnly) && eff.CLIPermission != "default" {
-		eff.CLIPermission = "default"
+	// Readonly / none / inherit_worktree workspaces never allow elevated write CLI permissions.
+	// Only "default" and "readonly-auto" are permitted; write permissions fail-safe down to "default".
+	if (eff.WorkspaceMode == WorkspaceNone || eff.WorkspaceMode == WorkspaceReadOnly || eff.WorkspaceMode == WorkspaceInheritWorktree) &&
+		eff.CLIPermission != CLIPermDefault && eff.CLIPermission != CLIPermReadOnlyAuto {
+		eff.CLIPermission = CLIPermDefault
 	}
 
 	if override != nil {

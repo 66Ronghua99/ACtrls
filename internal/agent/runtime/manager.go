@@ -455,6 +455,12 @@ func mergePatches(base, override ConfigPatch) ConfigPatch {
 	if override.AgentMode != nil {
 		out.AgentMode = override.AgentMode
 	}
+	if override.AutoApproveTools {
+		out.AutoApproveTools = true
+	}
+	if override.ToolApprovalMode != "" {
+		out.ToolApprovalMode = override.ToolApprovalMode
+	}
 	return out
 }
 

@@ -51,6 +51,12 @@ func (k SessionKey) String() string {
 	return k.AgentType + ":" + k.SessionID
 }
 
+const (
+	ToolApprovalNone     = ""
+	ToolApprovalReadOnly = "readonly"
+	ToolApprovalAll      = "all"
+)
+
 // ConfigPatch represents an incremental update to a session's runtime configuration.
 type ConfigPatch struct {
 	PermissionMode   *string `json:"permission_mode,omitempty"`
@@ -58,10 +64,24 @@ type ConfigPatch struct {
 	Effort           *string `json:"effort,omitempty"`
 	AgentMode        *string `json:"agent_mode,omitempty"`
 	AutoApproveTools bool    `json:"-"`
+	ToolApprovalMode string  `json:"-"`
+}
+
+func (p ConfigPatch) EffectiveToolApprovalMode() string {
+	switch strings.ToLower(strings.TrimSpace(p.ToolApprovalMode)) {
+	case ToolApprovalAll:
+		return ToolApprovalAll
+	case ToolApprovalReadOnly:
+		return ToolApprovalReadOnly
+	}
+	if p.AutoApproveTools {
+		return ToolApprovalAll
+	}
+	return ToolApprovalNone
 }
 
 func (p ConfigPatch) IsEmpty() bool {
-	return p.PermissionMode == nil && p.Model == nil && p.Effort == nil && p.AgentMode == nil && !p.AutoApproveTools
+	return p.PermissionMode == nil && p.Model == nil && p.Effort == nil && p.AgentMode == nil && !p.AutoApproveTools && p.ToolApprovalMode == ""
 }
 
 // InteractionResponse delivers the owner's decision or answers for a PendingInteraction.

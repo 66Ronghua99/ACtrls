@@ -24,7 +24,7 @@ type BotRuntimeSummary struct {
 }
 
 type BotWorkspaceSummary struct {
-	Mode        string   `json:"mode"` // none | readonly | worktree | direct
+	Mode        string   `json:"mode"` // none | readonly | inherit_worktree | worktree | direct
 	SharedPaths []string `json:"shared_paths,omitempty"`
 	RetainHours int      `json:"retain_hours,omitempty"`
 }
@@ -67,6 +67,7 @@ type BotSummary struct {
 	Triggers        []BotCronSummary      `json:"triggers,omitempty"`
 	MaxConcurrency  int                   `json:"max_concurrency"`
 	MaxRetries      int                   `json:"max_retries"`
+	RetryStrategy   string                `json:"retry_strategy,omitempty"`
 	MaxHops         int                   `json:"max_hops"`
 	ActiveRuns      int                   `json:"active_runs"`
 	ValidationError string                `json:"validation_error,omitempty"`
@@ -140,6 +141,7 @@ type TaskSummary struct {
 	ResultSummary   string               `json:"result_summary,omitempty"`
 	Deliverables    map[string]string    `json:"deliverables,omitempty"`
 	DependsOn       []string             `json:"depends_on,omitempty"`
+	DependsMode     string               `json:"depends_mode,omitempty"`
 	OpenAskCount    int                  `json:"open_ask_count,omitempty"`
 	CreatedBy       string               `json:"created_by"`
 	Archived        bool                 `json:"archived,omitempty"`
@@ -230,6 +232,7 @@ type CreateTaskRequest struct {
 	Fields          map[string]any       `json:"fields,omitempty"`
 	BodyMD          string               `json:"body_md,omitempty"`
 	DependsOn       []string             `json:"depends_on,omitempty"`
+	DependsMode     string               `json:"depends_mode,omitempty"`
 	PermissionGrant *TaskPermissionGrant `json:"permission_grant,omitempty"`
 	RuntimeOverride *TaskRuntimeOverride `json:"runtime_override,omitempty"`
 }

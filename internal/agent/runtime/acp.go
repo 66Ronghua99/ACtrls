@@ -48,6 +48,7 @@ type acpSessionMeta struct {
 	permissionMode   string
 	allowFull        bool
 	autoApproveTools bool
+	toolApprovalMode string
 	config           protocol.SessionConfigState
 	configIDs        map[string]string // category -> configOption ID
 	hasConfigOpts    bool
@@ -786,6 +787,7 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 		permissionMode:   permMode,
 		allowFull:        req.Policy.AllowFullAccess,
 		autoApproveTools: req.Patch.AutoApproveTools,
+		toolApprovalMode: req.Patch.EffectiveToolApprovalMode(),
 		config:           cfg,
 		configIDs:        configIDs,
 		hasConfigOpts:    hasConfigOpts,
@@ -980,6 +982,9 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 	meta.allowFull = policy.AllowFullAccess
 	if patch.AutoApproveTools {
 		meta.autoApproveTools = true
+	}
+	if mode := patch.EffectiveToolApprovalMode(); mode != ToolApprovalNone {
+		meta.toolApprovalMode = mode
 	}
 	if patch.PermissionMode != nil {
 		meta.permissionMode = normalizePermissionMode(*patch.PermissionMode, policy)
@@ -1622,11 +1627,12 @@ func (d *ACPDriver) handleServerRequest(ctx context.Context, method string, para
 
 	d.mu.Lock()
 	meta := d.sessions[req.SessionID]
-	autoApprove := !isQuestion && meta != nil && (meta.autoApproveTools || (meta.permissionMode == "full-access" && meta.allowFull))
+	autoApproveAll := !isQuestion && meta != nil && (meta.autoApproveTools || meta.toolApprovalMode == ToolApprovalAll || (meta.permissionMode == "full-access" && meta.allowFull))
+	autoApproveReadOnly := !isQuestion && !autoApproveAll && meta != nil && meta.toolApprovalMode == ToolApprovalReadOnly
 	cb := d.cb
 	d.mu.Unlock()
 
-	if autoApprove {
+	if autoApproveAll {
 		if optID := pickAutoApproveOption(req.Options); optID != "" {
 			if cb.OnAutoApproved != nil {
 				cb.OnAutoApproved(SessionKey{AgentType: d.opts.AgentType, SessionID: req.SessionID}, strings.TrimSpace(req.ToolCall.Title), optID)
@@ -1637,6 +1643,32 @@ func (d *ACPDriver) handleServerRequest(ctx context.Context, method string, para
 					"optionId": optID,
 				},
 			}, nil
+		}
+	}
+	if autoApproveReadOnly {
+		allowed, _ := EvaluateACPReadOnlyPermission(req.ToolCall.Title, req.ToolCall.Kind, req.ToolCall.RawInput)
+		if allowed {
+			if optID := pickAutoApproveOption(req.Options); optID != "" {
+				if cb.OnAutoApproved != nil {
+					cb.OnAutoApproved(SessionKey{AgentType: d.opts.AgentType, SessionID: req.SessionID}, strings.TrimSpace(req.ToolCall.Title), optID)
+				}
+				return map[string]any{
+					"outcome": map[string]any{
+						"outcome":  "selected",
+						"optionId": optID,
+					},
+				}, nil
+			}
+		} else {
+			if optID := pickAutoRejectOption(req.Options); optID != "" {
+				return map[string]any{
+					"outcome": map[string]any{
+						"outcome":  "selected",
+						"optionId": optID,
+					},
+				}, nil
+			}
+			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 		}
 	}
 
@@ -1756,6 +1788,24 @@ func pickAutoApproveOption(opts []struct {
 	}
 	for _, o := range opts {
 		if o.Kind == "allow_always" {
+			return o.OptionID
+		}
+	}
+	return ""
+}
+
+func pickAutoRejectOption(opts []struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}) string {
+	for _, o := range opts {
+		if o.Kind == "reject_once" {
+			return o.OptionID
+		}
+	}
+	for _, o := range opts {
+		if o.Kind == "reject_always" {
 			return o.OptionID
 		}
 	}

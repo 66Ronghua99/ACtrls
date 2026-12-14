@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -61,6 +62,11 @@ type RunTokenContext struct {
 	AllowedEmits       map[string]bool
 	CanNotify          bool
 	WorkDir            string
+	WorkspaceMode      string
+	WorktreeInherited  bool
+	VerifyCleanTree    bool
+	BaselineGitHEAD    string
+	BaselineGitStatus  string
 	ProjectRoot        string
 	BranchName         string
 	CLI                string
@@ -116,6 +122,7 @@ type Manager struct {
 	tokens           map[string]*RunTokenContext
 	runsByID         map[string]*RunTokenContext
 	runsBySession    map[runtime.SessionKey]*RunTokenContext
+	activeWorktrees  map[string]string // canonical worktreePath -> runID (prevents concurrent inherit/retry/cleanup TOCTOU)
 	drainingSessions map[runtime.SessionKey]*drainingSession
 	untrustedAlert   map[string]string // scope|botID -> alerted hash
 	knownProjects    map[string]bool
@@ -175,6 +182,7 @@ func NewManager(
 		tokens:           make(map[string]*RunTokenContext),
 		runsByID:         make(map[string]*RunTokenContext),
 		runsBySession:    make(map[runtime.SessionKey]*RunTokenContext),
+		activeWorktrees:  make(map[string]string),
 		drainingSessions: make(map[runtime.SessionKey]*drainingSession),
 		untrustedAlert:   make(map[string]string),
 		knownProjects:    make(map[string]bool),
@@ -320,6 +328,26 @@ func (m *Manager) Start(ctx context.Context) {
 				Summary: "Run interrupted by agent-server restart",
 			})
 			_ = m.store.CancelStagedChildren(ctx, r.TaskID)
+			if !m.isReadOnly() {
+				if task, tErr := m.store.GetTask(ctx, r.TaskID); tErr == nil && task != nil && task.Status == TaskStatusFailed {
+					if _, bot, _, bErr := m.resolveBotForTask(ctx, task.ProjectRoot, task.Type, r.BotID); bErr == nil && bot != nil {
+						trustStatus, enabled := m.trustStateForBot(ctx, *bot)
+						if trustStatus == TrustStatusTrusted && enabled && r.Attempt <= bot.Budget.MaxRetries {
+							if ok, qErr := m.store.QueueTaskForRetry(ctx, task.ID, TaskStatusFailed, ""); qErr == nil && ok {
+								_, _ = m.store.AppendEvent(ctx, TaskEvent{
+									TaskID:  task.ID,
+									RunID:   r.ID,
+									Kind:    "lifecycle",
+									Summary: fmt.Sprintf("Auto-retrying task (attempt %d/%d, strategy=%s) after agent-server restart", r.Attempt+1, bot.Budget.MaxRetries+1, bot.Budget.EffectiveRetryStrategy()),
+								})
+								if updated, uErr := m.store.GetTask(ctx, task.ID); uErr == nil {
+									m.emitTaskUpdated(*updated)
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -702,6 +730,7 @@ func (m *Manager) buildBotSummary(ctx context.Context, b BotSpec, groupID, valEr
 		Triggers:        triggers,
 		MaxConcurrency:  b.Budget.EffectiveConcurrency(),
 		MaxRetries:      b.Budget.MaxRetries,
+		RetryStrategy:   b.Budget.EffectiveRetryStrategy(),
 		MaxHops:         b.Budget.MaxHops,
 		ActiveRuns:      activeRuns,
 		ValidationError: valErr,
@@ -831,6 +860,17 @@ func (m *Manager) ListBots(ctx context.Context, extraProjectRoot string) (*proto
 	}
 
 	return resp, nil
+}
+
+func normalizeDependsMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", DependsModeTask:
+		return DependsModeTask, nil
+	case DependsModeChain:
+		return DependsModeChain, nil
+	default:
+		return "", fmt.Errorf("invalid depends_mode %q (expected task | chain)", raw)
+	}
 }
 
 func scopeFilterKind(scopeRoot string) string {
@@ -966,6 +1006,11 @@ func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest
 		groupID = reg.BotGroup[bot.ID]
 	}
 
+	dependsMode, err := normalizeDependsMode(req.DependsMode)
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+	}
+
 	task, err := m.store.CreateTask(ctx, Task{
 		Type:            taskType,
 		Title:           title,
@@ -978,6 +1023,7 @@ func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest
 		PermissionGrant: req.PermissionGrant,
 		RuntimeOverride: req.RuntimeOverride,
 		DependsOn:       req.DependsOn,
+		DependsMode:     dependsMode,
 		CreatedBy:       createdBy,
 	})
 	if err != nil {
@@ -1018,6 +1064,9 @@ func (m *Manager) CancelTask(ctx context.Context, taskID, reason string) (*Task,
 	}
 	if task.ActiveRunID != "" {
 		m.abortActiveRun(ctx, task.ActiveRunID, RunStatusCancelled, reason)
+	} else if task.ActiveSessionID != "" && task.AssignedCLI != "" && m.rt != nil {
+		// Close any warm session retained for auto-resume while the task sat queued in ready.
+		m.rt.CloseSession(ctx, task.AssignedCLI, task.ActiveSessionID)
 	}
 	_ = m.store.CancelStagedChildren(ctx, task.ID)
 	_ = m.store.ExpireOpenAsksForTask(ctx, task.ID)
@@ -1029,6 +1078,7 @@ func (m *Manager) CancelTask(ctx context.Context, taskID, reason string) (*Task,
 		summary += ": " + strings.TrimSpace(reason)
 	}
 	_, _ = m.store.AppendEvent(ctx, TaskEvent{TaskID: task.ID, Kind: "lifecycle", Summary: summary})
+	m.notifyChainDependentsBlocked(ctx, *task, "cancelled")
 	updated, _ := m.store.GetTask(ctx, task.ID)
 	if updated != nil {
 		m.emitTaskUpdated(*updated)
@@ -1049,13 +1099,15 @@ func (m *Manager) RetryTask(ctx context.Context, taskID string) (*Task, error) {
 	}
 	if task.ActiveRunID != "" {
 		m.abortActiveRun(ctx, task.ActiveRunID, RunStatusCancelled, "superseded by manual retry")
+	} else if task.ActiveSessionID != "" && task.AssignedCLI != "" && m.rt != nil {
+		m.rt.CloseSession(ctx, task.AssignedCLI, task.ActiveSessionID)
 	}
 	_ = m.store.CancelStagedChildren(ctx, task.ID)
 	_ = m.store.ExpireOpenAsksForTask(ctx, task.ID)
-	if err := m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady); err != nil {
+	if _, err := m.store.QueueTaskForRetry(ctx, task.ID, "", RetryStrategyFresh); err != nil {
 		return nil, err
 	}
-	_, _ = m.store.AppendEvent(ctx, TaskEvent{TaskID: task.ID, Kind: "lifecycle", Summary: "Task queued for manual retry"})
+	_, _ = m.store.AppendEvent(ctx, TaskEvent{TaskID: task.ID, Kind: "lifecycle", Summary: "Task queued for manual clean retry"})
 	updated, _ := m.store.GetTask(ctx, task.ID)
 	if updated != nil {
 		m.emitTaskUpdated(*updated)
@@ -1134,6 +1186,7 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 	wtPath := ""
 	branchName := prevRun.BranchName
 	ephemeralDir := ""
+	wtInherited := prevRun.WorktreeInherited
 	switch eff.WorkspaceMode {
 	case WorkspaceWorktree:
 		if strings.TrimSpace(prevRun.WorktreePath) == "" {
@@ -1141,6 +1194,22 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 		}
 		if err := m.validateResumableWorktree(prevRun.WorktreePath); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+		}
+		if busy, bErr := m.isWorktreeBusy(ctx, prevRun.WorktreePath, ""); bErr != nil || busy {
+			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "worktree is currently in use by another active run"}
+		}
+		wtPath = prevRun.WorktreePath
+		workDir = wtPath
+		wtInherited = false
+	case WorkspaceInheritWorktree:
+		if strings.TrimSpace(prevRun.WorktreePath) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "previous run had no worktree; use Retry instead"}
+		}
+		if err := m.validateResumableWorktree(prevRun.WorktreePath); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+		}
+		if busy, bErr := m.isWorktreeBusy(ctx, prevRun.WorktreePath, ""); bErr != nil || busy {
+			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "parent worktree is currently in use by another active run"}
 		}
 		wtPath = prevRun.WorktreePath
 		workDir = wtPath
@@ -1170,7 +1239,7 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 	if task.ActiveRunID != "" {
 		m.abortActiveRun(ctx, task.ActiveRunID, RunStatusCancelled, "superseded by resume")
 	}
-	updatedTask, newRun, err := m.store.StartResumedRun(ctx, task.ID, bot.ID, eff.CLI, prevRun.SessionID, wtPath, branchName)
+	updatedTask, newRun, err := m.store.StartResumedRun(ctx, task.ID, bot.ID, eff.CLI, prevRun.SessionID, wtPath, branchName, prevRun.WorktreeInherited)
 	if err != nil {
 		if ephemeralDir != "" {
 			_ = os.RemoveAll(ephemeralDir)
@@ -1204,6 +1273,7 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 	}
 
 	runCtx, cancelTimeout := context.WithTimeout(m.baseCtx, time.Duration(eff.TimeoutSec)*time.Second)
+	verifyClean, baseHEAD, baseStatus := captureReadOnlyBaseline(runCtx, eff.WorkspaceMode, workDir)
 	rc := &RunTokenContext{
 		Token:              token,
 		TokenFile:          tokenFile,
@@ -1219,6 +1289,11 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 		AllowedEmits:       allowedEmits,
 		CanNotify:          eff.NotifyOwner,
 		WorkDir:            workDir,
+		WorkspaceMode:      eff.WorkspaceMode,
+		WorktreeInherited:  wtInherited,
+		VerifyCleanTree:    verifyClean,
+		BaselineGitHEAD:    baseHEAD,
+		BaselineGitStatus:  baseStatus,
 		ProjectRoot:        updatedTask.ProjectRoot,
 		BranchName:         branchName,
 		CLI:                eff.CLI,
@@ -1232,38 +1307,24 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 	}
 
 	sKey := runtime.SessionKey{AgentType: eff.CLI, SessionID: prevRun.SessionID}
+	if wtPath != "" {
+		if !m.tryReserveWorktree(ctx, wtPath, newRun.ID) {
+			if ephemeralDir != "" {
+				_ = os.RemoveAll(ephemeralDir)
+			}
+			_ = os.Remove(tokenFile)
+			_ = m.store.FinishRun(ctx, newRun.ID, RunStatusFailed, "worktree concurrently acquired by another run")
+			_ = m.store.UpdateTaskStatus(ctx, updatedTask.ID, TaskStatusFailed)
+			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "worktree is currently in use by another active run"}
+		}
+	}
 	m.mu.Lock()
 	m.tokens[token] = rc
 	m.runsByID[newRun.ID] = rc
 	m.runsBySession[sKey] = rc
 	m.mu.Unlock()
 
-	patch := runtime.ConfigPatch{}
-	switch eff.CLIPermission {
-	case "full-access":
-		v := "full-access"
-		patch.PermissionMode = &v
-		patch.AutoApproveTools = true
-	case "workspace-write":
-		v := "default"
-		patch.PermissionMode = &v
-		patch.AutoApproveTools = true
-	default:
-		v := "default"
-		patch.PermissionMode = &v
-	}
-	if eff.Model != "" {
-		v := eff.Model
-		patch.Model = &v
-	}
-	if eff.Effort != "" {
-		v := eff.Effort
-		patch.Effort = &v
-	}
-	if eff.AgentMode != "" {
-		v := eff.AgentMode
-		patch.AgentMode = &v
-	}
+	patch := buildRuntimeConfigPatch(eff)
 
 	resumePrompt := m.buildResumePrompt(*updatedTask, *newRun, *prevRun, rc, note)
 	if rpcErr := m.rt.SendPrompt(runCtx, eff.CLI, prevRun.SessionID, workDir, runtime.PromptInput{Text: resumePrompt}, patch); rpcErr != nil {
@@ -1290,22 +1351,7 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 	})
 	m.emitTaskUpdated(*updatedTask)
 
-	// Watchdog for resumed run timeout.
-	botCopy := *bot
-	taskCopy := *updatedTask
-	runCopy := *newRun
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
-		<-runCtx.Done()
-		m.mu.Lock()
-		active := m.runsByID[runCopy.ID] == rc && rc.State != runStateClosed
-		m.mu.Unlock()
-		if active && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			m.abortActiveRun(m.baseCtx, runCopy.ID, RunStatusFailed, "run timed out")
-			m.failRunAndMaybeRetry(m.baseCtx, taskCopy, runCopy, botCopy, fmt.Sprintf("run exceeded timeout (%ds)", eff.TimeoutSec))
-		}
-	}()
+	m.startRunTimeoutWatchdog(runCtx, *updatedTask, *newRun, *bot, rc, eff.TimeoutSec)
 
 	return updatedTask, nil
 }
@@ -1346,7 +1392,7 @@ func (m *Manager) buildResumePrompt(task Task, run, prevRun TaskRun, rc *RunToke
 		fmt.Fprintf(&b, "- Existing Branch: `%s`\n", rc.BranchName)
 	}
 	if strings.TrimSpace(prevRun.ErrorMsg) != "" {
-		fmt.Fprintf(&b, "- Previous Interruption: %s\n", truncateUTF8(strings.TrimSpace(prevRun.ErrorMsg), 300))
+		fmt.Fprintf(&b, "- Previous Interruption: %s\n", truncateUTF8(strings.TrimSpace(prevRun.ErrorMsg), 600))
 	}
 	if strings.TrimSpace(note) != "" {
 		fmt.Fprintf(&b, "- Resume Note: %s\n", truncateUTF8(strings.TrimSpace(note), 600))
@@ -1396,6 +1442,7 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 			m.triggerSchedule()
 		} else {
 			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusCancelled)
+			m.notifyChainDependentsBlocked(ctx, *task, "cancelled")
 		}
 	case AskKindApprovalComplete:
 		if req.Decision == "approve" {
@@ -1412,6 +1459,7 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 		} else if req.Decision == "cancel" {
 			_ = m.store.CancelStagedChildren(ctx, task.ID)
 			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusCancelled)
+			m.notifyChainDependentsBlocked(ctx, *task, "cancelled")
 		} else {
 			_ = m.store.CancelStagedChildren(ctx, task.ID)
 			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
@@ -1456,17 +1504,20 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 		} else {
 			_ = m.store.CancelStagedChildren(ctx, task.ID)
 			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusCancelled)
+			m.notifyChainDependentsBlocked(ctx, *task, "cancelled")
 		}
 	case AskKindHumanFinish:
 		if req.Decision == "approve" || req.Decision == "acknowledge" {
 			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusCompleted)
 		} else {
 			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusCancelled)
+			m.notifyChainDependentsBlocked(ctx, *task, "cancelled")
 		}
 		if updatedFinish, getErr := m.store.GetTask(ctx, task.ID); getErr == nil {
 			m.emitTaskUpdated(*updatedFinish)
 			m.checkRootChainCompletion(ctx, updatedFinish.RootID)
 		}
+		m.triggerSchedule()
 	default:
 		if req.Decision == "approve" {
 			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
@@ -1706,6 +1757,7 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		CanEmit:            eff.EmitTasks,
 		AllowedEmits:       allowedEmits,
 		CanNotify:          eff.NotifyOwner,
+		WorkspaceMode:      eff.WorkspaceMode,
 		ProjectRoot:        task.ProjectRoot,
 		CLI:                eff.CLI,
 		State:              runStateActive,
@@ -1722,9 +1774,21 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 	m.runsByID[run.ID] = rc
 	m.mu.Unlock()
 
+	patch := buildRuntimeConfigPatch(eff)
+
+	wantResume := run.Attempt > 1 &&
+		task.NextAttemptMode != RetryStrategyFresh &&
+		(task.NextAttemptMode == RetryStrategyResume || bot.Budget.EffectiveRetryStrategy() == RetryStrategyResume)
+	if wantResume {
+		if m.tryLaunchResumeInPlace(ctx, runCtx, task, run, bot, reg, eff, rc, patch) {
+			return
+		}
+	}
+
 	workDir := ""
 	branchName := ""
 	wtPath := ""
+	wtInherited := false
 	ephemeralDir := ""
 
 	switch eff.WorkspaceMode {
@@ -1746,6 +1810,7 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("worktree provision failed: %v", err))
 			return
 		}
+		_ = m.tryReserveWorktree(runCtx, wtPath, run.ID)
 		workDir = wtPath
 		_, _ = m.store.AppendEvent(ctx, TaskEvent{
 			TaskID:  task.ID,
@@ -1754,6 +1819,35 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 			Summary: fmt.Sprintf("Worktree provisioned on branch %s", branchName),
 			Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName},
 		})
+	case WorkspaceInheritWorktree:
+		if task.ProjectRoot == "" {
+			m.failRunAndMaybeRetry(ctx, task, run, bot, "inherit_worktree mode requires a git project_root")
+			return
+		}
+		var fallbackReason string
+		wtPath, branchName, wtInherited, fallbackReason, err = m.resolveInheritedWorktree(runCtx, task, run, bot)
+		if err != nil {
+			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("inherit_worktree provision failed: %v", err))
+			return
+		}
+		workDir = wtPath
+		if wtInherited {
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  task.ID,
+				RunID:   run.ID,
+				Kind:    "lifecycle",
+				Summary: fmt.Sprintf("Attached to parent worktree (branch %s)", branchName),
+				Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName, "inherited": true},
+			})
+		} else {
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  task.ID,
+				RunID:   run.ID,
+				Kind:    "lifecycle",
+				Summary: fmt.Sprintf("Parent worktree unavailable (%s); provisioned detached fallback worktree at %s", fallbackReason, branchName),
+				Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName, "inherited": false, "fallback_reason": fallbackReason},
+			})
+		}
 	case WorkspaceNone:
 		// Never expose ~/.actrl as workspace; use an isolated empty ephemeral sandbox directory.
 		ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
@@ -1781,16 +1875,24 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		}
 	}
 
+	verifyClean, baseHEAD, baseStatus := captureReadOnlyBaseline(runCtx, eff.WorkspaceMode, workDir)
 	m.mu.Lock()
 	stillActive := m.runsByID[run.ID] == rc && rc.State == runStateActive
 	if stillActive {
 		rc.WorkDir = workDir
 		rc.BranchName = branchName
+		rc.WorktreeInherited = wtInherited
+		rc.VerifyCleanTree = verifyClean
+		rc.BaselineGitHEAD = baseHEAD
+		rc.BaselineGitStatus = baseStatus
 		rc.EphemeralDir = ephemeralDir
 	}
 	m.mu.Unlock()
 
 	if !stillActive || m.isReadOnly() {
+		if wtPath != "" {
+			m.releaseWorktree(wtPath, run.ID)
+		}
 		if ephemeralDir != "" {
 			_ = os.RemoveAll(ephemeralDir)
 		}
@@ -1806,33 +1908,6 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 	})
 
 	preamble := m.buildBotPreamble(task, run, bot, reg, rc)
-	patch := runtime.ConfigPatch{}
-	// Map bot.yaml cli_permission into runtime.Manager's PermissionMode + internal AutoApproveTools flag.
-	switch eff.CLIPermission {
-	case "full-access":
-		v := "full-access"
-		patch.PermissionMode = &v
-		patch.AutoApproveTools = true
-	case "workspace-write":
-		v := "default"
-		patch.PermissionMode = &v
-		patch.AutoApproveTools = true
-	default:
-		v := "default"
-		patch.PermissionMode = &v
-	}
-	if eff.Model != "" {
-		v := eff.Model
-		patch.Model = &v
-	}
-	if eff.Effort != "" {
-		v := eff.Effort
-		patch.Effort = &v
-	}
-	if eff.AgentMode != "" {
-		v := eff.AgentMode
-		patch.AgentMode = &v
-	}
 
 	sessionID, _, rpcErr := m.rt.CreateSession(runCtx, eff.CLI, workDir, runtime.PromptInput{Text: preamble}, patch)
 	if rpcErr != nil {
@@ -1852,14 +1927,232 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 	m.runsBySession[sKey] = rc
 	m.mu.Unlock()
 
-	_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, sessionID, wtPath, branchName)
+	_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, sessionID, wtPath, branchName, wtInherited)
 	_ = m.store.UpdateTaskRunBinding(ctx, task.ID, run.ID, sessionID, branchName, eff.CLI)
 
 	if updated, err := m.store.GetTask(ctx, task.ID); err == nil {
 		m.emitTaskUpdated(*updated)
 	}
 
-	// Watchdog for run timeout.
+	m.startRunTimeoutWatchdog(runCtx, task, run, bot, rc, eff.TimeoutSec)
+}
+
+func buildRuntimeConfigPatch(eff EffectivePolicy) runtime.ConfigPatch {
+	patch := runtime.ConfigPatch{}
+	switch eff.CLIPermission {
+	case CLIPermFullAccess:
+		v := "full-access"
+		patch.PermissionMode = &v
+		patch.AutoApproveTools = true
+		patch.ToolApprovalMode = runtime.ToolApprovalAll
+	case CLIPermWorkspaceWrite:
+		v := "default"
+		patch.PermissionMode = &v
+		patch.AutoApproveTools = true
+		patch.ToolApprovalMode = runtime.ToolApprovalAll
+	case CLIPermReadOnlyAuto:
+		v := "default"
+		patch.PermissionMode = &v
+		patch.ToolApprovalMode = runtime.ToolApprovalReadOnly
+	default:
+		v := "default"
+		patch.PermissionMode = &v
+	}
+	if eff.Model != "" {
+		v := eff.Model
+		patch.Model = &v
+	}
+	if eff.Effort != "" {
+		v := eff.Effort
+		patch.Effort = &v
+	}
+	if eff.AgentMode != "" {
+		v := eff.AgentMode
+		patch.AgentMode = &v
+	}
+	return patch
+}
+
+func captureReadOnlyBaseline(ctx context.Context, workspaceMode, workDir string) (verify bool, head, status string) {
+	if (workspaceMode != WorkspaceReadOnly && workspaceMode != WorkspaceInheritWorktree) || strings.TrimSpace(workDir) == "" {
+		return false, "", ""
+	}
+	if !isValidGitWorktree(ctx, workDir) {
+		return false, "", ""
+	}
+	headOut, hErr := exec.CommandContext(ctx, "git", "-C", workDir, "rev-parse", "HEAD").Output()
+	stOut, sErr := exec.CommandContext(ctx, "git", "-C", workDir, "status", "--porcelain=v1").Output()
+	if hErr != nil || sErr != nil {
+		return false, "", ""
+	}
+	return true, strings.TrimSpace(string(headOut)), string(stOut)
+}
+
+func gitRefMatchesWorktree(ctx context.Context, repoRoot, wtDir, wantBranch string) bool {
+	wantBranch = strings.TrimSpace(wantBranch)
+	if wantBranch == "" {
+		return true
+	}
+	if err := validateGitRef(wantBranch); err != nil {
+		return false
+	}
+	curBranchOut, err := exec.CommandContext(ctx, "git", "-C", wtDir, "rev-parse", "--abbrev-ref", "HEAD").Output()
+	if err == nil && strings.TrimSpace(string(curBranchOut)) == wantBranch {
+		return true
+	}
+	wtHead, err1 := exec.CommandContext(ctx, "git", "-C", wtDir, "rev-parse", "HEAD").Output()
+	wantHead, err2 := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", wantBranch).Output()
+	return err1 == nil && err2 == nil && strings.TrimSpace(string(wtHead)) != "" && strings.TrimSpace(string(wtHead)) == strings.TrimSpace(string(wantHead))
+}
+
+func (m *Manager) resolveInheritedWorktree(ctx context.Context, task Task, run TaskRun, bot BotSpec) (wtPath, branchName string, inherited bool, fallbackReason string, err error) {
+	wantBranch := ""
+	if b, ok := task.Fields["branch"].(string); ok {
+		wantBranch = strings.TrimSpace(b)
+	}
+	if task.ParentID == "" {
+		fallbackReason = "no parent task"
+	} else {
+		parentRuns, pErr := m.store.ListRuns(ctx, task.ParentID)
+		if pErr != nil || len(parentRuns) == 0 {
+			fallbackReason = "parent task has no runs"
+		} else {
+			var parentWT, parentBranch string
+			for i := len(parentRuns) - 1; i >= 0; i-- {
+				if strings.TrimSpace(parentRuns[i].WorktreePath) != "" {
+					parentWT = parentRuns[i].WorktreePath
+					parentBranch = parentRuns[i].BranchName
+					break
+				}
+			}
+			switch {
+			case parentWT == "":
+				fallbackReason = "parent task had no worktree"
+			case m.validateResumableWorktree(parentWT) != nil || !isValidGitWorktree(ctx, parentWT):
+				fallbackReason = "parent worktree missing or invalid on disk"
+			case wantBranch != "" && !gitRefMatchesWorktree(ctx, task.ProjectRoot, parentWT, wantBranch):
+				fallbackReason = fmt.Sprintf("parent worktree HEAD does not match branch %q", wantBranch)
+			default:
+				if !m.tryReserveWorktree(ctx, parentWT, run.ID) {
+					fallbackReason = "parent worktree is actively reserved by another run"
+				} else {
+					resolvedBranch := parentBranch
+					if wantBranch != "" {
+						resolvedBranch = wantBranch
+					}
+					return parentWT, resolvedBranch, true, "", nil
+				}
+			}
+		}
+	}
+
+	targetRef := wantBranch
+	if targetRef == "" {
+		if b, ok := task.Fields["base_branch"].(string); ok && strings.TrimSpace(b) != "" {
+			targetRef = strings.TrimSpace(b)
+		}
+	}
+	if targetRef == "" {
+		targetRef = "HEAD"
+	}
+	wtSlug := task.ID
+	if run.Attempt > 1 {
+		wtSlug = fmt.Sprintf("%s-a%d", task.ID, run.Attempt)
+	}
+	wtDir, provErr := m.wt.ProvisionDetached(ctx, task.ProjectRoot, wtSlug, targetRef, bot.Workspace.SharedPaths)
+	if provErr != nil {
+		return "", "", false, fallbackReason, provErr
+	}
+	_ = m.tryReserveWorktree(ctx, wtDir, run.ID)
+	return wtDir, targetRef, false, fallbackReason, nil
+}
+
+func normalizeWorktreeKey(wtPath string) string {
+	canon := filepath.Clean(strings.TrimSpace(wtPath))
+	if canon == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(canon); err == nil {
+		canon = filepath.Clean(abs)
+	}
+	if eval, err := filepath.EvalSymlinks(canon); err == nil {
+		canon = filepath.Clean(eval)
+	}
+	return canon
+}
+
+// isWorktreeBusy checks both in-memory reservations and persisted active runs (fail-closed on DB error).
+func (m *Manager) isWorktreeBusy(ctx context.Context, wtPath, ignoreRunID string) (bool, error) {
+	key := normalizeWorktreeKey(wtPath)
+	if key == "" {
+		return false, nil
+	}
+	m.mu.Lock()
+	holder := m.activeWorktrees[key]
+	m.mu.Unlock()
+	if holder != "" && holder != ignoreRunID {
+		return true, nil
+	}
+	return m.store.HasActiveRunUsingWorktree(ctx, wtPath, ignoreRunID)
+}
+
+// tryReserveWorktree atomically reserves wtPath for runID after verifying no other active run holds it.
+func (m *Manager) tryReserveWorktree(ctx context.Context, wtPath, runID string) bool {
+	key := normalizeWorktreeKey(wtPath)
+	if key == "" || runID == "" {
+		return false
+	}
+	m.mu.Lock()
+	if holder := m.activeWorktrees[key]; holder != "" && holder != runID {
+		m.mu.Unlock()
+		return false
+	}
+	// Optimistically reserve before releasing lock so concurrent callers cannot slip through TOCTOU.
+	m.activeWorktrees[key] = runID
+	m.mu.Unlock()
+
+	busy, err := m.store.HasActiveRunUsingWorktree(ctx, wtPath, runID)
+	if err != nil || busy {
+		m.releaseWorktree(wtPath, runID)
+		return false
+	}
+	return true
+}
+
+func (m *Manager) releaseWorktree(wtPath, runID string) {
+	key := normalizeWorktreeKey(wtPath)
+	if key == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.activeWorktrees[key] == runID {
+		delete(m.activeWorktrees, key)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyChainDependentsBlocked(ctx context.Context, task Task, terminalReason string) {
+	if task.RootID == "" || task.Superseded {
+		return
+	}
+	deps, err := m.store.ListReadyChainDependentsByRoot(ctx, task.RootID)
+	if err != nil || len(deps) == 0 {
+		return
+	}
+	for _, depTask := range deps {
+		ev, evErr := m.store.AppendEvent(ctx, TaskEvent{
+			TaskID:  depTask.ID,
+			Kind:    "lifecycle",
+			Summary: fmt.Sprintf("Blocked: upstream chain task %s (%s) ended %s; retry upstream or cancel this task", task.ID, task.Type, terminalReason),
+			Detail:  map[string]any{"blocking_task_id": task.ID, "blocking_root_id": task.RootID, "reason": terminalReason},
+		})
+		if evErr == nil && ev != nil {
+			m.emitEvent(protocol.EventTaskEventAppended, ev)
+		}
+	}
+}
+
+func (m *Manager) startRunTimeoutWatchdog(runCtx context.Context, task Task, run TaskRun, bot BotSpec, rc *RunTokenContext, timeoutSec int) {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
@@ -1868,10 +2161,240 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		active := m.runsByID[run.ID] == rc && rc.State != runStateClosed
 		m.mu.Unlock()
 		if active && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			m.abortActiveRun(m.baseCtx, run.ID, RunStatusFailed, "run timed out")
-			m.failRunAndMaybeRetry(m.baseCtx, task, run, bot, fmt.Sprintf("run exceeded timeout (%ds)", eff.TimeoutSec))
+			m.abortActiveRun(m.baseCtx, run.ID, RunStatusInterrupted, "run timed out")
+			m.failRunAndMaybeRetryWithStatus(m.baseCtx, task, run, bot, RunStatusInterrupted, true, fmt.Sprintf("run exceeded timeout (%ds)", timeoutSec))
 		}
 	}()
+}
+
+func isValidGitWorktree(ctx context.Context, dir string) bool {
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--is-inside-work-tree")
+	out, err := cmd.Output()
+	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+// tryLaunchResumeInPlace attempts to continue a retried run inside the previous attempt's
+// worktree and native runtime session (Level 1). If the existing worktree is intact but the
+// prior session cannot be reopened, it falls back to starting a fresh session inside the SAME
+// worktree so half-finished edits are preserved (Level 2). Returns false only when the caller
+// should proceed with a clean fresh worktree / session provision in this same attempt.
+func (m *Manager) tryLaunchResumeInPlace(
+	ctx context.Context,
+	runCtx context.Context,
+	task Task,
+	run TaskRun,
+	bot BotSpec,
+	reg *ScopeRegistry,
+	eff EffectivePolicy,
+	rc *RunTokenContext,
+	patch runtime.ConfigPatch,
+) bool {
+	runs, err := m.store.ListRuns(ctx, task.ID)
+	if err != nil {
+		return false
+	}
+	var prevRun *TaskRun
+	for i := len(runs) - 1; i >= 0; i-- {
+		if runs[i].ID == run.ID {
+			continue
+		}
+		if strings.TrimSpace(runs[i].WorktreePath) != "" || strings.TrimSpace(runs[i].SessionID) != "" {
+			cp := runs[i]
+			prevRun = &cp
+			break
+		}
+	}
+	if prevRun == nil {
+		return false
+	}
+
+	workDir := ""
+	wtPath := ""
+	branchName := prevRun.BranchName
+	ephemeralDir := ""
+	worktreeValid := false
+	wtInherited := prevRun.WorktreeInherited
+
+	switch eff.WorkspaceMode {
+	case WorkspaceWorktree:
+		if strings.TrimSpace(prevRun.WorktreePath) == "" ||
+			m.validateResumableWorktree(prevRun.WorktreePath) != nil ||
+			!isValidGitWorktree(runCtx, prevRun.WorktreePath) {
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  task.ID,
+				RunID:   run.ID,
+				Kind:    "lifecycle",
+				Summary: "Prior worktree unavailable or invalid; falling back to fresh worktree",
+			})
+			return false
+		}
+		if !m.tryReserveWorktree(runCtx, prevRun.WorktreePath, run.ID) {
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  task.ID,
+				RunID:   run.ID,
+				Kind:    "lifecycle",
+				Summary: "Prior worktree actively in use by another run; falling back to fresh worktree",
+			})
+			return false
+		}
+		wtPath = prevRun.WorktreePath
+		workDir = wtPath
+		worktreeValid = true
+		wtInherited = false
+	case WorkspaceInheritWorktree:
+		if strings.TrimSpace(prevRun.WorktreePath) == "" ||
+			m.validateResumableWorktree(prevRun.WorktreePath) != nil ||
+			!isValidGitWorktree(runCtx, prevRun.WorktreePath) {
+			return false
+		}
+		if !m.tryReserveWorktree(runCtx, prevRun.WorktreePath, run.ID) {
+			return false
+		}
+		wtPath = prevRun.WorktreePath
+		workDir = wtPath
+		worktreeValid = true
+	case WorkspaceNone:
+		ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
+		if err != nil {
+			return false
+		}
+		_ = os.Chmod(ephemeralDir, 0o700)
+		workDir = ephemeralDir
+	case WorkspaceReadOnly, WorkspaceDirect:
+		if task.ProjectRoot != "" {
+			if !m.isPathAllowed(task.ProjectRoot) {
+				return false
+			}
+			workDir = task.ProjectRoot
+		} else {
+			ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
+			if err != nil {
+				return false
+			}
+			_ = os.Chmod(ephemeralDir, 0o700)
+			workDir = ephemeralDir
+		}
+	default:
+		return false
+	}
+
+	verifyClean, baseHEAD, baseStatus := captureReadOnlyBaseline(runCtx, eff.WorkspaceMode, workDir)
+	m.mu.Lock()
+	stillActive := m.runsByID[run.ID] == rc && rc.State == runStateActive
+	if stillActive {
+		rc.WorkDir = workDir
+		rc.BranchName = branchName
+		rc.WorktreeInherited = wtInherited
+		rc.VerifyCleanTree = verifyClean
+		rc.BaselineGitHEAD = baseHEAD
+		rc.BaselineGitStatus = baseStatus
+		rc.EphemeralDir = ephemeralDir
+	}
+	m.mu.Unlock()
+	if !stillActive || m.isReadOnly() {
+		if wtPath != "" {
+			m.releaseWorktree(wtPath, run.ID)
+		}
+		if ephemeralDir != "" {
+			_ = os.RemoveAll(ephemeralDir)
+		}
+		m.revokeRun(run.ID, true)
+		return true
+	}
+
+	// Level 1: Reuse existing session + existing workspace.
+	if strings.TrimSpace(prevRun.SessionID) != "" && prevRun.AgentType == eff.CLI {
+		sKey := runtime.SessionKey{AgentType: eff.CLI, SessionID: prevRun.SessionID}
+		m.mu.Lock()
+		if m.runsByID[run.ID] != rc || rc.State == runStateClosed {
+			m.mu.Unlock()
+			return true
+		}
+		rc.SessionID = prevRun.SessionID
+		m.runsBySession[sKey] = rc
+		m.mu.Unlock()
+
+		resumePrompt := m.buildResumePrompt(task, run, *prevRun, rc, "Automatic in-place resume after previous attempt ended")
+		if rpcErr := m.rt.SendPrompt(runCtx, eff.CLI, prevRun.SessionID, workDir, runtime.PromptInput{Text: resumePrompt}, patch); rpcErr == nil {
+			_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, prevRun.SessionID, wtPath, branchName, prevRun.WorktreeInherited)
+			_ = m.store.UpdateTaskRunBinding(ctx, task.ID, run.ID, prevRun.SessionID, branchName, eff.CLI)
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  task.ID,
+				RunID:   run.ID,
+				Kind:    "lifecycle",
+				Summary: fmt.Sprintf("Auto-resumed in-place (attempt %d, session %s)", run.Attempt, prevRun.SessionID),
+				Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName, "session_id": prevRun.SessionID},
+			})
+			if updated, getErr := m.store.GetTask(ctx, task.ID); getErr == nil {
+				m.emitTaskUpdated(*updated)
+			}
+			m.startRunTimeoutWatchdog(runCtx, task, run, bot, rc, eff.TimeoutSec)
+			return true
+		} else {
+			m.mu.Lock()
+			if m.runsBySession[sKey] == rc {
+				delete(m.runsBySession, sKey)
+			}
+			if rc.SessionID == prevRun.SessionID {
+				rc.SessionID = ""
+			}
+			m.mu.Unlock()
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  task.ID,
+				RunID:   run.ID,
+				Kind:    "lifecycle",
+				Summary: "In-place session resume failed (" + truncateUTF8(rpcErr.Message, 180) + "); falling back",
+			})
+		}
+	}
+
+	// Level 2: Existing worktree is valid, so preserve its edits with a fresh native session.
+	if worktreeValid && wtPath != "" {
+		_, _ = m.store.AppendEvent(ctx, TaskEvent{
+			TaskID:  task.ID,
+			RunID:   run.ID,
+			Kind:    "lifecycle",
+			Summary: fmt.Sprintf("Claimed by %s (%s, attempt %d, reusing existing worktree %s)", bot.ID, eff.CLI, run.Attempt, branchName),
+		})
+		preamble := m.buildBotPreamble(task, run, bot, reg, rc) +
+			"\n## Existing Worktree Continuation\n" +
+			"You are continuing inside the existing worktree from the prior attempt (the previous CLI session could not be resumed).\n" +
+			"Inspect `git status` and `git diff` first so you build directly on the existing edits instead of redoing work.\n"
+		sessionID, _, rpcErr := m.rt.CreateSession(runCtx, eff.CLI, workDir, runtime.PromptInput{Text: preamble}, patch)
+		if rpcErr != nil {
+			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("runtime CreateSession failed: %s", rpcErr.Message))
+			return true
+		}
+		sKey := runtime.SessionKey{AgentType: eff.CLI, SessionID: sessionID}
+		m.mu.Lock()
+		if m.runsByID[run.ID] != rc || rc.State == runStateClosed {
+			m.mu.Unlock()
+			m.rt.CloseSession(m.baseCtx, eff.CLI, sessionID)
+			return true
+		}
+		rc.SessionID = sessionID
+		m.runsBySession[sKey] = rc
+		m.mu.Unlock()
+
+		_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, sessionID, wtPath, branchName, wtInherited)
+		_ = m.store.UpdateTaskRunBinding(ctx, task.ID, run.ID, sessionID, branchName, eff.CLI)
+		if updated, getErr := m.store.GetTask(ctx, task.ID); getErr == nil {
+			m.emitTaskUpdated(*updated)
+		}
+		m.startRunTimeoutWatchdog(runCtx, task, run, bot, rc, eff.TimeoutSec)
+		return true
+	}
+
+	// Non-worktree mode where session resume failed: reset ephemeral dir and fall back to fresh CreateSession.
+	if ephemeralDir != "" {
+		m.mu.Lock()
+		if rc.EphemeralDir == ephemeralDir {
+			rc.EphemeralDir = ""
+		}
+		m.mu.Unlock()
+		_ = os.RemoveAll(ephemeralDir)
+	}
+	return false
 }
 
 func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *ScopeRegistry, rc *RunTokenContext) string {
@@ -1893,7 +2416,11 @@ func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *Sco
 		fmt.Fprintf(&b, "- Working Directory: `%s`\n", rc.WorkDir)
 	}
 	if rc.BranchName != "" {
-		fmt.Fprintf(&b, "- Isolated Branch: `%s`\n", rc.BranchName)
+		if rc.WorktreeInherited {
+			fmt.Fprintf(&b, "- Inherited Read-Only Worktree Branch: `%s` (inspect/test only; do NOT modify files or switch branches)\n", rc.BranchName)
+		} else {
+			fmt.Fprintf(&b, "- Isolated Branch: `%s`\n", rc.BranchName)
+		}
 	}
 	if bot.MemoryPath != "" {
 		fmt.Fprintf(&b, "- Persistent Memory File: `%s`\n", bot.MemoryPath)
@@ -2069,6 +2596,11 @@ func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protoc
 		groupID = reg.BotGroup[childBot.ID]
 	}
 
+	dependsMode, err := normalizeDependsMode(req.DependsMode)
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+	}
+
 	child, err := m.store.CreateTask(ctx, Task{
 		RootID:          rc.RootID,
 		ParentID:        rc.TaskID,
@@ -2082,6 +2614,7 @@ func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protoc
 		Fields:          fields,
 		BodyMD:          req.BodyMD,
 		DependsOn:       req.DependsOn,
+		DependsMode:     dependsMode,
 		PermissionGrant: req.PermissionGrant,
 		RuntimeOverride: req.RuntimeOverride,
 		CreatedBy:       "bot:" + rc.BotID,
@@ -2160,6 +2693,9 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	rc.State = runStateCompleting
 	rc.GateCancel = gateCancel
 	workDir := rc.WorkDir
+	verifyClean := rc.VerifyCleanTree
+	baseHEAD := rc.BaselineGitHEAD
+	baseStatus := rc.BaselineGitStatus
 	gates := append([]CommandGateSpec(nil), rc.GateCommands...)
 	m.mu.Unlock()
 	defer gateCancel()
@@ -2179,7 +2715,29 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 		m.emitTaskUpdated(*cur)
 	}
 
-	gateResults, allPassed := RunCommandGates(gateCtx, workDir, gates)
+	var gateResults []GateResult
+	allPassed := true
+	if verifyClean {
+		startClean := time.Now()
+		okSnap, curHEAD, curStatus := captureReadOnlyBaseline(gateCtx, WorkspaceReadOnly, workDir)
+		if !okSnap || curHEAD != baseHEAD || curStatus != baseStatus {
+			allPassed = false
+			diffSummary := fmt.Sprintf("HEAD baseline=%s current=%s\nstatus:\n%s", baseHEAD, curHEAD, truncateUTF8(strings.TrimSpace(curStatus), 600))
+			gateResults = append(gateResults, GateResult{
+				Name:       "readonly-clean-tree",
+				Cmd:        "git status --porcelain=v1",
+				ExitCode:   1,
+				DurationMs: time.Since(startClean).Milliseconds(),
+				Passed:     false,
+				OutputTail: "read-only workspace was modified during run: " + diffSummary,
+			})
+		}
+	}
+	if allPassed {
+		cmdResults, cmdPassed := RunCommandGates(gateCtx, workDir, gates)
+		gateResults = append(gateResults, cmdResults...)
+		allPassed = cmdPassed
+	}
 	for _, gr := range gateResults {
 		state := "passed"
 		if !gr.Passed {
@@ -2220,7 +2778,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 		_ = m.store.CancelStagedChildren(m.baseCtx, task.ID)
 
 		if rc.Attempt <= rc.MaxRetries {
-			ok, _ := m.store.UpdateTaskResultIfStatus(m.baseCtx, task.ID, TaskStatusGateChecking, TaskStatusReady, "", nil)
+			ok, _ := m.store.QueueTaskForRetry(m.baseCtx, task.ID, TaskStatusGateChecking, "")
 			if ok {
 				_, _ = m.store.AppendEvent(m.baseCtx, TaskEvent{
 					TaskID:  task.ID,
@@ -2458,8 +3016,16 @@ func (m *Manager) checkRootChainCompletion(ctx context.Context, rootID string) {
 }
 
 func (m *Manager) failRunAndMaybeRetry(ctx context.Context, task Task, run TaskRun, bot BotSpec, reason string) {
-	m.revokeRun(run.ID, true)
-	_ = m.store.FinishRun(ctx, run.ID, RunStatusFailed, reason)
+	m.failRunAndMaybeRetryWithStatus(ctx, task, run, bot, RunStatusFailed, true, reason)
+}
+
+func (m *Manager) failRunAndMaybeRetryWithStatus(ctx context.Context, task Task, run TaskRun, bot BotSpec, runStatus string, closeSession bool, reason string) {
+	willRetry := run.Attempt <= bot.Budget.MaxRetries
+	if !willRetry || bot.Budget.EffectiveRetryStrategy() == RetryStrategyFresh {
+		closeSession = true
+	}
+	m.revokeRun(run.ID, closeSession)
+	_ = m.store.FinishRun(ctx, run.ID, runStatus, reason)
 	_ = m.store.CancelStagedChildren(ctx, task.ID)
 	_, _ = m.store.AppendEvent(ctx, TaskEvent{
 		TaskID:  task.ID,
@@ -2468,11 +3034,21 @@ func (m *Manager) failRunAndMaybeRetry(ctx context.Context, task Task, run TaskR
 		Summary: truncateUTF8(reason, 300),
 	})
 
-	if run.Attempt <= bot.Budget.MaxRetries {
-		_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
-		m.triggerSchedule()
+	if willRetry {
+		ok, _ := m.store.UpdateTaskStatusIfNotCancelled(ctx, task.ID, TaskStatusReady, "")
+		if ok {
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  task.ID,
+				RunID:   run.ID,
+				Kind:    "lifecycle",
+				Summary: fmt.Sprintf("Auto-retrying task (attempt %d/%d, strategy=%s)", run.Attempt+1, bot.Budget.MaxRetries+1, bot.Budget.EffectiveRetryStrategy()),
+			})
+			m.triggerSchedule()
+		}
 	} else {
-		_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusFailed)
+		if ok, _ := m.store.UpdateTaskStatusIfNotCancelled(ctx, task.ID, TaskStatusFailed, ""); ok {
+			m.notifyChainDependentsBlocked(ctx, task, "failed")
+		}
 	}
 	if updated, err := m.store.GetTask(ctx, task.ID); err == nil {
 		m.emitTaskUpdated(*updated)
@@ -2505,7 +3081,7 @@ func (m *Manager) abortActiveRun(ctx context.Context, runID, runStatus, reason s
 func (m *Manager) revokeRun(runID string, closeSession bool) {
 	m.mu.Lock()
 	rc := m.runsByID[runID]
-	var cli, sessID, tokFile, ephDir string
+	var cli, sessID, tokFile, ephDir, wtDir string
 	if rc != nil {
 		rc.State = runStateClosed
 		delete(m.runsByID, runID)
@@ -2517,6 +3093,7 @@ func (m *Manager) revokeRun(runID string, closeSession bool) {
 		}
 		tokFile = rc.TokenFile
 		ephDir = rc.EphemeralDir
+		wtDir = rc.WorkDir
 		if rc.CancelTimeout != nil {
 			rc.CancelTimeout()
 		}
@@ -2525,6 +3102,10 @@ func (m *Manager) revokeRun(runID string, closeSession bool) {
 		}
 	}
 	m.mu.Unlock()
+
+	if wtDir != "" {
+		m.releaseWorktree(wtDir, runID)
+	}
 
 	if tokFile != "" {
 		_ = os.Remove(tokFile)
@@ -2557,7 +3138,7 @@ func (m *Manager) finishDrainingSession(ctx context.Context, key runtime.Session
 func (m *Manager) revokeRunGraceful(runID string) {
 	m.mu.Lock()
 	rc := m.runsByID[runID]
-	var cli, sessID, tokFile, ephDir string
+	var cli, sessID, tokFile, ephDir, wtDir string
 	if rc != nil {
 		rc.State = runStateClosed
 		delete(m.runsByID, runID)
@@ -2569,6 +3150,7 @@ func (m *Manager) revokeRunGraceful(runID string) {
 		}
 		tokFile = rc.TokenFile
 		ephDir = rc.EphemeralDir
+		wtDir = rc.WorkDir
 		if rc.CancelTimeout != nil {
 			rc.CancelTimeout()
 		}
@@ -2577,6 +3159,10 @@ func (m *Manager) revokeRunGraceful(runID string) {
 		}
 	}
 	m.mu.Unlock()
+
+	if wtDir != "" {
+		m.releaseWorktree(wtDir, runID)
+	}
 
 	if tokFile != "" {
 		_ = os.Remove(tokFile)
@@ -2743,39 +3329,8 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 			bSpec = *bot
 		}
 		errMsg := "runtime turn error: " + turnErr.Error()
-		// Prefer automatic in-place resume (preserving session & worktree) on transient runtime turn errors
-		// before falling back to a clean fresh-worktree retry.
-		if attempt <= bSpec.Budget.MaxRetries && sessID != "" && m.rt != nil {
-			m.revokeRun(runID, false)
-			_ = m.store.FinishRun(m.baseCtx, runID, RunStatusInterrupted, errMsg)
-			_ = m.store.CancelStagedChildren(m.baseCtx, taskID)
-			_, _ = m.store.AppendEvent(m.baseCtx, TaskEvent{
-				TaskID:  taskID,
-				RunID:   runID,
-				Kind:    "error",
-				Summary: truncateUTF8(errMsg+" (attempting automatic in-place resume)", 300),
-			})
-			_ = m.store.UpdateTaskStatus(m.baseCtx, taskID, TaskStatusFailed)
-			m.wg.Add(1)
-			go func() {
-				defer m.wg.Done()
-				if m.isReadOnly() || m.baseCtx.Err() != nil {
-					return
-				}
-				if _, resErr := m.ResumeTask(m.baseCtx, taskID, "Automatic in-place resume after "+errMsg); resErr != nil {
-					// Fall back to clean retry if the session or worktree could not be resumed.
-					if cur, getErr := m.store.GetTask(m.baseCtx, taskID); getErr == nil && cur.Status == TaskStatusFailed {
-						_ = m.store.UpdateTaskStatus(m.baseCtx, taskID, TaskStatusReady)
-						if updated, uErr := m.store.GetTask(m.baseCtx, taskID); uErr == nil {
-							m.emitTaskUpdated(*updated)
-						}
-						m.triggerSchedule()
-					}
-				}
-			}()
-			return
-		}
-		m.failRunAndMaybeRetry(m.baseCtx, *task, TaskRun{ID: runID, TaskID: taskID, BotID: botID, Attempt: attempt}, bSpec, errMsg)
+		// Keep the runtime session warm when auto-retry will attempt an in-place resume via the scheduler.
+		m.failRunAndMaybeRetryWithStatus(m.baseCtx, *task, TaskRun{ID: runID, TaskID: taskID, BotID: botID, Attempt: attempt}, bSpec, RunStatusInterrupted, false, errMsg)
 		return
 	}
 	if !alreadyReminded && m.rt != nil && sessID != "" {
@@ -2888,7 +3443,10 @@ func (m *Manager) RunWorktreeJanitor(ctx context.Context) int {
 		if !rec.ExistsOnDisk || !IsTerminalTaskStatus(rec.TaskStatus) {
 			continue
 		}
-		if active, _ := m.store.HasActiveTaskUsingWorktree(ctx, rec.WorktreePath); active {
+		if active, err := m.store.HasWorktreeActiveRefs(ctx, rec.WorktreePath); err != nil || active {
+			continue
+		}
+		if !m.tryReserveWorktree(ctx, rec.WorktreePath, "janitor:"+rec.WorktreePath) {
 			continue
 		}
 		retainHours := 24
@@ -2897,11 +3455,16 @@ func (m *Manager) RunWorktreeJanitor(ctx context.Context) int {
 				retainHours = b.Workspace.RetainHours
 			}
 		}
-		if now-rec.CreatedAt >= int64(retainHours)*3600 {
+		lastActive := rec.CreatedAt
+		if latest, lErr := m.store.LatestWorktreeActivityUnix(ctx, rec.WorktreePath); lErr == nil && latest > lastActive {
+			lastActive = latest
+		}
+		if now-lastActive >= int64(retainHours)*3600 {
 			if err := m.wt.Cleanup(ctx, rec.ProjectRoot, rec.WorktreePath); err == nil {
 				cleaned++
 			}
 		}
+		m.releaseWorktree(rec.WorktreePath, "janitor:"+rec.WorktreePath)
 	}
 	return cleaned
 }
@@ -3043,9 +3606,13 @@ func (m *Manager) CleanupWorktree(ctx context.Context, req protocol.CleanupWorkt
 	if eval, err := filepath.EvalSymlinks(canonWT); err == nil {
 		canonWT = filepath.Clean(eval)
 	}
-	if active, err := m.store.HasActiveTaskUsingWorktree(ctx, canonWT); err == nil && active {
-		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "worktree is currently in use by a running task"}
+	if active, err := m.store.HasWorktreeActiveRefs(ctx, canonWT); err != nil || active {
+		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "worktree is currently referenced by an active or queued task"}
 	}
+	if !m.tryReserveWorktree(ctx, canonWT, "cleanup:"+canonWT) {
+		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "worktree is currently reserved by an active run"}
+	}
+	defer m.releaseWorktree(canonWT, "cleanup:"+canonWT)
 	if req.ProjectRoot != "" && !m.isPathAllowed(req.ProjectRoot) {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project_root outside allowed_roots"}
 	}
@@ -3190,6 +3757,7 @@ func toProtocolTaskSummary(t Task) protocol.TaskSummary {
 		ResultSummary:   t.ResultSummary,
 		Deliverables:    t.Deliverables,
 		DependsOn:       t.DependsOn,
+		DependsMode:     t.DependsMode,
 		CreatedBy:       t.CreatedBy,
 		Archived:        t.Archived,
 		CreatedAt:       t.CreatedAt,

@@ -67,15 +67,15 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 			}
 		}
 		switch bot.Workspace.Mode {
-		case WorkspaceNone, WorkspaceReadOnly, WorkspaceWorktree, WorkspaceDirect:
+		case WorkspaceNone, WorkspaceReadOnly, WorkspaceInheritWorktree, WorkspaceWorktree, WorkspaceDirect:
 		default:
 			addBotErr(id, fmt.Sprintf("invalid workspace.mode %q", bot.Workspace.Mode))
 		}
-		if bot.Workspace.Mode == WorkspaceWorktree && reg.ScopeRoot != "" && !reg.IsGitRepo {
-			addBotErr(id, "workspace.mode=worktree requires a Git repository project")
+		if (bot.Workspace.Mode == WorkspaceWorktree || bot.Workspace.Mode == WorkspaceInheritWorktree) && reg.ScopeRoot != "" && !reg.IsGitRepo {
+			addBotErr(id, fmt.Sprintf("workspace.mode=%s requires a Git repository project", bot.Workspace.Mode))
 		}
 		switch bot.Permissions.CLIPermission {
-		case "default", "workspace-write", "full-access":
+		case CLIPermDefault, CLIPermReadOnlyAuto, CLIPermWorkspaceWrite, CLIPermFullAccess:
 		default:
 			addBotErr(id, fmt.Sprintf("invalid cli_permission %q", bot.Permissions.CLIPermission))
 		}
@@ -105,6 +105,11 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 					addBotErr(id, fmt.Sprintf("runtime.model %q is not in cli_policies[%q].allowed_models", bot.Runtime.Model, cli))
 				}
 			}
+		}
+		switch strings.ToLower(strings.TrimSpace(bot.Budget.RetryStrategy)) {
+		case "", RetryStrategyResume, RetryStrategyFresh:
+		default:
+			addBotErr(id, fmt.Sprintf("invalid budget.retry_strategy %q (expected resume | fresh)", bot.Budget.RetryStrategy))
 		}
 		for _, tr := range bot.Triggers {
 			if strings.TrimSpace(tr.ID) == "" {

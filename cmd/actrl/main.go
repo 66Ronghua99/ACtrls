@@ -130,7 +130,8 @@ Commands:
   task-type list [--project <path>]
 
   task create --type <type> --title <title> [--project <path>] [--bot <id>]
-              [--field k=v]... [--body <md> | --body-file <path>] [--depends-on <id>]...
+              [--field k=v]... [--body <md> | --body-file <path>]
+              [--depends-on <id>]... [--depends-mode <task|chain>] [--depends-on-chain <id>]...
               [--grant-workspace <mode>] [--grant-approval-complete]
               [--model <id>] [--effort <low|medium|high|xhigh>]
   task list [--project <path>] [--scope <all|global|project>] [--status <s>] [--root <id>]
@@ -433,12 +434,28 @@ func runTaskCmd(c *cliClient, sub string, args []string) error {
 		grantApproveComplete := fs.Bool("grant-approval-complete", false, "Require Owner approval on completion")
 		model := fs.String("model", "", "Optional runtime model override")
 		effort := fs.String("effort", "", "Optional runtime effort override")
+		dependsMode := fs.String("depends-mode", "", "Dependency evaluation mode: task | chain")
 		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
 		var fields kvList
 		var deps kvList
+		var chainDeps kvList
 		fs.Var(&fields, "field", "Typed field k=v (repeatable)")
 		fs.Var(&deps, "depends-on", "Dependency task ID (repeatable)")
+		fs.Var(&chainDeps, "depends-on-chain", "Chain-aware dependency task ID; holds task until full upstream causal subtree completes (repeatable)")
 		_ = fs.Parse(args)
+
+		if len(deps) > 0 && len(chainDeps) > 0 {
+			return fmt.Errorf("--depends-on and --depends-on-chain cannot be combined; use --depends-on-chain only or --depends-on with --depends-mode=chain")
+		}
+		effDeps := []string(deps)
+		effDependsMode := strings.TrimSpace(*dependsMode)
+		if len(chainDeps) > 0 {
+			if effDependsMode != "" && !strings.EqualFold(effDependsMode, "chain") {
+				return fmt.Errorf("--depends-on-chain cannot be combined with --depends-mode=%s", effDependsMode)
+			}
+			effDeps = []string(chainDeps)
+			effDependsMode = "chain"
+		}
 
 		bodyMD := *body
 		if *bodyFile != "" {
@@ -455,7 +472,10 @@ func runTaskCmd(c *cliClient, sub string, args []string) error {
 			"target_bot_id": *botID,
 			"fields":        parseKVFields(fields),
 			"body_md":       bodyMD,
-			"depends_on":    []string(deps),
+			"depends_on":    effDeps,
+		}
+		if effDependsMode != "" {
+			payload["depends_mode"] = effDependsMode
 		}
 		if *grantWS != "" || *grantApproveComplete {
 			grant := map[string]any{}

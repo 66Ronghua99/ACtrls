@@ -402,7 +402,7 @@ export interface BotRuntimeSummary {
 }
 
 export interface BotWorkspaceSummary {
-  mode: "none" | "readonly" | "worktree" | "direct";
+  mode: "none" | "readonly" | "inherit_worktree" | "worktree" | "direct";
   shared_paths?: string[];
   retain_hours?: number;
 }
@@ -445,6 +445,7 @@ export interface BotSummary {
   triggers?: BotCronSummary[];
   max_concurrency: number;
   max_retries: number;
+  retry_strategy?: "resume" | "fresh";
   max_hops: number;
   active_runs: number;
   validation_error?: string;
@@ -485,7 +486,7 @@ export interface ListBotsResponse {
 }
 
 export interface TaskPermissionGrant {
-  workspace_mode?: "none" | "readonly" | "worktree" | "direct";
+  workspace_mode?: "none" | "readonly" | "inherit_worktree" | "worktree" | "direct";
   cli_permission?: string;
   emit_tasks?: boolean;
   network?: boolean;
@@ -518,6 +519,7 @@ export interface TaskSummary {
   result_summary?: string;
   deliverables?: Record<string, string>;
   depends_on?: string[];
+  depends_mode?: "task" | "chain";
   open_ask_count?: number;
   created_by: string;
   archived?: boolean;
@@ -604,6 +606,7 @@ export interface CreateTaskRequest {
   fields?: Record<string, unknown>;
   body_md?: string;
   depends_on?: string[];
+  depends_mode?: "task" | "chain";
   permission_grant?: TaskPermissionGrant;
   runtime_override?: TaskRuntimeOverride;
 }

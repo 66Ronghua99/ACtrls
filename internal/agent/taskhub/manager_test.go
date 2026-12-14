@@ -182,7 +182,7 @@ func TestManagerEndToEndGateRetryStagedEmitAndApproval(t *testing.T) {
 	frt := &fakeRuntime{}
 	var attemptMu sync.Mutex
 	devAttempts := 0
-	frt.onCreate = func(sid, agentType, _ string, prompt string, _ runtime.ConfigPatch) {
+	handleBotPrompt := func(sid, agentType, prompt string) {
 		m := tokenFileExtractRe.FindStringSubmatch(prompt)
 		if len(m) != 2 {
 			return
@@ -223,6 +223,16 @@ func TestManagerEndToEndGateRetryStagedEmitAndApproval(t *testing.T) {
 		case "merge-bot":
 			_, _, _ = mgr.CompleteRun(ctx, rc, "ready to merge PR #1", map[string]string{"pr_url": "https://github.com/example/repo/pull/1"})
 		}
+	}
+	frt.onCreate = func(sid, agentType, _ string, prompt string, _ runtime.ConfigPatch) {
+		handleBotPrompt(sid, agentType, prompt)
+	}
+	frt.onSendPrompt = func(agentType, sessionID, _, prompt string, _ runtime.ConfigPatch) *protocol.RPCError {
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			handleBotPrompt(sessionID, agentType, prompt)
+		}()
+		return nil
 	}
 
 	mgr = NewManager(cfg, g, st, frt, ManagerOptions{
@@ -888,5 +898,872 @@ func TestCompleteRunGracefulSessionDrain(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatalf("expected CloseSession to trigger promptly after turn finished")
+	}
+}
+
+func TestResumeFirstAutoRetryTimeoutRestartFallbacksAndManualRetry(t *testing.T) {
+	ctx := context.Background()
+
+	// 1) Timeout triggers in-place resume reusing worktree & session; when SendPrompt fails,
+	// Level-2 fallback (Option A) starts a fresh session inside the SAME worktree preserving edits.
+	t.Run("TimeoutAndSessionFallbackPreservesWorktree", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+			t.Fatal(err)
+		}
+		// Set very short timeout_sec=1 on dev-bot to trigger real timeout watchdog.
+		botYAMLPath := filepath.Join(repo, ".actrl", "bots", "dev-bot", "bot.yaml")
+		raw, err := os.ReadFile(botYAMLPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated := strings.Replace(string(raw), "timeout_sec: 2400", "timeout_sec: 1", 1)
+		if err := os.WriteFile(botYAMLPath, []byte(updated), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rt := &fakeRuntime{}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:   globalDir,
+			WorktreeDir: filepath.Join(globalDir, "worktrees"),
+			TokenDir:    filepath.Join(globalDir, "tokens"),
+			SchedTick:   25 * time.Millisecond,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			mu         sync.Mutex
+			creates    int
+			firstWT    string
+			secondWT   string
+			wipIntact  bool
+			sendCalled bool
+		)
+		rt.onCreate = func(sid, _, projectPath, prompt string, _ runtime.ConfigPatch) {
+			mu.Lock()
+			creates++
+			c := creates
+			if c == 1 {
+				firstWT = projectPath
+				mu.Unlock()
+				_ = os.WriteFile(filepath.Join(projectPath, "wip-timeout.txt"), []byte("kept\n"), 0o600)
+				// Let attempt 1 hit timeout_sec=1!
+				return
+			}
+			secondWT = projectPath
+			data, rErr := os.ReadFile(filepath.Join(projectPath, "wip-timeout.txt"))
+			wipIntact = rErr == nil && strings.Contains(string(data), "kept")
+			mu.Unlock()
+
+			if m := tokenFileExtractRe.FindStringSubmatch(prompt); len(m) == 2 {
+				if tokBytes, err := os.ReadFile(m[1]); err == nil {
+					tok := strings.TrimSpace(string(tokBytes))
+					go func() {
+						time.Sleep(15 * time.Millisecond)
+						if rc, ok := mgr.LookupRunToken(tok); ok {
+							_, _, _ = mgr.CompleteRun(ctx, rc, "completed after Level-2 same-worktree fallback", nil)
+						}
+					}()
+				}
+			}
+		}
+		// Force session resume (Level 1) to fail so we test Option A (Level 2: fresh session in same worktree).
+		rt.onSendPrompt = func(_, _, _, _ string, _ runtime.ConfigPatch) *protocol.RPCError {
+			mu.Lock()
+			sendCalled = true
+			mu.Unlock()
+			return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "session expired on disk"}
+		}
+
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "dev.code",
+			Title:       "Timeout resume fallback test",
+			ProjectRoot: repo,
+			Fields:      map[string]any{"acceptance": []string{"preserve worktree"}},
+		}, "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		deadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadline) {
+			cur, _ := st.GetTask(ctx, task.ID)
+			if cur != nil && cur.Status == TaskStatusCompleted {
+				break
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		detail, err := mgr.GetTaskDetail(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if detail.Task.Status != TaskStatusCompleted {
+			t.Fatalf("expected completed after timeout fallback, got status=%s events=%+v", detail.Task.Status, detail.Events)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !sendCalled {
+			t.Fatalf("expected Level-1 SendPrompt to be attempted before Level-2 fallback")
+		}
+		if firstWT == "" || secondWT != firstWT {
+			t.Fatalf("expected Level-2 fallback to reuse worktree %q, got %q", firstWT, secondWT)
+		}
+		if !wipIntact {
+			t.Fatalf("expected wip-timeout.txt preserved in reused worktree")
+		}
+	})
+
+	// 2) Restart recovery auto-retries interrupted run in-place, and manual RetryTask provisions fresh -a<N> worktree.
+	t.Run("RestartRecoveryAndManualCleanRetry", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		globalDir := t.TempDir()
+		wtDir := filepath.Join(globalDir, "worktrees")
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+			t.Fatal(err)
+		}
+		wtMgr := NewWorktreeManager(wtDir, g.IsPathAllowed)
+
+		// Pre-populate a task + running run as if agent-server crashed mid-run.
+		task, err := st.CreateTask(ctx, Task{
+			Type:        "dev.code",
+			Title:       "Interrupted by restart",
+			ProjectRoot: repo,
+			Status:      TaskStatusReady,
+			Fields:      map[string]any{"acceptance": []string{"resume on restart"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimedTask, run1, err := st.ClaimNextReady(ctx, repo, false, "dev-bot", "grp-dev-code", []string{"dev.code"}, 3)
+		if err != nil || claimedTask == nil || run1 == nil {
+			t.Fatalf("ClaimNextReady: %v", err)
+		}
+		wt1, br1, err := wtMgr.Provision(ctx, repo, "dev-bot", task.ID, "HEAD", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(wt1, "before-restart.txt"), []byte("saved\n"), 0o600)
+		_ = st.UpdateRunDetails(ctx, run1.ID, "agy", "sess-before-restart", wt1, br1, false)
+		_ = st.UpdateTaskRunBinding(ctx, task.ID, run1.ID, "sess-before-restart", br1, "agy")
+
+		rt := &fakeRuntime{}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:   globalDir,
+			WorktreeDir: wtDir,
+			TokenDir:    filepath.Join(globalDir, "tokens"),
+			SchedTick:   25 * time.Millisecond,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			mu          sync.Mutex
+			resumedSID  string
+			resumedWT   string
+			cleanRetryWT string
+		)
+		rt.onSendPrompt = func(_, sessionID, projectPath, prompt string, _ runtime.ConfigPatch) *protocol.RPCError {
+			mu.Lock()
+			resumedSID = sessionID
+			resumedWT = projectPath
+			mu.Unlock()
+			if m := tokenFileExtractRe.FindStringSubmatch(prompt); len(m) == 2 {
+				if tokBytes, err := os.ReadFile(m[1]); err == nil {
+					tok := strings.TrimSpace(string(tokBytes))
+					go func() {
+						time.Sleep(15 * time.Millisecond)
+						if rc, ok := mgr.LookupRunToken(tok); ok {
+							_, _, _ = mgr.CompleteRun(ctx, rc, "recovered after restart", nil)
+						}
+					}()
+				}
+			}
+			return nil
+		}
+		rt.onCreate = func(_, _, projectPath, prompt string, _ runtime.ConfigPatch) {
+			mu.Lock()
+			cleanRetryWT = projectPath
+			mu.Unlock()
+			if m := tokenFileExtractRe.FindStringSubmatch(prompt); len(m) == 2 {
+				if tokBytes, err := os.ReadFile(m[1]); err == nil {
+					tok := strings.TrimSpace(string(tokBytes))
+					go func() {
+						time.Sleep(15 * time.Millisecond)
+						if rc, ok := mgr.LookupRunToken(tok); ok {
+							_, _, _ = mgr.CompleteRun(ctx, rc, "completed clean manual retry", nil)
+						}
+					}()
+				}
+			}
+		}
+
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			cur, _ := st.GetTask(ctx, task.ID)
+			if cur != nil && cur.Status == TaskStatusCompleted {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		mu.Lock()
+		rSID, rWT := resumedSID, resumedWT
+		mu.Unlock()
+		if rSID != "sess-before-restart" || rWT != wt1 {
+			t.Fatalf("expected restart recovery to resume sess=%q wt=%q, got sess=%q wt=%q", "sess-before-restart", wt1, rSID, rWT)
+		}
+
+		// Now Owner explicitly triggers RetryTask -> must provision a fresh -a3 worktree (NOT resume wt1).
+		if _, err := mgr.RetryTask(ctx, task.ID); err != nil {
+			t.Fatalf("RetryTask: %v", err)
+		}
+		deadline = time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			detail, _ := mgr.GetTaskDetail(ctx, task.ID)
+			if detail != nil && len(detail.Runs) >= 3 && detail.Task.Status == TaskStatusCompleted {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		mu.Lock()
+		crWT := cleanRetryWT
+		mu.Unlock()
+		if crWT == "" || crWT == wt1 || !strings.Contains(crWT, "-a3") {
+			t.Fatalf("expected manual RetryTask to provision fresh -a3 worktree distinct from %q, got %q", wt1, crWT)
+		}
+	})
+
+	// 3) budget.retry_strategy: "fresh" forces new -a2 worktree even on transient turn error.
+	t.Run("RetryStrategyFreshProvisionsNewWorktree", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+			t.Fatal(err)
+		}
+		botYAMLPath := filepath.Join(repo, ".actrl", "bots", "dev-bot", "bot.yaml")
+		raw, err := os.ReadFile(botYAMLPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated := strings.Replace(string(raw), "max_retries: 2", "max_retries: 2\n  retry_strategy: \"fresh\"", 1)
+		if err := os.WriteFile(botYAMLPath, []byte(updated), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rt := &fakeRuntime{}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:   globalDir,
+			WorktreeDir: filepath.Join(globalDir, "worktrees"),
+			TokenDir:    filepath.Join(globalDir, "tokens"),
+			SchedTick:   25 * time.Millisecond,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			mu      sync.Mutex
+			wtPaths []string
+		)
+		rt.onCreate = func(sid, agentType, projectPath, prompt string, _ runtime.ConfigPatch) {
+			mu.Lock()
+			wtPaths = append(wtPaths, projectPath)
+			attempt := len(wtPaths)
+			mu.Unlock()
+			if attempt == 1 {
+				time.Sleep(25 * time.Millisecond)
+				rt.emitTurnFinished(agentType, sid, errors.New("transient error"))
+				return
+			}
+			if m := tokenFileExtractRe.FindStringSubmatch(prompt); len(m) == 2 {
+				if tokBytes, err := os.ReadFile(m[1]); err == nil {
+					tok := strings.TrimSpace(string(tokBytes))
+					go func() {
+						time.Sleep(15 * time.Millisecond)
+						if rc, ok := mgr.LookupRunToken(tok); ok {
+							_, _, _ = mgr.CompleteRun(ctx, rc, "fresh retry done", nil)
+						}
+					}()
+				}
+			}
+		}
+
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "dev.code",
+			Title:       "Fresh retry strategy test",
+			ProjectRoot: repo,
+			Fields:      map[string]any{"acceptance": []string{"fresh worktree"}},
+		}, "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			cur, _ := st.GetTask(ctx, task.ID)
+			if cur != nil && cur.Status == TaskStatusCompleted {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(wtPaths) != 2 || wtPaths[0] == wtPaths[1] || !strings.Contains(wtPaths[1], "-a2") {
+			t.Fatalf("expected fresh strategy to create distinct -a2 worktree, got %v", wtPaths)
+		}
+	})
+}
+
+func TestInheritWorktreeReadOnlyAutoGCProtectionAndCleanTreeCheck(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	wtDir := filepath.Join(globalDir, "worktrees")
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+		t.Fatal(err)
+	}
+
+	nowUnix := time.Now().Unix()
+	var nowMu sync.Mutex
+	rt := &fakeRuntime{}
+	mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: wtDir,
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		SchedTick:   25 * time.Millisecond,
+		CronTick:    time.Hour,
+		JanitorTick: time.Hour,
+		NowFunc: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return time.Unix(nowUnix, 0)
+		},
+	})
+	mgr.RegisterProject(repo)
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "review-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu          sync.Mutex
+		devWT       string
+		devBranch   string
+		revWT       string
+		revPatch    runtime.ConfigPatch
+		revTok      string
+		revStarted  = make(chan struct{}, 2)
+		dirtyReview bool
+	)
+
+	rt.onCreate = func(sid, _, projectPath, prompt string, patch runtime.ConfigPatch) {
+		m := tokenFileExtractRe.FindStringSubmatch(prompt)
+		if len(m) != 2 {
+			return
+		}
+		tokBytes, err := os.ReadFile(m[1])
+		if err != nil {
+			return
+		}
+		tok := strings.TrimSpace(string(tokBytes))
+		rc, ok := mgr.LookupRunToken(tok)
+		if !ok {
+			return
+		}
+		switch rc.BotID {
+		case "dev-bot":
+			mu.Lock()
+			devWT = projectPath
+			devBranch = rc.BranchName
+			mu.Unlock()
+			_, _ = mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
+				Type:   "code.review",
+				Title:  "Review inherited worktree",
+				Fields: map[string]any{"branch": rc.BranchName},
+			})
+			_, _, _ = mgr.CompleteRun(ctx, rc, "dev done", map[string]string{"branch": rc.BranchName})
+		case "review-bot":
+			mu.Lock()
+			revWT = projectPath
+			revPatch = patch
+			revTok = tok
+			shouldDirty := dirtyReview
+			mu.Unlock()
+			if shouldDirty {
+				_ = os.WriteFile(filepath.Join(projectPath, "stray-dirty.txt"), []byte("oops"), 0o600)
+			}
+			select {
+			case revStarted <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	// Disable review-bot briefly so code.review stays queued (ready) and we can verify GC protects parent worktree.
+	if err := mgr.SetBotEnabled(ctx, protocol.SetBotEnabledRequest{ScopeRoot: repo, BotID: "review-bot", Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+
+	devTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Build feature for inherited review",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"acceptance": []string{"review inherits worktree"}},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetTask(ctx, devTask.ID)
+		if cur != nil && cur.Status == TaskStatusCompleted {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	mu.Lock()
+	dWT, dBranch := devWT, devBranch
+	mu.Unlock()
+	if dWT == "" || dBranch == "" {
+		t.Fatalf("expected dev-bot worktree & branch provisioned")
+	}
+
+	// Fast-forward clock 48 hours past retain_hours: janitor & manual CleanupWorktree MUST NOT delete dWT
+	// while child code.review task is still queued (ready)!
+	nowMu.Lock()
+	nowUnix += 48 * 3600
+	nowMu.Unlock()
+	if cleaned := mgr.RunWorktreeJanitor(ctx); cleaned != 0 {
+		t.Fatalf("expected janitor to protect parent worktree while child review task is queued, cleaned=%d", cleaned)
+	}
+	if err := mgr.CleanupWorktree(ctx, protocol.CleanupWorktreeRequest{ProjectRoot: repo, WorktreePath: dWT}); err == nil {
+		t.Fatalf("expected manual CleanupWorktree to reject worktree referenced by queued child task")
+	}
+
+	// Enable review-bot and verify it attaches to dWT with readonly-auto permission.
+	if err := mgr.SetBotEnabled(ctx, protocol.SetBotEnabledRequest{ScopeRoot: repo, BotID: "review-bot", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-revStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for review-bot to start")
+	}
+
+	mu.Lock()
+	rWT, rPatch, rTok := revWT, revPatch, revTok
+	mu.Unlock()
+	if rWT != dWT {
+		t.Fatalf("expected review-bot to inherit parent worktree %q, got %q", dWT, rWT)
+	}
+	if rPatch.ToolApprovalMode != runtime.ToolApprovalReadOnly || rPatch.AutoApproveTools {
+		t.Fatalf("expected readonly-auto patch (ToolApprovalMode=readonly, AutoApproveTools=false), got %+v", rPatch)
+	}
+
+	// While review-bot is running, dirty the worktree -> CompleteRun MUST fail readonly-clean-tree check!
+	_ = os.WriteFile(filepath.Join(dWT, "sneaky.txt"), []byte("dirty\n"), 0o600)
+	rc, ok := mgr.LookupRunToken(rTok)
+	if !ok {
+		t.Fatalf("expected review-bot run token active")
+	}
+	_, gates, compErr := mgr.CompleteRun(ctx, rc, "LGTM", nil)
+	if compErr != nil {
+		t.Fatalf("CompleteRun error: %v", compErr)
+	}
+	if len(gates) == 0 || gates[0].Name != "readonly-clean-tree" || gates[0].Passed {
+		t.Fatalf("expected readonly-clean-tree gate failure on dirty worktree, got %+v", gates)
+	}
+
+	// Clean up stray file so auto-retry succeeds cleanly.
+	_ = os.Remove(filepath.Join(dWT, "sneaky.txt"))
+	// Wait briefly for retry (which resumes in-place via SendPrompt or CreateSession), complete it cleanly.
+	rt.onSendPrompt = func(_, _, _, prompt string, _ runtime.ConfigPatch) *protocol.RPCError {
+		if m := tokenFileExtractRe.FindStringSubmatch(prompt); len(m) == 2 {
+			if tokBytes, err := os.ReadFile(m[1]); err == nil {
+				tok := strings.TrimSpace(string(tokBytes))
+				go func() {
+					time.Sleep(15 * time.Millisecond)
+					if rc2, ok := mgr.LookupRunToken(tok); ok {
+						_, _, _ = mgr.CompleteRun(ctx, rc2, "LGTM clean", nil)
+					}
+				}()
+			}
+		}
+		return nil
+	}
+	mgr.triggerSchedule()
+
+	children, _ := st.ListChildren(ctx, devTask.ID)
+	if len(children) != 1 {
+		t.Fatalf("expected 1 child review task, got %d", len(children))
+	}
+	revTaskID := children[0].ID
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetTask(ctx, revTaskID)
+		if cur != nil && cur.Status == TaskStatusCompleted {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	revFinal, _ := st.GetTask(ctx, revTaskID)
+	if revFinal == nil || revFinal.Status != TaskStatusCompleted {
+		t.Fatalf("expected review task completed after cleanup, got %+v", revFinal)
+	}
+
+	// After child review completes and retention passes, janitor can now clean up dWT!
+	nowMu.Lock()
+	nowUnix += 48 * 3600
+	nowMu.Unlock()
+	if cleaned := mgr.RunWorktreeJanitor(ctx); cleaned != 1 {
+		t.Fatalf("expected janitor to clean up parent worktree after child completed + retention elapsed, cleaned=%d", cleaned)
+	}
+
+	// Standalone code.review task (no parent) must fall back cleanly to detached worktree!
+	standaloneRev, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "code.review",
+		Title:       "Standalone review fallback",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"branch": dBranch},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-revStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for standalone fallback review-bot")
+	}
+	mu.Lock()
+	fallbackWT, fallbackTok := revWT, revTok
+	mu.Unlock()
+	if fallbackWT == "" || fallbackWT == dWT {
+		t.Fatalf("expected standalone review to provision detached fallback worktree distinct from %q, got %q", dWT, fallbackWT)
+	}
+	if rcF, ok := mgr.LookupRunToken(fallbackTok); ok {
+		_, _, _ = mgr.CompleteRun(ctx, rcF, "standalone review done", nil)
+	}
+	det, _ := mgr.GetTaskDetail(ctx, standaloneRev.ID)
+	if det == nil || det.Task.Status != TaskStatusCompleted {
+		t.Fatalf("expected standalone review completed, got %+v", det)
+	}
+}
+
+func TestManagerChainDependsOnHoldsWave2UntilHumanFinishAck(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackSolo, cfg.EnabledCLIs); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &fakeRuntime{}
+	mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: filepath.Join(globalDir, "worktrees"),
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		SchedTick:   25 * time.Millisecond,
+	})
+	mgr.RegisterProject(repo)
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "solo-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu           sync.Mutex
+		wave2Started bool
+		wave2ID      string
+	)
+	rt.onCreate = func(_, _, _, prompt string, _ runtime.ConfigPatch) {
+		m := tokenFileExtractRe.FindStringSubmatch(prompt)
+		if len(m) != 2 {
+			return
+		}
+		tokBytes, err := os.ReadFile(m[1])
+		if err != nil {
+			return
+		}
+		rc, ok := mgr.LookupRunToken(strings.TrimSpace(string(tokBytes)))
+		if !ok {
+			return
+		}
+		mu.Lock()
+		isWave2 := rc.TaskID == wave2ID
+		if isWave2 {
+			wave2Started = true
+		}
+		mu.Unlock()
+
+		if !isWave2 {
+			_, _ = mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
+				Type:  DefaultTaskTypeFinish,
+				Title: "Wave 1 handoff requiring ack",
+				Fields: map[string]any{
+					"summary":      "Wave 1 done",
+					"requires_ack": true,
+				},
+			})
+			_, _, _ = mgr.CompleteRun(ctx, rc, "Wave 1 completed", nil)
+			return
+		}
+		_, _, _ = mgr.CompleteRun(ctx, rc, "Wave 2 completed", nil)
+	}
+
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	wave1, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "general.task",
+		Title:       "Wave 1",
+		ProjectRoot: repo,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wave2, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "general.task",
+		Title:       "Wave 2",
+		ProjectRoot: repo,
+		DependsOn:   []string{wave1.ID},
+		DependsMode: DependsModeChain,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	wave2ID = wave2.ID
+	mu.Unlock()
+
+	// Wait until Wave 1 completes and its human_finish ask is open.
+	var finishAskID string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		list, _ := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo})
+		if list != nil {
+			for _, a := range list.OpenAsks {
+				if a.Kind == AskKindHumanFinish {
+					finishAskID = a.ID
+					break
+				}
+			}
+		}
+		if finishAskID != "" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if finishAskID == "" {
+		t.Fatalf("expected human_finish ask for Wave 1")
+	}
+
+	// Wave 1 is completed, but its finish child is still needs_you -> Wave 2 MUST NOT have started!
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	startedEarly := wave2Started
+	mu.Unlock()
+	if startedEarly {
+		t.Fatalf("Wave 2 started before Wave 1 finish child was acknowledged")
+	}
+
+	// Acknowledge human_finish -> ResolveAsk triggers scheduler -> Wave 2 runs and completes!
+	if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+		AskID:    finishAskID,
+		Decision: "acknowledge",
+	}, "owner"); err != nil {
+		t.Fatalf("ResolveAsk: %v", err)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetTask(ctx, wave2.ID)
+		if cur != nil && cur.Status == TaskStatusCompleted {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	finalW2, _ := st.GetTask(ctx, wave2.ID)
+	if finalW2 == nil || finalW2.Status != TaskStatusCompleted {
+		t.Fatalf("expected Wave 2 completed after Wave 1 human_finish acknowledged, got %+v", finalW2)
+	}
+}
+
+func TestInheritWorktreeConcurrentSiblingsNoCollisionAndParentRetryExclusion(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	wtDir := filepath.Join(globalDir, "worktrees")
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &fakeRuntime{}
+	mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: wtDir,
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		SchedTick:   25 * time.Millisecond,
+	})
+	mgr.RegisterProject(repo)
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "review-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		devWT    string
+		revWTs   []string
+		revToks  []string
+		revReady = make(chan struct{}, 2)
+	)
+	rt.onCreate = func(_, _, projectPath, prompt string, _ runtime.ConfigPatch) {
+		m := tokenFileExtractRe.FindStringSubmatch(prompt)
+		if len(m) != 2 {
+			return
+		}
+		tokBytes, err := os.ReadFile(m[1])
+		if err != nil {
+			return
+		}
+		tok := strings.TrimSpace(string(tokBytes))
+		rc, ok := mgr.LookupRunToken(tok)
+		if !ok {
+			return
+		}
+		switch rc.BotID {
+		case "dev-bot":
+			mu.Lock()
+			devWT = projectPath
+			mu.Unlock()
+			// Emit TWO sibling code.review tasks under the same parent dev-bot task (review-bot max_concurrency=2).
+			_, _ = mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
+				Type:   "code.review",
+				Title:  "Sibling review 1",
+				Fields: map[string]any{"branch": rc.BranchName},
+			})
+			_, _ = mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
+				Type:   "code.review",
+				Title:  "Sibling review 2",
+				Fields: map[string]any{"branch": rc.BranchName},
+			})
+			_, _, _ = mgr.CompleteRun(ctx, rc, "dev complete", map[string]string{"branch": rc.BranchName})
+		case "review-bot":
+			mu.Lock()
+			revWTs = append(revWTs, projectPath)
+			revToks = append(revToks, tok)
+			mu.Unlock()
+			revReady <- struct{}{}
+		}
+	}
+
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	devTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Parent task with 2 concurrent reviewers",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"acceptance": []string{"no concurrent worktree collision"}},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-revReady:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for sibling reviewer %d", i+1)
+		}
+	}
+
+	mu.Lock()
+	dWT := devWT
+	wts := append([]string(nil), revWTs...)
+	toks := append([]string(nil), revToks...)
+	mu.Unlock()
+
+	if len(wts) != 2 {
+		t.Fatalf("expected 2 review workdirs, got %v", wts)
+	}
+	if wts[0] == wts[1] {
+		t.Fatalf("two concurrent sibling inherit_worktree runs MUST NOT share the same worktree %q", wts[0])
+	}
+	if wts[0] != dWT && wts[1] != dWT {
+		t.Fatalf("expected one sibling to inherit parent worktree %q and the other to fall back, got %v", dWT, wts)
+	}
+
+	// While inherited child holds dWT, manual ResumeTask on parent devTask MUST fail with ErrSessionBusy.
+	if _, err := mgr.ResumeTask(ctx, devTask.ID, "try resume while child holds worktree"); err == nil {
+		t.Fatalf("expected parent ResumeTask to be blocked while inherited child holds worktree %q", dWT)
+	}
+
+	for _, tok := range toks {
+		if rc, ok := mgr.LookupRunToken(tok); ok {
+			_, _, _ = mgr.CompleteRun(ctx, rc, "review ok", nil)
+		}
 	}
 }

@@ -1,6 +1,10 @@
 package taskhub
 
-import "github.com/cory/actrls/internal/protocol"
+import (
+	"strings"
+
+	"github.com/cory/actrls/internal/protocol"
+)
 
 const (
 	TaskStatusStaged          = "staged"
@@ -34,10 +38,22 @@ const (
 	TrustStatusUntrusted = "untrusted"
 	TrustStatusModified  = "modified"
 
-	WorkspaceNone     = "none"
-	WorkspaceReadOnly = "readonly"
-	WorkspaceWorktree = "worktree"
-	WorkspaceDirect   = "direct"
+	WorkspaceNone            = "none"
+	WorkspaceReadOnly        = "readonly"
+	WorkspaceInheritWorktree = "inherit_worktree"
+	WorkspaceWorktree        = "worktree"
+	WorkspaceDirect          = "direct"
+
+	RetryStrategyResume = "resume"
+	RetryStrategyFresh  = "fresh"
+
+	DependsModeTask  = "task"
+	DependsModeChain = "chain"
+
+	CLIPermDefault        = "default"
+	CLIPermReadOnlyAuto   = "readonly-auto"
+	CLIPermWorkspaceWrite = "workspace-write"
+	CLIPermFullAccess     = "full-access"
 
 	DefaultTaskTypeGeneral = "general.task"
 	DefaultTaskTypeFinish  = "finish"
@@ -126,11 +142,12 @@ func (c CronTriggerSpec) EffectiveSkipIfRunning() bool {
 }
 
 type BotBudgetSpec struct {
-	MaxConcurrency  int `yaml:"max_concurrency,omitempty" json:"max_concurrency,omitempty"`
-	MaxRetries      int `yaml:"max_retries,omitempty" json:"max_retries,omitempty"`
-	MaxHops         int `yaml:"max_hops,omitempty" json:"max_hops,omitempty"`
-	MaxQueued       int `yaml:"max_queued,omitempty" json:"max_queued,omitempty"`
-	RateLimitPerHr  int `yaml:"rate_limit_per_hour,omitempty" json:"rate_limit_per_hour,omitempty"`
+	MaxConcurrency int    `yaml:"max_concurrency,omitempty" json:"max_concurrency,omitempty"`
+	MaxRetries     int    `yaml:"max_retries,omitempty" json:"max_retries,omitempty"`
+	RetryStrategy  string `yaml:"retry_strategy,omitempty" json:"retry_strategy,omitempty"`
+	MaxHops        int    `yaml:"max_hops,omitempty" json:"max_hops,omitempty"`
+	MaxQueued      int    `yaml:"max_queued,omitempty" json:"max_queued,omitempty"`
+	RateLimitPerHr int    `yaml:"rate_limit_per_hour,omitempty" json:"rate_limit_per_hour,omitempty"`
 }
 
 func (b BotBudgetSpec) EffectiveConcurrency() int {
@@ -138,6 +155,13 @@ func (b BotBudgetSpec) EffectiveConcurrency() int {
 		return 1
 	}
 	return b.MaxConcurrency
+}
+
+func (b BotBudgetSpec) EffectiveRetryStrategy() string {
+	if strings.EqualFold(strings.TrimSpace(b.RetryStrategy), RetryStrategyFresh) {
+		return RetryStrategyFresh
+	}
+	return RetryStrategyResume
 }
 
 type BotSpec struct {
@@ -213,6 +237,9 @@ type Task struct {
 	PermissionGrant *protocol.TaskPermissionGrant `json:"permission_grant,omitempty"`
 	RuntimeOverride *protocol.TaskRuntimeOverride `json:"runtime_override,omitempty"`
 	DependsOn       []string                      `json:"depends_on,omitempty"`
+	DependsMode     string                        `json:"depends_mode,omitempty"`
+	NextAttemptMode string                        `json:"-"`
+	Superseded      bool                          `json:"-"`
 	ResultSummary   string                        `json:"result_summary,omitempty"`
 	Deliverables    map[string]string             `json:"deliverables,omitempty"`
 	ActiveRunID     string                        `json:"active_run_id,omitempty"`
@@ -231,8 +258,9 @@ type TaskRun struct {
 	Attempt      int    `json:"attempt"`
 	AgentType    string `json:"agent_type"`
 	SessionID    string `json:"session_id,omitempty"`
-	WorktreePath string `json:"worktree_path,omitempty"`
-	BranchName   string `json:"branch_name,omitempty"`
+	WorktreePath      string `json:"worktree_path,omitempty"`
+	WorktreeInherited bool   `json:"worktree_inherited,omitempty"`
+	BranchName        string `json:"branch_name,omitempty"`
 	Status       string `json:"status"`
 	ErrorMsg     string `json:"error_msg,omitempty"`
 	StartedAt    int64  `json:"started_at"`
