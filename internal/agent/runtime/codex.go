@@ -1320,7 +1320,7 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 			} else if p.WillRetrySnake != nil {
 				willRetry = *p.WillRetrySnake
 			}
-			detail := extractDiagnosticErrorMessage(p.Error, p.Message)
+			detail := protocol.ExtractSanitizedError(p.Error, p.Message)
 			phase := "error"
 			label := detail
 			if willRetry {

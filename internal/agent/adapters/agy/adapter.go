@@ -448,7 +448,7 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 						}
 						entries = append(entries, entry)
 					case "ERROR_MESSAGE":
-						errText := adapters.ExtractSanitizedError(row.Error, row.Content, row.Message)
+						errText := protocol.ExtractSanitizedError(row.Error, row.Content, row.Message)
 						if errText == "" {
 							errText = "Agent encountered an error"
 						}

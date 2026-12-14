@@ -183,7 +183,7 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 									strings.EqualFold(strings.TrimSpace(ev.Status), "error") ||
 									(len(bytes.TrimSpace(ev.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(ev.Error), []byte("null"))) {
 									hasUnrecoveredErr = true
-									lastErr = adapters.ExtractSanitizedError(ev.Error, ev.Message, ev.Reason, "Agent turn failed")
+									lastErr = protocol.ExtractSanitizedError(ev.Error, ev.Message, ev.Reason, "Agent turn failed")
 									lastErrAt = ts
 								} else {
 									hasUnrecoveredErr = false
@@ -194,14 +194,14 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 								hasOpenTask = false
 								if len(bytes.TrimSpace(ev.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(ev.Error), []byte("null")) {
 									hasUnrecoveredErr = true
-									lastErr = adapters.ExtractSanitizedError(ev.Error, ev.Message, "Agent turn failed")
+									lastErr = protocol.ExtractSanitizedError(ev.Error, ev.Message, "Agent turn failed")
 									lastErrAt = ts
 								}
 							case "error", "stream_error", "turn_failed", "task_failed":
 								if !willRetry {
 									hasOpenTask = false
 									hasUnrecoveredErr = true
-									lastErr = adapters.ExtractSanitizedError(ev.Error, ev.Message, ev.Reason, "Agent turn failed")
+									lastErr = protocol.ExtractSanitizedError(ev.Error, ev.Message, ev.Reason, "Agent turn failed")
 									lastErrAt = ts
 								}
 							}

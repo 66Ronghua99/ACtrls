@@ -256,7 +256,7 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 	case "turn.error":
 		state.hasOpenTurn = false
 		state.hasUnrecoveredErr = true
-		state.lastErr = adapters.ExtractSanitizedError(row.Error, extractKimiErrorString(row.Message), row.Reason, "Agent turn failed")
+		state.lastErr = protocol.ExtractSanitizedError(row.Error, extractKimiErrorString(row.Message), row.Reason, "Agent turn failed")
 		state.lastErrAt = ts
 
 	case "context.append_message":
@@ -330,7 +330,7 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 		case "turn.error":
 			state.hasOpenTurn = false
 			state.hasUnrecoveredErr = true
-			state.lastErr = adapters.ExtractSanitizedError(ev.Error, ev.Message, ev.Reason, "Agent turn failed")
+			state.lastErr = protocol.ExtractSanitizedError(ev.Error, ev.Message, ev.Reason, "Agent turn failed")
 			state.lastErrAt = ts
 			return
 		case "tool.call", "tool.result", "step.start":

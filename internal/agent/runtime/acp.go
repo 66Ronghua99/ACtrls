@@ -1232,7 +1232,7 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 		} else if p.WillRetrySnake != nil {
 			willRetry = *p.WillRetrySnake
 		}
-		detail := extractDiagnosticErrorMessage(p.Error, p.Message, p.Reason)
+		detail := protocol.ExtractSanitizedError(p.Error, p.Message, p.Reason)
 		phase := "error"
 		label := detail
 		if willRetry {
@@ -1312,7 +1312,7 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 		}
 	case "retry", "retrying":
 		if cb.OnActivity != nil {
-			detail := extractDiagnosticErrorMessage(payload.Update.Error, payload.Update.Message, payload.Update.Reason, payload.Update.Title)
+			detail := protocol.ExtractSanitizedError(payload.Update.Error, payload.Update.Message, payload.Update.Reason, payload.Update.Title)
 			if payload.Update.Attempt > 0 {
 				attemptTag := fmt.Sprintf("attempt %d", payload.Update.Attempt)
 				if payload.Update.MaxAttempts > 0 {
@@ -1341,7 +1341,7 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 			if statusLower == "retry" || statusLower == "retrying" {
 				willRetry = true
 			}
-			detail := extractDiagnosticErrorMessage(payload.Update.Error, payload.Update.Message, payload.Update.Reason, payload.Update.Title)
+			detail := protocol.ExtractSanitizedError(payload.Update.Error, payload.Update.Message, payload.Update.Reason, payload.Update.Title)
 			if willRetry {
 				cb.OnActivity(key, protocol.LiveActivity{
 					Phase: "retrying",

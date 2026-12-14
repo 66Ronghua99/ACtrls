@@ -105,10 +105,11 @@ type staleRunningSuppression struct {
 }
 
 type nativeSessionError struct {
-	message         string
-	occurredAt      int64
-	baselineSeq     int64
-	baselineUserSeq int64
+	message           string
+	occurredAt        int64
+	baselineUpdatedAt int64
+	baselineSeq       int64
+	baselineUserSeq   int64
 }
 
 // Manager discovers CLI agent sessions, watches transcript roots, correlates local tmux panes,
@@ -482,19 +483,56 @@ func (m *Manager) MarkNativeTurnFailed(ctx context.Context, agentType, sessionID
 		emitCS = cur
 		found = true
 	}
+	baselineUpdatedAt := nowUnix
+	if updatedAt > baselineUpdatedAt {
+		baselineUpdatedAt = updatedAt
+	}
 	if m.nativeErrors == nil {
 		m.nativeErrors = make(map[string]nativeSessionError)
 	}
 	m.nativeErrors[key] = nativeSessionError{
-		message:         cleanErr,
-		occurredAt:      nowUnix,
-		baselineSeq:     baseSeq,
-		baselineUserSeq: baseUserSeq,
+		message:           cleanErr,
+		occurredAt:        nowUnix,
+		baselineUpdatedAt: baselineUpdatedAt,
+		baselineSeq:       baseSeq,
+		baselineUserSeq:   baseUserSeq,
 	}
 	m.suppressStaleRunningLocked(key, updatedAt, "error")
 	m.mu.Unlock()
 	if found {
 		m.emitSessionUpdated(ctx, emitCS, nil)
+	}
+}
+
+func (m *Manager) applyNativeErrorLocked(key string, rec *adapters.SessionRecord) {
+	ne, hasErr := m.nativeErrors[key]
+	if !hasErr {
+		return
+	}
+	if rec.Status == "running" {
+		delete(m.nativeErrors, key)
+		return
+	}
+	baselineUpdatedAt := ne.baselineUpdatedAt
+	if baselineUpdatedAt == 0 {
+		baselineUpdatedAt = ne.occurredAt
+	}
+	if rec.UpdatedAt <= baselineUpdatedAt {
+		if rec.LatestAssistantSeq > ne.baselineSeq {
+			ne.baselineSeq = rec.LatestAssistantSeq
+		}
+		if rec.LatestUserSeq > ne.baselineUserSeq {
+			ne.baselineUserSeq = rec.LatestUserSeq
+		}
+		m.nativeErrors[key] = ne
+	} else if rec.LatestAssistantSeq > ne.baselineSeq || rec.LatestUserSeq > ne.baselineUserSeq {
+		delete(m.nativeErrors, key)
+		return
+	}
+	rec.Status = "error"
+	if rec.LastError == "" {
+		rec.LastError = ne.message
+		rec.LastErrorAt = ne.occurredAt
 	}
 }
 
@@ -1141,20 +1179,14 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 						rec.Status = "idle"
 						rec.LastError = ""
 						rec.LastErrorAt = 0
+						m.clearStaleRunning(key)
 						m.ClearNativeTurnError(rec.AgentType, rec.SessionID)
-					} else if rec.Status == "running" {
-						rec.Status = "idle"
-					} else if rec.Status != "error" {
-						m.mu.Lock()
-						if ne, hasErr := m.nativeErrors[key]; hasErr {
-							if rec.LatestAssistantSeq > ne.baselineSeq || rec.LatestUserSeq > ne.baselineUserSeq {
-								delete(m.nativeErrors, key)
-							} else {
-								rec.Status = "error"
-								rec.LastError = ne.message
-								rec.LastErrorAt = ne.occurredAt
-							}
+					} else {
+						if rec.Status == "running" {
+							rec.Status = "idle"
 						}
+						m.mu.Lock()
+						m.applyNativeErrorLocked(key, &rec)
 						m.mu.Unlock()
 					}
 				default:
@@ -1178,17 +1210,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 						rec.Status = sup.status
 					}
 				}
-				if ne, hasErr := m.nativeErrors[key]; hasErr {
-					if rec.Status == "running" || rec.LatestAssistantSeq > ne.baselineSeq || rec.LatestUserSeq > ne.baselineUserSeq {
-						delete(m.nativeErrors, key)
-					} else {
-						rec.Status = "error"
-						if rec.LastError == "" {
-							rec.LastError = ne.message
-							rec.LastErrorAt = ne.occurredAt
-						}
-					}
-				}
+				m.applyNativeErrorLocked(key, &rec)
 				m.mu.Unlock()
 			}
 			if isBot {

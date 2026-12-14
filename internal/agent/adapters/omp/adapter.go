@@ -181,7 +181,7 @@ func parseOMPLine(line string, rec *adapters.SessionRecord, seq *int64, state *o
 		state.hasUnrecoveredErr = true
 		var msgStr string
 		_ = json.Unmarshal(row.Message, &msgStr)
-		state.lastErr = adapters.ExtractSanitizedError(row.Error, row.ErrorMessage, msgStr, "Agent turn failed")
+		state.lastErr = protocol.ExtractSanitizedError(row.Error, row.ErrorMessage, msgStr, "Agent turn failed")
 		state.lastErrAt = ts
 	case "message":
 		var msg struct {
@@ -211,7 +211,7 @@ func parseOMPLine(line string, rec *adapters.SessionRecord, seq *int64, state *o
 			case "error":
 				state.hasOpenTurn = false
 				state.hasUnrecoveredErr = true
-				state.lastErr = adapters.ExtractSanitizedError(msg.Error, msg.ErrorMessage, "Agent turn failed")
+				state.lastErr = protocol.ExtractSanitizedError(msg.Error, msg.ErrorMessage, "Agent turn failed")
 				state.lastErrAt = ts
 			case "stop", "end_turn", "aborted", "length":
 				state.hasOpenTurn = false

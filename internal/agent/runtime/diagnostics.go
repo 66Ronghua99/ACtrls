@@ -16,43 +16,6 @@ const (
 	maxRetryActivityRunes     = 140
 )
 
-func extractDiagnosticErrorMessage(rawErr json.RawMessage, fallbacks ...string) string {
-	if len(rawErr) > 0 {
-		var s string
-		if json.Unmarshal(rawErr, &s) == nil {
-			if clean := protocol.SanitizeErrorSummary(s); clean != "" {
-				return clean
-			}
-		}
-		var obj struct {
-			Message           string `json:"message"`
-			Error             string `json:"error"`
-			Detail            string `json:"detail"`
-			Details           string `json:"details"`
-			AdditionalDetails string `json:"additionalDetails"`
-			Reason            string `json:"reason"`
-		}
-		if json.Unmarshal(rawErr, &obj) == nil {
-			primary := firstNonEmpty(obj.Message, obj.Error, obj.Detail, obj.Details, obj.Reason)
-			extra := strings.TrimSpace(obj.AdditionalDetails)
-			if primary != "" && extra != "" && !strings.Contains(primary, extra) {
-				primary = primary + ": " + extra
-			} else if primary == "" {
-				primary = extra
-			}
-			if clean := protocol.SanitizeErrorSummary(primary); clean != "" {
-				return clean
-			}
-		}
-	}
-	for _, fb := range fallbacks {
-		if clean := protocol.SanitizeErrorSummary(fb); clean != "" {
-			return clean
-		}
-	}
-	return ""
-}
-
 func formatRetryActivityLabel(detail string) string {
 	clean := protocol.SanitizeErrorSummaryMax(detail, maxRetryActivityRunes)
 	if clean == "" {
@@ -75,7 +38,7 @@ func enrichACPJSONRPCError(err error) error {
 	}
 	msg := strings.TrimSpace(rpcErr.Message)
 	if len(rpcErr.Data) > 0 {
-		if detail := extractDiagnosticErrorMessage(rpcErr.Data); detail != "" && !strings.Contains(msg, detail) {
+		if detail := protocol.ExtractSanitizedError(rpcErr.Data); detail != "" && !strings.Contains(msg, detail) {
 			if msg == "" {
 				msg = detail
 			} else {
@@ -108,12 +71,12 @@ func parseACPPromptResultError(raw json.RawMessage) error {
 	if stopReason == "cancelled" || stopReason == "canceled" {
 		return nil
 	}
-	if detail := extractDiagnosticErrorMessage(res.Error); detail != "" {
+	if detail := protocol.ExtractSanitizedError(res.Error); detail != "" {
 		return fmt.Errorf("%s", detail)
 	}
 	switch stopReason {
 	case "error", "failed", "failure", "timeout", "timed_out", "network_error", "api_error", "rate_limit", "rate_limited", "aborted_error":
-		detail := extractDiagnosticErrorMessage(nil, res.Message, res.Reason)
+		detail := protocol.ExtractSanitizedError(nil, res.Message, res.Reason)
 		if detail != "" {
 			return fmt.Errorf("%s", detail)
 		}

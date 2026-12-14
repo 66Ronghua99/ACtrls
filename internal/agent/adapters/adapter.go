@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -453,49 +452,4 @@ func AppendImageMarker(text string, imageCount int) string {
 		return marker
 	}
 	return trimmed + "\n\n" + marker
-}
-
-// ExtractSanitizedError parses a JSON error payload (string or structured object)
-// with optional string fallbacks and returns a sanitized single-line summary.
-func ExtractSanitizedError(raw json.RawMessage, fallbacks ...string) string {
-	if len(raw) > 0 {
-		var s string
-		if json.Unmarshal(raw, &s) == nil {
-			if clean := protocol.SanitizeErrorSummary(s); clean != "" {
-				return clean
-			}
-		}
-		var obj struct {
-			Message           string `json:"message"`
-			Error             string `json:"error"`
-			Detail            string `json:"detail"`
-			Details           string `json:"details"`
-			AdditionalDetails string `json:"additionalDetails"`
-			Reason            string `json:"reason"`
-		}
-		if json.Unmarshal(raw, &obj) == nil {
-			var primary string
-			for _, v := range []string{obj.Message, obj.Error, obj.Detail, obj.Details, obj.Reason} {
-				if t := strings.TrimSpace(v); t != "" {
-					primary = t
-					break
-				}
-			}
-			extra := strings.TrimSpace(obj.AdditionalDetails)
-			if primary != "" && extra != "" && !strings.Contains(primary, extra) {
-				primary = primary + ": " + extra
-			} else if primary == "" {
-				primary = extra
-			}
-			if clean := protocol.SanitizeErrorSummary(primary); clean != "" {
-				return clean
-			}
-		}
-	}
-	for _, fb := range fallbacks {
-		if clean := protocol.SanitizeErrorSummary(fb); clean != "" {
-			return clean
-		}
-	}
-	return ""
 }
