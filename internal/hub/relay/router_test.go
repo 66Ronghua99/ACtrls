@@ -1375,3 +1375,121 @@ func TestHandshakeRuntimeMetaExposedInMemoryOnly(t *testing.T) {
 		t.Fatalf("expected offline machine to contain zero persisted runtime metadata, got %+v", om)
 	}
 }
+
+func TestRouterCallMachineRPCAndBroadcastEvent(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	machineID, _, machinePriv := env.enrollMachine(t, cookies, "RPCBox")
+
+	// Calling an offline machine returns ErrMachineOffline.
+	if _, err := env.rt.CallMachineRPC(context.Background(), machineID, protocol.ActionSelfUpdate, json.RawMessage(`{}`)); err != ErrMachineOffline {
+		t.Fatalf("expected ErrMachineOffline when disconnected, got %v", err)
+	}
+
+	// Connect agent WS and client WS.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, machinePriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	defer func() { _ = agentConn.CloseNow() }()
+
+	// Wait for machine registration.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := env.rt.ListMachineRuntimeMeta()[machineID]; ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Agent loop responds to self_update RPC.
+	agentErrCh := make(chan error, 1)
+	go func() {
+		_, raw, err := agentConn.Read(ctx)
+		if err != nil {
+			agentErrCh <- err
+			return
+		}
+		var req protocol.WireFrame
+		if err := json.Unmarshal(raw, &req); err != nil {
+			agentErrCh <- err
+			return
+		}
+		respBytes, _ := json.Marshal(protocol.WireFrame{
+			Type:      protocol.FrameTypeRPCResponse,
+			ID:        req.ID,
+			Action:    req.Action,
+			MachineID: machineID,
+			Payload:   json.RawMessage(`{"status":"restarting","previous_version":"v0.1.0","target_version":"v0.2.0"}`),
+		})
+		agentErrCh <- agentConn.Write(ctx, websocket.MessageText, respBytes)
+	}()
+
+	frame, err := env.rt.CallMachineRPC(ctx, machineID, protocol.ActionSelfUpdate, json.RawMessage(`{"ok":true}`))
+	if err != nil {
+		t.Fatalf("CallMachineRPC: %v", err)
+	}
+	if err := <-agentErrCh; err != nil {
+		t.Fatalf("agent responder: %v", err)
+	}
+	if frame.Error != nil || !strings.Contains(string(frame.Payload), `"restarting"`) {
+		t.Fatalf("unexpected RPC response frame: %+v", frame)
+	}
+
+	// Connect client WS and verify BroadcastEvent delivers system.fleet_update frame.
+	clientURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/client"
+	hdr := http.Header{}
+	for _, c := range cookies {
+		hdr.Add("Cookie", c.String())
+	}
+	clientConn, _, err := websocket.Dial(ctx, clientURL, &websocket.DialOptions{HTTPHeader: hdr})
+	if err != nil {
+		t.Fatalf("dial client WS: %v", err)
+	}
+	defer func() { _ = clientConn.CloseNow() }()
+
+	// Wait until client is registered in Router.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		env.rt.mu.RLock()
+		n := len(env.rt.clients)
+		env.rt.mu.RUnlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	delivered := env.rt.BroadcastEvent(protocol.EventFleetUpdateProgress, protocol.FleetUpdateSnapshot{
+		RolloutID: "rollout_test",
+		Channel:   "release",
+		Version:   "v0.2.0",
+		Status:    "running",
+		Machines:  []protocol.FleetNodeProgress{},
+	})
+	if delivered != 1 {
+		t.Fatalf("BroadcastEvent delivered=%d, want 1", delivered)
+	}
+
+	_, rawEvent, err := clientConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("client read broadcast event: %v", err)
+	}
+	var evFrame protocol.WireFrame
+	if err := json.Unmarshal(rawEvent, &evFrame); err != nil {
+		t.Fatalf("unmarshal event frame: %v", err)
+	}
+	if evFrame.Type != protocol.FrameTypeEvent || evFrame.Action != protocol.EventFleetUpdateProgress {
+		t.Fatalf("unexpected event frame: %+v", evFrame)
+	}
+	var snap protocol.FleetUpdateSnapshot
+	if err := json.Unmarshal(evFrame.Payload, &snap); err != nil {
+		t.Fatalf("unmarshal snapshot payload: %v", err)
+	}
+	if snap.RolloutID != "rollout_test" || snap.Version != "v0.2.0" {
+		t.Fatalf("unexpected snapshot payload: %+v", snap)
+	}
+}
