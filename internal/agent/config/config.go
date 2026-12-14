@@ -32,6 +32,10 @@ const (
 	DefaultCheckpointTimeoutSec    = 10
 	DefaultCheckpointMaxPerSession = 50
 
+	DefaultUpdateRepo   = "66Ronghua99/ACtrls"
+	DefaultServiceLabel = "com.actrls.agent"
+	DefaultServiceName  = "actrls-agent"
+
 	maxEnrollResponseBytes = 1 << 20 // 1 MiB
 )
 
@@ -73,6 +77,9 @@ type Config struct {
 	SecretDenyGlobs     []string             `yaml:"secret_deny_globs"`
 	RuntimeIdleEvictSec int                  `yaml:"runtime_idle_evict_sec,omitempty"`
 	Checkpoints         CheckpointConfig     `yaml:"checkpoints,omitempty"`
+	UpdateRepo          string               `yaml:"update_repo,omitempty"`
+	ServiceLabel        string               `yaml:"service_label,omitempty"`
+	ServiceName         string               `yaml:"service_name,omitempty"`
 }
 
 // EffectiveCheckpoints returns checkpoint settings with safe defaults applied.
@@ -370,6 +377,18 @@ func validateAndApplyDefaults(cfg *Config) error {
 			"kimi-code": {DefaultPermission: "workspace-write", AllowFullAccess: true},
 			"agy":       {DefaultPermission: "default", AllowFullAccess: true},
 		}
+	}
+	cfg.UpdateRepo = strings.TrimSpace(cfg.UpdateRepo)
+	if cfg.UpdateRepo == "" {
+		cfg.UpdateRepo = DefaultUpdateRepo
+	}
+	cfg.ServiceLabel = strings.TrimSpace(cfg.ServiceLabel)
+	if cfg.ServiceLabel == "" {
+		cfg.ServiceLabel = DefaultServiceLabel
+	}
+	cfg.ServiceName = strings.TrimSpace(cfg.ServiceName)
+	if cfg.ServiceName == "" {
+		cfg.ServiceName = DefaultServiceName
 	}
 	return nil
 }

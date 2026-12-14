@@ -525,3 +525,34 @@ func TestRuntimeIdleEvictAndModelAllowlistConfig(t *testing.T) {
 		t.Fatalf("EffectiveRuntimeIdleEvictSec() = %d, want 600", reloaded.EffectiveRuntimeIdleEvictSec())
 	}
 }
+
+func TestSelfUpdateConfigDefaultsAndCustomOverrides(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := Save(cfgPath, &Config{
+		HubURL:    "https://hub.example.com",
+		MachineID: "m_upd_cfg",
+	}); err != nil {
+		t.Fatalf("Save default update config: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.UpdateRepo != DefaultUpdateRepo || loaded.ServiceLabel != DefaultServiceLabel || loaded.ServiceName != DefaultServiceName {
+		t.Fatalf("unexpected update defaults: repo=%q label=%q service=%q", loaded.UpdateRepo, loaded.ServiceLabel, loaded.ServiceName)
+	}
+
+	loaded.UpdateRepo = "example/custom-actrls"
+	loaded.ServiceLabel = "com.example.actrls.agent"
+	loaded.ServiceName = "custom-actrls-agent"
+	if err := Save(cfgPath, loaded); err != nil {
+		t.Fatalf("Save custom update config: %v", err)
+	}
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if reloaded.UpdateRepo != "example/custom-actrls" || reloaded.ServiceLabel != "com.example.actrls.agent" || reloaded.ServiceName != "custom-actrls-agent" {
+		t.Fatalf("unexpected custom update config: repo=%q label=%q service=%q", reloaded.UpdateRepo, reloaded.ServiceLabel, reloaded.ServiceName)
+	}
+}
