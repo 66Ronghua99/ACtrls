@@ -119,7 +119,10 @@ export function WorkspaceView({
                     ))}
                   </span>
                 )}
-                {(group.waitingCount > 0 || group.runningCount > 0 || group.unreadCount > 0) && (
+                {(group.waitingCount > 0 ||
+                  group.errorCount > 0 ||
+                  group.runningCount > 0 ||
+                  group.unreadCount > 0) && (
                   <span className="inline-flex items-center gap-1.5 shrink-0">
                     {group.waitingCount > 0 && (
                       <span
@@ -131,6 +134,18 @@ export function WorkspaceView({
                           className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse"
                         />
                         <span className="sr-only">{group.waitingCount} waiting for input</span>
+                      </span>
+                    )}
+                    {group.errorCount > 0 && (
+                      <span
+                        title={`${group.errorCount} interrupted by error`}
+                        className="inline-flex items-center gap-1 tabular-nums text-[10.5px] font-medium text-rose-400 shrink-0"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 rounded-full bg-rose-400 shrink-0"
+                        />
+                        <span>{group.errorCount} error</span>
                       </span>
                     )}
                     {group.runningCount > 0 && (
@@ -227,9 +242,18 @@ export function WorkspaceView({
                       </div>
                       <div className="flex items-center gap-2 min-w-0 pl-0.5">
                         <StatusDot session={s} />
-                        <span className="text-xs text-zinc-400 truncate">
-                          {s.preview || "No assistant reply yet"}
-                        </span>
+                        {s.status === "error" && s.last_error ? (
+                          <span
+                            title={s.last_error}
+                            className="text-xs text-rose-300/90 truncate font-mono"
+                          >
+                            {s.last_error}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-zinc-400 truncate">
+                            {s.preview || "No assistant reply yet"}
+                          </span>
+                        )}
                       </div>
                     </button>
                     <button

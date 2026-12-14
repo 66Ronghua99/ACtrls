@@ -189,6 +189,9 @@ type SessionSummary struct {
 	IsAutomated             bool   `json:"is_automated,omitempty"`
 	LastCompletedAt         int64  `json:"last_completed_at,omitempty"`
 	RunningSince            int64  `json:"running_since,omitempty"`
+	LastActivityAt          int64  `json:"last_activity_at,omitempty"`
+	LastError               string `json:"last_error,omitempty"`
+	LastErrorAt             int64  `json:"last_error_at,omitempty"`
 	Preview                 string `json:"preview,omitempty"`
 }
 
@@ -287,7 +290,7 @@ type PendingInteraction struct {
 }
 
 type LiveActivity struct {
-	Phase     string `json:"phase"` // "thinking" | "tool" | "streaming" | "waiting_input" | "idle"
+	Phase     string `json:"phase"` // "thinking" | "tool" | "streaming" | "waiting_input" | "retrying" | "error" | "idle"
 	Label     string `json:"label"`
 	UpdatedAt int64  `json:"updated_at"`
 }
@@ -303,6 +306,8 @@ type SessionLiveState struct {
 	AvailableCommands      []SlashCommand       `json:"available_commands,omitempty"`
 	PendingRewindBeforeSeq int64                `json:"pending_rewind_before_seq,omitempty"`
 	PendingRewindPrompt    string               `json:"pending_rewind_prompt,omitempty"`
+	LastError              string               `json:"last_error,omitempty"`
+	LastErrorAt            int64                `json:"last_error_at,omitempty"`
 }
 
 type InteractionRequestedEvent struct {

@@ -37,29 +37,36 @@ type ManagerCallbacks struct {
 type SessionOverlay struct {
 	RuntimeActive           bool
 	Status                  string // authoritative status ("idle" | "running" | "waiting_input" | "error")
+	HasExecutedTurn         bool   // true once a turn has started/completed in this runtime session
 	PermissionMode          string
 	Model                   string
 	Effort                  string
 	AgentMode               string
 	PendingInteractionCount int
+	LastActivityAt          int64
+	LastError               string
+	LastErrorAt             int64
 }
 
 type managedSession struct {
-	key            SessionKey
-	projectPath    string
-	config         protocol.SessionConfigState
-	commands       []protocol.SlashCommand
-	status         string // "idle" | "running" | "waiting_input" | "error"
-	activity       *protocol.LiveActivity
-	streamingBuf   strings.Builder
-	activeTurnID   string
-	pendingOrder   []string
-	pending        map[string]protocol.PendingInteraction
-	resolving      map[string]bool
-	lastActiveAt   time.Time
-	lastStreamEmit time.Time
-	streamTimer    *time.Timer
-	streamDirty    bool
+	key             SessionKey
+	projectPath     string
+	config          protocol.SessionConfigState
+	commands        []protocol.SlashCommand
+	status          string // "idle" | "running" | "waiting_input" | "error"
+	hasExecutedTurn bool
+	activity        *protocol.LiveActivity
+	lastError       string
+	lastErrorAt     int64
+	streamingBuf    strings.Builder
+	activeTurnID    string
+	pendingOrder    []string
+	pending         map[string]protocol.PendingInteraction
+	resolving       map[string]bool
+	lastActiveAt    time.Time
+	lastStreamEmit  time.Time
+	streamTimer     *time.Timer
+	streamDirty     bool
 }
 
 type catalogCacheKey struct {
@@ -666,6 +673,8 @@ func (m *Manager) snapshotLiveStateLocked(ms *managedSession) *protocol.SessionL
 		StreamingMarkdown:   ms.streamingBuf.String(),
 		PendingInteractions: pending,
 		AvailableCommands:   cloneSlashCommands(ms.commands),
+		LastError:           ms.lastError,
+		LastErrorAt:         ms.lastErrorAt,
 	}
 }
 
@@ -706,14 +715,15 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath stri
 
 	m.mu.Lock()
 	ms := &managedSession{
-		key:          key,
-		projectPath:  projectPath,
-		config:       cfg,
-		commands:     cloneSlashCommands(snap.Commands),
-		status:       "running",
-		pending:      make(map[string]protocol.PendingInteraction),
-		resolving:    make(map[string]bool),
-		lastActiveAt: m.now(),
+		key:             key,
+		projectPath:     projectPath,
+		config:          cfg,
+		commands:        cloneSlashCommands(snap.Commands),
+		status:          "running",
+		hasExecutedTurn: true,
+		pending:         make(map[string]protocol.PendingInteraction),
+		resolving:       make(map[string]bool),
+		lastActiveAt:    m.now(),
 		activity: &protocol.LiveActivity{
 			Phase:     "thinking",
 			Label:     "Starting...",
@@ -874,6 +884,8 @@ func (m *Manager) RevertSession(ctx context.Context, agentType, sessionID, proje
 	if cur, exists := m.sessions[key]; exists {
 		cur.status = "idle"
 		cur.activity = nil
+		cur.lastError = ""
+		cur.lastErrorAt = 0
 		cur.streamingBuf.Reset()
 		cur.lastActiveAt = m.now()
 	}
@@ -968,6 +980,9 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectP
 		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
 	}
 	ms.status = "running"
+	ms.hasExecutedTurn = true
+	ms.lastError = ""
+	ms.lastErrorAt = 0
 	ms.streamingBuf.Reset()
 	ms.lastActiveAt = m.now()
 	ms.activity = &protocol.LiveActivity{
@@ -980,14 +995,39 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectP
 	if err := d.SendPrompt(ctx, sessionID, input, &patch, policy); err != nil {
 		var rpcErr *protocol.RPCError
 		isBadReq := errors.As(err, &rpcErr) && rpcErr != nil && rpcErr.Code == protocol.ErrBadRequest
+		var errMsg string
+		var errAt int64
 		m.mu.Lock()
 		if isBadReq {
 			ms.status = "idle"
+			ms.lastError = ""
+			ms.lastErrorAt = 0
 		} else {
 			ms.status = "error"
+			errMsg = protocol.SanitizeErrorSummary(err.Error())
+			if errMsg == "" {
+				errMsg = "Failed to send prompt"
+			}
+			errAt = m.now().Unix()
+			ms.lastError = errMsg
+			ms.lastErrorAt = errAt
 		}
 		ms.activity = nil
 		m.mu.Unlock()
+		if !isBadReq {
+			if m.callbacks.OnLiveUpdate != nil {
+				m.callbacks.OnLiveUpdate(ctx, protocol.SessionLiveUpdateEvent{
+					MachineID:   m.cfg.MachineID,
+					AgentType:   agentType,
+					SessionID:   sessionID,
+					Activity:    &protocol.LiveActivity{Phase: "error", Label: errMsg, UpdatedAt: errAt},
+					ResetStream: true,
+				})
+			}
+			if m.callbacks.OnSessionUpdated != nil {
+				m.callbacks.OnSessionUpdated(ctx, agentType, sessionID)
+			}
+		}
 		if errors.As(err, &rpcErr) && rpcErr != nil {
 			return rpcErr
 		}
@@ -1105,6 +1145,8 @@ func (m *Manager) CancelTurn(ctx context.Context, agentType, sessionID string) *
 	ms.pending = make(map[string]protocol.PendingInteraction)
 	ms.resolving = make(map[string]bool)
 	ms.activity = nil
+	ms.lastError = ""
+	ms.lastErrorAt = 0
 	ms.streamingBuf.Reset()
 	if ms.status == "waiting_input" {
 		ms.status = "idle"
@@ -1158,14 +1200,24 @@ func (m *Manager) OverlaySummary(agentType, sessionID string) (SessionOverlay, b
 	} else if status == "" {
 		status = "idle"
 	}
+	var lastActivityAt int64
+	if ms.activity != nil && ms.activity.UpdatedAt > 0 {
+		lastActivityAt = ms.activity.UpdatedAt
+	} else if !ms.lastActiveAt.IsZero() {
+		lastActivityAt = ms.lastActiveAt.Unix()
+	}
 	return SessionOverlay{
 		RuntimeActive:           true,
 		Status:                  status,
+		HasExecutedTurn:         ms.hasExecutedTurn,
 		PermissionMode:          ms.config.PermissionMode,
 		Model:                   ms.config.CurrentModel,
 		Effort:                  ms.config.CurrentEffort,
 		AgentMode:               ms.config.CurrentAgentMode,
 		PendingInteractionCount: len(ms.pending),
+		LastActivityAt:          lastActivityAt,
+		LastError:               ms.lastError,
+		LastErrorAt:             ms.lastErrorAt,
 	}, true
 }
 
@@ -1614,6 +1666,9 @@ func (m *Manager) markInteractionResolved(ctx context.Context, key SessionKey, i
 func (m *Manager) handleTurnFinished(key SessionKey, _ string, err error) {
 	var clearedIDs []string
 	var existed, stopping bool
+	var liveAct *protocol.LiveActivity
+	now := m.now()
+	nowUnix := now.Unix()
 	m.mu.Lock()
 	stopping = m.stopping
 	if ms, ok := m.sessions[key]; ok {
@@ -1625,17 +1680,31 @@ func (m *Manager) handleTurnFinished(key SessionKey, _ string, err error) {
 		ms.streamDirty = false
 		ms.streamingBuf.Reset()
 		ms.activeTurnID = ""
-		ms.activity = nil
+		ms.hasExecutedTurn = true
 		if err != nil {
+			errMsg := protocol.SanitizeErrorSummary(err.Error())
+			if errMsg == "" {
+				errMsg = "Agent turn failed"
+			}
 			ms.status = "error"
+			ms.lastError = errMsg
+			ms.lastErrorAt = nowUnix
+			act := protocol.LiveActivity{Phase: "error", Label: errMsg, UpdatedAt: nowUnix}
+			ms.activity = &act
+			cp := act
+			liveAct = &cp
 		} else {
 			ms.status = "idle"
+			ms.lastError = ""
+			ms.lastErrorAt = 0
+			ms.activity = nil
+			liveAct = &protocol.LiveActivity{Phase: "idle", Label: "", UpdatedAt: nowUnix}
 		}
 		clearedIDs = append(clearedIDs, ms.pendingOrder...)
 		ms.pendingOrder = nil
 		ms.pending = make(map[string]protocol.PendingInteraction)
 		ms.resolving = make(map[string]bool)
-		ms.lastActiveAt = m.now()
+		ms.lastActiveAt = now
 	}
 	m.mu.Unlock()
 
@@ -1658,7 +1727,7 @@ func (m *Manager) handleTurnFinished(key SessionKey, _ string, err error) {
 			MachineID:   m.cfg.MachineID,
 			AgentType:   key.AgentType,
 			SessionID:   key.SessionID,
-			Activity:    &protocol.LiveActivity{Phase: "idle", Label: "", UpdatedAt: m.now().Unix()},
+			Activity:    liveAct,
 			ResetStream: true,
 		})
 	}
@@ -1716,6 +1785,15 @@ func (m *Manager) handleProcessExited(agentType string, sessionIDs []string, err
 	if stopping {
 		return
 	}
+	nowUnix := m.now().Unix()
+	exitErr := err
+	if exitErr == nil {
+		exitErr = fmt.Errorf("%s runtime process exited unexpectedly", agentType)
+	}
+	sanitizedExit := protocol.SanitizeErrorSummary(exitErr.Error())
+	if sanitizedExit == "" {
+		sanitizedExit = fmt.Sprintf("%s runtime process exited unexpectedly", agentType)
+	}
 	for _, a := range affected {
 		for _, id := range a.pendingIDs {
 			if m.callbacks.OnInteractionResolved != nil {
@@ -1728,16 +1806,20 @@ func (m *Manager) handleProcessExited(agentType string, sessionIDs []string, err
 			}
 		}
 		if m.callbacks.OnLiveUpdate != nil {
+			act := &protocol.LiveActivity{Phase: "idle", Label: "", UpdatedAt: nowUnix}
+			if a.wasActive {
+				act = &protocol.LiveActivity{Phase: "error", Label: sanitizedExit, UpdatedAt: nowUnix}
+			}
 			m.callbacks.OnLiveUpdate(m.baseCtx, protocol.SessionLiveUpdateEvent{
 				MachineID:   m.cfg.MachineID,
 				AgentType:   a.key.AgentType,
 				SessionID:   a.key.SessionID,
-				Activity:    &protocol.LiveActivity{Phase: "idle", Label: "", UpdatedAt: m.now().Unix()},
+				Activity:    act,
 				ResetStream: true,
 			})
 		}
 		if a.wasActive && m.callbacks.OnTurnFinished != nil {
-			m.callbacks.OnTurnFinished(m.baseCtx, a.key.AgentType, a.key.SessionID, err)
+			m.callbacks.OnTurnFinished(m.baseCtx, a.key.AgentType, a.key.SessionID, exitErr)
 		}
 		if m.callbacks.OnSessionUpdated != nil {
 			m.callbacks.OnSessionUpdated(m.baseCtx, a.key.AgentType, a.key.SessionID)

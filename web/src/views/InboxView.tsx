@@ -46,7 +46,7 @@ export function InboxView({
           </div>
           <p className="text-sm font-medium text-zinc-300">All caught up</p>
           <p className="text-xs text-zinc-500">
-            No unread replies, input prompts, or active human sessions right now.
+            No unread replies, errors, input prompts, or active human sessions right now.
           </p>
         </div>
       ) : (
@@ -89,10 +89,19 @@ export function InboxView({
                   <div className="text-[13.5px] font-medium tracking-tight text-zinc-100 truncate">
                     {s.title || s.session_id}
                   </div>
-                  {s.preview && (
-                    <p className="text-xs text-zinc-400 line-clamp-2 leading-relaxed">
-                      {s.preview}
+                  {s.status === "error" && s.last_error ? (
+                    <p
+                      title={s.last_error}
+                      className="text-xs text-rose-300/90 line-clamp-2 leading-relaxed font-mono"
+                    >
+                      {s.last_error}
                     </p>
+                  ) : (
+                    s.preview && (
+                      <p className="text-xs text-zinc-400 line-clamp-2 leading-relaxed">
+                        {s.preview}
+                      </p>
+                    )
                   )}
                 </button>
                 <div className="flex items-start pt-2.5 pr-2">

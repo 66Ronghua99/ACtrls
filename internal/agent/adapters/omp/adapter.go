@@ -109,13 +109,13 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	var seq int64
-	hasOpenTurn := false
+	state := &ompParseState{}
 	for {
 		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
 		if !oversized && len(rawLine) > 0 {
 			line := strings.TrimSpace(string(rawLine))
 			if line != "" {
-				parseOMPLine(line, rec, &seq, &hasOpenTurn)
+				parseOMPLine(line, rec, &seq, state)
 			}
 		}
 		if readErr != nil {
@@ -129,26 +129,40 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 	if a.nowFunc != nil {
 		now = a.nowFunc()
 	}
-	if hasOpenTurn && !rec.IsAutomated && info != nil && now.Sub(info.ModTime()) <= runningStaleWindow {
+	if state.hasOpenTurn && !rec.IsAutomated && info != nil && now.Sub(info.ModTime()) <= runningStaleWindow {
 		rec.Status = "running"
+	} else if state.hasUnrecoveredErr {
+		rec.Status = "error"
+		rec.LastError = state.lastErr
+		rec.LastErrorAt = state.lastErrAt
 	} else {
 		rec.Status = "idle"
 	}
 	return rec, nil
 }
 
-func parseOMPLine(line string, rec *adapters.SessionRecord, seq *int64, hasOpenTurn *bool) {
+type ompParseState struct {
+	hasOpenTurn       bool
+	hasUnrecoveredErr bool
+	lastErr           string
+	lastErrAt         int64
+}
+
+func parseOMPLine(line string, rec *adapters.SessionRecord, seq *int64, state *ompParseState) {
 	var row struct {
-		Type      string          `json:"type"`
-		ID        string          `json:"id"`
-		CWD       string          `json:"cwd"`
-		Title     string          `json:"title"`
-		Timestamp json.RawMessage `json:"timestamp"`
-		Message   json.RawMessage `json:"message"`
+		Type         string          `json:"type"`
+		ID           string          `json:"id"`
+		CWD          string          `json:"cwd"`
+		Title        string          `json:"title"`
+		Timestamp    json.RawMessage `json:"timestamp"`
+		Message      json.RawMessage `json:"message"`
+		Error        json.RawMessage `json:"error"`
+		ErrorMessage string          `json:"errorMessage"`
 	}
 	if json.Unmarshal([]byte(line), &row) != nil {
 		return
 	}
+	ts := parseTimestamp(row.Timestamp, rec.UpdatedAt)
 
 	switch row.Type {
 	case "session":
@@ -162,41 +176,60 @@ func parseOMPLine(line string, rec *adapters.SessionRecord, seq *int64, hasOpenT
 		if row.Title != "" {
 			rec.Title = row.Title
 		}
+	case "error":
+		state.hasOpenTurn = false
+		state.hasUnrecoveredErr = true
+		var msgStr string
+		_ = json.Unmarshal(row.Message, &msgStr)
+		state.lastErr = adapters.ExtractSanitizedError(row.Error, row.ErrorMessage, msgStr, "Agent turn failed")
+		state.lastErrAt = ts
 	case "message":
 		var msg struct {
-			Role       string          `json:"role"`
-			StopReason string          `json:"stopReason"`
-			Content    json.RawMessage `json:"content"`
+			Role         string          `json:"role"`
+			StopReason   string          `json:"stopReason"`
+			ErrorMessage string          `json:"errorMessage"`
+			Error        json.RawMessage `json:"error"`
+			Content      json.RawMessage `json:"content"`
 		}
 		if json.Unmarshal(row.Message, &msg) != nil {
 			return
 		}
 		if msg.Role == "toolResult" || msg.Role == "bashExecution" {
-			*hasOpenTurn = true
+			state.hasOpenTurn = true
 			return // strips toolResult, bashExecution, system, etc.
 		}
 		if msg.Role != "user" && msg.Role != "assistant" {
 			return // strips system, etc.
 		}
 		text, hasToolCall := inspectOMPContent(msg.Content, msg.Role == "user")
+		stopReason := ""
 		if msg.Role == "assistant" {
-			stopReason := strings.ToLower(strings.TrimSpace(msg.StopReason))
+			stopReason = strings.ToLower(strings.TrimSpace(msg.StopReason))
 			switch stopReason {
 			case "tooluse", "tool_use":
-				*hasOpenTurn = true
-			case "stop", "end_turn", "aborted", "error", "length":
-				*hasOpenTurn = false
+				state.hasOpenTurn = true
+			case "error":
+				state.hasOpenTurn = false
+				state.hasUnrecoveredErr = true
+				state.lastErr = adapters.ExtractSanitizedError(msg.Error, msg.ErrorMessage, "Agent turn failed")
+				state.lastErrAt = ts
+			case "stop", "end_turn", "aborted", "length":
+				state.hasOpenTurn = false
 			default:
-				*hasOpenTurn = hasToolCall || text == ""
+				state.hasOpenTurn = hasToolCall || text == ""
 			}
 		} else if text != "" {
-			*hasOpenTurn = true
+			state.hasOpenTurn = true
 		}
 		if text == "" {
 			return
 		}
+		if msg.Role == "user" || stopReason != "error" {
+			state.hasUnrecoveredErr = false
+			state.lastErr = ""
+			state.lastErrAt = 0
+		}
 		*seq++
-		ts := parseTimestamp(row.Timestamp, rec.UpdatedAt)
 		rec.Messages = append(rec.Messages, protocol.ContentMessage{
 			Seq:       *seq,
 			Role:      msg.Role,
