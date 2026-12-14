@@ -39,8 +39,10 @@ import {
   isNodeSelectable,
   isRolloutInProgress,
   isValidExternalHttpUrl,
+  mergeRolloutSnapshot,
   versionMatchesTarget,
   type FleetSelection,
+  type RolloutSnapshotSource,
 } from "../utils/systemUpdates.js";
 
 export type UpdateTab = "release" | "dev";
@@ -300,8 +302,22 @@ export function SystemUpdatesSection({
   onFleetUpdatedRef.current = onFleetUpdated;
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
-  const rolloutIdRef = useRef<string | null>(rollout?.rollout_id ?? null);
-  rolloutIdRef.current = rollout?.rollout_id ?? null;
+  const rolloutRef = useRef<FleetUpdateSnapshot | null>(rollout);
+  rolloutRef.current = rollout;
+  const submittingRef = useRef(false);
+
+  const applyRolloutSnapshot = useCallback(
+    (snap: FleetUpdateSnapshot, source: RolloutSnapshotSource) => {
+      const prevSnap = rolloutRef.current;
+      const merged = mergeRolloutSnapshot(prevSnap, snap, source);
+      if (prevSnap && merged.rollout_id !== prevSnap.rollout_id) {
+        setReconnectState({ phase: "idle" });
+      }
+      rolloutRef.current = merged;
+      setRollout((prev) => mergeRolloutSnapshot(prev, snap, source));
+    },
+    []
+  );
 
   const loadReleaseUpdates = useCallback(
     async (refresh = false) => {
@@ -319,12 +335,7 @@ export function SystemUpdatesSection({
         }));
         onReleaseStatusChangeRef.current?.(hasFleetUpdateAvailable(resp), resp);
         if (resp.active_rollout) {
-          setRollout((prev) => {
-            if (!prev || resp.active_rollout!.updated_at >= prev.updated_at) {
-              return resp.active_rollout!;
-            }
-            return prev;
-          });
+          applyRolloutSnapshot(resp.active_rollout, "poll");
         }
       } catch (e) {
         if (seq !== releaseReqSeqRef.current) return;
@@ -335,7 +346,7 @@ export function SystemUpdatesSection({
         }
       }
     },
-    [client]
+    [client, applyRolloutSnapshot]
   );
 
   const loadDevUpdates = useCallback(async () => {
@@ -351,12 +362,7 @@ export function SystemUpdatesSection({
         dev: defaultFleetSelection(resp),
       }));
       if (resp.active_rollout) {
-        setRollout((prev) => {
-          if (!prev || resp.active_rollout!.updated_at >= prev.updated_at) {
-            return resp.active_rollout!;
-          }
-          return prev;
-        });
+        applyRolloutSnapshot(resp.active_rollout, "poll");
       }
     } catch (e) {
       if (seq !== devReqSeqRef.current) return;
@@ -366,7 +372,7 @@ export function SystemUpdatesSection({
         setDevLoading(false);
       }
     }
-  }, [client]);
+  }, [client, applyRolloutSnapshot]);
 
   // Auto-fetch Release tab on open (Dev tab NEVER auto-fetches).
   useEffect(() => {
@@ -385,10 +391,7 @@ export function SystemUpdatesSection({
       .getFleetUpdateStatus()
       .then((snap) => {
         if (cancelled || !snap) return;
-        setRollout((prev) => {
-          if (!prev || snap.updated_at >= prev.updated_at) return snap;
-          return prev;
-        });
+        applyRolloutSnapshot(snap, "poll");
       })
       .catch(() => {
         // ignore transient status errors
@@ -396,26 +399,16 @@ export function SystemUpdatesSection({
     return () => {
       cancelled = true;
     };
-  }, [client]);
+  }, [client, applyRolloutSnapshot]);
 
   // Subscribe to live system.fleet_update WS events.
   useEffect(() => {
     return client.subscribeEvent((frame) => {
       const snap = extractFleetUpdateSnapshot(frame);
       if (!snap) return;
-      const isNewRollout =
-        rolloutIdRef.current !== null && rolloutIdRef.current !== snap.rollout_id;
-      if (isNewRollout) {
-        setReconnectState({ phase: "idle" });
-      }
-      setRollout((prev) => {
-        if (prev && prev.rollout_id === snap.rollout_id && prev.updated_at > snap.updated_at) {
-          return prev;
-        }
-        return snap;
-      });
+      applyRolloutSnapshot(snap, "ws");
     });
-  }, [client]);
+  }, [client, applyRolloutSnapshot]);
 
   // Poll /healthz + /api/system/version when Hub enters restarting state.
   const hubRestartKey =
@@ -456,16 +449,24 @@ export function SystemUpdatesSection({
           if (cancelled) return;
           if (versionMatchesTarget(ver, targetVersion, targetCommit, targetChannel)) {
             setReconnectState({ phase: "verified", version: ver });
-            setRollout((prev) => {
-              if (!prev || prev.rollout_id !== rolloutId) return prev;
+            const buildVerified = (prev: FleetUpdateSnapshot): FleetUpdateSnapshot => {
               const anyAgentFailed = prev.machines.some((m) => m.status === "failed");
+              const nowUnix = Math.max(prev.updated_at, Math.floor(Date.now() / 1000));
               return {
                 ...prev,
                 status: anyAgentFailed ? "failed" : "completed",
+                updated_at: nowUnix,
                 hub: prev.hub
-                  ? { ...prev.hub, status: "completed", error: "", updated_at: Math.floor(Date.now() / 1000) }
+                  ? { ...prev.hub, status: "completed", error: "", updated_at: nowUnix }
                   : prev.hub,
               };
+            };
+            if (rolloutRef.current && rolloutRef.current.rollout_id === rolloutId) {
+              rolloutRef.current = buildVerified(rolloutRef.current);
+            }
+            setRollout((prev) => {
+              if (!prev || prev.rollout_id !== rolloutId) return prev;
+              return buildVerified(prev);
             });
             onFleetUpdatedRef.current?.();
             void loadReleaseUpdates(true);
@@ -480,20 +481,28 @@ export function SystemUpdatesSection({
               version: ver,
               expectedVersion: targetVersion,
             });
-            setRollout((prev) => {
-              if (!prev || prev.rollout_id !== rolloutId) return prev;
+            const buildRollback = (prev: FleetUpdateSnapshot): FleetUpdateSnapshot => {
+              const nowUnix = Math.max(prev.updated_at, Math.floor(Date.now() / 1000));
               return {
                 ...prev,
                 status: "failed",
+                updated_at: nowUnix,
                 hub: prev.hub
                   ? {
                       ...prev.hub,
                       status: "failed",
                       error: `Reconnected on ${ver.version} instead of ${targetVersion} (automatic rollback suspected)`,
-                      updated_at: Math.floor(Date.now() / 1000),
+                      updated_at: nowUnix,
                     }
                   : prev.hub,
               };
+            };
+            if (rolloutRef.current && rolloutRef.current.rollout_id === rolloutId) {
+              rolloutRef.current = buildRollback(rolloutRef.current);
+            }
+            setRollout((prev) => {
+              if (!prev || prev.rollout_id !== rolloutId) return prev;
+              return buildRollback(prev);
             });
             onFleetUpdatedRef.current?.();
             void loadReleaseUpdates(true);
@@ -593,7 +602,13 @@ export function SystemUpdatesSection({
   );
 
   const handleStartFleetUpdate = async () => {
-    if (!activeData?.available || !activeData.manifest || selectedCount === 0 || rolloutRunning) {
+    if (
+      submittingRef.current ||
+      !activeData?.available ||
+      !activeData.manifest ||
+      selectedCount === 0 ||
+      rolloutRunning
+    ) {
       return;
     }
     if (!vault.isUnlocked()) {
@@ -601,6 +616,7 @@ export function SystemUpdatesSection({
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     setSubmitErr("");
     setReconnectState({ phase: "idle" });
@@ -616,10 +632,11 @@ export function SystemUpdatesSection({
         continueOnAgentError,
       });
       const snap = await client.startFleetUpdate(req);
-      setRollout(snap);
+      applyRolloutSnapshot(snap, "start");
     } catch (e) {
       setSubmitErr(e instanceof Error ? e.message : "Failed to start fleet update");
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -762,6 +779,7 @@ export function SystemUpdatesSection({
                   <button
                     type="button"
                     onClick={() => {
+                      rolloutRef.current = null;
                       setRollout(null);
                       setReconnectState({ phase: "idle" });
                     }}

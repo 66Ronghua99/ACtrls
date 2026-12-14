@@ -22,6 +22,7 @@ import {
   extractFleetUpdateSnapshot,
   groupReleaseCommits,
   hasFleetUpdateAvailable,
+  mergeRolloutSnapshot,
   versionMatchesTarget,
 } from "../utils/systemUpdates.js";
 
@@ -604,5 +605,230 @@ describe("System updates orchestration & Ed25519 signing helpers", () => {
         "dev"
       )
     ).toBe(true);
+  });
+
+  it("prevents HTTP 202 start responses from clobbering fresher live WebSocket rollout snapshots", () => {
+    const http202Initial: FleetUpdateSnapshot = {
+      rollout_id: "rollout_race1",
+      channel: "release",
+      version: "v0.2.0",
+      status: "running",
+      continue_on_agent_error: false,
+      started_at: 1796220000,
+      updated_at: 1796220000,
+      hub: {
+        role: "hub",
+        name: "Hub",
+        status: "pending",
+        previous_version: "v0.1.0",
+        target_version: "v0.2.0",
+        updated_at: 1796220000,
+      },
+      machines: [
+        {
+          role: "agent",
+          machine_id: "m-mac",
+          name: "MacBook Pro",
+          status: "pending",
+          previous_version: "v0.1.0",
+          target_version: "v0.2.0",
+          updated_at: 1796220000,
+        },
+      ],
+    };
+
+    // Baseline: accepts initial HTTP 202 when there is no prior snapshot.
+    expect(mergeRolloutSnapshot(null, http202Initial, "start")).toEqual(http202Initial);
+
+    // Fast WS terminal failure arrives in the same second before HTTP 202 resolves.
+    const wsFastFailure: FleetUpdateSnapshot = {
+      ...http202Initial,
+      status: "aborted",
+      hub: {
+        ...http202Initial.hub!,
+        status: "skipped",
+        error: "skipped because 1 agent update(s) failed",
+      },
+      machines: [
+        {
+          ...http202Initial.machines[0],
+          status: "failed",
+          error: "ERR_UPDATE_NOT_SUPPORTED: service not installed",
+        },
+      ],
+    };
+    expect(mergeRolloutSnapshot(wsFastFailure, http202Initial, "start")).toEqual(wsFastFailure);
+
+    // Fast WS restarting_hub arrives before HTTP 202 resolves (must not cancel reconnect loop).
+    const wsRestartingHub: FleetUpdateSnapshot = {
+      ...http202Initial,
+      status: "restarting_hub",
+      hub: {
+        ...http202Initial.hub!,
+        status: "restarting",
+      },
+      machines: [
+        {
+          ...http202Initial.machines[0],
+          status: "restarting",
+        },
+      ],
+    };
+    expect(mergeRolloutSnapshot(wsRestartingHub, http202Initial, "start")).toEqual(wsRestartingHub);
+
+    // WS mid-flight downloading arrives before HTTP 202 resolves.
+    const wsDownloading: FleetUpdateSnapshot = {
+      ...http202Initial,
+      machines: [
+        {
+          ...http202Initial.machines[0],
+          status: "downloading",
+        },
+      ],
+    };
+    expect(mergeRolloutSnapshot(wsDownloading, http202Initial, "start")).toEqual(wsDownloading);
+  });
+
+  it("prevents same-second status/updates polls and stale WS frames from regressing rollout or node progress", () => {
+    const baseTime = 1796220010;
+    const makeSnap = (
+      status: FleetUpdateSnapshot["status"],
+      agentStatus: string,
+      hubStatus: string,
+      updatedAt = baseTime,
+      error?: string
+    ): FleetUpdateSnapshot => ({
+      rollout_id: "rollout_same_sec",
+      channel: "release",
+      version: "v0.2.0",
+      status,
+      continue_on_agent_error: true,
+      started_at: baseTime,
+      updated_at: updatedAt,
+      hub: {
+        role: "hub",
+        name: "Hub",
+        status: hubStatus,
+        previous_version: "v0.1.0",
+        target_version: "v0.2.0",
+        updated_at: updatedAt,
+      },
+      machines: [
+        {
+          role: "agent",
+          machine_id: "m-mac",
+          name: "MacBook Pro",
+          status: agentStatus,
+          previous_version: "v0.1.0",
+          target_version: "v0.2.0",
+          ...(error ? { error } : {}),
+          updated_at: updatedAt,
+        },
+      ],
+    });
+
+    const pendingSnap = makeSnap("running", "pending", "pending");
+    const downloadingSnap = makeSnap("running", "downloading", "pending");
+    const verifyingSnap = makeSnap("running", "verifying", "pending");
+    const restartingAgentSnap = makeSnap("running", "restarting", "pending");
+    const restartingHubSnap = makeSnap("restarting_hub", "restarting", "restarting");
+    const localVerifiedCompleted = makeSnap("completed", "restarting", "completed", baseTime + 5);
+    const localRollbackFailed = makeSnap("failed", "restarting", "failed", baseTime + 5);
+
+    // Same-second stale poll must not regress per-node status (downloading -> pending).
+    expect(mergeRolloutSnapshot(downloadingSnap, pendingSnap, "poll")).toEqual(downloadingSnap);
+
+    // Same-second stale WS must not regress per-node status (restarting -> pending).
+    expect(mergeRolloutSnapshot(restartingAgentSnap, pendingSnap, "ws")).toEqual(restartingAgentSnap);
+
+    // Same-second stale poll must not regress rollout status (restarting_hub -> running).
+    expect(mergeRolloutSnapshot(restartingHubSnap, downloadingSnap, "poll")).toEqual(restartingHubSnap);
+
+    // Post-reconnect terminal states must never regress back to restarting_hub even if poll/WS has later timestamp.
+    const lateRestartingHub = makeSnap("restarting_hub", "restarting", "restarting", baseTime + 10);
+    expect(mergeRolloutSnapshot(localVerifiedCompleted, lateRestartingHub, "poll")).toEqual(
+      localVerifiedCompleted
+    );
+    expect(mergeRolloutSnapshot(localRollbackFailed, lateRestartingHub, "ws")).toEqual(
+      localRollbackFailed
+    );
+
+    // Same-second poll that strictly advances node or rollout rank IS accepted.
+    expect(mergeRolloutSnapshot(downloadingSnap, restartingAgentSnap, "poll")).toEqual(
+      restartingAgentSnap
+    );
+    expect(mergeRolloutSnapshot(restartingAgentSnap, restartingHubSnap, "poll")).toEqual(
+      restartingHubSnap
+    );
+
+    // Same-second WS with equal rank (downloading -> verifying) advances cleanly, while redundant poll keeps prev.
+    expect(mergeRolloutSnapshot(downloadingSnap, verifyingSnap, "ws")).toEqual(verifyingSnap);
+    expect(mergeRolloutSnapshot(verifyingSnap, downloadingSnap, "poll")).toEqual(verifyingSnap);
+  });
+
+  it("replaces snapshots for genuinely newer rollout_ids while blocking older background polls", () => {
+    const rollout1Completed: FleetUpdateSnapshot = {
+      rollout_id: "rollout_1",
+      channel: "release",
+      version: "v0.2.0",
+      status: "completed",
+      continue_on_agent_error: true,
+      started_at: 1796220000,
+      updated_at: 1796220010,
+      machines: [
+        {
+          role: "agent",
+          machine_id: "m-mac",
+          name: "MacBook Pro",
+          status: "completed",
+          updated_at: 1796220010,
+        },
+      ],
+    };
+
+    const rollout2Running: FleetUpdateSnapshot = {
+      rollout_id: "rollout_2",
+      channel: "release",
+      version: "v0.2.1",
+      status: "running",
+      continue_on_agent_error: true,
+      started_at: 1796220020,
+      updated_at: 1796220020,
+      machines: [
+        {
+          role: "agent",
+          machine_id: "m-mac",
+          name: "MacBook Pro",
+          status: "pending",
+          updated_at: 1796220020,
+        },
+      ],
+    };
+
+    // Newer rollout_id accepted from start, ws, and poll.
+    expect(mergeRolloutSnapshot(rollout1Completed, rollout2Running, "start")).toEqual(
+      rollout2Running
+    );
+    expect(mergeRolloutSnapshot(rollout1Completed, rollout2Running, "ws")).toEqual(rollout2Running);
+    expect(mergeRolloutSnapshot(rollout1Completed, rollout2Running, "poll")).toEqual(
+      rollout2Running
+    );
+
+    // Delayed background poll or stale WS for older rollout_1 must NOT clobber active rollout_2.
+    expect(mergeRolloutSnapshot(rollout2Running, rollout1Completed, "poll")).toEqual(
+      rollout2Running
+    );
+    expect(mergeRolloutSnapshot(rollout2Running, rollout1Completed, "ws")).toEqual(rollout2Running);
+
+    // Same-second back-to-back rollouts: start and ws accept rollout_2, but ambiguous same-second poll cannot clobber rollout_2 back to rollout_1.
+    const sameSecRollout1: FleetUpdateSnapshot = {
+      ...rollout1Completed,
+      started_at: 1796220020,
+      updated_at: 1796220020,
+      status: "failed",
+    };
+    expect(mergeRolloutSnapshot(sameSecRollout1, rollout2Running, "start")).toEqual(rollout2Running);
+    expect(mergeRolloutSnapshot(sameSecRollout1, rollout2Running, "ws")).toEqual(rollout2Running);
+    expect(mergeRolloutSnapshot(rollout2Running, sameSecRollout1, "poll")).toEqual(rollout2Running);
   });
 });

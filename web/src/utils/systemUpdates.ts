@@ -3,6 +3,7 @@ import {
   ActionSelfUpdate,
   EventFleetUpdateProgress,
   type FleetMachineCommand,
+  type FleetNodeProgress,
   type FleetUpdateRequest,
   type FleetUpdateSnapshot,
   type ReleaseCommit,
@@ -15,6 +16,8 @@ import {
   type VaultKeyManager,
   type WireFrame,
 } from "@actrls/protocol";
+
+export type RolloutSnapshotSource = "start" | "ws" | "poll";
 
 export interface GroupedCommits {
   feat: ReleaseCommit[];
@@ -107,6 +110,144 @@ export function formatTargetSummary(selectHub: boolean, machineCount: number): s
 
 export function isRolloutInProgress(snap: FleetUpdateSnapshot | null | undefined): boolean {
   return Boolean(snap && (snap.status === "running" || snap.status === "restarting_hub"));
+}
+
+function rolloutStatusRank(status: string): number {
+  switch (status) {
+    case "running":
+      return 1;
+    case "restarting_hub":
+      return 2;
+    case "completed":
+    case "failed":
+    case "aborted":
+      return 3;
+    default:
+      return 0;
+  }
+}
+
+function nodeStatusRank(status: string): number {
+  switch (status) {
+    case "pending":
+    case "queued":
+      return 1;
+    case "downloading":
+    case "updating":
+    case "verifying":
+      return 2;
+    case "restarting":
+      return 3;
+    case "completed":
+    case "failed":
+    case "skipped":
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+function fleetNodeKey(node: FleetNodeProgress): string {
+  return node.machine_id || node.name;
+}
+
+/**
+ * Monotonically merges an incoming FleetUpdateSnapshot onto the current snapshot.
+ *
+ * Guarantees:
+ * - Initial HTTP 202 ("start") responses never overwrite an existing snapshot with the
+ *   same rollout_id (preventing races against fast WS transitions or polls).
+ * - For the same rollout_id, rollout lifecycle rank and per-node progress ranks never
+ *   regress, even when multiple transitions occur within the same Unix second.
+ * - Genuinely newer rollout_ids replace previous snapshots cleanly, while stale
+ *   background polls for an older rollout_id cannot clobber a newer rollout.
+ */
+export function mergeRolloutSnapshot(
+  prev: FleetUpdateSnapshot | null | undefined,
+  next: FleetUpdateSnapshot,
+  source: RolloutSnapshotSource
+): FleetUpdateSnapshot {
+  if (!prev) {
+    return next;
+  }
+
+  if (prev.rollout_id !== next.rollout_id) {
+    if (source === "start") {
+      return next;
+    }
+    if (next.started_at > prev.started_at) {
+      return next;
+    }
+    if (next.started_at < prev.started_at) {
+      return prev;
+    }
+    if (source === "ws") {
+      return next;
+    }
+    return next.updated_at > prev.updated_at ? next : prev;
+  }
+
+  if (source === "start") {
+    return prev;
+  }
+
+  const prevRolloutRank = rolloutStatusRank(prev.status);
+  const nextRolloutRank = rolloutStatusRank(next.status);
+  if (nextRolloutRank < prevRolloutRank) {
+    return prev;
+  }
+  let advanced = nextRolloutRank > prevRolloutRank;
+
+  if (prev.hub) {
+    if (!next.hub) {
+      return prev;
+    }
+    const prevHubRank = nodeStatusRank(prev.hub.status);
+    const nextHubRank = nodeStatusRank(next.hub.status);
+    if (nextHubRank < prevHubRank) {
+      return prev;
+    }
+    if (nextHubRank > prevHubRank) {
+      advanced = true;
+    }
+  } else if (next.hub) {
+    advanced = true;
+  }
+
+  const nextMachinesByKey = new Map<string, FleetNodeProgress>();
+  for (const m of next.machines) {
+    nextMachinesByKey.set(fleetNodeKey(m), m);
+  }
+  for (const pm of prev.machines) {
+    const nm = nextMachinesByKey.get(fleetNodeKey(pm));
+    if (!nm) {
+      return prev;
+    }
+    const prevRank = nodeStatusRank(pm.status);
+    const nextRank = nodeStatusRank(nm.status);
+    if (nextRank < prevRank) {
+      return prev;
+    }
+    if (nextRank > prevRank) {
+      advanced = true;
+    }
+  }
+  if (next.machines.length > prev.machines.length) {
+    advanced = true;
+  }
+
+  if (advanced) {
+    return next;
+  }
+
+  if (next.updated_at < prev.updated_at) {
+    return prev;
+  }
+  if (next.updated_at > prev.updated_at) {
+    return next;
+  }
+
+  return source === "ws" ? next : prev;
 }
 
 export function extractFleetUpdateSnapshot(frame: WireFrame): FleetUpdateSnapshot | null {
