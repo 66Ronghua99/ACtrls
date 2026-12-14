@@ -294,9 +294,18 @@ export function ProjectDetailView({
                     </div>
                     <div className="flex items-center gap-2 min-w-0 pl-0.5">
                       <StatusDot session={s} />
-                      <span className="text-xs text-zinc-400 truncate">
-                        {s.preview || "No assistant reply yet"}
-                      </span>
+                      {s.status === "error" && s.last_error ? (
+                        <span
+                          title={s.last_error}
+                          className="text-xs text-rose-300/90 truncate font-mono"
+                        >
+                          {s.last_error}
+                        </span>
+                      ) : (
+                        <span className="text-xs text-zinc-400 truncate">
+                          {s.preview || "No assistant reply yet"}
+                        </span>
+                      )}
                     </div>
                   </button>
                   <button

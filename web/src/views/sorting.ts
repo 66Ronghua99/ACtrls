@@ -10,12 +10,12 @@ export function sessionCompositeKey(
 }
 
 export function recencyTimestamp(s: SessionSummary): number {
-  return Math.max(s.last_completed_at ?? 0, s.running_since ?? 0);
+  return Math.max(s.last_completed_at ?? 0, s.running_since ?? 0, s.last_error_at ?? 0);
 }
 
 /**
  * Returns true if the session should appear in the default active lists:
- * pinned, running, waiting_input, unread, or active within the last 30 days.
+ * pinned, running, waiting_input, error, unread, or active within the last 30 days.
  */
 export function isSessionActiveInWindow(
   s: SessionSummary,
@@ -26,6 +26,7 @@ export function isSessionActiveInWindow(
     s.pinned ||
     s.status === "running" ||
     s.status === "waiting_input" ||
+    s.status === "error" ||
     s.has_unread
   ) {
     return true;
@@ -36,10 +37,11 @@ export function isSessionActiveInWindow(
 
 function priorityRank(s: SessionSummary): number {
   if (s.status === "waiting_input") return 0;
-  if (s.has_unread && s.status === "idle") return 1;
-  if (s.status === "running") return 2;
-  if (s.has_unread) return 3;
-  return 4;
+  if (s.status === "error") return 1;
+  if (s.has_unread && s.status === "idle") return 2;
+  if (s.status === "running") return 3;
+  if (s.has_unread) return 4;
+  return 5;
 }
 
 export function sortSessionsByPriority(list: SessionSummary[]): SessionSummary[] {
@@ -65,14 +67,17 @@ export function sortSessionsByRecency(list: SessionSummary[]): SessionSummary[] 
 
 /**
  * Actionable Inbox contains ONLY human-initiated (non-automated) sessions
- * that need input, have unread replies, or are actively running.
+ * that need input, encountered an error, have unread replies, or are actively running.
  */
 export function filterActionableInbox(list: SessionSummary[]): SessionSummary[] {
   return sortSessionsByPriority(
     list.filter(
       (s) =>
         !s.is_automated &&
-        (s.has_unread || s.status === "running" || s.status === "waiting_input")
+        (s.has_unread ||
+          s.status === "running" ||
+          s.status === "waiting_input" ||
+          s.status === "error")
     )
   );
 }
@@ -99,6 +104,7 @@ export interface ProjectGroup {
   unreadCount: number;
   runningCount: number;
   waitingCount: number;
+  errorCount: number;
   latestActivityAt: number;
 }
 
@@ -149,6 +155,7 @@ export function groupProjectsForMachine(
       unreadCount: human.filter((s) => s.has_unread).length,
       runningCount: human.filter((s) => s.status === "running").length,
       waitingCount: human.filter((s) => s.status === "waiting_input").length,
+      errorCount: human.filter((s) => s.status === "error").length,
       latestActivityAt: human.length > 0 ? recencyTimestamp(human[0]) : 0,
     });
   }

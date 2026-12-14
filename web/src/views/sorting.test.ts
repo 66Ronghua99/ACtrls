@@ -48,15 +48,17 @@ const base = (over: Partial<SessionSummary>): SessionSummary => ({
 });
 
 describe("Inbox & priority sorting", () => {
-  it("excludes unchanged idle sessions from Actionable Inbox", () => {
+  it("includes human error sessions right after waiting_input in Actionable Inbox and excludes automated errors", () => {
     const sessions = [
       base({ session_id: "unchanged", has_unread: false, status: "idle" }),
       base({ session_id: "done", has_unread: true, status: "idle" }),
       base({ session_id: "running", has_unread: false, status: "running" }),
+      base({ session_id: "errored", has_unread: false, status: "error", last_error: "EOF" }),
+      base({ session_id: "auto-errored", has_unread: false, status: "error", is_automated: true }),
       base({ session_id: "waiting", has_unread: true, status: "waiting_input" }),
     ];
     const inbox = filterActionableInbox(sessions);
-    expect(inbox.map((s) => s.session_id)).toEqual(["waiting", "done", "running"]);
+    expect(inbox.map((s) => s.session_id)).toEqual(["waiting", "errored", "done", "running"]);
   });
 
   it("places unchanged sessions last in Machine Tree", () => {
@@ -67,19 +69,19 @@ describe("Inbox & priority sorting", () => {
     expect(sorted[0].session_id).toBe("unread-old");
   });
 
-  it("orders waiting_input > unread idle > running > unread error > unchanged idle", () => {
+  it("orders waiting_input > error > unread idle > running > unchanged idle", () => {
     const sorted = sortSessionsByPriority([
       base({ session_id: "idle-read", has_unread: false, status: "idle", last_completed_at: 500 }),
-      base({ session_id: "err-unread", has_unread: true, status: "error", last_completed_at: 400 }),
+      base({ session_id: "err-read", has_unread: false, status: "error", last_completed_at: 400 }),
       base({ session_id: "running", has_unread: false, status: "running", running_since: 300 }),
       base({ session_id: "idle-unread", has_unread: true, status: "idle", last_completed_at: 200 }),
       base({ session_id: "waiting", has_unread: false, status: "waiting_input", last_completed_at: 100 }),
     ]);
     expect(sorted.map((s) => s.session_id)).toEqual([
       "waiting",
+      "err-read",
       "idle-unread",
       "running",
-      "err-unread",
       "idle-read",
     ]);
   });
@@ -165,19 +167,21 @@ describe("A2A filtering, project grouping, and time-first sorting", () => {
     expect(inbox.map((s) => s.session_id)).toEqual(["human-unread"]);
   });
 
-  it("groups projects by machine and sorts recent sessions strictly by recency across all agents", () => {
+  it("groups projects by machine, counts human error sessions, and sorts recent sessions strictly by recency across all agents", () => {
     const sessions = [
       base({ project_id: "p1", project_name: "ACtrls", agent_type: "codex", session_id: "c1", last_completed_at: 100 }),
-      base({ project_id: "p1", project_name: "ACtrls", agent_type: "agy", session_id: "a1", last_completed_at: 300 }),
+      base({ project_id: "p1", project_name: "ACtrls", agent_type: "agy", session_id: "a1", status: "error", last_error: "EOF", last_completed_at: 300 }),
       base({ project_id: "p1", project_name: "ACtrls", agent_type: "kimi-code", session_id: "k1", last_completed_at: 200 }),
-      base({ project_id: "p1", project_name: "ACtrls", agent_type: "codex", session_id: "a2a", is_automated: true, last_completed_at: 999 }),
+      base({ project_id: "p1", project_name: "ACtrls", agent_type: "codex", session_id: "a2a", status: "error", is_automated: true, last_completed_at: 999 }),
       base({ project_id: "p2", project_name: "AutoOnly", agent_type: "codex", session_id: "auto2", is_automated: true, last_completed_at: 900 }),
     ];
     const groups = groupProjectsForMachine(sessions, "m1");
     expect(groups.map((g) => g.projectId)).toEqual(["p1", "p2"]);
     expect(groups[0].recentSessions.map((s) => s.session_id)).toEqual(["a1", "k1", "c1"]);
+    expect(groups[0].errorCount).toBe(1);
     expect(groups[0].automatedSessions.map((s) => s.session_id)).toEqual(["a2a"]);
     expect(groups[1].recentSessions).toEqual([]);
+    expect(groups[1].errorCount).toBe(0);
   });
 
   it("filters project history by agent and keeps automated hidden by default", () => {
@@ -283,6 +287,7 @@ describe("30-day active window filtering", () => {
     expect(isSessionActiveInWindow(base({ last_completed_at: staleTs, pinned: true }), nowSec)).toBe(true);
     expect(isSessionActiveInWindow(base({ last_completed_at: staleTs, status: "running" }), nowSec)).toBe(true);
     expect(isSessionActiveInWindow(base({ last_completed_at: staleTs, status: "waiting_input" }), nowSec)).toBe(true);
+    expect(isSessionActiveInWindow(base({ last_completed_at: staleTs, status: "error" }), nowSec)).toBe(true);
     expect(isSessionActiveInWindow(base({ last_completed_at: staleTs, has_unread: true }), nowSec)).toBe(true);
   });
 

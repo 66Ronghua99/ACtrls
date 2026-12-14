@@ -91,6 +91,8 @@ import {
   type ComposerImageDraft,
 } from "../utils/imageAttachment.js";
 import { formatRelativeTime, sessionCompositeKey } from "./sorting.js";
+import { computeStallState } from "../utils/stallDetection.js";
+import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
 
 const TMUX_QUICK_KEYS = ["y", "n", "Enter", "C-c"] as const;
 const BOTTOM_STICKY_PX = 100;
@@ -212,6 +214,14 @@ export function SessionChatView({
   );
   const [pendingInteractions, setPendingInteractions] = useState<PendingInteraction[]>([]);
   const [liveActivity, setLiveActivity] = useState<LiveActivity | null>(null);
+  const [liveError, setLiveError] = useState<{ message: string; at?: number } | null>(null);
+  const [dismissedErrorKey, setDismissedErrorKey] = useState("");
+  const [lastSignalAtSec, setLastSignalAtSec] = useState<number>(() =>
+    session.status === "running"
+      ? session.last_activity_at || session.running_since || Math.floor(Date.now() / 1000)
+      : 0
+  );
+  const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
   const [streamingMarkdown, setStreamingMarkdown] = useState("");
   const [availableCommands, setAvailableCommands] = useState<SlashCommand[]>([]);
   const [activeSlash, setActiveSlash] = useState<ActiveSlashTrigger | null>(null);
@@ -495,7 +505,27 @@ export function SessionChatView({
       if (!resp.error && resp.payload) {
         setLiveConfig(resp.payload.config);
         setPendingInteractions(resp.payload.pending_interactions ?? []);
-        setLiveActivity(resp.payload.activity ?? null);
+        const act = resp.payload.activity ?? null;
+        if (act?.phase === "error") {
+          setLiveActivity(null);
+          setLiveError({
+            message: resp.payload.last_error || act.label || "Agent turn failed",
+            at: resp.payload.last_error_at || act.updated_at,
+          });
+        } else {
+          setLiveActivity(act && act.phase !== "idle" ? act : null);
+          if (resp.payload.last_error) {
+            setLiveError({
+              message: resp.payload.last_error,
+              at: resp.payload.last_error_at,
+            });
+          } else if (resp.payload.status !== "error") {
+            setLiveError(null);
+          }
+        }
+        if (act?.updated_at && act.updated_at > 0) {
+          setLastSignalAtSec((prev) => Math.max(prev, act.updated_at));
+        }
         setStreamingMarkdown(resp.payload.streaming_markdown ?? "");
         if (Array.isArray(resp.payload.available_commands)) {
           setAvailableCommands(resp.payload.available_commands);
@@ -549,6 +579,14 @@ export function SessionChatView({
     setLiveConfig(initialConfigFromSummary(session));
     setPendingInteractions([]);
     setLiveActivity(null);
+    setLiveError(null);
+    setDismissedErrorKey("");
+    setLastSignalAtSec(
+      session.status === "running"
+        ? session.last_activity_at || session.running_since || Math.floor(Date.now() / 1000)
+        : 0
+    );
+    setNowSec(Math.floor(Date.now() / 1000));
     setStreamingMarkdown("");
     setAvailableCommands([]);
     setActiveSlash(null);
@@ -587,9 +625,23 @@ export function SessionChatView({
       ...(session.effort ? { current_effort: session.effort } : {}),
       ...(session.agent_mode ? { current_agent_mode: session.agent_mode } : {}),
     }));
-    if (session.status === "idle" || session.status === "error") {
+    if (session.status === "idle") {
       setStreamingMarkdown("");
       setLiveActivity(null);
+      setLiveError(null);
+      setLastSignalAtSec(0);
+    } else if (session.status === "error") {
+      setStreamingMarkdown("");
+      setLiveActivity(null);
+      setLastSignalAtSec(0);
+    } else if (session.status === "running") {
+      setLiveError(null);
+      setDismissedErrorKey("");
+      const candidate = session.last_activity_at || session.running_since || 0;
+      setLastSignalAtSec((prev) => {
+        if (candidate > 0) return Math.max(prev, candidate);
+        return prev > 0 ? prev : Math.floor(Date.now() / 1000);
+      });
     }
   }, [
     session.permission_mode,
@@ -597,6 +649,8 @@ export function SessionChatView({
     session.effort,
     session.agent_mode,
     session.status,
+    session.last_activity_at,
+    session.running_since,
   ]);
 
   // Subscribe to real-time interaction & streaming events for this session.
@@ -645,12 +699,27 @@ export function SessionChatView({
           return;
         }
         if (ev.activity) {
-          setLiveActivity(ev.activity.phase === "idle" ? null : ev.activity);
+          if (ev.activity.phase === "error") {
+            setLiveActivity(null);
+            setLiveError({
+              message: ev.activity.label || "Agent turn failed",
+              at: ev.activity.updated_at || Math.floor(Date.now() / 1000),
+            });
+          } else {
+            setLiveActivity(ev.activity.phase === "idle" ? null : ev.activity);
+            if (ev.activity.phase !== "idle") {
+              setLiveError(null);
+              setLastSignalAtSec(Math.floor(Date.now() / 1000));
+            }
+          }
         }
         if (ev.reset_stream) {
           setStreamingMarkdown("");
         } else if (typeof ev.streaming_markdown === "string") {
           setStreamingMarkdown(ev.streaming_markdown);
+          if (ev.streaming_markdown.length > 0) {
+            setLastSignalAtSec(Math.floor(Date.now() / 1000));
+          }
         }
         if (Array.isArray(ev.available_commands)) {
           setAvailableCommands(ev.available_commands);
@@ -671,6 +740,31 @@ export function SessionChatView({
     session.preview,
     syncGeneration,
   ]);
+
+  // Reset silence clock when new messages arrive for the active running session.
+  const prevMsgSigRef = useRef<string>("");
+  useEffect(() => {
+    const lastSeq = messages.length > 0 ? messages[messages.length - 1].seq : 0;
+    const sig = `${sessionKey}:${messages.length}:${lastSeq}:${session.content_hash ?? ""}`;
+    if (prevMsgSigRef.current && prevMsgSigRef.current.startsWith(`${sessionKey}:`) && prevMsgSigRef.current !== sig) {
+      if (session.status === "running") {
+        setLastSignalAtSec(Math.floor(Date.now() / 1000));
+      }
+    }
+    prevMsgSigRef.current = sig;
+  }, [messages, session.content_hash, session.status, sessionKey]);
+
+  // Lightweight 1s silence timer while running and not awaiting user input.
+  useEffect(() => {
+    if (session.status !== "running" || pendingInteractions.length > 0) {
+      return;
+    }
+    setNowSec(Math.floor(Date.now() / 1000));
+    const timer = setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [session.status, pendingInteractions.length]);
 
   // Auto-scroll to bottom on initial load (instant) and on new messages / streaming updates (if near bottom).
   useLayoutEffect(() => {
@@ -1266,6 +1360,9 @@ export function SessionChatView({
         setActiveSlash(null);
         setPendingRewind(null);
         setUndoRestoreCheckpointId(null);
+        setLiveError(null);
+        setDismissedErrorKey("");
+        setLastSignalAtSec(Math.floor(Date.now() / 1000));
         isNearBottomRef.current = true;
         if (resp.payload?.rebound_session_id && resp.payload.summary) {
           onSessionRebound?.(sentSessionKey, resp.payload.summary);
@@ -1477,6 +1574,47 @@ export function SessionChatView({
     session.status === "running" ||
     session.status === "waiting_input" ||
     pendingInteractions.length > 0;
+
+  const effectiveErrorMsg =
+    session.status === "error"
+      ? session.last_error ||
+        liveError?.message ||
+        "The agent stopped unexpectedly due to a network or runtime error."
+      : liveError?.message || "";
+  const effectiveErrorAt =
+    session.status === "error"
+      ? session.last_error_at || liveError?.at
+      : liveError?.at;
+  const errorInstanceKey = `${sessionKey}:${effectiveErrorAt ?? 0}:${effectiveErrorMsg}`;
+  const showTerminalError =
+    !isActiveTurn &&
+    (session.status === "error" || Boolean(liveError?.message)) &&
+    dismissedErrorKey !== errorInstanceKey;
+
+  const stallState = useMemo(
+    () =>
+      computeStallState({
+        status: session.status,
+        hasPendingInteractions: pendingInteractions.length > 0,
+        lastSignalAtSec,
+        nowSec,
+      }),
+    [session.status, pendingInteractions.length, lastSignalAtSec, nowSec]
+  );
+
+  const handleRecoverContinue = useCallback(() => {
+    const nextVal = input.trim() === "" ? "Continue" : input;
+    if (nextVal !== input) {
+      setInput(nextVal);
+    }
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextVal.length, nextVal.length);
+      }
+    });
+  }, [input]);
 
   return (
     <div className="flex flex-col h-dvh md:h-full bg-[#090A0D]">
@@ -2081,13 +2219,18 @@ export function SessionChatView({
             </div>
           )}
 
-          {/* Lightweight single-line live activity bar */}
-          {liveActivity && liveActivity.phase !== "idle" && pendingInteractions.length === 0 && (
-            <div className="flex items-center gap-1.5 px-1 text-[11.5px] text-zinc-400">
-              <Loader2 className="h-3 w-3 animate-spin text-sky-400 shrink-0" />
-              <span className="truncate">{liveActivity.label || "Working..."}</span>
-            </div>
-          )}
+          <SessionAlertBanners
+            showTerminalError={showTerminalError}
+            errorMessage={effectiveErrorMsg}
+            errorAt={effectiveErrorAt}
+            onContinue={handleRecoverContinue}
+            onDismissError={() => setDismissedErrorKey(errorInstanceKey)}
+            hasPendingInteractions={pendingInteractions.length > 0}
+            liveActivity={liveActivity}
+            stallState={stallState}
+            abortBusy={abortBusy}
+            onAbort={() => void abortRun()}
+          />
 
           {/* Structured approval / ask_user_question card (always visible without scrolling) */}
           {pendingInteractions.length > 0 && (
