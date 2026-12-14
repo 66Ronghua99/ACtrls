@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/cory/actrls/internal/version"
 )
 
 type kvList []string
@@ -142,6 +144,7 @@ Commands:
   task complete --summary <text> [--deliverable k=v]...
 
   worktree list [--project <path>]
+  version
 
 Note: Privileged admin operations (trusting bots, cancelling/retrying/purging tasks,
 editing MEMORY.md, cleaning worktrees) require Owner Ed25519 sign-off in Web UI
@@ -188,12 +191,22 @@ func main() {
 	tokenFile := globalFS.String("token-file", strings.TrimSpace(os.Getenv("ACTRL_RUN_TOKEN_FILE")), "Path to Bot run token file")
 	token := globalFS.String("token", strings.TrimSpace(os.Getenv("ACTRL_RUN_TOKEN")), "Bot run token")
 	asJSON := globalFS.Bool("json", false, "JSON output")
+	showVersion := globalFS.Bool("version", false, "Print version information")
 	globalFS.Usage = usage
 
 	if err := globalFS.Parse(os.Args[1:]); err != nil {
 		os.Exit(2)
 	}
 	args := globalFS.Args()
+	if *showVersion || (len(args) >= 1 && args[0] == "version") {
+		if *asJSON {
+			b, _ := json.MarshalIndent(version.Current(), "", "  ")
+			fmt.Println(string(b))
+		} else {
+			fmt.Println(version.Current().String())
+		}
+		return
+	}
 	if len(args) < 2 {
 		usage()
 		os.Exit(2)

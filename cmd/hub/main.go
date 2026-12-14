@@ -20,21 +20,24 @@ import (
 	"github.com/cory/actrls/internal/hub/relay"
 	"github.com/cory/actrls/internal/hub/store"
 	"github.com/cory/actrls/internal/hub/webui"
+	"github.com/cory/actrls/internal/version"
 )
 
 const alertNotifyTimeout = 15 * time.Second
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatalf("usage: hub <init|serve> [flags]")
+		log.Fatalf("usage: hub <init|serve|version> [flags]")
 	}
 	switch os.Args[1] {
 	case "init":
 		runInit(os.Args[2:])
 	case "serve":
 		runServe(os.Args[2:])
+	case "version", "--version", "-version":
+		fmt.Println(version.Current().String())
 	default:
-		log.Fatalf("unknown subcommand %q (expected init or serve)", os.Args[1])
+		log.Fatalf("unknown subcommand %q (expected init, serve, or version)", os.Args[1])
 	}
 }
 

@@ -553,3 +553,197 @@ func TestTaskHubActionClassification(t *testing.T) {
 		}
 	}
 }
+
+func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
+	if !IsControlWriteAction(ActionSelfUpdate) {
+		t.Fatalf("expected %s to require signed write", ActionSelfUpdate)
+	}
+	if IsControlWriteAction(ActionHubSelfUpdate) {
+		t.Fatalf("expected %s to be hub-verified rather than an agent machine RPC write", ActionHubSelfUpdate)
+	}
+
+	req := SelfUpdateRequest{
+		Channel:  "release",
+		Version:  "v0.2.0",
+		Commit:   "5026a8b91234567890abcdef1234567890abcdef",
+		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz",
+		SHA256:   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}
+	rawReq, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal SelfUpdateRequest: %v", err)
+	}
+
+	var decodedReq SelfUpdateRequest
+	if err := json.Unmarshal(rawReq, &decodedReq); err != nil {
+		t.Fatalf("unmarshal SelfUpdateRequest: %v", err)
+	}
+	if decodedReq != req {
+		t.Fatalf("SelfUpdateRequest round-trip mismatch: got %+v, want %+v", decodedReq, req)
+	}
+
+	agentEnv := SignedWriteEnvelope{
+		ReqID:     "req-su-1",
+		MachineID: "m-01",
+		Action:    ActionSelfUpdate,
+		IssuedAt:  1796220100,
+		Nonce:     "nonce-su-1",
+		Payload:   rawReq,
+		OwnerSig:  "sig-agent",
+	}
+	canonAgent, err := CanonicalWriteBytes(agentEnv)
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(self_update): %v", err)
+	}
+	wantAgent := `{"action":"self_update","issued_at":1796220100,"machine_id":"m-01","nonce":"nonce-su-1","payload":{"asset_url":"https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","version":"v0.2.0"},"req_id":"req-su-1"}`
+	if string(canonAgent) != wantAgent {
+		t.Fatalf("canonical self_update mismatch:\ngot:  %s\nwant: %s", string(canonAgent), wantAgent)
+	}
+
+	hubReq := SelfUpdateRequest{
+		Channel:  "release",
+		Version:  "v0.2.0",
+		Commit:   "5026a8b91234567890abcdef1234567890abcdef",
+		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+		SHA256:   "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+	}
+	rawHubReq, err := json.Marshal(hubReq)
+	if err != nil {
+		t.Fatalf("marshal hub SelfUpdateRequest: %v", err)
+	}
+	hubEnv := SignedWriteEnvelope{
+		ReqID:     "req-hub-1",
+		MachineID: "hub",
+		Action:    ActionHubSelfUpdate,
+		IssuedAt:  1796220101,
+		Nonce:     "nonce-hub-1",
+		Payload:   rawHubReq,
+		OwnerSig:  "sig-hub",
+	}
+	canonHub, err := CanonicalWriteBytes(hubEnv)
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(hub_self_update): %v", err)
+	}
+	wantHub := `{"action":"hub_self_update","issued_at":1796220101,"machine_id":"hub","nonce":"nonce-hub-1","payload":{"asset_url":"https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","version":"v0.2.0"},"req_id":"req-hub-1"}`
+	if string(canonHub) != wantHub {
+		t.Fatalf("canonical hub_self_update mismatch:\ngot:  %s\nwant: %s", string(canonHub), wantHub)
+	}
+
+	fleetReq := FleetUpdateRequest{
+		Channel:              "release",
+		Version:              "v0.2.0",
+		Commit:               "5026a8b91234567890abcdef1234567890abcdef",
+		ContinueOnAgentError: true,
+		HubCommand:           &hubEnv,
+		MachineCommands: []FleetMachineCommand{
+			{MachineID: "m-01", Command: agentEnv},
+		},
+	}
+	fleetBytes, err := json.Marshal(fleetReq)
+	if err != nil {
+		t.Fatalf("marshal FleetUpdateRequest: %v", err)
+	}
+	var fleetDecoded FleetUpdateRequest
+	if err := json.Unmarshal(fleetBytes, &fleetDecoded); err != nil {
+		t.Fatalf("unmarshal FleetUpdateRequest: %v", err)
+	}
+	if fleetDecoded.Channel != "release" || !fleetDecoded.ContinueOnAgentError || fleetDecoded.HubCommand == nil || len(fleetDecoded.MachineCommands) != 1 {
+		t.Fatalf("unexpected FleetUpdateRequest round-trip: %+v", fleetDecoded)
+	}
+
+	manifest := UpdateManifest{
+		SchemaVersion: 1,
+		Channel:       "release",
+		Version:       "v0.2.0",
+		Tag:           "v0.2.0",
+		Commit:        "5026a8b9",
+		ShortCommit:   "5026a8b",
+		BuiltAt:       "2026-12-14T12:00:00Z",
+		ReleaseURL:    "https://github.com/66Ronghua99/ACtrls/releases/tag/v0.2.0",
+		BaseTag:       "v0.1.0",
+		Notes:         "## What's New",
+		Commits: []ReleaseCommit{
+			{SHA: "5026a8b", Type: "feat", Subject: "feat: updates", Date: "2026-12-14T11:00:00Z"},
+		},
+		Artifacts: map[string]ReleaseArtifact{
+			"hub-linux-amd64": {
+				Filename: "actrls-hub-linux-amd64.tar.gz",
+				URL:      hubReq.AssetURL,
+				SHA256:   hubReq.SHA256,
+				Size:     18234567,
+			},
+		},
+	}
+	sysResp := SystemUpdatesResponse{
+		Channel:             "release",
+		Available:           true,
+		CheckedAt:           1796220105,
+		Manifest:            &manifest,
+		CommitsSinceCurrent: manifest.Commits,
+		Hub: UpdateNodeStatus{
+			Role:            "hub",
+			Name:            "ACtrls Hub",
+			Online:          true,
+			Version:         "v0.1.0",
+			Channel:         "release",
+			OS:              "linux",
+			Arch:            "amd64",
+			UpdateAvailable: true,
+			Eligible:        true,
+		},
+		Machines: []UpdateNodeStatus{
+			{
+				Role:            "agent",
+				MachineID:       "m-01",
+				Name:            "dev-box",
+				Online:          true,
+				Mode:            "control",
+				Version:         "v0.1.0",
+				Channel:         "release",
+				OS:              "linux",
+				Arch:            "amd64",
+				UpdateAvailable: true,
+				Eligible:        true,
+			},
+		},
+		ActiveRollout: &FleetUpdateSnapshot{
+			RolloutID:            "roll-1",
+			Channel:              "release",
+			Version:              "v0.2.0",
+			Status:               "running",
+			ContinueOnAgentError: true,
+			StartedAt:            1796220100,
+			UpdatedAt:            1796220105,
+			Hub: &FleetNodeProgress{
+				Role:            "hub",
+				Name:            "ACtrls Hub",
+				Status:          "pending",
+				PreviousVersion: "v0.1.0",
+				TargetVersion:   "v0.2.0",
+				UpdatedAt:       1796220105,
+			},
+			Machines: []FleetNodeProgress{
+				{
+					Role:            "agent",
+					MachineID:       "m-01",
+					Name:            "dev-box",
+					Status:          "updating",
+					PreviousVersion: "v0.1.0",
+					TargetVersion:   "v0.2.0",
+					UpdatedAt:       1796220105,
+				},
+			},
+		},
+	}
+	sysBytes, err := json.Marshal(sysResp)
+	if err != nil {
+		t.Fatalf("marshal SystemUpdatesResponse: %v", err)
+	}
+	var sysDecoded SystemUpdatesResponse
+	if err := json.Unmarshal(sysBytes, &sysDecoded); err != nil {
+		t.Fatalf("unmarshal SystemUpdatesResponse: %v", err)
+	}
+	if !sysDecoded.Available || sysDecoded.Manifest == nil || sysDecoded.ActiveRollout == nil || len(sysDecoded.Machines) != 1 {
+		t.Fatalf("unexpected SystemUpdatesResponse round-trip: %+v", sysDecoded)
+	}
+}
