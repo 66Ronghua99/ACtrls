@@ -30,8 +30,8 @@ const (
 	maxMachineMetaLen     = 128
 	wsHandshakeTimeout    = 10 * time.Second
 	wsPingInterval        = 25 * time.Second
-	wsPingTimeout         = 10 * time.Second
-	agentWriteTimeout     = 10 * time.Second
+	wsPingTimeout         = 20 * time.Second
+	agentWriteTimeout     = 20 * time.Second
 	rpcTimeout            = 20 * time.Second
 	streamSessionTimeout  = 8 * time.Second
 	notifyTimeout         = 15 * time.Second
@@ -60,21 +60,22 @@ type MachineRuntimeMeta struct {
 }
 
 type machineConn struct {
-	id        string
-	name      string
-	osName    string
-	arch      string
-	mode      string
-	version   string
-	channel   string
-	commit    string
-	conn      *websocket.Conn
-	connCtx   context.Context
-	writeMu   sync.Mutex
-	pendMu    sync.Mutex
-	pending   map[string]chan protocol.WireFrame
-	closed    chan struct{}
-	closeOnce sync.Once
+	id           string
+	name         string
+	osName       string
+	arch         string
+	mode         string
+	version      string
+	channel      string
+	commit       string
+	conn         *websocket.Conn
+	connCtx      context.Context
+	writeTimeout time.Duration
+	writeMu      sync.Mutex
+	pendMu       sync.Mutex
+	pending      map[string]chan protocol.WireFrame
+	closed       chan struct{}
+	closeOnce    sync.Once
 }
 
 func (mc *machineConn) markClosed() {
@@ -92,9 +93,13 @@ func (mc *machineConn) sendFrame(frame protocol.WireFrame) error {
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
+	wt := mc.writeTimeout
+	if wt <= 0 {
+		wt = agentWriteTimeout
+	}
 	mc.writeMu.Lock()
 	defer mc.writeMu.Unlock()
-	wctx, cancel := context.WithTimeout(baseCtx, agentWriteTimeout)
+	wctx, cancel := context.WithTimeout(baseCtx, wt)
 	defer cancel()
 	return mc.conn.Write(wctx, websocket.MessageText, b)
 }
@@ -189,6 +194,32 @@ type Router struct {
 	mu       sync.RWMutex
 	machines map[string]*machineConn
 	clients  map[string]*clientConn
+
+	// Optional test timing overrides (zero means package defaults).
+	wsPingIntervalOverride    time.Duration
+	wsPingTimeoutOverride     time.Duration
+	agentWriteTimeoutOverride time.Duration
+}
+
+func (rt *Router) effectiveWSPingInterval() time.Duration {
+	if rt.wsPingIntervalOverride > 0 {
+		return rt.wsPingIntervalOverride
+	}
+	return wsPingInterval
+}
+
+func (rt *Router) effectiveWSPingTimeout() time.Duration {
+	if rt.wsPingTimeoutOverride > 0 {
+		return rt.wsPingTimeoutOverride
+	}
+	return wsPingTimeout
+}
+
+func (rt *Router) effectiveAgentWriteTimeout() time.Duration {
+	if rt.agentWriteTimeoutOverride > 0 {
+		return rt.agentWriteTimeoutOverride
+	}
+	return agentWriteTimeout
 }
 
 func NewRouter(st *store.Store, authSvc *auth.Service, disp *notify.Dispatcher, publicBaseURL string) *Router {
@@ -575,7 +606,9 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, err := websocket.Accept(w, r, nil)
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		CompressionMode: websocket.CompressionNoContextTakeover,
+	})
 	if err != nil {
 		return
 	}
@@ -647,18 +680,19 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		mode = ""
 	}
 	mc := &machineConn{
-		id:      rec.ID,
-		name:    rec.Name,
-		osName:  truncateString(strings.TrimSpace(ar.OS), maxMachineMetaLen),
-		arch:    truncateString(strings.TrimSpace(ar.Arch), maxMachineMetaLen),
-		mode:    mode,
-		version: truncateString(strings.TrimSpace(ar.Version), maxMachineMetaLen),
-		channel: truncateString(strings.TrimSpace(ar.Channel), maxMachineMetaLen),
-		commit:  truncateString(strings.TrimSpace(ar.Commit), maxMachineMetaLen),
-		conn:    conn,
-		connCtx: connCtx,
-		pending: make(map[string]chan protocol.WireFrame),
-		closed:  make(chan struct{}),
+		id:           rec.ID,
+		name:         rec.Name,
+		osName:       truncateString(strings.TrimSpace(ar.OS), maxMachineMetaLen),
+		arch:         truncateString(strings.TrimSpace(ar.Arch), maxMachineMetaLen),
+		mode:         mode,
+		version:      truncateString(strings.TrimSpace(ar.Version), maxMachineMetaLen),
+		channel:      truncateString(strings.TrimSpace(ar.Channel), maxMachineMetaLen),
+		commit:       truncateString(strings.TrimSpace(ar.Commit), maxMachineMetaLen),
+		conn:         conn,
+		connCtx:      connCtx,
+		writeTimeout: rt.effectiveAgentWriteTimeout(),
+		pending:      make(map[string]chan protocol.WireFrame),
+		closed:       make(chan struct{}),
 	}
 
 	var prev *machineConn
@@ -703,16 +737,16 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// 2. Heartbeat goroutine (25s ping, 10s timeout)
+	// 2. Heartbeat goroutine (25s ping, 20s timeout)
 	pingStop := make(chan struct{})
 	defer close(pingStop)
 	go func() {
-		ticker := time.NewTicker(wsPingInterval)
+		ticker := time.NewTicker(rt.effectiveWSPingInterval())
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				pctx, cancel := context.WithTimeout(connCtx, wsPingTimeout)
+				pctx, cancel := context.WithTimeout(connCtx, rt.effectiveWSPingTimeout())
 				err := conn.Ping(pctx)
 				cancel()
 				if err != nil {
@@ -766,8 +800,9 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Reject malformed Origin headers explicitly; websocket.Accept with nil
-	// AcceptOptions enforces same-origin CSRF protection for browser clients.
+	// Reject malformed Origin headers explicitly; websocket.Accept with
+	// InsecureSkipVerify=false and OriginPatterns=nil enforces same-origin
+	// CSRF protection for browser clients.
 	if origin := r.Header.Get("Origin"); origin != "" {
 		if u, err := url.Parse(origin); err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
 			writeRelayError(w, http.StatusForbidden, "origin not allowed")
@@ -775,7 +810,9 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	conn, err := websocket.Accept(w, r, nil)
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		CompressionMode: websocket.CompressionNoContextTakeover,
+	})
 	if err != nil {
 		return
 	}
@@ -804,7 +841,7 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		ticker := time.NewTicker(wsPingInterval)
+		ticker := time.NewTicker(rt.effectiveWSPingInterval())
 		defer ticker.Stop()
 		for {
 			select {
@@ -817,7 +854,7 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			case <-ticker.C:
-				pctx, cancel := context.WithTimeout(r.Context(), wsPingTimeout)
+				pctx, cancel := context.WithTimeout(r.Context(), rt.effectiveWSPingTimeout())
 				err := conn.Ping(pctx)
 				cancel()
 				if err != nil {

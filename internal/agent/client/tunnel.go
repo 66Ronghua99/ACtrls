@@ -31,11 +31,12 @@ const (
 	maxConcurrentRPCs    = 32
 	dialTimeout          = 15 * time.Second
 	handshakeTimeout     = 10 * time.Second
-	writeTimeout         = 10 * time.Second
+	writeTimeout         = 20 * time.Second
 	rpcTimeout           = 25 * time.Second
 	selfUpdateRPCTimeout = 120 * time.Second
 	pingInterval         = 25 * time.Second
-	pingTimeout          = 10 * time.Second
+	pingTimeout          = 20 * time.Second
+	rpcDrainTimeout      = 100 * time.Millisecond
 	agentReadLimit       = 16 << 20
 	initialBackoff       = time.Second
 	maxBackoff           = 30 * time.Second
@@ -82,6 +83,53 @@ type activeConn struct {
 	writeMu sync.Mutex
 }
 
+// connRPCTracker tracks in-flight RPC goroutines for a single connection and
+// supports a bounded, zero-goroutine drain wait on disconnect.
+type connRPCTracker struct {
+	mu       sync.Mutex
+	inFlight int
+	draining bool
+	drained  chan struct{}
+}
+
+func (t *connRPCTracker) add() {
+	t.mu.Lock()
+	t.inFlight++
+	t.mu.Unlock()
+}
+
+func (t *connRPCTracker) done() {
+	t.mu.Lock()
+	t.inFlight--
+	if t.inFlight == 0 && t.draining && t.drained != nil {
+		close(t.drained)
+		t.drained = nil
+	}
+	t.mu.Unlock()
+}
+
+func (t *connRPCTracker) waitBounded(timeout time.Duration) {
+	t.mu.Lock()
+	if t.inFlight == 0 {
+		t.mu.Unlock()
+		return
+	}
+	t.draining = true
+	ch := make(chan struct{})
+	t.drained = ch
+	t.mu.Unlock()
+
+	if timeout <= 0 {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+	}
+}
+
 // TunnelClient maintains the outbound authenticated WSS tunnel from agent-server to the Hub
 // and dispatches incoming RPC requests with local ControlGuard verification.
 type TunnelClient struct {
@@ -100,6 +148,15 @@ type TunnelClient struct {
 
 	mu     sync.Mutex
 	active *activeConn
+	rpcSem chan struct{}
+
+	// Optional test timing overrides (zero means package defaults).
+	rpcTimeoutOverride      time.Duration
+	writeTimeoutOverride    time.Duration
+	pingIntervalOverride    time.Duration
+	pingTimeoutOverride     time.Duration
+	rpcDrainTimeoutOverride time.Duration
+	initialBackoffOverride  time.Duration
 }
 
 func NewTunnelClient(
@@ -119,7 +176,59 @@ func NewTunnelClient(
 		tmux:     tb,
 		files:    fs,
 		sessions: sp,
+		rpcSem:   make(chan struct{}, maxConcurrentRPCs),
 	}
+}
+
+func (tc *TunnelClient) getRPCSem() chan struct{} {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.rpcSem == nil {
+		tc.rpcSem = make(chan struct{}, maxConcurrentRPCs)
+	}
+	return tc.rpcSem
+}
+
+func (tc *TunnelClient) effectiveRPCTimeout() time.Duration {
+	if tc.rpcTimeoutOverride > 0 {
+		return tc.rpcTimeoutOverride
+	}
+	return rpcTimeout
+}
+
+func (tc *TunnelClient) effectiveWriteTimeout() time.Duration {
+	if tc.writeTimeoutOverride > 0 {
+		return tc.writeTimeoutOverride
+	}
+	return writeTimeout
+}
+
+func (tc *TunnelClient) effectivePingInterval() time.Duration {
+	if tc.pingIntervalOverride > 0 {
+		return tc.pingIntervalOverride
+	}
+	return pingInterval
+}
+
+func (tc *TunnelClient) effectivePingTimeout() time.Duration {
+	if tc.pingTimeoutOverride > 0 {
+		return tc.pingTimeoutOverride
+	}
+	return pingTimeout
+}
+
+func (tc *TunnelClient) effectiveRPCDrainTimeout() time.Duration {
+	if tc.rpcDrainTimeoutOverride > 0 {
+		return tc.rpcDrainTimeoutOverride
+	}
+	return rpcDrainTimeout
+}
+
+func (tc *TunnelClient) effectiveInitialBackoff() time.Duration {
+	if tc.initialBackoffOverride > 0 {
+		return tc.initialBackoffOverride
+	}
+	return initialBackoff
 }
 
 // SetSessionProvider binds or replaces the SessionProvider safely at runtime.
@@ -205,14 +314,15 @@ func (tc *TunnelClient) wsURL() string {
 
 // Run maintains the outbound tunnel with exponential backoff until ctx is cancelled.
 func (tc *TunnelClient) Run(ctx context.Context) error {
-	backoff := initialBackoff
+	initBackoff := tc.effectiveInitialBackoff()
+	backoff := initBackoff
 	for {
 		connected, err := tc.connectAndServe(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if connected {
-			backoff = initialBackoff
+			backoff = initBackoff
 		}
 		log.Printf("agent-server disconnected (%v); reconnecting in %s", err, backoff)
 		timer := time.NewTimer(backoff)
@@ -260,6 +370,9 @@ func (tc *TunnelClient) writeFrameTo(ctx context.Context, ac *activeConn, f prot
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if ac.ctx != nil && ac.ctx.Err() != nil {
+		return ac.ctx.Err()
+	}
 	b, err := marshalNoEscape(f)
 	if err != nil {
 		return err
@@ -269,22 +382,32 @@ func (tc *TunnelClient) writeFrameTo(ctx context.Context, ac *activeConn, f prot
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if ac.ctx != nil && ac.ctx.Err() != nil {
+		return ac.ctx.Err()
+	}
 
-	wctx, cancel := context.WithTimeout(ac.ctx, writeTimeout)
+	baseCtx := ac.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	wctx, cancel := context.WithTimeout(baseCtx, tc.effectiveWriteTimeout())
 	defer cancel()
 	return ac.conn.Write(wctx, websocket.MessageText, b)
 }
 
 func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
-	conn, _, err := websocket.Dial(dialCtx, tc.wsURL(), nil)
+	conn, _, err := websocket.Dial(dialCtx, tc.wsURL(), &websocket.DialOptions{
+		CompressionMode: websocket.CompressionNoContextTakeover,
+	})
 	dialCancel()
 	if err != nil {
 		return false, err
 	}
 	conn.SetReadLimit(agentReadLimit)
 
-	var wg sync.WaitGroup
+	var heartbeatWG sync.WaitGroup
+	var rpcTracker connRPCTracker
 	var ac *activeConn
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer func() {
@@ -297,7 +420,8 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 		}
 		connCancel()
 		_ = conn.CloseNow()
-		wg.Wait()
+		heartbeatWG.Wait()
+		rpcTracker.waitBounded(tc.effectiveRPCDrainTimeout())
 	}()
 
 	// Ed25519 challenge-response handshake
@@ -367,17 +491,17 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 	tc.mu.Unlock()
 
 	// Periodic WebSocket heartbeat so half-open TCP drops recover promptly.
-	wg.Add(1)
+	heartbeatWG.Add(1)
 	go func() {
-		defer wg.Done()
-		ticker := time.NewTicker(pingInterval)
+		defer heartbeatWG.Done()
+		ticker := time.NewTicker(tc.effectivePingInterval())
 		defer ticker.Stop()
 		for {
 			select {
 			case <-connCtx.Done():
 				return
 			case <-ticker.C:
-				pctx, pcancel := context.WithTimeout(connCtx, pingTimeout)
+				pctx, pcancel := context.WithTimeout(connCtx, tc.effectivePingTimeout())
 				err := conn.Ping(pctx)
 				pcancel()
 				if err != nil {
@@ -390,7 +514,7 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 		}
 	}()
 
-	sem := make(chan struct{}, maxConcurrentRPCs)
+	sem := tc.getRPCSem()
 	for {
 		_, msg, err := conn.Read(connCtx)
 		if err != nil {
@@ -405,10 +529,12 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 		}
 		select {
 		case sem <- struct{}{}:
-			wg.Add(1)
+			rpcTracker.add()
 			go func(req protocol.WireFrame) {
-				defer wg.Done()
-				defer func() { <-sem }()
+				defer func() {
+					<-sem
+					rpcTracker.done()
+				}()
 				tc.handleRPC(connCtx, ac, req)
 			}(frame)
 		default:
@@ -427,7 +553,7 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 }
 
 func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req protocol.WireFrame) {
-	timeout := rpcTimeout
+	timeout := tc.effectiveRPCTimeout()
 	if req.Action == protocol.ActionSelfUpdate {
 		timeout = selfUpdateRPCTimeout
 	}
@@ -435,6 +561,9 @@ func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req p
 	defer rpcCancel()
 
 	payload, rpcErr := tc.dispatch(rpcCtx, req.Action, req.Payload)
+	if rpcCtx.Err() != nil || connCtx.Err() != nil {
+		return
+	}
 	resp := protocol.WireFrame{
 		Type:      protocol.FrameTypeRPCResponse,
 		ID:        req.ID,
@@ -450,7 +579,7 @@ func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req p
 			resp.Payload = raw
 		}
 	}
-	_ = tc.writeFrameTo(connCtx, ac, resp)
+	_ = tc.writeFrameTo(rpcCtx, ac, resp)
 }
 
 func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload json.RawMessage) (any, *protocol.RPCError) {
