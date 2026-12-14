@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cory/actrls/internal/agent/adapters"
@@ -115,10 +116,10 @@ type nativeSessionError struct {
 // Manager discovers CLI agent sessions, watches transcript roots, correlates local tmux panes,
 // tracks server-aware unread/presence state, and coordinates native interactive & fallback runs.
 type Manager struct {
-	cfg      *config.Config
-	state    *store.StateStore
-	tmux     TmuxBridge
-	runs     *adapters.RunManager
+	cfg         *config.Config
+	state       *store.StateStore
+	tmux        TmuxBridge
+	runs        *adapters.RunManager
 	adapters    map[string]adapters.AgentAdapter
 	rt          *runtime.Manager
 	files       ContextFileResolver
@@ -138,8 +139,12 @@ type Manager struct {
 	tmuxBusy      map[string]bool
 	sessionOpsMu  sync.Mutex
 	sessionOpBusy map[string]bool
-	scanMu        sync.Mutex
-	baselined bool
+
+	scanInitOnce sync.Once
+	scanSem      chan struct{}
+	baselined    atomic.Bool
+	baselineOnce sync.Once
+	baselineDone chan struct{}
 
 	mu                 sync.RWMutex
 	sessions           map[string]cachedSession // key: agent:sessionID
@@ -194,25 +199,27 @@ func NewManager(
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Manager{
-		cfg:               cfg,
-		state:             st,
-		tmux:              tb,
-		runs:              adapters.NewRunManager(),
-		adapters:          amap,
-		emit:              emit,
-		sampleDesktopIdle: presence.SampleDesktopIdleSec,
-		debounceInterval:  fsDebounceInterval,
-		fallbackInterval:  fallbackScanInterval,
-		tmuxBusy:          make(map[string]bool),
-		sessionOpBusy:     make(map[string]bool),
+		cfg:                cfg,
+		state:              st,
+		tmux:               tb,
+		runs:               adapters.NewRunManager(),
+		adapters:           amap,
+		emit:               emit,
+		sampleDesktopIdle:  presence.SampleDesktopIdleSec,
+		debounceInterval:   fsDebounceInterval,
+		fallbackInterval:   fallbackScanInterval,
+		tmuxBusy:           make(map[string]bool),
+		sessionOpBusy:      make(map[string]bool),
+		scanSem:            make(chan struct{}, 1),
+		baselineDone:       make(chan struct{}),
 		sessions:           make(map[string]cachedSession),
 		staleRunning:       make(map[string]staleRunningSuppression),
 		nativeErrors:       make(map[string]nativeSessionError),
 		childAutomated:     make(map[string]bool),
 		recentRuntimePaths: make(map[string]time.Time),
 		baseCtx:            baseCtx,
-		baseCancel:        baseCancel,
-		graces:            make(map[string]*activeGrace),
+		baseCancel:         baseCancel,
+		graces:             make(map[string]*activeGrace),
 	}
 }
 
@@ -552,8 +559,14 @@ func (m *Manager) TriggerScan(ctx context.Context) {
 	if m.isStopping() {
 		return
 	}
-	if ctx == nil || ctx.Err() != nil {
+	if ctx == nil {
 		ctx = m.baseCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	m.scanAll(ctx, false)
 }
@@ -1057,34 +1070,112 @@ func resyncWatchTreesWithFilter(fw *fsnotify.Watcher, roots []string, watched ma
 	}
 }
 
+func (m *Manager) ensureScanInit() {
+	m.scanInitOnce.Do(func() {
+		if m.scanSem == nil {
+			m.scanSem = make(chan struct{}, 1)
+		}
+		if m.baselineDone == nil {
+			m.baselineDone = make(chan struct{})
+		}
+	})
+}
+
+func (m *Manager) acquireScanLock(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	m.ensureScanInit()
+	select {
+	case m.scanSem <- struct{}{}:
+		if ctx.Err() != nil {
+			<-m.scanSem
+			return false
+		}
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (m *Manager) releaseScanLock() {
+	<-m.scanSem
+}
+
+func (m *Manager) isBaselined() bool {
+	return m.baselined.Load()
+}
+
+func (m *Manager) markBaselined() {
+	m.ensureScanInit()
+	m.baselined.Store(true)
+	m.baselineOnce.Do(func() {
+		close(m.baselineDone)
+	})
+}
+
+func (m *Manager) ensureBaseline(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.isBaselined() {
+		return nil
+	}
+	m.ensureScanInit()
+	select {
+	case <-m.baselineDone:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	case m.scanSem <- struct{}{}:
+		defer m.releaseScanLock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if m.isBaselined() {
+			return nil
+		}
+		m.scanAllLocked(ctx, true)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		m.markBaselined()
+		return nil
+	}
+}
+
 func (m *Manager) scanAllOrBaseline(ctx context.Context) {
-	if ctx.Err() != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !m.acquireScanLock(ctx) {
 		return
 	}
-	m.scanMu.Lock()
-	defer m.scanMu.Unlock()
-	if ctx.Err() != nil {
-		return
-	}
-	initial := !m.baselined
+	defer m.releaseScanLock()
+	initial := !m.isBaselined()
 	m.scanAllLocked(ctx, initial)
 	if initial && ctx.Err() == nil {
-		m.baselined = true
+		m.markBaselined()
 	}
 }
 
 func (m *Manager) scanAll(ctx context.Context, initialBaseline bool) {
-	if ctx.Err() != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !m.acquireScanLock(ctx) {
 		return
 	}
-	m.scanMu.Lock()
-	defer m.scanMu.Unlock()
-	if ctx.Err() != nil {
-		return
-	}
+	defer m.releaseScanLock()
 	m.scanAllLocked(ctx, initialBaseline)
 	if initialBaseline && ctx.Err() == nil {
-		m.baselined = true
+		m.markBaselined()
 	}
 }
 
@@ -1417,6 +1508,10 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				}
 			}
 		}
+	}
+
+	if ctx.Err() != nil {
+		return
 	}
 
 	// Prune sessions that disappeared from disk (unless currently running in RunManager).
@@ -2079,7 +2174,17 @@ func (m *Manager) emitTurnCompleted(ctx context.Context, rec adapters.SessionRec
 }
 
 func (m *Manager) ListSessions(ctx context.Context) ([]protocol.SessionSummary, error) {
-	m.scanAllOrBaseline(ctx)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !m.isBaselined() {
+		if err := m.ensureBaseline(ctx); err != nil {
+			return nil, err
+		}
+	}
 
 	m.mu.RLock()
 	snaps := make([]cachedSession, 0, len(m.sessions))
