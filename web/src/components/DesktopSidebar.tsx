@@ -19,7 +19,7 @@ import {
   type ProjectGroup,
 } from "../views/sorting.js";
 import { projectExpandKey, type FocusedProject, type MainSection } from "../views/workspaceState.js";
-import { AgentDot, StatusDot } from "./AgentBadge.js";
+import { AgentIcon, StatusDot } from "./AgentBadge.js";
 
 interface Props {
   machines: MachineInfo[];
@@ -125,22 +125,58 @@ export function DesktopSidebar({
               <Folder className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
               <span className="text-xs font-medium truncate">{group.projectName}</span>
             </span>
-            <span className="flex items-center gap-1 shrink-0">
-              {group.waitingCount > 0 && (
-                <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-              )}
-              {group.runningCount > 0 && (
-                <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
-              )}
-              {group.unreadCount > 0 ? (
-                <span className="tabular-nums text-[10px] font-medium text-emerald-400">
-                  {group.unreadCount}
-                </span>
-              ) : (
-                <span className="tabular-nums text-[10px] text-zinc-600">
-                  {badgeCount}
+            <span className="flex items-center gap-1.5 shrink-0">
+              {group.agents.length > 0 && (
+                <span
+                  role="group"
+                  aria-label="Project agents"
+                  className="inline-flex items-center gap-0.5 shrink-0 opacity-85"
+                >
+                  {group.agents.map((ag) => (
+                    <AgentIcon key={ag} agent={ag} size="xs" />
+                  ))}
                 </span>
               )}
+              <span className="inline-flex items-center gap-1 shrink-0">
+                {group.waitingCount > 0 && (
+                  <span
+                    title={`${group.waitingCount} waiting for input`}
+                    className="inline-flex items-center"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse"
+                    />
+                    <span className="sr-only">{group.waitingCount} waiting for input</span>
+                  </span>
+                )}
+                {group.runningCount > 0 && (
+                  <span
+                    title={`${group.runningCount} running`}
+                    className="inline-flex items-center"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse"
+                    />
+                    <span className="sr-only">{group.runningCount} running</span>
+                  </span>
+                )}
+                {group.unreadCount > 0 ? (
+                  <span
+                    title={`${group.unreadCount} unread`}
+                    className="inline-flex items-center gap-1 tabular-nums text-[10px] font-medium text-emerald-400"
+                  >
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                    <span>{group.unreadCount}</span>
+                    <span className="sr-only">unread</span>
+                  </span>
+                ) : (
+                  <span className="tabular-nums text-[10px] text-zinc-600">
+                    {badgeCount}
+                  </span>
+                )}
+              </span>
             </span>
           </button>
         </div>
@@ -174,7 +210,7 @@ export function DesktopSidebar({
                     }`}
                   >
                     <StatusDot session={s} />
-                    <AgentDot agent={s.agent_type} />
+                    <AgentIcon agent={s.agent_type} size="sm" />
                     <span className="flex-1 text-[11.5px] truncate">
                       {s.title || s.session_id}
                     </span>
@@ -327,7 +363,7 @@ export function DesktopSidebar({
                       <span className="absolute left-0 top-1 bottom-1 w-0.5 rounded-r bg-zinc-200" />
                     )}
                     <StatusDot session={s} />
-                    <AgentDot agent={s.agent_type} />
+                    <AgentIcon agent={s.agent_type} size="sm" />
                     <span className="flex-1 text-xs truncate">
                       {s.title || s.session_id}
                     </span>
