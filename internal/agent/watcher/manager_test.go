@@ -6,10 +6,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -797,6 +799,7 @@ func TestWatcherPrunesDisappearedSessionsAndTmuxRouting(t *testing.T) {
 	if err := os.Remove(fpath); err != nil {
 		t.Fatal(err)
 	}
+	mgr.TriggerScan(context.Background())
 	list, err = mgr.ListSessions(context.Background())
 	if err != nil {
 		t.Fatalf("ListSessions after remove: %v", err)
@@ -2531,7 +2534,428 @@ func TestBotAndACPChildSessionInboxIsolation(t *testing.T) {
 	})
 }
 
+type blockingMockAdapter struct {
+	name          string
+	watchRoots    []string
+	records       []adapters.SessionRecord
+	discoverCalls atomic.Int32
+	onDiscover    func(ctx context.Context, call int32) ([]adapters.SessionRecord, error)
+}
 
+func (a *blockingMockAdapter) Name() string         { return a.name }
+func (a *blockingMockAdapter) BinaryName() string   { return a.name }
+func (a *blockingMockAdapter) WatchRoots() []string { return a.watchRoots }
+func (a *blockingMockAdapter) Discover(ctx context.Context, _ []string) ([]adapters.SessionRecord, error) {
+	call := a.discoverCalls.Add(1)
+	if a.onDiscover != nil {
+		return a.onDiscover(ctx, call)
+	}
+	return append([]adapters.SessionRecord(nil), a.records...), nil
+}
+func (a *blockingMockAdapter) ParseSessionFile(string) (*adapters.SessionRecord, error) {
+	return nil, errors.New("not implemented")
+}
+func (a *blockingMockAdapter) RunFollowUp(context.Context, adapters.SessionRecord, string, adapters.PromptOptions) (*exec.Cmd, error) {
+	return nil, errors.New("not implemented")
+}
+func (a *blockingMockAdapter) RunNewSession(context.Context, string, string, adapters.PromptOptions) (*exec.Cmd, error) {
+	return nil, errors.New("not implemented")
+}
 
+func TestWatcherListSessionsNonBlockingDuringSlowScan(t *testing.T) {
+	projDir := t.TempDir()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
 
+	var slowEnterOnce sync.Once
+	slowEntered := make(chan struct{})
+	slowRelease := make(chan struct{})
+	baseRec := adapters.SessionRecord{
+		AgentType:               "codex",
+		SessionID:               "snap-1",
+		Title:                   "Snapshot Session",
+		ProjectPath:             projDir,
+		Status:                  "idle",
+		UpdatedAt:               time.Now().Unix(),
+		LatestUserSeq:           1,
+		LatestAssistantSeq:      2,
+		LatestAssistantMarkdown: "ready",
+	}
+	adp := &blockingMockAdapter{
+		name:    "codex",
+		records: []adapters.SessionRecord{baseRec},
+		onDiscover: func(ctx context.Context, call int32) ([]adapters.SessionRecord, error) {
+			if call == 1 {
+				return []adapters.SessionRecord{baseRec}, nil
+			}
+			slowEnterOnce.Do(func() { close(slowEntered) })
+			select {
+			case <-slowRelease:
+				return []adapters.SessionRecord{baseRec}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
 
+	cfg := &config.Config{
+		MachineID:    "m-nonblock",
+		MachineName:  "dev-box",
+		AllowedRoots: []string{projDir},
+		EnabledCLIs:  []string{"codex"},
+	}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{adp}, nil)
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+
+	// 1. Complete initial baseline scan.
+	mgr.InitBaseline(context.Background())
+	if !mgr.isBaselined() {
+		t.Fatalf("expected manager to be baselined after InitBaseline")
+	}
+
+	// 2. Start a slow background scan that holds the scan lock until slowRelease is closed.
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		mgr.TriggerScan(context.Background())
+	}()
+
+	select {
+	case <-slowEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for slow background scan to acquire scan lock")
+	}
+
+	// 3. ListSessions must serve from the in-memory snapshot in milliseconds without blocking on scanSem or calling Discover.
+	start := time.Now()
+	listCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	list, err := mgr.ListSessions(listCtx)
+	elapsed := time.Since(start)
+	if err != nil {
+		close(slowRelease)
+		<-scanDone
+		t.Fatalf("ListSessions during slow scan failed: %v", err)
+	}
+	if elapsed > 100*time.Millisecond {
+		close(slowRelease)
+		<-scanDone
+		t.Fatalf("ListSessions blocked during slow scan: took %v", elapsed)
+	}
+	if len(list) != 1 || list[0].SessionID != "snap-1" {
+		close(slowRelease)
+		<-scanDone
+		t.Fatalf("unexpected snapshot sessions: %+v", list)
+	}
+	if calls := adp.discoverCalls.Load(); calls != 2 {
+		close(slowRelease)
+		<-scanDone
+		t.Fatalf("expected ListSessions not to trigger an extra Discover call (want 2, got %d)", calls)
+	}
+
+	// 4. Pre-cancelled ctx on a baselined manager still returns ctx.Err() immediately.
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := mgr.ListSessions(cancelledCtx); !errors.Is(err, context.Canceled) {
+		close(slowRelease)
+		<-scanDone
+		t.Fatalf("expected context.Canceled for pre-cancelled ctx, got %v", err)
+	}
+
+	close(slowRelease)
+	select {
+	case <-scanDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("slow background scan did not exit after release")
+	}
+}
+
+func TestWatcherUnbaselinedListSessionsCtxCancelAndNoLeak(t *testing.T) {
+	t.Run("waiting behind another goroutine slow baseline cancels promptly", func(t *testing.T) {
+		projDir := t.TempDir()
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		var baselineEnterOnce sync.Once
+		baselineEntered := make(chan struct{})
+		baselineRelease := make(chan struct{})
+		rec := adapters.SessionRecord{
+			AgentType:               "codex",
+			SessionID:               "base-1",
+			Title:                   "Baseline Session",
+			ProjectPath:             projDir,
+			Status:                  "idle",
+			UpdatedAt:               time.Now().Unix(),
+			LatestUserSeq:           1,
+			LatestAssistantSeq:      2,
+			LatestAssistantMarkdown: "done",
+		}
+		adp := &blockingMockAdapter{
+			name: "codex",
+			onDiscover: func(ctx context.Context, _ int32) ([]adapters.SessionRecord, error) {
+				baselineEnterOnce.Do(func() { close(baselineEntered) })
+				select {
+				case <-baselineRelease:
+					return []adapters.SessionRecord{rec}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		}
+		cfg := &config.Config{
+			MachineID:    "m-unbase",
+			MachineName:  "dev-box",
+			AllowedRoots: []string{projDir},
+			EnabledCLIs:  []string{"codex"},
+		}
+		mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{adp}, nil)
+		mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+
+		// Kick off slow initial baseline in background.
+		initDone := make(chan struct{})
+		go func() {
+			defer close(initDone)
+			mgr.InitBaseline(context.Background())
+		}()
+
+		select {
+		case <-baselineEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for baseline scan to start")
+		}
+
+		// Concurrent ListSessions with short timeout must return DeadlineExceeded promptly without leaking a goroutine.
+		type listResult struct {
+			list []protocol.SessionSummary
+			err  error
+		}
+		resCh := make(chan listResult, 1)
+		start := time.Now()
+		go func() {
+			shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+			defer cancel()
+			list, err := mgr.ListSessions(shortCtx)
+			resCh <- listResult{list: list, err: err}
+		}()
+
+		select {
+		case res := <-resCh:
+			elapsed := time.Since(start)
+			if !errors.Is(res.err, context.DeadlineExceeded) {
+				close(baselineRelease)
+				<-initDone
+				t.Fatalf("expected context.DeadlineExceeded, got list=%+v err=%v", res.list, res.err)
+			}
+			if elapsed > 500*time.Millisecond {
+				close(baselineRelease)
+				<-initDone
+				t.Fatalf("ListSessions did not return promptly on timeout: %v", elapsed)
+			}
+		case <-time.After(1 * time.Second):
+			close(baselineRelease)
+			<-initDone
+			t.Fatalf("ListSessions leaked/hung while waiting for unbaselined scan")
+		}
+
+		// Release baseline; subsequent ListSessions must succeed immediately.
+		close(baselineRelease)
+		select {
+		case <-initDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("InitBaseline did not finish after release")
+		}
+
+		list, err := mgr.ListSessions(context.Background())
+		if err != nil {
+			t.Fatalf("ListSessions after baseline completed failed: %v", err)
+		}
+		if len(list) != 1 || list[0].SessionID != "base-1" {
+			t.Fatalf("expected base-1 after baseline, got %+v", list)
+		}
+	})
+
+	t.Run("cancelled initial baseline does not mark manager baselined", func(t *testing.T) {
+		projDir := t.TempDir()
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		rec := adapters.SessionRecord{
+			AgentType:               "codex",
+			SessionID:               "retry-1",
+			Title:                   "Retry Baseline",
+			ProjectPath:             projDir,
+			Status:                  "idle",
+			UpdatedAt:               time.Now().Unix(),
+			LatestUserSeq:           1,
+			LatestAssistantSeq:      2,
+			LatestAssistantMarkdown: "ok",
+		}
+		adp := &blockingMockAdapter{
+			name: "codex",
+			onDiscover: func(ctx context.Context, call int32) ([]adapters.SessionRecord, error) {
+				if call == 1 {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return []adapters.SessionRecord{rec}, nil
+			},
+		}
+		cfg := &config.Config{
+			MachineID:    "m-retry",
+			MachineName:  "dev-box",
+			AllowedRoots: []string{projDir},
+			EnabledCLIs:  []string{"codex"},
+		}
+		mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{adp}, nil)
+		mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+
+		// First ListSessions times out during Discover; must return DeadlineExceeded and stay unbaselined.
+		shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		list, err := mgr.ListSessions(shortCtx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded on cancelled first baseline, got list=%+v err=%v", list, err)
+		}
+		if time.Since(start) > 500*time.Millisecond {
+			t.Fatalf("first ListSessions did not abort promptly: %v", time.Since(start))
+		}
+		if mgr.isBaselined() {
+			t.Fatalf("manager must NOT be marked baselined when initial baseline was cancelled")
+		}
+		select {
+		case <-mgr.baselineDone:
+			t.Fatalf("baselineDone channel must NOT be closed after cancelled baseline")
+		default:
+		}
+
+		// Subsequent ListSessions must run baseline to completion and mark baselined.
+		list, err = mgr.ListSessions(context.Background())
+		if err != nil {
+			t.Fatalf("second ListSessions failed: %v", err)
+		}
+		if !mgr.isBaselined() {
+			t.Fatalf("expected manager to be baselined after successful ListSessions")
+		}
+		if len(list) != 1 || list[0].SessionID != "retry-1" {
+			t.Fatalf("expected retry-1 after successful baseline, got %+v", list)
+		}
+	})
+}
+
+func TestWatcherScanLockCtxCancelPromptly(t *testing.T) {
+	projDir := t.TempDir()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	scanEntered := make(chan struct{})
+	scanRelease := make(chan struct{})
+	adp := &blockingMockAdapter{
+		name: "codex",
+		onDiscover: func(ctx context.Context, call int32) ([]adapters.SessionRecord, error) {
+			if call == 1 {
+				close(scanEntered)
+				select {
+				case <-scanRelease:
+					return nil, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return nil, nil
+		},
+	}
+	cfg := &config.Config{
+		MachineID:    "m-scanlock",
+		MachineName:  "dev-box",
+		AllowedRoots: []string{projDir},
+		EnabledCLIs:  []string{"codex"},
+	}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{adp}, nil)
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		mgr.scanAll(context.Background(), false)
+	}()
+
+	select {
+	case <-scanEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for holder scan to enter Discover")
+	}
+
+	// Concurrent scanAll(ctx, false), TriggerScan(ctx), and scanAllOrBaseline(ctx) must all exit promptly on ctx cancel.
+	var wg sync.WaitGroup
+	waiters := []struct {
+		name string
+		fn   func(ctx context.Context)
+	}{
+		{"scanAll", func(ctx context.Context) { mgr.scanAll(ctx, false) }},
+		{"TriggerScan", func(ctx context.Context) { mgr.TriggerScan(ctx) }},
+		{"scanAllOrBaseline", func(ctx context.Context) { mgr.scanAllOrBaseline(ctx) }},
+	}
+
+	for _, w := range waiters {
+		wg.Add(1)
+		go func(name string, fn func(context.Context)) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			fn(ctx)
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Errorf("%s blocked too long after ctx cancellation: %v", name, elapsed)
+			}
+		}(w.name, w.fn)
+	}
+
+	waitersDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(waitersDone)
+	}()
+
+	select {
+	case <-waitersDone:
+	case <-time.After(1 * time.Second):
+		close(scanRelease)
+		<-holderDone
+		t.Fatalf("one or more scan waiters stayed stuck after ctx cancellation")
+	}
+
+	// Release holder and verify clean exit.
+	close(scanRelease)
+	select {
+	case <-holderDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("holder scan did not exit after release")
+	}
+
+	// Also verify zero-value Manager initializes scan lock lazily and race-free.
+	var zeroMgr Manager
+	var zWG sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		zWG.Add(1)
+		go func() {
+			defer zWG.Done()
+			if zeroMgr.acquireScanLock(context.Background()) {
+				zeroMgr.releaseScanLock()
+			}
+		}()
+	}
+	zWG.Wait()
+}
