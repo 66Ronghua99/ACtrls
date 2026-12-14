@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cory/actrls/internal/agent/adapters"
 	"github.com/cory/actrls/internal/agent/config"
@@ -895,4 +897,343 @@ func TestAgyDiscoverOrcaSessionsReadOnlyDedupAndWatchPruning(t *testing.T) {
 	if err != nil || len(recsDisabled) != 1 {
 		t.Fatalf("expected only primary session when Orca disabled, got %d err=%v", len(recsDisabled), err)
 	}
+}
+
+func TestAgyParseCacheHitOverlaysHydrationInvalidationSecurityAndEviction(t *testing.T) {
+	appDir := t.TempDir()
+	brainRoot := filepath.Join(appDir, "brain")
+	dbPath := filepath.Join(appDir, "conversation_summaries.db")
+	allowedRoot := t.TempDir()
+	proj1 := filepath.Join(allowedRoot, "proj1")
+	proj2 := filepath.Join(allowedRoot, "proj2")
+	if err := os.MkdirAll(proj1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(proj2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	c1Logs := filepath.Join(brainRoot, "conv-1", ".system_generated", "logs")
+	c2Logs := filepath.Join(brainRoot, "conv-2", ".system_generated", "logs")
+	if err := os.MkdirAll(c1Logs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(c2Logs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tp1 := filepath.Join(c1Logs, "transcript.jsonl")
+	full1 := filepath.Join(c1Logs, "transcript_full.jsonl")
+	tp2 := filepath.Join(c2Logs, "transcript.jsonl")
+
+	compact1 := strings.Join([]string{
+		`{"step_index":0,"type":"USER_INPUT","content":"hello A","created_at":"2026-12-14T10:00:00Z"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","content":"start <truncated 20 bytes>","truncated_fields":["content"],"created_at":"2026-12-14T10:00:05Z"}`,
+	}, "\n") + "\n"
+	compact2 := `{"step_index":0,"type":"USER_INPUT","content":"second","project_path":"` + proj1 + `","created_at":"2026-12-14T10:00:00Z"}` + "\n"
+	if err := os.WriteFile(tp1, []byte(compact1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tp2, []byte(compact2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(tp1, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tp2, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+
+	writeSummaryDBForTest(t, dbPath, []struct {
+		id, title, uris, status, parent string
+		depth                           int
+		mod                             string
+	}{
+		{id: "conv-1", title: "Initial DB Title", uris: `["file://` + proj1 + `"]`, status: "RUNNING", mod: "2026-12-14T10:00:00Z"},
+		{id: "conv-2", title: "Second Title", uris: `["file://` + proj1 + `"]`, status: "IDLE", mod: "2026-12-14T10:00:00Z"},
+	})
+
+	currentNow := baseTime.Add(1 * time.Minute)
+	a := New(brainRoot, "agy")
+	a.nowFunc = func() time.Time { return currentNow }
+
+	// 1. Initial Discover parses both transcripts once and applies DB overlay.
+	recs, err := a.Discover(context.Background(), []string{allowedRoot})
+	if err != nil {
+		t.Fatalf("Discover 1: %v", err)
+	}
+	if len(recs) != 2 || a.parseCount.Load() != 2 || a.cache.Len() != 2 {
+		t.Fatalf("expected 2 recs, parseCount=2, cache=2; got recs=%d parse=%d cache=%d", len(recs), a.parseCount.Load(), a.cache.Len())
+	}
+	findRec := func(list []adapters.SessionRecord, id string) *adapters.SessionRecord {
+		for i := range list {
+			if list[i].SessionID == id {
+				return &list[i]
+			}
+		}
+		return nil
+	}
+	r1 := findRec(recs, "conv-1")
+	if r1 == nil || r1.Title != "Initial DB Title" || r1.Status != "running" {
+		t.Fatalf("unexpected conv-1 initial record: %+v", r1)
+	}
+	// Cached transcript entry must NOT have been mutated by DB overlay (its title stays from transcript).
+	raw1, err := a.ParseSessionFile(tp1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile hit: %v", err)
+	}
+	if a.parseCount.Load() != 2 {
+		t.Fatalf("expected parseCount=2 on cache hit, got %d", a.parseCount.Load())
+	}
+	if raw1.Title != "hello A" || raw1.Status != "idle" {
+		t.Fatalf("cached entry mutated by Discover overlay: %+v", raw1)
+	}
+
+	// Mutating returned record/Messages must not corrupt cache.
+	raw1.Title = "TAMPERED"
+	raw1.Messages[0].Markdown = "TAMPERED"
+	raw1Check, err := a.ParseSessionFile(tp1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile after mutation: %v", err)
+	}
+	if raw1Check.Title != "hello A" || raw1Check.Messages[0].Markdown != "hello A" {
+		t.Fatalf("cache corrupted by caller mutation: %+v", raw1Check)
+	}
+
+	// 2. Advancing nowFunc past runningStaleWindow transitions conv-1 running->idle on cache hit.
+	currentNow = baseTime.Add(runningStaleWindow + time.Second)
+	recs, err = a.Discover(context.Background(), []string{allowedRoot})
+	if err != nil {
+		t.Fatalf("Discover stale: %v", err)
+	}
+	if a.parseCount.Load() != 2 {
+		t.Fatalf("expected parseCount=2 on stale Discover cache hit, got %d", a.parseCount.Load())
+	}
+	r1 = findRec(recs, "conv-1")
+	if r1 == nil || r1.Status != "idle" {
+		t.Fatalf("expected conv-1 running->idle after stale window, got %+v", r1)
+	}
+
+	// 3. Updating conversation_summaries.db reflects live title/project/status without re-parsing transcript.
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open summary db: %v", err)
+	}
+	_, err = db.Exec(
+		`UPDATE conversation_summaries SET title = ?, workspace_uris = ?, status = ?, last_modified_time = ? WHERE conversation_id = ?`,
+		"Updated DB Title", `["file://`+proj2+`"]`, "ERROR", "2026-12-14T10:02:00Z", "conv-1",
+	)
+	_ = db.Close()
+	if err != nil {
+		t.Fatalf("update summary db: %v", err)
+	}
+	recs, err = a.Discover(context.Background(), []string{allowedRoot})
+	if err != nil {
+		t.Fatalf("Discover updated DB: %v", err)
+	}
+	if a.parseCount.Load() != 2 {
+		t.Fatalf("expected parseCount=2 when only DB changed, got %d", a.parseCount.Load())
+	}
+	r1 = findRec(recs, "conv-1")
+	if r1 == nil || r1.Title != "Updated DB Title" || r1.ProjectPath != proj2 || r1.Status != "error" {
+		t.Fatalf("expected live DB overlay on cache hit, got %+v", r1)
+	}
+
+	// 4. Creating and later updating transcript_full.jsonl invalidates transcript.jsonl cache and hydrates.
+	fullV1 := strings.Join([]string{
+		`{"step_index":0,"type":"USER_INPUT","content":"hello A"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","content":"start hydrated v1"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(full1, []byte(fullV1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(full1, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+	h1, err := a.ParseSessionFile(tp1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile after full transcript created: %v", err)
+	}
+	if a.parseCount.Load() != 3 || len(h1.Messages) != 2 || h1.Messages[1].Markdown != "start hydrated v1" {
+		t.Fatalf("expected hydration re-parse v1, parse=%d msgs=%+v", a.parseCount.Load(), h1.Messages)
+	}
+	// Repeat call hits cache with hydrated content.
+	h1Hit, err := a.ParseSessionFile(tp1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile hydrated hit: %v", err)
+	}
+	if a.parseCount.Load() != 3 || h1Hit.Messages[1].Markdown != "start hydrated v1" {
+		t.Fatalf("expected cache hit for hydrated content, parse=%d msgs=%+v", a.parseCount.Load(), h1Hit.Messages)
+	}
+	// Updating transcript_full.jsonl (same size, newer mtime) invalidates cache.
+	fullV2 := strings.Replace(fullV1, "start hydrated v1", "start hydrated v2", 1)
+	if err := os.WriteFile(full1, []byte(fullV2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fullTime2 := baseTime.Add(5 * time.Second)
+	if err := os.Chtimes(full1, fullTime2, fullTime2); err != nil {
+		t.Fatal(err)
+	}
+	h2, err := a.ParseSessionFile(tp1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile after full transcript updated: %v", err)
+	}
+	if a.parseCount.Load() != 4 || h2.Messages[1].Markdown != "start hydrated v2" {
+		t.Fatalf("expected cache invalidation on transcript_full.jsonl update, parse=%d msgs=%+v", a.parseCount.Load(), h2.Messages)
+	}
+
+	// 5. Same-size mtime change on transcript.jsonl invalidates cache.
+	compact1Mod := strings.Replace(compact1, "hello A", "hello B", 1)
+	if err := os.WriteFile(tp1, []byte(compact1Mod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tpTime2 := baseTime.Add(3 * time.Second)
+	if err := os.Chtimes(tp1, tpTime2, tpTime2); err != nil {
+		t.Fatal(err)
+	}
+	m1, err := a.ParseSessionFile(tp1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile after compact mod: %v", err)
+	}
+	if a.parseCount.Load() != 5 || m1.Messages[0].Markdown != "hello B" {
+		t.Fatalf("expected re-parse on transcript.jsonl mtime change, parse=%d msgs=%+v", a.parseCount.Load(), m1.Messages)
+	}
+
+	// 6. Security boundary: replacing a cached transcript with a symlink outside brainRoot must fail and not serve cache.
+	outsideFile := filepath.Join(t.TempDir(), "secret.jsonl")
+	if err := os.WriteFile(outsideFile, []byte(compact2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(tp2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, tp2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ParseSessionFile(tp2); err == nil {
+		t.Fatal("expected symlinked transcript to be rejected even when previously cached")
+	}
+
+	// Restore tp2 as regular file to test Discover eviction + cancellation.
+	if err := os.Remove(tp2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tp2, []byte(compact2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ParseSessionFile(tp2); err != nil {
+		t.Fatalf("ParseSessionFile restored tp2: %v", err)
+	}
+	if a.cache.Len() != 2 {
+		t.Fatalf("expected cache len=2, got %d", a.cache.Len())
+	}
+
+	// 7. Cancelled Discover must NOT evict cached entries.
+	if err := os.Remove(tp2); err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := a.Discover(canceledCtx, []string{allowedRoot}); err == nil {
+		t.Fatal("expected canceled Discover to return error")
+	}
+	if a.cache.Len() != 2 {
+		t.Fatalf("canceled Discover must not evict cache entries, got len=%d", a.cache.Len())
+	}
+
+	// Completed Discover prunes deleted tp2.
+	recs, err = a.Discover(context.Background(), []string{allowedRoot})
+	if err != nil {
+		t.Fatalf("Discover after delete: %v", err)
+	}
+	if len(recs) != 1 || a.cache.Len() != 1 {
+		t.Fatalf("expected 1 session and cache len=1, got recs=%d cache=%d", len(recs), a.cache.Len())
+	}
+
+	// Direct ParseSessionFile on deleted file evicts from cache.
+	if err := os.Remove(tp1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ParseSessionFile(tp1); !os.IsNotExist(err) {
+		t.Fatalf("expected ErrNotExist, got %v", err)
+	}
+	if a.cache.Len() != 0 {
+		t.Fatalf("expected cache len=0 after ErrNotExist, got %d", a.cache.Len())
+	}
+
+	// Missing brainRoot clears all cached entries on Discover.
+	if err := os.WriteFile(tp1, []byte(compact1Mod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ParseSessionFile(tp1); err != nil {
+		t.Fatal(err)
+	}
+	if a.cache.Len() != 1 {
+		t.Fatalf("expected cache len=1, got %d", a.cache.Len())
+	}
+	if err := os.RemoveAll(brainRoot); err != nil {
+		t.Fatal(err)
+	}
+	recs, err = a.Discover(context.Background(), []string{allowedRoot})
+	if err != nil {
+		t.Fatalf("Discover missing brainRoot: %v", err)
+	}
+	if len(recs) != 0 || a.cache.Len() != 0 {
+		t.Fatalf("expected empty recs and cleared cache when brainRoot missing, recs=%d cache=%d", len(recs), a.cache.Len())
+	}
+}
+
+func TestAgyParseCacheConcurrency(t *testing.T) {
+	appDir := t.TempDir()
+	brainRoot := filepath.Join(appDir, "brain")
+	allowedRoot := t.TempDir()
+	proj := filepath.Join(allowedRoot, "proj")
+	logsDir := filepath.Join(brainRoot, "conv-race", ".system_generated", "logs")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tp := filepath.Join(logsDir, "transcript.jsonl")
+	fixture := `{"step_index":0,"type":"USER_INPUT","content":"hello","project_path":"` + proj + `","created_at":"2026-12-14T10:00:00Z"}` + "\n"
+	if err := os.WriteFile(tp, []byte(fixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New(brainRoot, "agy")
+	var wg sync.WaitGroup
+	for g := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for range 25 {
+				if id%2 == 0 {
+					recs, err := a.Discover(context.Background(), []string{allowedRoot})
+					if err != nil {
+						t.Errorf("Discover error: %v", err)
+						return
+					}
+					for i := range recs {
+						recs[i].Title = "mutated"
+						if len(recs[i].Messages) > 0 {
+							recs[i].Messages[0].Markdown = "mutated"
+						}
+					}
+				} else {
+					rec, err := a.ParseSessionFile(tp)
+					if err != nil {
+						t.Errorf("ParseSessionFile error: %v", err)
+						return
+					}
+					rec.Title = "mutated"
+					if len(rec.Messages) > 0 {
+						rec.Messages[0].Markdown = "mutated"
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

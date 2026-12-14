@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -400,4 +401,252 @@ func TestCodexUserImageMarkerParsing(t *testing.T) {
 	if rec.Messages[1].Markdown != "Check screenshots\n\n[2 images]" {
 		t.Fatalf("expected text + [2 images], got %q", rec.Messages[1].Markdown)
 	}
+}
+
+func TestCodexParseCacheHitInvalidationEvictionAndRunningTransition(t *testing.T) {
+	sessionsRoot := t.TempDir()
+	projDir := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	p1 := filepath.Join(sessionsRoot, "rollout-1.jsonl")
+	p2 := filepath.Join(sessionsRoot, "rollout-2.jsonl")
+	line1 := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-02T10:00:00Z","payload":{"session_id":"c1","cwd":"` + projDir + `"}}`,
+		`{"type":"event_msg","timestamp":"2026-12-02T10:00:01Z","payload":{"type":"task_started"}}`,
+		`{"type":"response_item","timestamp":"2026-12-02T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello A"}]}}`,
+	}, "\n") + "\n"
+	line2 := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-02T10:00:00Z","payload":{"session_id":"c2","cwd":"` + projDir + `"}}`,
+		`{"type":"response_item","timestamp":"2026-12-02T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(p1, []byte(line1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p2, []byte(line2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(p1, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p2, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+
+	currentNow := baseTime.Add(1 * time.Minute)
+	a := New(sessionsRoot, "codex")
+	a.nowFunc = func() time.Time { return currentNow }
+
+	// Initial Discover parses both files once.
+	recs, err := a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover 1: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records, got %d", len(recs))
+	}
+	if got := a.parseCount.Load(); got != 2 {
+		t.Fatalf("expected parseCount=2, got %d", got)
+	}
+	if a.cache.Len() != 2 {
+		t.Fatalf("expected cache.Len()=2, got %d", a.cache.Len())
+	}
+
+	// Second Discover & direct ParseSessionFile hit cache without re-parsing.
+	recs, err = a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover 2: %v", err)
+	}
+	rec1, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile hit: %v", err)
+	}
+	if got := a.parseCount.Load(); got != 2 {
+		t.Fatalf("expected parseCount to remain 2 on cache hits, got %d", got)
+	}
+	if rec1.Status != "running" {
+		t.Fatalf("expected status=running within stale window, got %q", rec1.Status)
+	}
+
+	// Mutating returned record/Messages must not corrupt cache.
+	rec1.Title = "TAMPERED"
+	rec1.Messages[0].Markdown = "TAMPERED"
+	rec1Again, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile after mutation: %v", err)
+	}
+	if rec1Again.Title != "hello A" || rec1Again.Messages[0].Markdown != "hello A" {
+		t.Fatalf("cache was corrupted by caller mutation: %+v", rec1Again)
+	}
+
+	// Advancing nowFunc past runningStaleWindow transitions running -> idle on cache hit.
+	currentNow = baseTime.Add(runningStaleWindow + time.Second)
+	rec1Stale, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile stale: %v", err)
+	}
+	if rec1Stale.Status != "idle" {
+		t.Fatalf("expected running->idle transition on cache hit, got %q", rec1Stale.Status)
+	}
+	if got := a.parseCount.Load(); got != 2 {
+		t.Fatalf("expected no re-parse on running->idle transition, got %d", got)
+	}
+	recs, err = a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover stale: %v", err)
+	}
+	for _, r := range recs {
+		if r.SessionID == "c1" && r.Status != "idle" {
+			t.Fatalf("expected Discover c1 status=idle after stale window, got %q", r.Status)
+		}
+	}
+	if got := a.parseCount.Load(); got != 2 {
+		t.Fatalf("expected parseCount=2 after Discover cache hit, got %d", got)
+	}
+
+	// Same-size modification with new mtime invalidates cache.
+	sameSizeLine1 := strings.Replace(line1, "hello A", "hello B", 1)
+	if len(sameSizeLine1) != len(line1) {
+		t.Fatalf("test setup error: expected same byte size")
+	}
+	if err := os.WriteFile(p1, []byte(sameSizeLine1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mtime2 := baseTime.Add(2 * time.Second)
+	if err := os.Chtimes(p1, mtime2, mtime2); err != nil {
+		t.Fatal(err)
+	}
+	rec1Mod, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile same-size mod: %v", err)
+	}
+	if got := a.parseCount.Load(); got != 3 {
+		t.Fatalf("expected parseCount=3 after mtime change, got %d", got)
+	}
+	if rec1Mod.Messages[0].Markdown != "hello B" {
+		t.Fatalf("expected updated content 'hello B', got %q", rec1Mod.Messages[0].Markdown)
+	}
+
+	// Size change invalidates cache.
+	appended := sameSizeLine1 + `{"type":"response_item","timestamp":"2026-12-02T10:00:05Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"reply"}]}}` + "\n"
+	if err := os.WriteFile(p1, []byte(appended), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec1Appended, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile size mod: %v", err)
+	}
+	if got := a.parseCount.Load(); got != 4 {
+		t.Fatalf("expected parseCount=4 after size change, got %d", got)
+	}
+	if len(rec1Appended.Messages) != 2 || rec1Appended.LatestAssistantMarkdown != "reply" {
+		t.Fatalf("expected appended reply, got %+v", rec1Appended.Messages)
+	}
+
+	// Cancelled Discover must NOT evict cached entries even if a file is deleted.
+	if err := os.Remove(p2); err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := a.Discover(canceledCtx, []string{projDir}); err == nil {
+		t.Fatal("expected canceled Discover to return error")
+	}
+	if a.cache.Len() != 2 {
+		t.Fatalf("canceled Discover must not evict cache entries, got len=%d", a.cache.Len())
+	}
+
+	// Completed Discover prunes deleted p2.
+	recs, err = a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover after delete: %v", err)
+	}
+	if len(recs) != 1 || a.cache.Len() != 1 {
+		t.Fatalf("expected 1 remaining session and cache len=1, got recs=%d cache=%d", len(recs), a.cache.Len())
+	}
+
+	// Direct ParseSessionFile on missing file deletes its cache entry.
+	if err := os.Remove(p1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ParseSessionFile(p1); !os.IsNotExist(err) {
+		t.Fatalf("expected ErrNotExist, got %v", err)
+	}
+	if a.cache.Len() != 0 {
+		t.Fatalf("expected cache len=0 after ErrNotExist delete, got %d", a.cache.Len())
+	}
+
+	// Repopulate cache and remove sessionsRoot -> Discover clears all cached entries.
+	if err := os.WriteFile(p1, []byte(appended), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ParseSessionFile(p1); err != nil {
+		t.Fatal(err)
+	}
+	if a.cache.Len() != 1 {
+		t.Fatalf("expected cache len=1, got %d", a.cache.Len())
+	}
+	if err := os.RemoveAll(sessionsRoot); err != nil {
+		t.Fatal(err)
+	}
+	recs, err = a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover missing root: %v", err)
+	}
+	if len(recs) != 0 || a.cache.Len() != 0 {
+		t.Fatalf("expected empty recs and cleared cache when root missing, got recs=%d cache=%d", len(recs), a.cache.Len())
+	}
+}
+
+func TestCodexParseCacheConcurrency(t *testing.T) {
+	sessionsRoot := t.TempDir()
+	projDir := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sf := filepath.Join(sessionsRoot, "rollout-race.jsonl")
+	base := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-02T10:00:00Z","payload":{"session_id":"race-1","cwd":"` + projDir + `"}}`,
+		`{"type":"response_item","timestamp":"2026-12-02T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(sf, []byte(base), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New(sessionsRoot, "codex")
+	var wg sync.WaitGroup
+	for g := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for range 25 {
+				if id%2 == 0 {
+					recs, err := a.Discover(context.Background(), []string{projDir})
+					if err != nil {
+						t.Errorf("Discover error: %v", err)
+						return
+					}
+					for i := range recs {
+						recs[i].Title = "mutated"
+						if len(recs[i].Messages) > 0 {
+							recs[i].Messages[0].Markdown = "mutated"
+						}
+					}
+				} else {
+					rec, err := a.ParseSessionFile(sf)
+					if err != nil {
+						t.Errorf("ParseSessionFile error: %v", err)
+						return
+					}
+					rec.Title = "mutated"
+					if len(rec.Messages) > 0 {
+						rec.Messages[0].Markdown = "mutated"
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

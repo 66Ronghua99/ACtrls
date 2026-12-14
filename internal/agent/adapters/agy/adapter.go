@@ -18,6 +18,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -37,11 +38,20 @@ var (
 	_ adapters.ExtraWatchFilesProvider = (*Adapter)(nil)
 )
 
+type cachedSession struct {
+	key      adapters.FileStatKey
+	fullStat adapters.FileStatSnapshot
+	fromOrca bool
+	rec      *adapters.SessionRecord
+}
+
 type Adapter struct {
 	brainRoot        string
 	orcaSessionsRoot string
 	binary           string
 	nowFunc          func() time.Time
+	cache            adapters.FileParseCache[*cachedSession]
+	parseCount       atomic.Int64
 }
 
 func defaultOrcaSessionsRoot() string {
@@ -90,12 +100,14 @@ func (a *Adapter) WithOrcaSessionsRoot(dir string) *Adapter {
 	}
 	if strings.EqualFold(trimmed, "none") || trimmed == "0" || strings.EqualFold(trimmed, "false") || strings.EqualFold(trimmed, "off") {
 		a.orcaSessionsRoot = ""
+		a.cache.Clear()
 		return a
 	}
 	if abs, err := filepath.Abs(trimmed); err == nil {
 		trimmed = abs
 	}
 	a.orcaSessionsRoot = filepath.Clean(trimmed)
+	a.cache.Clear()
 	return a
 }
 
@@ -346,13 +358,22 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 		now = a.nowFunc()
 	}
 
+	seenPaths := make(map[string]struct{})
+	scanComplete := true
+
 	primaryRoot := filepath.Dir(a.brainRoot)
 	primaryDB := filepath.Join(primaryRoot, "conversation_summaries.db")
-	out, err := a.discoverBrainRoot(ctx, primaryRoot, a.brainRoot, primaryDB, allowedRoots, now, "", "")
+	out, primaryComplete, err := a.discoverBrainRoot(ctx, primaryRoot, a.brainRoot, primaryDB, allowedRoots, now, "", "", seenPaths)
 	if err != nil {
 		return nil, err
 	}
+	if !primaryComplete {
+		scanComplete = false
+	}
 	if a.orcaSessionsRoot == "" {
+		if ctx.Err() == nil && scanComplete {
+			a.cache.Prune(seenPaths)
+		}
 		return out, nil
 	}
 
@@ -363,6 +384,12 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 
 	orcaEntries, err := os.ReadDir(a.orcaSessionsRoot)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			scanComplete = false
+		}
+		if ctx.Err() == nil && scanComplete {
+			a.cache.Prune(seenPaths)
+		}
 		return out, nil
 	}
 	orcaBest := make(map[string]adapters.SessionRecord)
@@ -376,9 +403,12 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 		subDir := filepath.Join(a.orcaSessionsRoot, sub.Name())
 		brainDir := filepath.Join(subDir, "brain")
 		dbPath := filepath.Join(subDir, "conversation_summaries.db")
-		recs, derr := a.discoverBrainRoot(ctx, subDir, brainDir, dbPath, allowedRoots, now, subDir, "orca")
+		recs, subComplete, derr := a.discoverBrainRoot(ctx, subDir, brainDir, dbPath, allowedRoots, now, subDir, "orca", seenPaths)
 		if derr != nil {
 			return nil, derr
+		}
+		if !subComplete {
+			scanComplete = false
 		}
 		for _, rec := range recs {
 			if _, dup := seenPrimary[rec.SessionID]; dup {
@@ -401,6 +431,9 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 			out = append(out, orcaBest[id])
 		}
 	}
+	if ctx.Err() == nil && scanComplete {
+		a.cache.Prune(seenPaths)
+	}
 	return out, nil
 }
 
@@ -411,20 +444,30 @@ func (a *Adapter) discoverBrainRoot(
 	now time.Time,
 	appDataDir string,
 	externalSource string,
-) ([]adapters.SessionRecord, error) {
+	seenPaths map[string]struct{},
+) ([]adapters.SessionRecord, bool, error) {
 	brainInfo, lerr := os.Lstat(brainDir)
-	if lerr != nil || !brainInfo.IsDir() || brainInfo.Mode()&os.ModeSymlink != 0 {
-		return nil, nil
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil, true, nil
+		}
+		return nil, false, nil
+	}
+	if !brainInfo.IsDir() || brainInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, true, nil
 	}
 	entries, err := os.ReadDir(brainDir)
 	if err != nil {
-		return nil, nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, true, nil
+		}
+		return nil, false, nil
 	}
 	metas := a.loadSummaryMetadata(ctx, summaryRootDir, dbPath)
 	var out []adapters.SessionRecord
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || strings.HasPrefix(e.Name(), ".") {
 			continue
@@ -451,6 +494,9 @@ func (a *Adapter) discoverBrainRoot(
 			}
 		}
 		rec, err := a.ParseSessionFile(tp)
+		if !errors.Is(err, os.ErrNotExist) {
+			seenPaths[filepath.Clean(tp)] = struct{}{}
+		}
 		if err != nil || rec == nil {
 			continue
 		}
@@ -503,7 +549,7 @@ func (a *Adapter) discoverBrainRoot(
 		}
 		out = append(out, *rec)
 	}
-	return out, nil
+	return out, true, nil
 }
 
 func openRegularUnderRoot(rootDir, filePath string) (*os.File, os.FileInfo, error) {
@@ -555,12 +601,43 @@ func (a *Adapter) openRegularUnderBrain(filePath string) (*os.File, os.FileInfo,
 	return nil, nil, false, err
 }
 
+func (a *Adapter) statRegularUnderBrain(filePath string) adapters.FileStatSnapshot {
+	f, fi, _, err := a.openRegularUnderBrain(filePath)
+	if err != nil {
+		return adapters.FileStatSnapshot{}
+	}
+	_ = f.Close()
+	return adapters.SnapshotFileStat(fi)
+}
+
 func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, error) {
+	cleanPath := filepath.Clean(filePath)
 	f, info, fromOrca, err := a.openRegularUnderBrain(filePath)
 	if err != nil {
+		a.cache.Delete(cleanPath)
 		return nil, err
 	}
 	defer f.Close()
+
+	key, hasKey := adapters.NewFileStatKey(cleanPath, info)
+	isFullTranscript := filepath.Base(cleanPath) == "transcript_full.jsonl"
+	var fullStat adapters.FileStatSnapshot
+	if !isFullTranscript {
+		fullPath := filepath.Join(filepath.Dir(cleanPath), "transcript_full.jsonl")
+		fullStat = a.statRegularUnderBrain(fullPath)
+	}
+	if hasKey {
+		if entry, hit := a.cache.Get(cleanPath); hit &&
+			entry.key == key &&
+			entry.fromOrca == fromOrca &&
+			entry.fullStat == fullStat {
+			rec := adapters.CloneSessionRecord(entry.rec)
+			rec.FilePath = filePath
+			return rec, nil
+		}
+	}
+
+	a.parseCount.Add(1)
 	// Derive conversation ID from .../<conv-id>/.system_generated/logs/transcript.jsonl
 	convID := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Clean(filePath)))))
 	if convID == "." || convID == "/" || convID == string(filepath.Separator) {
@@ -716,7 +793,8 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 		}
 	}
 
-	if needHydration && filepath.Base(filePath) != "transcript_full.jsonl" {
+	hydrationStable := true
+	if needHydration && !isFullTranscript {
 		fullTargets := make([]fullHydrationTarget, 0, len(entries))
 		for i := range entries {
 			if entries[i].needsFullText {
@@ -730,7 +808,10 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 				})
 			}
 		}
-		if hydrated := a.hydrateFullContents(filePath, fullTargets); len(hydrated) > 0 {
+		hydrated, hydratedStat, stable := a.hydrateFullContents(filePath, fullTargets)
+		fullStat = hydratedStat
+		hydrationStable = stable
+		if len(hydrated) > 0 {
 			for idx, fullContent := range hydrated {
 				if strings.TrimSpace(fullContent) != "" {
 					entries[idx].content = fullContent
@@ -792,6 +873,18 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 		rec.Status = "error"
 		rec.LastError = lastErr
 		rec.LastErrorAt = lastErrAt
+	}
+	if hasKey && hydrationStable {
+		if postInfo, postErr := f.Stat(); postErr == nil &&
+			postInfo.Size() == info.Size() &&
+			postInfo.ModTime().UnixNano() == info.ModTime().UnixNano() {
+			a.cache.Set(cleanPath, &cachedSession{
+				key:      key,
+				fullStat: fullStat,
+				fromOrca: fromOrca,
+				rec:      adapters.CloneSessionRecord(rec),
+			})
+		}
 	}
 	return rec, nil
 }
@@ -870,16 +963,17 @@ func fullContentMatchesCompact(compact, full string) bool {
 	return !foundMarker
 }
 
-func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydrationTarget) map[int]string {
+func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydrationTarget) (map[int]string, adapters.FileStatSnapshot, bool) {
 	if len(targets) == 0 {
-		return nil
+		return nil, adapters.FileStatSnapshot{}, true
 	}
 	fullPath := filepath.Join(filepath.Dir(compactPath), "transcript_full.jsonl")
-	f, _, _, err := a.openRegularUnderBrain(fullPath)
+	f, fi, _, err := a.openRegularUnderBrain(fullPath)
 	if err != nil {
-		return nil
+		return nil, adapters.FileStatSnapshot{}, true
 	}
 	defer f.Close()
+	fullStat := adapters.SnapshotFileStat(fi)
 
 	byLine := make(map[int]fullHydrationTarget, len(targets))
 	byStep := make(map[int][]fullHydrationTarget, len(targets))
@@ -1028,7 +1122,11 @@ func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydratio
 			break
 		}
 	}
-	return hydrated
+	postFI, postErr := f.Stat()
+	stable := postErr == nil && fi != nil &&
+		postFI.Size() == fi.Size() &&
+		postFI.ModTime().UnixNano() == fi.ModTime().UnixNano()
+	return hydrated, fullStat, stable
 }
 
 func discardLine(r *bufio.Reader) error {

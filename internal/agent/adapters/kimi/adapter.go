@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cory/actrls/internal/agent/adapters"
@@ -24,10 +25,23 @@ var (
 	_ adapters.WatchDirFilter = (*Adapter)(nil)
 )
 
+type cachedSession struct {
+	key               adapters.FileStatKey
+	rec               *adapters.SessionRecord
+	hasOpenTurn       bool
+	hasUnrecoveredErr bool
+	lastErr           string
+	lastErrAt         int64
+	hasModTime        bool
+	modTime           time.Time
+}
+
 type Adapter struct {
-	baseDir string
-	binary  string
-	nowFunc func() time.Time
+	baseDir    string
+	binary     string
+	nowFunc    func() time.Time
+	cache      adapters.FileParseCache[*cachedSession]
+	parseCount atomic.Int64
 }
 
 func New(baseDir, binary string) *Adapter {
@@ -88,6 +102,7 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 	f, err := os.Open(idxPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			a.cache.Clear()
 			return nil, nil
 		}
 		return nil, err
@@ -123,6 +138,7 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 	}
 
 	baseRoots := []string{a.baseDir}
+	seenPaths := make(map[string]struct{})
 	var out []adapters.SessionRecord
 	for _, id := range order {
 		if err := ctx.Err(); err != nil {
@@ -151,6 +167,9 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 		}
 
 		rec, perr := a.ParseSessionFile(wirePath)
+		if !errors.Is(perr, os.ErrNotExist) {
+			seenPaths[filepath.Clean(wirePath)] = struct{}{}
+		}
 		if perr != nil || rec == nil {
 			continue
 		}
@@ -158,15 +177,57 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 		rec.ProjectPath = row.WorkDir
 		out = append(out, *rec)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	a.cache.Prune(seenPaths)
 	return out, nil
 }
 
+func (a *Adapter) applyStatus(rec *adapters.SessionRecord, entry *cachedSession) {
+	rec.Status = "idle"
+	rec.LastError = ""
+	rec.LastErrorAt = 0
+
+	now := time.Now()
+	if a.nowFunc != nil {
+		now = a.nowFunc()
+	}
+	if entry.hasOpenTurn && !rec.IsAutomated && entry.hasModTime && now.Sub(entry.modTime) <= runningStaleWindow {
+		rec.Status = "running"
+	} else if entry.hasUnrecoveredErr {
+		rec.Status = "error"
+		rec.LastError = entry.lastErr
+		rec.LastErrorAt = entry.lastErrAt
+	}
+}
+
 func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, error) {
+	cleanPath := filepath.Clean(filePath)
+	if statInfo, statErr := os.Stat(filePath); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			a.cache.Delete(cleanPath)
+		}
+		return nil, statErr
+	} else if key, ok := adapters.NewFileStatKey(cleanPath, statInfo); ok {
+		if entry, hit := a.cache.Get(cleanPath); hit && entry.key == key {
+			rec := adapters.CloneSessionRecord(entry.rec)
+			rec.FilePath = filePath
+			a.applyStatus(rec, entry)
+			return rec, nil
+		}
+	}
+
 	f, err := os.Open(filePath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			a.cache.Delete(cleanPath)
+		}
 		return nil, err
 	}
 	defer f.Close()
+
+	a.parseCount.Add(1)
 
 	info, _ := f.Stat()
 	rec := &adapters.SessionRecord{
@@ -196,19 +257,27 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 			return rec, readErr
 		}
 	}
-	now := time.Now()
-	if a.nowFunc != nil {
-		now = a.nowFunc()
+	entry := &cachedSession{
+		hasOpenTurn:       state.hasOpenTurn,
+		hasUnrecoveredErr: state.hasUnrecoveredErr,
+		lastErr:           state.lastErr,
+		lastErrAt:         state.lastErrAt,
 	}
-	if state.hasOpenTurn && !rec.IsAutomated && info != nil && now.Sub(info.ModTime()) <= runningStaleWindow {
-		rec.Status = "running"
-	} else if state.hasUnrecoveredErr {
-		rec.Status = "error"
-		rec.LastError = state.lastErr
-		rec.LastErrorAt = state.lastErrAt
-	} else {
-		rec.Status = "idle"
+	if info != nil {
+		entry.hasModTime = true
+		entry.modTime = info.ModTime()
 	}
+	if key, ok := adapters.NewFileStatKey(cleanPath, info); ok {
+		if postInfo, postErr := f.Stat(); postErr == nil &&
+			postInfo.Size() == info.Size() &&
+			postInfo.ModTime().UnixNano() == info.ModTime().UnixNano() {
+			stored := *entry
+			stored.key = key
+			stored.rec = adapters.CloneSessionRecord(rec)
+			a.cache.Set(cleanPath, &stored)
+		}
+	}
+	a.applyStatus(rec, entry)
 	return rec, nil
 }
 
