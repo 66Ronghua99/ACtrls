@@ -324,6 +324,32 @@ func TruncatePreview(s string, maxRunes int) string {
 	return string(runes[:maxRunes]) + "..."
 }
 
+type managedWorktreeDirKey struct{}
+
+// WithManagedWorktreeDir attaches the daemon's canonical managed worktree base
+// directory to ctx so adapter discovery can recognize Bot worktree sessions
+// without relaxing global sensitive-directory protections on ~/.actrl.
+func WithManagedWorktreeDir(ctx context.Context, dir string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, managedWorktreeDirKey{}, filepath.Clean(trimmed))
+}
+
+// ManagedWorktreeDirFromContext returns the managed worktree base directory
+// attached to ctx, or "" if none was set.
+func ManagedWorktreeDirFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(managedWorktreeDirKey{}).(string)
+	return strings.TrimSpace(v)
+}
+
 // IsProjectPathAllowed reports whether path is an absolute path inside at least
 // one allowed root and does not traverse any built-in sensitive system or
 // credential directory.
@@ -336,6 +362,125 @@ func IsProjectPathAllowed(path string, roots []string) bool {
 		return false
 	}
 	return !config.IsSensitivePath(trimmed)
+}
+
+// IsProjectPathAllowedInContext reports whether path is allowed under roots
+// (with full sensitive-path checks) or is a valid managed Bot worktree path
+// beneath the daemon-supplied worktree base directory attached to ctx.
+func IsProjectPathAllowedInContext(ctx context.Context, path string, roots []string) bool {
+	if IsProjectPathAllowed(path, roots) {
+		return true
+	}
+	if wtDir := ManagedWorktreeDirFromContext(ctx); wtDir != "" {
+		return IsManagedWorktreePath(path, wtDir)
+	}
+	return false
+}
+
+// IsManagedWorktreePath reports whether path is a valid managed Bot worktree
+// directory (<worktreeDir>/<repoKey>/<taskSlug>[/...]) without symlink escape,
+// dangling symlinks, or sensitive subdirectories inside the worktree. It allows
+// worktreeDir itself to reside under ~/.actrl/worktrees while continuing to
+// block sibling sensitive files/directories in ~/.actrl.
+func IsManagedWorktreePath(path, worktreeDir string) bool {
+	trimmed := strings.TrimSpace(path)
+	wt := strings.TrimSpace(worktreeDir)
+	if trimmed == "" || wt == "" || !filepath.IsAbs(trimmed) || !filepath.IsAbs(wt) {
+		return false
+	}
+	cleanPath := filepath.Clean(trimmed)
+	cleanWT := filepath.Clean(wt)
+	resolvedWT, ok := resolvePathWithSymlinks(cleanWT)
+	if !ok {
+		return false
+	}
+	resolvedPath, ok := resolvePathWithSymlinks(cleanPath)
+	if !ok || !isSameOrUnder(resolvedPath, resolvedWT) {
+		return false
+	}
+	rel, err := filepath.Rel(resolvedWT, resolvedPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	// Syntactic ingress guard: cleanPath must end with "/<rel>" and its base prefix
+	// must resolve to resolvedWT without traversing extra symlinks or sensitive dirs
+	// (handles OS-level aliases like /var -> /private/var while rejecting ~/.ssh/link -> worktree).
+	relSuffix := string(filepath.Separator) + rel
+	if !strings.HasSuffix(cleanPath, relSuffix) {
+		return false
+	}
+	basePrefix := strings.TrimSuffix(cleanPath, relSuffix)
+	if basePrefix == "" {
+		return false
+	}
+	resolvedPrefix, ok := resolvePathWithSymlinks(basePrefix)
+	if !ok || resolvedPrefix != resolvedWT {
+		return false
+	}
+	if info, statErr := os.Lstat(basePrefix); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	if !prefixSensitiveSegmentsMatch(basePrefix, resolvedWT) {
+		return false
+	}
+	segs := strings.Split(filepath.ToSlash(rel), "/")
+	// Managed worktrees always live at <worktreeDir>/<repoKey>/<taskSlug> (at least 2 segments).
+	if len(segs) < 2 {
+		return false
+	}
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." || config.IsSensitiveDirName(seg) {
+			return false
+		}
+	}
+	// Reject multi-segment sensitive subpaths inside the worktree (e.g. .config/gh).
+	lowerRel := "/" + strings.ToLower(filepath.ToSlash(rel))
+	for _, sub := range config.DefaultDeniedSubpaths() {
+		needle := "/" + strings.ToLower(strings.TrimPrefix(sub, "/"))
+		if strings.HasSuffix(lowerRel, needle) || strings.Contains(lowerRel, needle+"/") {
+			return false
+		}
+	}
+	// If path cannot be fully resolved (e.g. pruned historical worktree or dangling symlink),
+	// walk relative components and reject any symlink while still permitting missing dirs.
+	if _, evalErr := filepath.EvalSymlinks(cleanPath); evalErr != nil {
+		cur := resolvedWT
+		for _, seg := range segs {
+			cur = filepath.Join(cur, seg)
+			info, statErr := os.Lstat(cur)
+			if statErr == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return false
+				}
+				continue
+			}
+			if os.IsNotExist(statErr) {
+				break
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func prefixSensitiveSegmentsMatch(basePrefix, resolvedWT string) bool {
+	allowedCounts := make(map[string]int)
+	for _, seg := range strings.Split(filepath.ToSlash(resolvedWT), "/") {
+		if config.IsSensitiveDirName(seg) {
+			allowedCounts[strings.ToLower(strings.TrimSpace(seg))]++
+		}
+	}
+	prefixCounts := make(map[string]int)
+	for _, seg := range strings.Split(filepath.ToSlash(basePrefix), "/") {
+		if config.IsSensitiveDirName(seg) {
+			k := strings.ToLower(strings.TrimSpace(seg))
+			prefixCounts[k]++
+			if prefixCounts[k] > allowedCounts[k] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func IsUnderAnyRoot(path string, roots []string) bool {

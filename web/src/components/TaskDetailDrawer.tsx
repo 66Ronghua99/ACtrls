@@ -17,10 +17,26 @@ import {
 } from "lucide-react";
 import type {
   ACtrlsClient,
+  SessionSummary,
   TaskDetailResponse,
   TaskEventItem,
   VaultKeyManager,
 } from "@actrls/protocol";
+
+export function deriveBotSessionStatus(
+  runStatus?: string,
+  taskStatus?: string
+): SessionSummary["status"] {
+  if (runStatus === "running") {
+    if (!taskStatus || taskStatus === "running" || taskStatus === "gate_checking") {
+      return "running";
+    }
+  }
+  if (runStatus === "failed" || runStatus === "interrupted") {
+    return "error";
+  }
+  return "idle";
+}
 
 interface Props {
   client: ACtrlsClient;
@@ -35,6 +51,7 @@ interface Props {
     sessionId: string;
     projectPath: string;
     title: string;
+    status?: SessionSummary["status"];
   }) => void;
   onRequestUnlock: () => void;
   onMutated: () => void;
@@ -217,6 +234,7 @@ export function TaskDetailDrawer({
                     projectPath:
                       latestSessionRun.worktree_path || detail?.task.project_root || "",
                     title: `${detail?.task.assigned_bot_id || "Bot"} · ${detail?.task.title || taskId}`,
+                    status: deriveBotSessionStatus(latestSessionRun.status, detail?.task.status),
                   })
                 }
                 className="h-7 inline-flex items-center gap-1 rounded-md border border-indigo-400/30 bg-indigo-500/15 hover:bg-indigo-500/25 px-2.5 text-xs font-medium text-indigo-200 transition"

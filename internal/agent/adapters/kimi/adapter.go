@@ -129,7 +129,7 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 			return nil, err
 		}
 		row := byID[id]
-		if !adapters.IsProjectPathAllowed(row.WorkDir, allowedRoots) {
+		if !adapters.IsProjectPathAllowedInContext(ctx, row.WorkDir, allowedRoots) {
 			continue
 		}
 

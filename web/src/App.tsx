@@ -995,7 +995,7 @@ export function App() {
                       is_git_repo: true,
                       session_id: opts.sessionId,
                       title: opts.title,
-                      status: "running",
+                      status: opts.status ?? "idle",
                       control_mode: "managed",
                       is_automated: true,
                       last_content_seq: 0,

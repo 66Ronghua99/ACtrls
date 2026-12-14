@@ -508,6 +508,91 @@ func TestIsProjectPathAllowed(t *testing.T) {
 	}
 }
 
+func TestIsManagedWorktreePath(t *testing.T) {
+	base := t.TempDir()
+	actrlDir := filepath.Join(base, ".actrl")
+	wtBase := filepath.Join(actrlDir, "worktrees")
+	validWT := filepath.Join(wtBase, "01ec7cc1466c", "tsk-abc123")
+	validSub := filepath.Join(validWT, "web")
+	nestedActrl := filepath.Join(validWT, ".actrl")
+	nestedSSH := filepath.Join(validWT, ".ssh")
+	nestedGCloud := filepath.Join(validWT, ".config", "gcloud")
+	siblingKeyDir := filepath.Join(actrlDir, "run", "tokens")
+	sshDir := filepath.Join(base, ".ssh")
+	for _, d := range []string{validSub, nestedActrl, nestedSSH, nestedGCloud, siblingKeyDir, sshDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	escapeLink := filepath.Join(wtBase, "01ec7cc1466c", "escape-etc")
+	if err := os.Symlink("/etc", escapeLink); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	danglingLink := filepath.Join(wtBase, "01ec7cc1466c", "dangling-etc")
+	if err := os.Symlink("/etc/does-not-exist", danglingLink); err != nil {
+		t.Fatalf("symlink dangling: %v", err)
+	}
+	ingressFromSSH := filepath.Join(sshDir, "wt-link")
+	if err := os.Symlink(validWT, ingressFromSSH); err != nil {
+		t.Fatalf("symlink ingress: %v", err)
+	}
+	ingressBaseFromSSH := filepath.Join(sshDir, "worktrees")
+	if err := os.Symlink(wtBase, ingressBaseFromSSH); err != nil {
+		t.Fatalf("symlink ingress base: %v", err)
+	}
+
+	// Global IsProjectPathAllowed must still reject ~/.actrl/worktrees paths.
+	if IsProjectPathAllowed(validWT, []string{"/"}) {
+		t.Fatalf("IsProjectPathAllowed must keep blocking .actrl paths without managed worktree context")
+	}
+
+	// Valid existing worktree, valid subdir, and pruned (non-existent) historical worktree must pass
+	// even when worktreeDir has already been EvalSymlinks-resolved (e.g. /private/var vs /var on macOS).
+	resolvedWTBase, err := filepath.EvalSymlinks(wtBase)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", wtBase, err)
+	}
+	prunedWT := filepath.Join(wtBase, "01ec7cc1466c", "tsk-pruned")
+	for _, allowed := range []string{validWT, validSub, prunedWT} {
+		if !IsManagedWorktreePath(allowed, wtBase) {
+			t.Fatalf("expected IsManagedWorktreePath(%q, %q) == true", allowed, wtBase)
+		}
+		if !IsManagedWorktreePath(allowed, resolvedWTBase) {
+			t.Fatalf("expected IsManagedWorktreePath(%q, %q) == true", allowed, resolvedWTBase)
+		}
+		ctx := WithManagedWorktreeDir(context.Background(), resolvedWTBase)
+		if !IsProjectPathAllowedInContext(ctx, allowed, []string{filepath.Join(base, "other")}) {
+			t.Fatalf("expected IsProjectPathAllowedInContext(%q) == true", allowed)
+		}
+	}
+
+	// Reject sibling ~/.actrl files/dirs, shallow worktree paths, nested sensitive dirs, and symlink escapes.
+	for _, blocked := range []string{
+		"",
+		"relative/path",
+		actrlDir,
+		filepath.Join(actrlDir, "machine.key"),
+		siblingKeyDir,
+		wtBase,
+		filepath.Join(wtBase, "01ec7cc1466c"),
+		nestedActrl,
+		nestedSSH,
+		nestedGCloud,
+		escapeLink,
+		filepath.Join(escapeLink, "hosts"),
+		danglingLink,
+		filepath.Join(danglingLink, "sub"),
+		ingressFromSSH,
+		filepath.Join(ingressBaseFromSSH, "01ec7cc1466c", "tsk-abc123"),
+		filepath.Join(wtBase, "01ec7cc1466c", "..", "..", "machine.key"),
+	} {
+		if IsManagedWorktreePath(blocked, wtBase) {
+			t.Fatalf("expected IsManagedWorktreePath(%q, %q) == false", blocked, wtBase)
+		}
+	}
+}
+
 func TestReadLineCapped(t *testing.T) {
 	input := "short1\n" +
 		strings.Repeat("x", 100) + "\n" +

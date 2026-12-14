@@ -78,7 +78,7 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 		if perr != nil || rec == nil || strings.TrimSpace(rec.SessionID) == "" {
 			return nil
 		}
-		if !adapters.IsProjectPathAllowed(rec.ProjectPath, allowedRoots) {
+		if !adapters.IsProjectPathAllowedInContext(ctx, rec.ProjectPath, allowedRoots) {
 			return nil
 		}
 		out = append(out, *rec)

@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { ACtrlsClient, MachineInfo, VaultKeyManager } from "@actrls/protocol";
 import { TasksView } from "./TasksView.js";
+import { deriveBotSessionStatus } from "../components/TaskDetailDrawer.js";
 
 function mockClient(): ACtrlsClient {
   return {
@@ -84,5 +85,23 @@ describe("TasksView standalone tab SSR smoke", () => {
     );
     expect(html).toContain("mac-mini");
     expect(html).toContain("currently offline");
+  });
+});
+
+describe("deriveBotSessionStatus", () => {
+  it("returns idle for completed or cancelled runs", () => {
+    expect(deriveBotSessionStatus("completed", "completed")).toBe("idle");
+    expect(deriveBotSessionStatus("cancelled", "cancelled")).toBe("idle");
+    expect(deriveBotSessionStatus("running", "completed")).toBe("idle");
+  });
+
+  it("returns running only while both run and task are actively running", () => {
+    expect(deriveBotSessionStatus("running", "running")).toBe("running");
+    expect(deriveBotSessionStatus("running", "gate_checking")).toBe("running");
+  });
+
+  it("returns error for failed or interrupted runs", () => {
+    expect(deriveBotSessionStatus("failed", "failed")).toBe("error");
+    expect(deriveBotSessionStatus("interrupted", "ready")).toBe("error");
   });
 });

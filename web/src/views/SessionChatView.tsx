@@ -212,6 +212,20 @@ export function SessionChatView({
   const [liveConfig, setLiveConfig] = useState<SessionConfigState>(() =>
     initialConfigFromSummary(session)
   );
+  const [liveStatusOverride, setLiveStatusOverride] = useState<{
+    key: string;
+    status: SessionSummary["status"];
+  } | null>(null);
+  const prevPropStatusRef = useRef<{ key: string; status: SessionSummary["status"] }>({
+    key: sessionKey,
+    status: session.status,
+  });
+  const effectiveStatus: SessionSummary["status"] =
+    liveStatusOverride?.key === sessionKey ? liveStatusOverride.status : session.status;
+  const effectiveSession = useMemo(
+    () => (effectiveStatus === session.status ? session : { ...session, status: effectiveStatus }),
+    [session, effectiveStatus]
+  );
   const [pendingInteractions, setPendingInteractions] = useState<PendingInteraction[]>([]);
   const [liveActivity, setLiveActivity] = useState<LiveActivity | null>(null);
   const [liveError, setLiveError] = useState<{ message: string; at?: number } | null>(null);
@@ -504,6 +518,9 @@ export function SessionChatView({
       if (unmountedRef.current || reqId !== liveReqSeqRef.current) return;
       if (!resp.error && resp.payload) {
         setLiveConfig(resp.payload.config);
+        if (resp.payload.status) {
+          setLiveStatusOverride({ key: sessionKey, status: resp.payload.status });
+        }
         setPendingInteractions(resp.payload.pending_interactions ?? []);
         const act = resp.payload.activity ?? null;
         if (act?.phase === "error") {
@@ -546,7 +563,7 @@ export function SessionChatView({
     } catch {
       // keep existing fallback config on transient fetch failure
     }
-  }, [client, session.agent_type, session.machine_id, session.session_id]);
+  }, [client, session.agent_type, session.machine_id, session.session_id, sessionKey]);
 
   // Reset per-session state when switching sessions.
   useEffect(() => {
@@ -577,6 +594,8 @@ export function SessionChatView({
     setShowTmux(false);
     setTmuxTail("");
     setLiveConfig(initialConfigFromSummary(session));
+    setLiveStatusOverride(null);
+    prevPropStatusRef.current = { key: sessionKey, status: session.status };
     setPendingInteractions([]);
     setLiveActivity(null);
     setLiveError(null);
@@ -616,6 +635,15 @@ export function SessionChatView({
     void loadLiveState();
   }, [loadLiveState, syncGeneration, session.control_mode]);
 
+  // Clear liveStatusOverride whenever authoritative session.updated changes session.status.
+  useEffect(() => {
+    const prev = prevPropStatusRef.current;
+    if (prev.key !== sessionKey || prev.status !== session.status) {
+      prevPropStatusRef.current = { key: sessionKey, status: session.status };
+      setLiveStatusOverride(null);
+    }
+  }, [sessionKey, session.status]);
+
   // Keep liveConfig synchronized with cross-device session.updated broadcasts and clear stale stream on idle/error.
   useEffect(() => {
     setLiveConfig((prev) => ({
@@ -625,16 +653,16 @@ export function SessionChatView({
       ...(session.effort ? { current_effort: session.effort } : {}),
       ...(session.agent_mode ? { current_agent_mode: session.agent_mode } : {}),
     }));
-    if (session.status === "idle") {
+    if (effectiveStatus === "idle") {
       setStreamingMarkdown("");
       setLiveActivity(null);
       setLiveError(null);
       setLastSignalAtSec(0);
-    } else if (session.status === "error") {
+    } else if (effectiveStatus === "error") {
       setStreamingMarkdown("");
       setLiveActivity(null);
       setLastSignalAtSec(0);
-    } else if (session.status === "running") {
+    } else if (effectiveStatus === "running") {
       setLiveError(null);
       setDismissedErrorKey("");
       const candidate = session.last_activity_at || session.running_since || 0;
@@ -648,7 +676,7 @@ export function SessionChatView({
     session.model,
     session.effort,
     session.agent_mode,
-    session.status,
+    effectiveStatus,
     session.last_activity_at,
     session.running_since,
   ]);
@@ -701,13 +729,21 @@ export function SessionChatView({
         if (ev.activity) {
           if (ev.activity.phase === "error") {
             setLiveActivity(null);
+            setLiveStatusOverride({ key: sessionKey, status: "error" });
             setLiveError({
               message: ev.activity.label || "Agent turn failed",
               at: ev.activity.updated_at || Math.floor(Date.now() / 1000),
             });
           } else {
             setLiveActivity(ev.activity.phase === "idle" ? null : ev.activity);
-            if (ev.activity.phase !== "idle") {
+            if (ev.activity.phase === "idle") {
+              setLiveStatusOverride({ key: sessionKey, status: "idle" });
+            } else if (ev.activity.phase === "waiting_input") {
+              setLiveStatusOverride({ key: sessionKey, status: "waiting_input" });
+              setLiveError(null);
+              setLastSignalAtSec(Math.floor(Date.now() / 1000));
+            } else {
+              setLiveStatusOverride({ key: sessionKey, status: "running" });
               setLiveError(null);
               setLastSignalAtSec(Math.floor(Date.now() / 1000));
             }
@@ -726,7 +762,7 @@ export function SessionChatView({
         }
       }
     });
-  }, [client, session.agent_type, session.machine_id, session.session_id]);
+  }, [client, session.agent_type, session.machine_id, session.session_id, sessionKey]);
 
   useEffect(() => {
     void loadMessages();
@@ -736,6 +772,7 @@ export function SessionChatView({
     session.last_user_seq,
     session.content_hash,
     session.status,
+    effectiveStatus,
     session.last_completed_at,
     session.preview,
     syncGeneration,
@@ -747,16 +784,16 @@ export function SessionChatView({
     const lastSeq = messages.length > 0 ? messages[messages.length - 1].seq : 0;
     const sig = `${sessionKey}:${messages.length}:${lastSeq}:${session.content_hash ?? ""}`;
     if (prevMsgSigRef.current && prevMsgSigRef.current.startsWith(`${sessionKey}:`) && prevMsgSigRef.current !== sig) {
-      if (session.status === "running") {
+      if (effectiveStatus === "running") {
         setLastSignalAtSec(Math.floor(Date.now() / 1000));
       }
     }
     prevMsgSigRef.current = sig;
-  }, [messages, session.content_hash, session.status, sessionKey]);
+  }, [messages, session.content_hash, effectiveStatus, sessionKey]);
 
   // Lightweight 1s silence timer while running and not awaiting user input.
   useEffect(() => {
-    if (session.status !== "running" || pendingInteractions.length > 0) {
+    if (effectiveStatus !== "running" || pendingInteractions.length > 0) {
       return;
     }
     setNowSec(Math.floor(Date.now() / 1000));
@@ -764,7 +801,7 @@ export function SessionChatView({
       setNowSec(Math.floor(Date.now() / 1000));
     }, 1000);
     return () => clearInterval(timer);
-  }, [session.status, pendingInteractions.length]);
+  }, [effectiveStatus, pendingInteractions.length]);
 
   // Auto-scroll to bottom on initial load (instant) and on new messages / streaming updates (if near bottom).
   useLayoutEffect(() => {
@@ -1571,35 +1608,35 @@ export function SessionChatView({
   };
 
   const isActiveTurn =
-    session.status === "running" ||
-    session.status === "waiting_input" ||
+    effectiveStatus === "running" ||
+    effectiveStatus === "waiting_input" ||
     pendingInteractions.length > 0;
 
   const effectiveErrorMsg =
-    session.status === "error"
+    effectiveStatus === "error"
       ? session.last_error ||
         liveError?.message ||
         "The agent stopped unexpectedly due to a network or runtime error."
       : liveError?.message || "";
   const effectiveErrorAt =
-    session.status === "error"
+    effectiveStatus === "error"
       ? session.last_error_at || liveError?.at
       : liveError?.at;
   const errorInstanceKey = `${sessionKey}:${effectiveErrorAt ?? 0}:${effectiveErrorMsg}`;
   const showTerminalError =
     !isActiveTurn &&
-    (session.status === "error" || Boolean(liveError?.message)) &&
+    (effectiveStatus === "error" || Boolean(liveError?.message)) &&
     dismissedErrorKey !== errorInstanceKey;
 
   const stallState = useMemo(
     () =>
       computeStallState({
-        status: session.status,
+        status: effectiveStatus,
         hasPendingInteractions: pendingInteractions.length > 0,
         lastSignalAtSec,
         nowSec,
       }),
-    [session.status, pendingInteractions.length, lastSignalAtSec, nowSec]
+    [effectiveStatus, pendingInteractions.length, lastSignalAtSec, nowSec]
   );
 
   const handleRecoverContinue = useCallback(() => {
@@ -1635,7 +1672,7 @@ export function SessionChatView({
             <div className="flex items-center gap-2 min-w-0 overflow-hidden text-[11px]">
               <AgentBadge agent={session.agent_type} compact />
               <span className="truncate text-zinc-400 font-medium">{session.project_name}</span>
-              <StatusIndicator session={session} />
+              <StatusIndicator session={effectiveSession} />
             </div>
           ) : (
             <div className="min-w-0">
@@ -1643,7 +1680,7 @@ export function SessionChatView({
                 <span className="text-[13px] font-semibold tracking-tight text-zinc-100 truncate">
                   {session.title || session.session_id}
                 </span>
-                <StatusIndicator session={session} />
+                <StatusIndicator session={effectiveSession} />
               </div>
               <div className="flex items-center gap-1.5 text-[11px] text-zinc-500 min-w-0">
                 <AgentBadge agent={session.agent_type} compact />

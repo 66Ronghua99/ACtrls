@@ -297,7 +297,7 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 				}
 			}
 		}
-		if strings.TrimSpace(rec.ProjectPath) == "" || !adapters.IsProjectPathAllowed(rec.ProjectPath, allowedRoots) {
+		if strings.TrimSpace(rec.ProjectPath) == "" || !adapters.IsProjectPathAllowedInContext(ctx, rec.ProjectPath, allowedRoots) {
 			continue
 		}
 		out = append(out, *rec)

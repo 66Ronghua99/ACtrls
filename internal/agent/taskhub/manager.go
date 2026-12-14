@@ -21,11 +21,12 @@ import (
 )
 
 const (
-	defaultSchedTickInterval = 5 * time.Second
-	defaultCronTickInterval  = 30 * time.Second
-	defaultJanitorInterval   = 10 * time.Minute
-	defaultMaxHops           = 16
-	maxBotMemoryBytes        = 256 * 1024
+	defaultSchedTickInterval   = 5 * time.Second
+	defaultCronTickInterval    = 30 * time.Second
+	defaultJanitorInterval     = 10 * time.Minute
+	defaultSessionDrainTimeout = 15 * time.Second
+	defaultMaxHops             = 16
+	maxBotMemoryBytes          = 256 * 1024
 
 	runStateActive     = "active"
 	runStateCompleting = "completing"
@@ -76,16 +77,28 @@ type RunTokenContext struct {
 }
 
 type ManagerOptions struct {
-	GlobalDir    string // e.g. ~/.actrl
-	WorktreeDir  string // e.g. ~/.actrl/worktrees
-	SockPath     string // e.g. ~/.actrl/run/control.sock
-	RunSockPath  string // e.g. ~/.actrl/run/run.sock (bot-only restricted socket)
-	TokenDir     string // e.g. ~/.actrl/run/tokens (0700 dir for per-run 0600 token files)
-	SchedTick    time.Duration
-	CronTick     time.Duration
-	JanitorTick  time.Duration
-	OnEvent      func(action string, payload any)
-	NowFunc      func() time.Time
+	GlobalDir           string // e.g. ~/.actrl
+	WorktreeDir         string // e.g. ~/.actrl/worktrees
+	SockPath            string // e.g. ~/.actrl/run/control.sock
+	RunSockPath         string // e.g. ~/.actrl/run/run.sock (bot-only restricted socket)
+	TokenDir            string // e.g. ~/.actrl/run/tokens (0700 dir for per-run 0600 token files)
+	SchedTick           time.Duration
+	CronTick            time.Duration
+	JanitorTick         time.Duration
+	SessionDrainTimeout time.Duration // graceful drain window after task completion; 0 uses default, <0 closes immediately
+	OnEvent             func(action string, payload any)
+	NowFunc             func() time.Time
+}
+
+type drainingSession struct {
+	doneCh    chan struct{}
+	sigOnce   sync.Once
+	closeOnce sync.Once
+	ephDir    string
+}
+
+func (d *drainingSession) signal() {
+	d.sigOnce.Do(func() { close(d.doneCh) })
 }
 
 type Manager struct {
@@ -99,13 +112,15 @@ type Manager struct {
 
 	wakeCh chan struct{}
 
-	mu             sync.Mutex
-	tokens         map[string]*RunTokenContext
-	runsByID       map[string]*RunTokenContext
-	runsBySession  map[runtime.SessionKey]*RunTokenContext
-	untrustedAlert map[string]string // scope|botID -> alerted hash
-	knownProjects  map[string]bool
-	started        bool
+	mu               sync.Mutex
+	tokens           map[string]*RunTokenContext
+	runsByID         map[string]*RunTokenContext
+	runsBySession    map[runtime.SessionKey]*RunTokenContext
+	drainingSessions map[runtime.SessionKey]*drainingSession
+	untrustedAlert   map[string]string // scope|botID -> alerted hash
+	knownProjects    map[string]bool
+	started          bool
+	shuttingDown     bool
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -140,6 +155,9 @@ func NewManager(
 	if opts.JanitorTick <= 0 {
 		opts.JanitorTick = defaultJanitorInterval
 	}
+	if opts.SessionDrainTimeout == 0 {
+		opts.SessionDrainTimeout = defaultSessionDrainTimeout
+	}
 	nowFn := opts.NowFunc
 	if nowFn == nil {
 		nowFn = time.Now
@@ -147,20 +165,21 @@ func NewManager(
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	m := &Manager{
-		cfg:            cfg,
-		guard:          g,
-		store:          st,
-		rt:             rt,
-		opts:           opts,
-		nowFunc:        nowFn,
-		wakeCh:         make(chan struct{}, 1),
-		tokens:         make(map[string]*RunTokenContext),
-		runsByID:       make(map[string]*RunTokenContext),
-		runsBySession:  make(map[runtime.SessionKey]*RunTokenContext),
-		untrustedAlert: make(map[string]string),
-		knownProjects:  make(map[string]bool),
-		baseCtx:        baseCtx,
-		baseCancel:     baseCancel,
+		cfg:              cfg,
+		guard:            g,
+		store:            st,
+		rt:               rt,
+		opts:             opts,
+		nowFunc:          nowFn,
+		wakeCh:           make(chan struct{}, 1),
+		tokens:           make(map[string]*RunTokenContext),
+		runsByID:         make(map[string]*RunTokenContext),
+		runsBySession:    make(map[runtime.SessionKey]*RunTokenContext),
+		drainingSessions: make(map[runtime.SessionKey]*drainingSession),
+		untrustedAlert:   make(map[string]string),
+		knownProjects:    make(map[string]bool),
+		baseCtx:          baseCtx,
+		baseCancel:       baseCancel,
 	}
 	m.wt = NewWorktreeManager(opts.WorktreeDir, m.isPathAllowed)
 
@@ -367,7 +386,17 @@ func (m *Manager) AbortAllActiveRuns(ctx context.Context, reason string) {
 	for id := range m.runsByID {
 		runIDs = append(runIDs, id)
 	}
+	draining := make(map[runtime.SessionKey]*drainingSession, len(m.drainingSessions))
+	for k, ds := range m.drainingSessions {
+		draining[k] = ds
+		delete(m.drainingSessions, k)
+	}
 	m.mu.Unlock()
+
+	for k, ds := range draining {
+		ds.signal()
+		m.finishDrainingSession(ctx, k, ds, true)
+	}
 
 	for _, runID := range runIDs {
 		m.mu.Lock()
@@ -397,15 +426,26 @@ func (m *Manager) AbortAllActiveRuns(ctx context.Context, reason string) {
 }
 
 func (m *Manager) Shutdown() {
-	m.baseCancel()
 	m.mu.Lock()
+	m.shuttingDown = true
 	ids := make([]string, 0, len(m.runsByID))
 	for id := range m.runsByID {
 		ids = append(ids, id)
 	}
+	draining := make(map[runtime.SessionKey]*drainingSession, len(m.drainingSessions))
+	for k, ds := range m.drainingSessions {
+		draining[k] = ds
+		delete(m.drainingSessions, k)
+	}
 	m.mu.Unlock()
+
+	m.baseCancel()
 	for _, id := range ids {
 		m.revokeRun(id, true)
+	}
+	for k, ds := range draining {
+		ds.signal()
+		m.finishDrainingSession(context.Background(), k, ds, false)
 	}
 	m.wg.Wait()
 }
@@ -2223,7 +2263,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	}
 
 	if rc.ApprovalOnComplete {
-		m.revokeRun(rc.RunID, true)
+		m.revokeRunGraceful(rc.RunID)
 		_ = m.store.FinishRun(m.baseCtx, rc.RunID, RunStatusCompleted, "")
 		ok, _ := m.store.UpdateTaskResultIfStatus(m.baseCtx, task.ID, TaskStatusGateChecking, TaskStatusNeedsYou, summary, deliverables)
 		if ok {
@@ -2259,7 +2299,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 }
 
 func (m *Manager) finalizeTaskCompleted(ctx context.Context, taskID, runID, expectedStatus, summary string, deliverables map[string]string) {
-	m.revokeRun(runID, true)
+	m.revokeRunGraceful(runID)
 	ok, err := m.store.UpdateTaskResultIfStatus(ctx, taskID, expectedStatus, TaskStatusCompleted, summary, deliverables)
 	if err != nil || !ok {
 		// Task was concurrently cancelled or transitioned elsewhere; do not overwrite or promote children.
@@ -2493,8 +2533,95 @@ func (m *Manager) revokeRun(runID string, closeSession bool) {
 		_ = os.RemoveAll(ephDir)
 	}
 	if closeSession && sessID != "" && m.rt != nil {
-		m.rt.CloseSession(m.baseCtx, cli, sessID)
+		m.rt.CloseSession(context.WithoutCancel(m.baseCtx), cli, sessID)
 	}
+}
+
+func (m *Manager) finishDrainingSession(ctx context.Context, key runtime.SessionKey, ds *drainingSession, cancelTurn bool) {
+	ds.closeOnce.Do(func() {
+		if m.rt != nil && key.SessionID != "" {
+			if cancelTurn {
+				_ = m.rt.CancelTurn(ctx, key.AgentType, key.SessionID)
+			}
+			m.rt.CloseSession(ctx, key.AgentType, key.SessionID)
+		}
+		if ds.ephDir != "" {
+			_ = os.RemoveAll(ds.ephDir)
+		}
+	})
+}
+
+// revokeRunGraceful immediately revokes the run token, frees the Bot concurrency slot,
+// and removes the token file, while allowing the CLI runtime session a short drain window
+// to finish writing its final Markdown reply before calling CloseSession.
+func (m *Manager) revokeRunGraceful(runID string) {
+	m.mu.Lock()
+	rc := m.runsByID[runID]
+	var cli, sessID, tokFile, ephDir string
+	if rc != nil {
+		rc.State = runStateClosed
+		delete(m.runsByID, runID)
+		delete(m.tokens, rc.Token)
+		if rc.SessionID != "" {
+			delete(m.runsBySession, runtime.SessionKey{AgentType: rc.CLI, SessionID: rc.SessionID})
+			cli = rc.CLI
+			sessID = rc.SessionID
+		}
+		tokFile = rc.TokenFile
+		ephDir = rc.EphemeralDir
+		if rc.CancelTimeout != nil {
+			rc.CancelTimeout()
+		}
+		if rc.GateCancel != nil {
+			rc.GateCancel()
+		}
+	}
+	m.mu.Unlock()
+
+	if tokFile != "" {
+		_ = os.Remove(tokFile)
+	}
+	if sessID == "" || m.rt == nil || m.opts.SessionDrainTimeout < 0 || m.isReadOnly() {
+		if sessID != "" && m.rt != nil {
+			m.rt.CloseSession(context.WithoutCancel(m.baseCtx), cli, sessID)
+		}
+		if ephDir != "" {
+			_ = os.RemoveAll(ephDir)
+		}
+		return
+	}
+
+	key := runtime.SessionKey{AgentType: cli, SessionID: sessID}
+	ds := &drainingSession{doneCh: make(chan struct{}), ephDir: ephDir}
+	m.mu.Lock()
+	if m.shuttingDown || m.baseCtx.Err() != nil || m.isReadOnly() {
+		m.mu.Unlock()
+		m.finishDrainingSession(context.Background(), key, ds, false)
+		return
+	}
+	if prev := m.drainingSessions[key]; prev != nil {
+		prev.signal()
+	}
+	m.drainingSessions[key] = ds
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.wg.Done()
+		timer := time.NewTimer(m.opts.SessionDrainTimeout)
+		defer timer.Stop()
+		select {
+		case <-ds.doneCh:
+		case <-timer.C:
+		case <-m.baseCtx.Done():
+		}
+		m.mu.Lock()
+		if m.drainingSessions[key] == ds {
+			delete(m.drainingSessions, key)
+		}
+		m.mu.Unlock()
+		m.finishDrainingSession(context.Background(), key, ds, false)
+	}()
 }
 
 // --- Runtime Listeners ---
@@ -2577,6 +2704,12 @@ func (m *Manager) onRuntimeInteractionRequested(key runtime.SessionKey, item pro
 
 func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 	m.mu.Lock()
+	if ds := m.drainingSessions[key]; ds != nil {
+		delete(m.drainingSessions, key)
+		m.mu.Unlock()
+		ds.signal()
+		return
+	}
 	rc := m.runsBySession[key]
 	if rc == nil || rc.State != runStateActive {
 		m.mu.Unlock()

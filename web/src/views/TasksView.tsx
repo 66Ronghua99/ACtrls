@@ -25,6 +25,7 @@ import type {
   ListTasksResponse,
   ListWorktreesResponse,
   MachineInfo,
+  SessionSummary,
   TaskAskItem,
   TaskMetricsResponse,
   TaskSummary,
@@ -46,6 +47,7 @@ interface Props {
     sessionId: string;
     projectPath: string;
     title: string;
+    status?: SessionSummary["status"];
   }) => void;
   onRequestUnlock: () => void;
   onNeedsYouCountChange?: (count: number) => void;

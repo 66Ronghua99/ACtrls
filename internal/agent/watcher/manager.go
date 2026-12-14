@@ -288,16 +288,14 @@ func (m *Manager) resolveAuthorizedBotSession(agentType, sessionID, sessionPath 
 		return "", false
 	}
 	// Defense-in-depth: even when projectRoot is allowed, effectiveDir must live under
-	// allowed_roots, the managed worktree directory, or os.TempDir() (with symlink + separator checks).
-	validWorkRoots := make([]string, 0, len(m.cfg.AllowedRoots)+2)
+	// allowed_roots, os.TempDir(), or the managed worktree directory (with symlink + separator checks).
+	validWorkRoots := make([]string, 0, len(m.cfg.AllowedRoots)+1)
 	validWorkRoots = append(validWorkRoots, m.cfg.AllowedRoots...)
-	if wtDir != "" {
-		validWorkRoots = append(validWorkRoots, wtDir)
-	}
 	if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
 		validWorkRoots = append(validWorkRoots, tmpDir)
 	}
-	if !adapters.IsProjectPathAllowed(effectiveDir, validWorkRoots) {
+	if !adapters.IsProjectPathAllowed(effectiveDir, validWorkRoots) &&
+		!(wtDir != "" && adapters.IsManagedWorktreePath(effectiveDir, wtDir)) {
 		return "", false
 	}
 	sp := strings.TrimSpace(sessionPath)
@@ -1090,15 +1088,13 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 	m.lifeMu.Lock()
 	wtDir := m.managedWorktreeDir
 	m.lifeMu.Unlock()
-	if wtDir != "" {
-		discoverRoots = append(discoverRoots, wtDir)
-	}
+	discoverCtx := adapters.WithManagedWorktreeDir(ctx, wtDir)
 
 	for _, a := range m.adapters {
 		if ctx.Err() != nil {
 			return
 		}
-		recs, err := a.Discover(ctx, discoverRoots)
+		recs, err := a.Discover(discoverCtx, discoverRoots)
 		if err != nil {
 			continue
 		}
@@ -2188,7 +2184,7 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 			LastErrorAt:         cs.rec.LastErrorAt,
 		}), nil
 	}
-	openIfInactive := cs.mode != "local_tmux"
+	openIfInactive := cs.mode != "local_tmux" && !m.isBotSession(agentType, sessionID)
 	live, rpcErr := rt.GetSessionLiveState(ctx, agentType, sessionID, cs.rec.ProjectPath, openIfInactive)
 	if rpcErr == nil && live != nil {
 		ov, hasOv := rt.OverlaySummary(agentType, sessionID)

@@ -29,7 +29,9 @@ type fakeRuntime struct {
 	turnListeners        []func(runtime.SessionKey, error)
 	interactionListeners []func(runtime.SessionKey, protocol.PendingInteraction)
 	onCreate             func(sessionID, agentType, projectPath, prompt string, patch runtime.ConfigPatch)
-	onSendPrompt  func(agentType, sessionID, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
+	onSendPrompt         func(agentType, sessionID, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
+	onCloseSession       func(agentType, sessionID string)
+	onCancelTurn         func(agentType, sessionID string)
 }
 
 func (f *fakeRuntime) CreateSession(_ context.Context, agentType, projectPath string, input runtime.PromptInput, patch runtime.ConfigPatch) (string, *protocol.SessionConfigState, *protocol.RPCError) {
@@ -59,8 +61,24 @@ func (f *fakeRuntime) SendPrompt(_ context.Context, agentType, sessionID, projec
 	return nil
 }
 
-func (f *fakeRuntime) CancelTurn(_ context.Context, _, _ string) *protocol.RPCError { return nil }
-func (f *fakeRuntime) CloseSession(_ context.Context, _, _ string)                 {}
+func (f *fakeRuntime) CancelTurn(_ context.Context, agentType, sessionID string) *protocol.RPCError {
+	f.mu.Lock()
+	cb := f.onCancelTurn
+	f.mu.Unlock()
+	if cb != nil {
+		cb(agentType, sessionID)
+	}
+	return nil
+}
+
+func (f *fakeRuntime) CloseSession(_ context.Context, agentType, sessionID string) {
+	f.mu.Lock()
+	cb := f.onCloseSession
+	f.mu.Unlock()
+	if cb != nil {
+		cb(agentType, sessionID)
+	}
+}
 
 func (f *fakeRuntime) AddActivityListener(fn func(runtime.SessionKey, protocol.LiveActivity)) {
 	f.mu.Lock()
@@ -750,5 +768,125 @@ func TestWorkspaceWriteAutoApproveLookupAndInteractionEvent(t *testing.T) {
 	wd2, pr2, ok2 := mgr.LookupBotSession("agy", sid)
 	if !ok2 || wd2 != wt || pr2 != repo {
 		t.Fatalf("historical LookupBotSession mismatch: ok=%v wd=%q pr=%q", ok2, wd2, pr2)
+	}
+}
+
+func TestCompleteRunGracefulSessionDrain(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := filepath.Join(t.TempDir(), ".actrl")
+	wtDir := filepath.Join(globalDir, "worktrees")
+	cfg, g := newTestGuard(t, []string{repo})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, []string{"agy"}); err != nil {
+		t.Fatalf("InitStarterPack: %v", err)
+	}
+
+	closedCh := make(chan string, 4)
+	sessionCreatedCh := make(chan struct {
+		sid string
+		tok string
+	}, 1)
+	rt := &fakeRuntime{
+		onCreate: func(sid, _, _, prompt string, _ runtime.ConfigPatch) {
+			var tok string
+			if m := tokenFileExtractRe.FindStringSubmatch(prompt); len(m) == 2 {
+				if b, err := os.ReadFile(m[1]); err == nil {
+					tok = strings.TrimSpace(string(b))
+				}
+			}
+			sessionCreatedCh <- struct {
+				sid string
+				tok string
+			}{sid: sid, tok: tok}
+		},
+		onCloseSession: func(_, sid string) {
+			closedCh <- sid
+		},
+	}
+
+	mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+		GlobalDir:           globalDir,
+		WorktreeDir:         wtDir,
+		TokenDir:            filepath.Join(globalDir, "run", "tokens"),
+		SchedTick:           25 * time.Millisecond,
+		CronTick:            time.Hour,
+		JanitorTick:         time.Hour,
+		SessionDrainTimeout: 2 * time.Second,
+	})
+	mgr.RegisterProject(repo)
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+		t.Fatalf("TrustBot: %v", err)
+	}
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		ProjectRoot: repo,
+		Type:        "dev.code",
+		Title:       "Verify graceful drain",
+		BodyMD:      "Finish cleanly",
+		Fields:      map[string]any{"acceptance": "tests pass"},
+	}, "owner")
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	var created struct {
+		sid string
+		tok string
+	}
+	select {
+	case created = <-sessionCreatedCh:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for Bot session creation")
+	}
+	if created.tok == "" {
+		t.Fatalf("failed to capture run token from prompt")
+	}
+
+	// Wait until run binding has SessionID recorded so CompleteRun sees rc.SessionID.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if detail, dErr := mgr.GetTaskDetail(ctx, task.ID); dErr == nil && detail.Task.ActiveSessionID == created.sid {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	rc, ok := mgr.LookupRunToken(created.tok)
+	if !ok {
+		t.Fatalf("expected active run token")
+	}
+	if _, _, err := mgr.CompleteRun(ctx, rc, "implemented change", nil); err != nil {
+		t.Fatalf("CompleteRun: %v", err)
+	}
+
+	// Token must be revoked immediately after completion so the draining session cannot mutate Task Hub.
+	if _, stillValid := mgr.LookupRunToken(created.tok); stillValid {
+		t.Fatalf("expected run token to be revoked immediately upon completion")
+	}
+
+	// Session must NOT be closed immediately before the final turn completes.
+	select {
+	case sid := <-closedCh:
+		t.Fatalf("expected CloseSession to wait for turn drain, but closed %q immediately", sid)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Once runtime reports the final turn finished, CloseSession must run promptly.
+	rt.emitTurnFinished("agy", created.sid, nil)
+	select {
+	case sid := <-closedCh:
+		if sid != created.sid {
+			t.Fatalf("closed unexpected session %q (want %q)", sid, created.sid)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected CloseSession to trigger promptly after turn finished")
 	}
 }

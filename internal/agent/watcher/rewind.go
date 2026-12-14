@@ -152,15 +152,24 @@ func (m *Manager) lookupSessionForAction(agentType, sessionID string) (cachedSes
 			ok = true
 		} else if workDir, botOK := m.resolveAuthorizedBotSession(agentType, sessionID, ""); botOK {
 			mode := "managed"
-			if rt := m.runtimeMgr(); rt != nil && rt.HasNativeDriver(agentType) {
-				mode = "native"
+			status := "idle"
+			if rt := m.runtimeMgr(); rt != nil {
+				if rt.HasNativeDriver(agentType) {
+					mode = "native"
+				}
+				if ov, hasOv := rt.OverlaySummary(agentType, sessionID); hasOv && ov.Status != "" {
+					status = ov.Status
+				}
+			}
+			if status == "idle" && m.isSessionRunning(agentType, sessionID) {
+				status = "running"
 			}
 			cs = cachedSession{
 				rec: adapters.SessionRecord{
 					AgentType:   agentType,
 					SessionID:   sessionID,
 					ProjectPath: workDir,
-					Status:      "running",
+					Status:      status,
 					UpdatedAt:   m.now().Unix(),
 					IsAutomated: true,
 				},
