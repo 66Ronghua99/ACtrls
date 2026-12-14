@@ -6,12 +6,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -21,7 +19,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,11 +44,15 @@ const (
 	DefaultAgentService = "actrls-agent"
 	DefaultRestartDelay = 3 * time.Second
 
-	MaxDownloadBytes = 128 << 20 // 128 MiB
-	MaxEntryBytes    = 128 << 20 // 128 MiB
-	MaxRedirectHops  = 5
-	SmokeTestTimeout = 5 * time.Second
-	DownloadTimeout  = 100 * time.Second
+	MaxDownloadBytes    = 128 << 20 // 128 MiB
+	MaxEntryBytes       = 128 << 20 // 128 MiB
+	MaxRedirectHops     = 5
+	SmokeTestTimeout    = 5 * time.Second
+	DownloadTimeout     = 5 * time.Minute
+	ReadStallTimeout    = 30 * time.Second
+	MaxDownloadAttempts = 5
+	InitialRetryBackoff = 1 * time.Second
+	MaxRetryBackoff     = 10 * time.Second
 )
 
 var (
@@ -69,10 +73,7 @@ var (
 		"release-assets.githubusercontent.com",
 	}
 
-	cgnatPrefix      = netip.MustParsePrefix("100.64.0.0/10")
-	ietfProtoPrefix  = netip.MustParsePrefix("192.0.0.0/24")
-	benchmarkPrefix  = netip.MustParsePrefix("198.18.0.0/15")
-	reservedV4Prefix = netip.MustParsePrefix("240.0.0.0/4")
+	errDownloadExceedsLimit = errors.New("download exceeds maximum allowed size")
 )
 
 // RestartPlan captures all paths and OS service parameters needed to execute a
@@ -108,6 +109,9 @@ type Options struct {
 	AllowedRedirectHosts []string
 	SkipServiceCheck     bool
 	RestartFn            func(ctx context.Context, plan RestartPlan) error
+	NetworkConfig        NetworkConfig
+	ReadStallTimeout     time.Duration
+	RetryBackoff         time.Duration
 }
 
 // ApplyParams specifies a verified release artifact to download and apply.
@@ -144,6 +148,11 @@ type Updater struct {
 	maxDownloadBytes int64
 	maxEntryBytes    int64
 	smokeTestTimeout time.Duration
+	readStallTimeout time.Duration
+	retryBackoff     time.Duration
+
+	netMu  sync.RWMutex
+	netCfg NetworkConfig
 
 	inFlight            atomic.Bool
 	restartPendingUntil atomic.Int64
@@ -237,6 +246,20 @@ func New(opts Options) *Updater {
 		}
 	}
 
+	stallTimeout := opts.ReadStallTimeout
+	if stallTimeout <= 0 {
+		stallTimeout = ReadStallTimeout
+	}
+	retryBackoff := opts.RetryBackoff
+	if retryBackoff <= 0 {
+		retryBackoff = InitialRetryBackoff
+	}
+
+	initialNetCfg := opts.NetworkConfig
+	if ValidateNetworkConfig(initialNetCfg, allowInsecureHTTP) == nil {
+		initialNetCfg = NormalizeNetworkConfig(initialNetCfg)
+	}
+
 	return &Updater{
 		opts:                  opts,
 		repo:                  repo,
@@ -252,7 +275,30 @@ func New(opts Options) *Updater {
 		maxDownloadBytes:      MaxDownloadBytes,
 		maxEntryBytes:         MaxEntryBytes,
 		smokeTestTimeout:      SmokeTestTimeout,
+		readStallTimeout:      stallTimeout,
+		retryBackoff:          retryBackoff,
+		netCfg:                initialNetCfg,
 	}
+}
+
+// SetNetworkConfig validates and updates the updater's network acceleration configuration.
+func (u *Updater) SetNetworkConfig(cfg NetworkConfig) error {
+	if err := ValidateNetworkConfig(cfg, u.allowInsecureTestHTTP); err != nil {
+		return err
+	}
+	norm := NormalizeNetworkConfig(cfg)
+	u.netMu.Lock()
+	u.netCfg = norm
+	u.netMu.Unlock()
+	return nil
+}
+
+// NetworkConfig returns a normalized copy of the updater's current network configuration.
+func (u *Updater) NetworkConfig() NetworkConfig {
+	u.netMu.RLock()
+	cfg := u.netCfg
+	u.netMu.RUnlock()
+	return NormalizeNetworkConfig(cfg)
 }
 
 // Eligible checks whether this process can safely perform a managed self-update.
@@ -586,153 +632,197 @@ func (u *Updater) validateAssetURL(raw string) error {
 	return fmt.Errorf("asset_url does not match any allowed prefix")
 }
 
-func (u *Updater) httpClient() *http.Client {
-	var base http.Client
-	if u.opts.HTTPClient != nil {
-		base = *u.opts.HTTPClient
-		if base.Timeout <= 0 {
-			base.Timeout = DownloadTimeout
+func (u *Updater) makeCheckRedirect(extraAllowedHost string) func(req *http.Request, via []*http.Request) error {
+	extra := normalizeHost(extraAllowedHost)
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) > MaxRedirectHops {
+			return &permanentDownloadError{err: fmt.Errorf("exceeded maximum redirect hops (%d)", MaxRedirectHops)}
 		}
-	} else {
-		base = http.Client{
-			Timeout: DownloadTimeout,
-			Transport: &http.Transport{
-				Proxy:                 nil,
-				DialContext:           safePublicDialContext,
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          4,
-				IdleConnTimeout:       30 * time.Second,
-				TLSHandshakeTimeout:   15 * time.Second,
-				ResponseHeaderTimeout: 30 * time.Second,
-				TLSClientConfig: &tls.Config{
-					MinVersion: tls.VersionTLS12,
-				},
-			},
+		if req.URL == nil || req.URL.Host == "" || req.URL.User != nil {
+			return &permanentDownloadError{err: fmt.Errorf("redirect target has invalid URL")}
 		}
+		if !u.allowInsecureTestHTTP && !strings.EqualFold(req.URL.Scheme, "https") {
+			return &permanentDownloadError{err: fmt.Errorf("redirect to non-HTTPS scheme %q blocked", req.URL.Scheme)}
+		}
+		if u.allowInsecureTestHTTP && !strings.EqualFold(req.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "http") {
+			return &permanentDownloadError{err: fmt.Errorf("redirect to unsupported scheme %q blocked", req.URL.Scheme)}
+		}
+		host := normalizeHost(req.URL.Hostname())
+		_, allowed := u.allowedRedirectHosts[host]
+		if !allowed && (extra == "" || host != extra) {
+			return &permanentDownloadError{err: fmt.Errorf("redirect host %q is not in allowlist", host)}
+		}
+		// Strip sensitive headers on redirect.
+		req.Header.Del("Authorization")
+		req.Header.Del("Cookie")
+		return nil
 	}
-	base.CheckRedirect = u.checkRedirect
-	return &base
 }
 
-func (u *Updater) checkRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) > MaxRedirectHops {
-		return fmt.Errorf("exceeded maximum redirect hops (%d)", MaxRedirectHops)
+func parseStrictNonNegInt64(s string) (int64, bool) {
+	if s == "" {
+		return 0, false
 	}
-	if req.URL == nil || req.URL.Host == "" || req.URL.User != nil {
-		return fmt.Errorf("redirect target has invalid URL")
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
 	}
-	if !u.allowInsecureTestHTTP && !strings.EqualFold(req.URL.Scheme, "https") {
-		return fmt.Errorf("redirect to non-HTTPS scheme %q blocked", req.URL.Scheme)
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v < 0 {
+		return 0, false
 	}
-	if u.allowInsecureTestHTTP && !strings.EqualFold(req.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "http") {
-		return fmt.Errorf("redirect to unsupported scheme %q blocked", req.URL.Scheme)
-	}
-	host := normalizeHost(req.URL.Hostname())
-	if _, ok := u.allowedRedirectHosts[host]; !ok {
-		return fmt.Errorf("redirect host %q is not in allowlist", host)
-	}
-	// Strip sensitive headers on redirect.
-	req.Header.Del("Authorization")
-	req.Header.Del("Cookie")
-	return nil
+	return v, true
 }
 
-func isBlockedIP(ip net.IP) bool {
-	if len(ip) == 0 {
-		return true
+// parseContentRange strictly parses "bytes <start>-<end>/<total>".
+func parseContentRange(header string) (start, end, total int64, ok bool) {
+	trimmed := strings.TrimSpace(header)
+	if !strings.HasPrefix(trimmed, "bytes ") {
+		return 0, 0, 0, false
 	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
+	spec := strings.TrimPrefix(trimmed, "bytes ")
+	rangePart, totalPart, hasSlash := strings.Cut(spec, "/")
+	if !hasSlash || strings.Contains(totalPart, "/") {
+		return 0, 0, 0, false
 	}
-	addr = addr.Unmap()
-	if !addr.IsValid() {
-		return true
+	startPart, endPart, hasDash := strings.Cut(rangePart, "-")
+	if !hasDash || strings.Contains(endPart, "-") {
+		return 0, 0, 0, false
 	}
-	if addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() {
-		return true
+	s, ok1 := parseStrictNonNegInt64(startPart)
+	e, ok2 := parseStrictNonNegInt64(endPart)
+	t, ok3 := parseStrictNonNegInt64(totalPart)
+	if !ok1 || !ok2 || !ok3 {
+		return 0, 0, 0, false
 	}
-	if addr.Is4() {
-		if cgnatPrefix.Contains(addr) ||
-			ietfProtoPrefix.Contains(addr) ||
-			benchmarkPrefix.Contains(addr) ||
-			reservedV4Prefix.Contains(addr) {
-			return true
-		}
+	if e < s || t <= 0 || e >= t {
+		return 0, 0, 0, false
 	}
-	return false
+	return s, e, t, true
 }
 
-func safePublicDialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, fmt.Errorf("invalid dial address %q: %w", address, err)
-	}
+func copyWithStallTimeout(
+	dst io.Writer,
+	src io.Reader,
+	remainingAllowed int64,
+	stallTimeout time.Duration,
+	cancelAttempt context.CancelFunc,
+) (written int64, stalled bool, writeErr error, readErr error) {
+	var stallFired atomic.Bool
+	timer := time.AfterFunc(stallTimeout, func() {
+		stallFired.Store(true)
+		cancelAttempt()
+	})
+	defer timer.Stop()
 
-	var ips []net.IP
-	if parsed := net.ParseIP(host); parsed != nil {
-		ips = []net.IP{parsed}
-	} else {
-		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil {
-			return nil, fmt.Errorf("resolve host %q: %w", host, err)
+	buf := make([]byte, 32*1024)
+	for {
+		n, rErr := src.Read(buf)
+		if n > 0 {
+			timer.Reset(stallTimeout)
+			if written+int64(n) > remainingAllowed {
+				return written, false, nil, errDownloadExceedsLimit
+			}
+			wn, wErr := dst.Write(buf[:n])
+			written += int64(wn)
+			if wErr != nil {
+				return written, false, wErr, nil
+			}
+			if wn != n {
+				return written, false, io.ErrShortWrite, nil
+			}
 		}
-		if len(resolved) == 0 {
-			return nil, fmt.Errorf("no IP addresses resolved for %q", host)
-		}
-		ips = make([]net.IP, 0, len(resolved))
-		for _, r := range resolved {
-			ips = append(ips, r.IP)
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				return written, false, nil, nil
+			}
+			return written, stallFired.Load(), nil, rErr
 		}
 	}
+}
 
-	// Reject the entire connection if any resolved IP is non-public (SSRF / DNS rebinding defense).
-	for _, ip := range ips {
-		if isBlockedIP(ip) {
-			return nil, fmt.Errorf("refusing connection to non-public IP %s for host %q", ip.String(), host)
-		}
+func (u *Updater) retryDelay(attempt int) time.Duration {
+	base := u.retryBackoff
+	if base <= 0 {
+		base = InitialRetryBackoff
 	}
+	delay := base
+	for i := 1; i < attempt; i++ {
+		if delay >= MaxRetryBackoff/2 {
+			delay = MaxRetryBackoff
+			break
+		}
+		delay *= 2
+	}
+	if delay > MaxRetryBackoff {
+		delay = MaxRetryBackoff
+	}
+	return delay
+}
 
-	dialer := &net.Dialer{
-		Timeout:   15 * time.Second,
-		KeepAlive: 30 * time.Second,
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
 	}
-	var lastErr error
-	for _, ip := range ips {
-		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		if dialErr == nil {
-			return conn, nil
-		}
-		lastErr = dialErr
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
-	return nil, lastErr
 }
 
 func (u *Updater) downloadAndVerify(ctx context.Context, assetURL string, expectedSHA256 []byte, tempDir string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
-	if err != nil {
-		return "", fmt.Errorf("build download request: %w", err)
+	assetURL = strings.TrimSpace(assetURL)
+	if err := u.validateAssetURL(assetURL); err != nil {
+		return "", fmt.Errorf("invalid asset_url: %w", err)
 	}
-	req.Header.Set("Accept", "application/octet-stream")
-	req.Header.Set("User-Agent", "actrls-updater/"+version.Current().Version)
 
-	client := u.httpClient()
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("download release asset: %w", err)
-	}
-	defer resp.Body.Close()
+	dlCtx, cancelDL := context.WithTimeout(ctx, DownloadTimeout)
+	defer cancelDL()
 
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download release asset: unexpected HTTP status %d", resp.StatusCode)
+	u.netMu.RLock()
+	rawNetCfg := u.netCfg
+	u.netMu.RUnlock()
+	if err := ValidateNetworkConfig(rawNetCfg, u.allowInsecureTestHTTP); err != nil {
+		return "", fmt.Errorf("invalid network config: %w", err)
 	}
-	if resp.ContentLength > u.maxDownloadBytes {
-		return "", fmt.Errorf("release asset size %d exceeds maximum allowed %d bytes", resp.ContentLength, u.maxDownloadBytes)
+	netCfg := NormalizeNetworkConfig(rawNetCfg)
+
+	requestURL := assetURL
+	extraAllowedHost := ""
+	if netCfg.Mode == NetworkModeMirror {
+		rewritten, err := RewriteMirrorURL(netCfg.MirrorURL, assetURL)
+		if err != nil {
+			return "", fmt.Errorf("rewrite mirror url: %w", err)
+		}
+		requestURL = rewritten
+		extraAllowedHost = MirrorHost(netCfg.MirrorURL)
+	}
+
+	var client http.Client
+	if u.opts.HTTPClient != nil {
+		client = *u.opts.HTTPClient
+		client.Timeout = 0
+	} else {
+		tr, err := NewHTTPTransport(netCfg, u.allowInsecureTestHTTP, 15*time.Second, 30*time.Second)
+		if err != nil {
+			return "", fmt.Errorf("build download transport: %w", sanitizeProxyError(err, netCfg.ProxyURL))
+		}
+		defer tr.CloseIdleConnections()
+		client = http.Client{
+			Transport: tr,
+			Timeout:   0,
+		}
+	}
+	client.CheckRedirect = u.makeCheckRedirect(extraAllowedHost)
+
+	stallTimeout := u.readStallTimeout
+	if stallTimeout <= 0 {
+		stallTimeout = ReadStallTimeout
 	}
 
 	tmpFile, err := os.CreateTemp(tempDir, ".actrl-update-*.tar.gz")
@@ -751,25 +841,216 @@ func (u *Updater) downloadAndVerify(ctx context.Context, assetURL string, expect
 		return "", fmt.Errorf("chmod temp archive: %w", err)
 	}
 
-	hasher := sha256.New()
-	limited := io.LimitReader(resp.Body, u.maxDownloadBytes+1)
-	written, err := io.Copy(io.MultiWriter(tmpFile, hasher), limited)
-	if err != nil {
-		return "", fmt.Errorf("stream release asset: %w", err)
+	var (
+		offset        int64
+		etag          string
+		lastModified  string
+		expectedTotal int64 = -1
+		completed     bool
+		lastErr       error
+	)
+
+	resetFile := func() error {
+		if err := tmpFile.Truncate(0); err != nil {
+			return fmt.Errorf("truncate temp archive: %w", err)
+		}
+		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("seek temp archive: %w", err)
+		}
+		offset = 0
+		etag = ""
+		lastModified = ""
+		expectedTotal = -1
+		return nil
 	}
-	if written == 0 {
+
+	doAttempt := func() (done bool, fatalErr error, retryErr error) {
+		attemptCtx, cancelAttempt := context.WithCancel(dlCtx)
+		defer cancelAttempt()
+
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, requestURL, nil)
+		if err != nil {
+			return false, fmt.Errorf("build download request: %w", err), nil
+		}
+		req.Header.Set("Accept", "application/octet-stream")
+		req.Header.Set("User-Agent", "actrls-updater/"+version.Current().Version)
+		if offset > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+			if etag != "" {
+				req.Header.Set("If-Range", etag)
+			} else if lastModified != "" {
+				req.Header.Set("If-Range", lastModified)
+			}
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			var permErr *permanentDownloadError
+			if errors.As(err, &permErr) {
+				return false, fmt.Errorf("download release asset: %w", err), nil
+			}
+			return false, nil, fmt.Errorf("download release asset: %w", err)
+		}
+		defer resp.Body.Close()
+
+		switch resp.StatusCode {
+		case http.StatusPartialContent:
+			if offset <= 0 {
+				if rErr := resetFile(); rErr != nil {
+					return false, rErr, nil
+				}
+				return false, nil, fmt.Errorf("unexpected HTTP 206 partial content without Range offset")
+			}
+			start, _, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
+			if !ok {
+				if rErr := resetFile(); rErr != nil {
+					return false, rErr, nil
+				}
+				return false, nil, fmt.Errorf("invalid Content-Range header %q on HTTP 206 response", resp.Header.Get("Content-Range"))
+			}
+			if total > u.maxDownloadBytes {
+				return false, fmt.Errorf("release asset size %d exceeds maximum allowed %d bytes", total, u.maxDownloadBytes), nil
+			}
+			if start != offset || (expectedTotal >= 0 && total != expectedTotal) {
+				if rErr := resetFile(); rErr != nil {
+					return false, rErr, nil
+				}
+				return false, nil, fmt.Errorf("non-contiguous Content-Range start=%d total=%d (expected offset=%d total=%d)", start, total, offset, expectedTotal)
+			}
+			expectedTotal = total
+			if v := strings.TrimSpace(resp.Header.Get("ETag")); v != "" {
+				etag = v
+			}
+			if v := strings.TrimSpace(resp.Header.Get("Last-Modified")); v != "" {
+				lastModified = v
+			}
+			if _, err := tmpFile.Seek(offset, io.SeekStart); err != nil {
+				return false, fmt.Errorf("seek temp archive to %d: %w", offset, err), nil
+			}
+
+		case http.StatusOK:
+			if resp.ContentLength > u.maxDownloadBytes {
+				return false, fmt.Errorf("release asset size %d exceeds maximum allowed %d bytes", resp.ContentLength, u.maxDownloadBytes), nil
+			}
+			if rErr := resetFile(); rErr != nil {
+				return false, rErr, nil
+			}
+			etag = strings.TrimSpace(resp.Header.Get("ETag"))
+			lastModified = strings.TrimSpace(resp.Header.Get("Last-Modified"))
+			expectedTotal = resp.ContentLength
+
+		case http.StatusRequestedRangeNotSatisfiable:
+			if rErr := resetFile(); rErr != nil {
+				return false, rErr, nil
+			}
+			return false, nil, fmt.Errorf("download release asset: HTTP 416 range not satisfiable")
+
+		case http.StatusRequestTimeout, http.StatusTooManyRequests:
+			return false, nil, fmt.Errorf("download release asset: unexpected HTTP status %d", resp.StatusCode)
+
+		default:
+			if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
+				return false, nil, fmt.Errorf("download release asset: unexpected HTTP status %d", resp.StatusCode)
+			}
+			// Permanent 4xx (other than 408, 416, 429) or other non-retryable status.
+			return false, fmt.Errorf("download release asset: unexpected HTTP status %d", resp.StatusCode), nil
+		}
+
+		remainingAllowed := u.maxDownloadBytes - offset
+		written, stalled, wErr, rErr := copyWithStallTimeout(tmpFile, resp.Body, remainingAllowed, stallTimeout, cancelAttempt)
+		offset += written
+
+		if wErr != nil {
+			return false, fmt.Errorf("write temp archive: %w", wErr), nil
+		}
+		if errors.Is(rErr, errDownloadExceedsLimit) {
+			return false, fmt.Errorf("release asset exceeds maximum allowed size (%d bytes)", u.maxDownloadBytes), nil
+		}
+		if rErr != nil {
+			if stalled {
+				return false, nil, fmt.Errorf("download stalled after %s without data", stallTimeout)
+			}
+			return false, nil, fmt.Errorf("stream release asset: %w", rErr)
+		}
+
+		if expectedTotal >= 0 {
+			if offset < expectedTotal {
+				return false, nil, fmt.Errorf("unexpected EOF after %d of %d bytes", offset, expectedTotal)
+			}
+			if offset > expectedTotal {
+				if resetErr := resetFile(); resetErr != nil {
+					return false, resetErr, nil
+				}
+				return false, nil, fmt.Errorf("received %d bytes exceeding expected %d bytes", offset, expectedTotal)
+			}
+		}
+
+		if offset == 0 {
+			return false, fmt.Errorf("release asset is empty"), nil
+		}
+		return true, nil, nil
+	}
+
+	for attempt := 1; attempt <= MaxDownloadAttempts; attempt++ {
+		if dlCtx.Err() != nil {
+			lastErr = fmt.Errorf("download release asset: %w", dlCtx.Err())
+			break
+		}
+		done, fatalErr, retryErr := doAttempt()
+		if fatalErr != nil {
+			return "", sanitizeProxyError(fatalErr, netCfg.ProxyURL)
+		}
+		if done {
+			completed = true
+			break
+		}
+		lastErr = retryErr
+		if dlCtx.Err() != nil {
+			break
+		}
+		if attempt < MaxDownloadAttempts {
+			if err := sleepWithContext(dlCtx, u.retryDelay(attempt)); err != nil {
+				lastErr = fmt.Errorf("download release asset: %w", err)
+				break
+			}
+		}
+	}
+
+	if !completed {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("download release asset failed after %d attempts", MaxDownloadAttempts)
+		}
+		return "", sanitizeProxyError(lastErr, netCfg.ProxyURL)
+	}
+	if offset <= 0 {
 		return "", fmt.Errorf("release asset is empty")
 	}
-	if written > u.maxDownloadBytes {
+	if offset > u.maxDownloadBytes {
 		return "", fmt.Errorf("release asset exceeds maximum allowed size (%d bytes)", u.maxDownloadBytes)
 	}
-	if err := tmpFile.Close(); err != nil {
-		return "", fmt.Errorf("close temp archive: %w", err)
+
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("rewind temp archive: %w", err)
+	}
+	hasher := sha256.New()
+	hashedBytes, err := io.Copy(hasher, io.LimitReader(tmpFile, u.maxDownloadBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("hash temp archive: %w", err)
+	}
+	if hashedBytes == 0 {
+		return "", fmt.Errorf("release asset is empty")
+	}
+	if hashedBytes > u.maxDownloadBytes {
+		return "", fmt.Errorf("release asset exceeds maximum allowed size (%d bytes)", u.maxDownloadBytes)
 	}
 
 	actualSum := hasher.Sum(nil)
 	if subtle.ConstantTimeCompare(actualSum, expectedSHA256) != 1 {
 		return "", fmt.Errorf("sha256 mismatch: got %x, expected %x", actualSum, expectedSHA256)
+	}
+
+	if err := tmpFile.Close(); err != nil {
+		return "", fmt.Errorf("close temp archive: %w", err)
 	}
 
 	cleanup = false
