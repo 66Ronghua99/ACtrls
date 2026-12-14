@@ -1,0 +1,1543 @@
+package taskhub
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/cory/actrls/internal/protocol"
+	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
+)
+
+var (
+	ErrNotFound = errors.New("not found")
+	ErrConflict = errors.New("conflict")
+)
+
+type Store struct {
+	db *sql.DB
+}
+
+func OpenStore(dbPath string) (*Store, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		return nil, fmt.Errorf("db path must not be empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return nil, fmt.Errorf("mkdir db dir: %w", err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open tasks sqlite: %w", err)
+	}
+	// SQLite WAL works best with a single writer connection pool in Go to avoid SQLITE_BUSY under -race.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	pragmas := []string{
+		`PRAGMA journal_mode=WAL;`,
+		`PRAGMA busy_timeout=5000;`,
+		`PRAGMA foreign_keys=ON;`,
+		`PRAGMA synchronous=NORMAL;`,
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("exec %s: %w", p, err)
+		}
+	}
+
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *Store) migrate() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS tasks (
+			id TEXT PRIMARY KEY,
+			root_id TEXT NOT NULL,
+			parent_id TEXT NOT NULL DEFAULT '',
+			hop_count INTEGER NOT NULL DEFAULT 0,
+			type TEXT NOT NULL,
+			title TEXT NOT NULL,
+			project_root TEXT NOT NULL DEFAULT '',
+			group_id TEXT NOT NULL DEFAULT '',
+			target_bot_id TEXT NOT NULL DEFAULT '',
+			assigned_bot_id TEXT NOT NULL DEFAULT '',
+			assigned_cli TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			fields_json TEXT NOT NULL DEFAULT '{}',
+			body_md TEXT NOT NULL DEFAULT '',
+			permission_grant_json TEXT NOT NULL DEFAULT '',
+			runtime_override_json TEXT NOT NULL DEFAULT '',
+			depends_on_json TEXT NOT NULL DEFAULT '[]',
+			result_summary TEXT NOT NULL DEFAULT '',
+			deliverables_json TEXT NOT NULL DEFAULT '{}',
+			active_run_id TEXT NOT NULL DEFAULT '',
+			active_session_id TEXT NOT NULL DEFAULT '',
+			branch_name TEXT NOT NULL DEFAULT '',
+			created_by TEXT NOT NULL DEFAULT 'owner',
+			archived INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_status_proj ON tasks(status, project_root, archived);`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_root ON tasks(root_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);`,
+
+		`CREATE TABLE IF NOT EXISTS task_runs (
+			id TEXT PRIMARY KEY,
+			task_id TEXT NOT NULL,
+			bot_id TEXT NOT NULL,
+			attempt INTEGER NOT NULL,
+			agent_type TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			worktree_path TEXT NOT NULL DEFAULT '',
+			branch_name TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			error_msg TEXT NOT NULL DEFAULT '',
+			started_at INTEGER NOT NULL,
+			finished_at INTEGER NOT NULL DEFAULT 0,
+			FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, attempt);`,
+		`CREATE INDEX IF NOT EXISTS idx_task_runs_bot_status ON task_runs(bot_id, status);`,
+
+		`CREATE TABLE IF NOT EXISTS task_events (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			task_id TEXT NOT NULL,
+			run_id TEXT NOT NULL DEFAULT '',
+			seq INTEGER NOT NULL,
+			kind TEXT NOT NULL,
+			summary TEXT NOT NULL,
+			detail_json TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_task_events_task_seq ON task_events(task_id, seq);`,
+
+		`CREATE TABLE IF NOT EXISTS task_asks (
+			id TEXT PRIMARY KEY,
+			task_id TEXT NOT NULL,
+			run_id TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL,
+			prompt TEXT NOT NULL,
+			options_json TEXT NOT NULL DEFAULT '[]',
+			context_json TEXT NOT NULL DEFAULT '{}',
+			status TEXT NOT NULL,
+			resolution_json TEXT NOT NULL DEFAULT '',
+			resolved_by TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			resolved_at INTEGER NOT NULL DEFAULT 0,
+			FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_task_asks_status ON task_asks(status, created_at);`,
+		`CREATE INDEX IF NOT EXISTS idx_task_asks_task ON task_asks(task_id);`,
+
+		`CREATE TABLE IF NOT EXISTS bot_trust (
+			scope_root TEXT NOT NULL,
+			bot_id TEXT NOT NULL,
+			trusted_hash TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			trusted_by TEXT NOT NULL DEFAULT 'owner',
+			trusted_at INTEGER NOT NULL,
+			PRIMARY KEY(scope_root, bot_id)
+		);`,
+
+		`CREATE TABLE IF NOT EXISTS cron_cursors (
+			scope_root TEXT NOT NULL,
+			bot_id TEXT NOT NULL,
+			trigger_id TEXT NOT NULL,
+			last_fired_at INTEGER NOT NULL,
+			last_task_id TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY(scope_root, bot_id, trigger_id)
+		);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate tasks.db: %w", err)
+		}
+	}
+	return nil
+}
+
+func marshalJSONString(v any, emptyFallback string) (string, error) {
+	if v == nil {
+		return emptyFallback, nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	if string(b) == "null" {
+		return emptyFallback, nil
+	}
+	return string(b), nil
+}
+
+func (s *Store) CreateTask(ctx context.Context, t Task) (*Task, error) {
+	now := time.Now().Unix()
+	if strings.TrimSpace(t.ID) == "" {
+		t.ID = "tsk-" + uuid.NewString()[:8]
+	}
+	if strings.TrimSpace(t.RootID) == "" {
+		t.RootID = t.ID
+	}
+	if strings.TrimSpace(t.Status) == "" {
+		t.Status = TaskStatusReady
+	}
+	if strings.TrimSpace(t.CreatedBy) == "" {
+		t.CreatedBy = "owner"
+	}
+	if t.CreatedAt == 0 {
+		t.CreatedAt = now
+	}
+	t.UpdatedAt = now
+
+	fieldsJSON, err := marshalJSONString(t.Fields, "{}")
+	if err != nil {
+		return nil, err
+	}
+	grantJSON, err := marshalJSONString(t.PermissionGrant, "")
+	if err != nil {
+		return nil, err
+	}
+	overrideJSON, err := marshalJSONString(t.RuntimeOverride, "")
+	if err != nil {
+		return nil, err
+	}
+	depsJSON, err := marshalJSONString(t.DependsOn, "[]")
+	if err != nil {
+		return nil, err
+	}
+	delivJSON, err := marshalJSONString(t.Deliverables, "{}")
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO tasks (
+			id, root_id, parent_id, hop_count, type, title, project_root, group_id,
+			target_bot_id, assigned_bot_id, assigned_cli, status,
+			fields_json, body_md, permission_grant_json, runtime_override_json,
+			depends_on_json, result_summary, deliverables_json,
+			active_run_id, active_session_id, branch_name, created_by, archived, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.RootID, t.ParentID, t.HopCount, t.Type, t.Title, t.ProjectRoot, t.GroupID,
+		t.TargetBotID, t.AssignedBotID, t.AssignedCLI, t.Status,
+		fieldsJSON, t.BodyMD, grantJSON, overrideJSON,
+		depsJSON, t.ResultSummary, delivJSON,
+		t.ActiveRunID, t.ActiveSessionID, t.BranchName, t.CreatedBy, boolToInt(t.Archived), t.CreatedAt, t.UpdatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("insert task: %w", err)
+	}
+	out := t
+	return &out, nil
+}
+
+func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
+	var (
+		t            Task
+		fieldsJSON   string
+		grantJSON    string
+		overrideJSON string
+		depsJSON     string
+		delivJSON    string
+		archivedInt  int
+	)
+	err := scanner.Scan(
+		&t.ID, &t.RootID, &t.ParentID, &t.HopCount, &t.Type, &t.Title, &t.ProjectRoot, &t.GroupID,
+		&t.TargetBotID, &t.AssignedBotID, &t.AssignedCLI, &t.Status,
+		&fieldsJSON, &t.BodyMD, &grantJSON, &overrideJSON,
+		&depsJSON, &t.ResultSummary, &delivJSON,
+		&t.ActiveRunID, &t.ActiveSessionID, &t.BranchName, &t.CreatedBy, &archivedInt, &t.CreatedAt, &t.UpdatedAt,
+	)
+	if err != nil {
+		return Task{}, err
+	}
+	t.Archived = archivedInt != 0
+	if fieldsJSON != "" && fieldsJSON != "{}" {
+		_ = json.Unmarshal([]byte(fieldsJSON), &t.Fields)
+	}
+	if grantJSON != "" {
+		var g protocol.TaskPermissionGrant
+		if json.Unmarshal([]byte(grantJSON), &g) == nil {
+			t.PermissionGrant = &g
+		}
+	}
+	if overrideJSON != "" {
+		var o protocol.TaskRuntimeOverride
+		if json.Unmarshal([]byte(overrideJSON), &o) == nil {
+			t.RuntimeOverride = &o
+		}
+	}
+	if depsJSON != "" && depsJSON != "[]" {
+		_ = json.Unmarshal([]byte(depsJSON), &t.DependsOn)
+	}
+	if delivJSON != "" && delivJSON != "{}" {
+		_ = json.Unmarshal([]byte(delivJSON), &t.Deliverables)
+	}
+	return t, nil
+}
+
+const taskSelectCols = `
+	id, root_id, parent_id, hop_count, type, title, project_root, group_id,
+	target_bot_id, assigned_bot_id, assigned_cli, status,
+	fields_json, body_md, permission_grant_json, runtime_override_json,
+	depends_on_json, result_summary, deliverables_json,
+	active_run_id, active_session_id, branch_name, created_by, archived, created_at, updated_at
+`
+
+func (s *Store) GetTask(ctx context.Context, taskID string) (*Task, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+taskSelectCols+` FROM tasks WHERE id = ?`, taskID)
+	t, err := scanTask(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]Task, error) {
+	var where []string
+	var args []any
+
+	if !f.IncludeArchived {
+		where = append(where, "archived = 0")
+	}
+	switch f.Scope {
+	case "global":
+		where = append(where, "project_root = ''")
+	case "project":
+		if f.ProjectRoot != "" {
+			where = append(where, "project_root = ?")
+			args = append(args, f.ProjectRoot)
+		} else {
+			where = append(where, "project_root != ''")
+		}
+	default:
+		if f.ProjectRoot != "" {
+			where = append(where, "project_root = ?")
+			args = append(args, f.ProjectRoot)
+		}
+	}
+	if f.GroupID != "" {
+		where = append(where, "group_id = ?")
+		args = append(args, f.GroupID)
+	}
+	if f.BotID != "" {
+		where = append(where, "(assigned_bot_id = ? OR target_bot_id = ?)")
+		args = append(args, f.BotID, f.BotID)
+	}
+	if f.Status != "" {
+		where = append(where, "status = ?")
+		args = append(args, f.Status)
+	}
+	if f.RootID != "" {
+		where = append(where, "root_id = ?")
+		args = append(args, f.RootID)
+	}
+
+	query := `SELECT ` + taskSelectCols + ` FROM tasks`
+	if len(where) > 0 {
+		query += ` WHERE ` + strings.Join(where, " AND ")
+	}
+	query += ` ORDER BY created_at DESC, id DESC`
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	query += fmt.Sprintf(" LIMIT %d", limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListChildren(ctx context.Context, parentID string) ([]Task, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+taskSelectCols+` FROM tasks WHERE parent_id = ? ORDER BY created_at ASC`, parentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListTasksByRoot(ctx context.Context, rootID string) ([]Task, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+taskSelectCols+` FROM tasks WHERE root_id = ? ORDER BY created_at ASC`, rootID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateTaskStatus(ctx context.Context, taskID, status string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?`, status, time.Now().Unix(), taskID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpdateTaskResult(ctx context.Context, taskID, status, summary string, deliverables map[string]string) error {
+	delivJSON, err := marshalJSONString(deliverables, "{}")
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE tasks SET status = ?, result_summary = ?, deliverables_json = ?, updated_at = ? WHERE id = ?`,
+		status, summary, delivJSON, time.Now().Unix(), taskID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpdateTaskRunBinding(ctx context.Context, taskID, runID, sessionID, branchName, cli string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE tasks SET active_run_id = ?, active_session_id = ?, branch_name = ?, assigned_cli = ?, updated_at = ? WHERE id = ?`,
+		runID, sessionID, branchName, cli, time.Now().Unix(), taskID,
+	)
+	return err
+}
+
+func (s *Store) UpdateRunDetails(ctx context.Context, runID, agentType, sessionID, worktreePath, branchName string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE task_runs SET agent_type = ?, session_id = ?, worktree_path = ?, branch_name = ? WHERE id = ?`,
+		agentType, sessionID, worktreePath, branchName, runID,
+	)
+	return err
+}
+
+func (s *Store) FinishRun(ctx context.Context, runID, status, errMsg string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE task_runs SET status = ?, error_msg = ?, finished_at = ?
+		WHERE id = ? AND status = ?`,
+		status, errMsg, time.Now().Unix(), runID, RunStatusRunning,
+	)
+	return err
+}
+
+func (s *Store) GetRun(ctx context.Context, runID string) (*TaskRun, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, branch_name, status, error_msg, started_at, finished_at
+		FROM task_runs WHERE id = ?`, runID)
+	var r TaskRun
+	err := row.Scan(&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID, &r.WorktreePath, &r.BranchName, &r.Status, &r.ErrorMsg, &r.StartedAt, &r.FinishedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *Store) ListRuns(ctx context.Context, taskID string) ([]TaskRun, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, branch_name, status, error_msg, started_at, finished_at
+		FROM task_runs WHERE task_id = ? ORDER BY attempt ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]TaskRun, 0)
+	for rows.Next() {
+		var r TaskRun
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID, &r.WorktreePath, &r.BranchName, &r.Status, &r.ErrorMsg, &r.StartedAt, &r.FinishedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CountActiveRunsForBot(ctx context.Context, botID, scopeRoot string) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM task_runs r
+		JOIN tasks t ON t.id = r.task_id
+		WHERE r.bot_id = ? AND r.status = ? AND (? = '' OR t.project_root = ?)`,
+		botID, RunStatusRunning, scopeRoot, scopeRoot,
+	).Scan(&count)
+	return count, err
+}
+
+func (s *Store) CountBotTasksSince(ctx context.Context, botID, scopeRoot string, sinceUnix int64) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM task_runs r
+		JOIN tasks t ON t.id = r.task_id
+		WHERE r.bot_id = ? AND r.started_at >= ? AND (? = '' OR t.project_root = ?)`,
+		botID, sinceUnix, scopeRoot, scopeRoot,
+	).Scan(&count)
+	return count, err
+}
+
+func (s *Store) CountQueuedForType(ctx context.Context, projectRoot, taskType string) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM tasks
+		WHERE archived = 0 AND project_root = ? AND type = ? AND status IN (?, ?)`,
+		projectRoot, taskType, TaskStatusReady, TaskStatusPendingApproval,
+	).Scan(&count)
+	return count, err
+}
+
+func (s *Store) HasActiveTaskByCreator(ctx context.Context, projectRoot, createdBy string) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM tasks
+		WHERE archived = 0 AND project_root = ? AND created_by = ? AND status IN (?, ?, ?, ?, ?)`,
+		projectRoot, createdBy, TaskStatusPendingApproval, TaskStatusReady, TaskStatusRunning, TaskStatusGateChecking, TaskStatusNeedsYou,
+	).Scan(&count)
+	return count > 0, err
+}
+
+func (s *Store) HasActiveTaskUsingWorktree(ctx context.Context, worktreePath string) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM task_runs r
+		JOIN tasks t ON t.id = r.task_id
+		WHERE r.worktree_path = ? AND t.status IN (?, ?)`,
+		worktreePath, TaskStatusRunning, TaskStatusGateChecking,
+	).Scan(&count)
+	return count > 0, err
+}
+
+func (s *Store) HasRunWithSession(ctx context.Context, agentType, sessionID string) (bool, error) {
+	if strings.TrimSpace(agentType) == "" || strings.TrimSpace(sessionID) == "" {
+		return false, nil
+	}
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM task_runs
+		WHERE agent_type = ? AND session_id = ?`,
+		agentType, sessionID,
+	).Scan(&count)
+	return count > 0, err
+}
+
+func (s *Store) UpdateTaskResultIfStatus(ctx context.Context, taskID, expectedStatus, nextStatus, summary string, deliverables map[string]string) (bool, error) {
+	delivJSON, err := marshalJSONString(deliverables, "{}")
+	if err != nil {
+		return false, err
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE tasks SET status = ?, result_summary = ?, deliverables_json = ?, updated_at = ?
+		WHERE id = ? AND status = ?`,
+		nextStatus, summary, delivJSON, time.Now().Unix(), taskID, expectedStatus,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *Store) UpdateTaskHumanDelivery(ctx context.Context, taskID, assignedBotID, summary string, deliverables map[string]string) error {
+	delivJSON, err := marshalJSONString(deliverables, "{}")
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE tasks SET assigned_bot_id = ?, result_summary = ?, deliverables_json = ?, updated_at = ?
+		WHERE id = ?`,
+		assignedBotID, summary, delivJSON, time.Now().Unix(), taskID,
+	)
+	return err
+}
+
+// ClaimNextReady atomically finds the oldest ready task eligible for (scopeRoot, botID, accepts),
+// verifies all depends_on tasks are completed, checks maxConcurrency, marks the task running,
+// and creates a new TaskRun row.
+func (s *Store) ClaimNextReady(
+	ctx context.Context,
+	scopeRoot string,
+	isGlobalBot bool,
+	botID string,
+	groupID string,
+	accepts []string,
+	maxConcurrency int,
+) (*Task, *TaskRun, error) {
+	if len(accepts) == 0 {
+		return nil, nil, nil
+	}
+	if maxConcurrency <= 0 {
+		maxConcurrency = 1
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Check current active runs for this bot (within scope if project bot, or globally if global bot).
+	var activeCount int
+	if isGlobalBot {
+		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE bot_id = ? AND status = ?`, botID, RunStatusRunning).Scan(&activeCount)
+	} else {
+		err = tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM task_runs r
+			JOIN tasks t ON t.id = r.task_id
+			WHERE r.bot_id = ? AND r.status = ? AND t.project_root = ?`,
+			botID, RunStatusRunning, scopeRoot,
+		).Scan(&activeCount)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if activeCount >= maxConcurrency {
+		return nil, nil, nil
+	}
+
+	placeholders := make([]string, len(accepts))
+	args := make([]any, 0, len(accepts)+4)
+	args = append(args, TaskStatusReady)
+	for i, a := range accepts {
+		placeholders[i] = "?"
+		args = append(args, a)
+	}
+	args = append(args, botID)
+
+	query := `SELECT ` + taskSelectCols + ` FROM tasks WHERE archived = 0 AND status = ? AND type IN (` + strings.Join(placeholders, ",") + `) AND (target_bot_id = '' OR target_bot_id = ?)`
+	if !isGlobalBot {
+		query += ` AND project_root = ?`
+		args = append(args, scopeRoot)
+	} else if scopeRoot == "" {
+		// Global bots may claim global tasks or project tasks where no project bot claimed them.
+		// Manager passes scopeRoot="" for global tasks specifically, or a projectRoot fallback.
+		query += ` AND project_root = ''`
+	} else {
+		query += ` AND project_root = ?`
+		args = append(args, scopeRoot)
+	}
+	query += ` ORDER BY created_at ASC, id ASC LIMIT 25`
+
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	candidates := make([]Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, nil, err
+		}
+		candidates = append(candidates, t)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	var chosen *Task
+	for i := range candidates {
+		c := candidates[i]
+		ready, err := depsAllCompletedTx(ctx, tx, c.DependsOn)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ready {
+			chosen = &c
+			break
+		}
+	}
+	if chosen == nil {
+		return nil, nil, nil
+	}
+
+	var prevAttempts int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE task_id = ?`, chosen.ID).Scan(&prevAttempts); err != nil {
+		return nil, nil, err
+	}
+
+	now := time.Now().Unix()
+	run := TaskRun{
+		ID:        "run-" + uuid.NewString()[:8],
+		TaskID:    chosen.ID,
+		BotID:     botID,
+		Attempt:   prevAttempts + 1,
+		Status:    RunStatusRunning,
+		StartedAt: now,
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO task_runs (id, task_id, bot_id, attempt, status, started_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		run.ID, run.TaskID, run.BotID, run.Attempt, run.Status, run.StartedAt,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	chosen.Status = TaskStatusRunning
+	chosen.AssignedBotID = botID
+	chosen.ActiveRunID = run.ID
+	if groupID != "" {
+		chosen.GroupID = groupID
+	}
+	chosen.UpdatedAt = now
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE tasks SET status = ?, assigned_bot_id = ?, active_run_id = ?, group_id = ?, updated_at = ?
+		WHERE id = ?`,
+		chosen.Status, chosen.AssignedBotID, chosen.ActiveRunID, chosen.GroupID, chosen.UpdatedAt, chosen.ID,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return chosen, &run, nil
+}
+
+// StartResumedRun atomically verifies the task is not already running/gate_checking,
+// creates a new TaskRun reusing the previous session and worktree metadata, and marks
+// the task running.
+func (s *Store) StartResumedRun(
+	ctx context.Context,
+	taskID, botID, agentType, sessionID, worktreePath, branchName string,
+) (*Task, *TaskRun, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT `+taskSelectCols+` FROM tasks WHERE id = ?`, taskID)
+	t, err := scanTask(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if t.Status == TaskStatusRunning || t.Status == TaskStatusGateChecking {
+		return nil, nil, ErrConflict
+	}
+
+	var prevAttempts int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE task_id = ?`, taskID).Scan(&prevAttempts); err != nil {
+		return nil, nil, err
+	}
+
+	now := time.Now().Unix()
+	run := TaskRun{
+		ID:           "run-" + uuid.NewString()[:8],
+		TaskID:       taskID,
+		BotID:        botID,
+		Attempt:      prevAttempts + 1,
+		AgentType:    agentType,
+		SessionID:    sessionID,
+		WorktreePath: worktreePath,
+		BranchName:   branchName,
+		Status:       RunStatusRunning,
+		StartedAt:    now,
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO task_runs (id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, branch_name, status, started_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		run.ID, run.TaskID, run.BotID, run.Attempt, run.AgentType, run.SessionID, run.WorktreePath, run.BranchName, run.Status, run.StartedAt,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	t.Status = TaskStatusRunning
+	t.AssignedBotID = botID
+	t.AssignedCLI = agentType
+	t.ActiveRunID = run.ID
+	t.ActiveSessionID = sessionID
+	t.BranchName = branchName
+	t.UpdatedAt = now
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE tasks SET status = ?, assigned_bot_id = ?, assigned_cli = ?, active_run_id = ?, active_session_id = ?, branch_name = ?, updated_at = ?
+		WHERE id = ?`,
+		t.Status, t.AssignedBotID, t.AssignedCLI, t.ActiveRunID, t.ActiveSessionID, t.BranchName, t.UpdatedAt, t.ID,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return &t, &run, nil
+}
+
+func depsAllCompletedTx(ctx context.Context, tx *sql.Tx, deps []string) (bool, error) {
+	if len(deps) == 0 {
+		return true, nil
+	}
+	for _, depID := range deps {
+		var status string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = ?`, depID).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if status != TaskStatusCompleted {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (s *Store) ListStagedChildren(ctx context.Context, parentTaskID string) ([]Task, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+taskSelectCols+` FROM tasks WHERE parent_id = ? AND status = ? ORDER BY created_at ASC`, parentTaskID, TaskStatusStaged)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) PromoteStagedChildren(ctx context.Context, parentTaskID string, statusByChildID map[string]string) ([]Task, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `SELECT `+taskSelectCols+` FROM tasks WHERE parent_id = ? AND status = ? ORDER BY created_at ASC`, parentTaskID, TaskStatusStaged)
+	if err != nil {
+		return nil, err
+	}
+	staged := make([]Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		staged = append(staged, t)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	now := time.Now().Unix()
+	promoted := make([]Task, 0, len(staged))
+	for _, t := range staged {
+		nextStatus := TaskStatusReady
+		if st, ok := statusByChildID[t.ID]; ok && st != "" {
+			nextStatus = st
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?`, nextStatus, now, t.ID); err != nil {
+			return nil, err
+		}
+		t.Status = nextStatus
+		t.UpdatedAt = now
+		promoted = append(promoted, t)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return promoted, nil
+}
+
+func (s *Store) CancelStagedChildren(ctx context.Context, parentTaskID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE tasks SET status = ?, updated_at = ? WHERE parent_id = ? AND status = ?`,
+		TaskStatusCancelled, time.Now().Unix(), parentTaskID, TaskStatusStaged,
+	)
+	return err
+}
+
+func (s *Store) AppendEvent(ctx context.Context, ev TaskEvent) (*TaskEvent, error) {
+	now := time.Now().Unix()
+	if ev.CreatedAt == 0 {
+		ev.CreatedAt = now
+	}
+	detailJSON := ""
+	if len(ev.Detail) > 0 {
+		b, err := json.Marshal(ev.Detail)
+		if err != nil {
+			b = []byte(`{"error":"marshal_failed"}`)
+		}
+		if len(b) > MaxEventDetailBytes {
+			// Truncate safely while preserving valid JSON.
+			truncPayload, _ := json.Marshal(map[string]any{
+				"truncated": true,
+				"preview":   truncateUTF8(string(b), MaxEventDetailBytes-128),
+			})
+			detailJSON = string(truncPayload)
+		} else {
+			detailJSON = string(b)
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var maxSeq int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM task_events WHERE task_id = ?`, ev.TaskID).Scan(&maxSeq); err != nil {
+		return nil, err
+	}
+	ev.Seq = maxSeq + 1
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO task_events (task_id, run_id, seq, kind, summary, detail_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		ev.TaskID, ev.RunID, ev.Seq, ev.Kind, truncateUTF8(ev.Summary, 512), detailJSON, ev.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	ev.ID = id
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if detailJSON != "" {
+		ev.Detail = nil
+		_ = json.Unmarshal([]byte(detailJSON), &ev.Detail)
+	}
+	return &ev, nil
+}
+
+func (s *Store) ListEvents(ctx context.Context, taskID string, limit int) ([]TaskEvent, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, task_id, run_id, seq, kind, summary, detail_json, created_at
+		FROM task_events WHERE task_id = ? ORDER BY seq ASC LIMIT ?`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]TaskEvent, 0)
+	for rows.Next() {
+		var (
+			ev         TaskEvent
+			detailJSON string
+		)
+		if err := rows.Scan(&ev.ID, &ev.TaskID, &ev.RunID, &ev.Seq, &ev.Kind, &ev.Summary, &detailJSON, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		if detailJSON != "" {
+			_ = json.Unmarshal([]byte(detailJSON), &ev.Detail)
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateAsk(ctx context.Context, ask TaskAsk) (*TaskAsk, error) {
+	now := time.Now().Unix()
+	if strings.TrimSpace(ask.ID) == "" {
+		ask.ID = "ask-" + uuid.NewString()[:8]
+	}
+	if strings.TrimSpace(ask.Status) == "" {
+		ask.Status = AskStatusOpen
+	}
+	if ask.CreatedAt == 0 {
+		ask.CreatedAt = now
+	}
+	optsJSON, err := marshalJSONString(ask.Options, "[]")
+	if err != nil {
+		return nil, err
+	}
+	ctxJSON, err := marshalJSONString(ask.Context, "{}")
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO task_asks (id, task_id, run_id, kind, prompt, options_json, context_json, status, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ask.ID, ask.TaskID, ask.RunID, ask.Kind, ask.Prompt, optsJSON, ctxJSON, ask.Status, ask.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	out := ask
+	return &out, nil
+}
+
+func scanAsk(scanner interface{ Scan(dest ...any) error }) (TaskAsk, error) {
+	var (
+		a        TaskAsk
+		optsJSON string
+		ctxJSON  string
+		resJSON  string
+	)
+	err := scanner.Scan(&a.ID, &a.TaskID, &a.RunID, &a.Kind, &a.Prompt, &optsJSON, &ctxJSON, &a.Status, &resJSON, &a.ResolvedBy, &a.CreatedAt, &a.ResolvedAt)
+	if err != nil {
+		return TaskAsk{}, err
+	}
+	if optsJSON != "" && optsJSON != "[]" {
+		_ = json.Unmarshal([]byte(optsJSON), &a.Options)
+	}
+	if ctxJSON != "" && ctxJSON != "{}" {
+		_ = json.Unmarshal([]byte(ctxJSON), &a.Context)
+	}
+	if resJSON != "" {
+		_ = json.Unmarshal([]byte(resJSON), &a.Resolution)
+	}
+	return a, nil
+}
+
+func (s *Store) GetAsk(ctx context.Context, askID string) (*TaskAsk, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, task_id, run_id, kind, prompt, options_json, context_json, status, resolution_json, resolved_by, created_at, resolved_at
+		FROM task_asks WHERE id = ?`, askID)
+	a, err := scanAsk(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func (s *Store) ListAsksByTask(ctx context.Context, taskID string) ([]TaskAsk, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, task_id, run_id, kind, prompt, options_json, context_json, status, resolution_json, resolved_by, created_at, resolved_at
+		FROM task_asks WHERE task_id = ? ORDER BY created_at ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]TaskAsk, 0)
+	for rows.Next() {
+		a, err := scanAsk(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListOpenAsks(ctx context.Context, projectRoot string) ([]TaskAsk, error) {
+	query := `
+		SELECT a.id, a.task_id, a.run_id, a.kind, a.prompt, a.options_json, a.context_json, a.status, a.resolution_json, a.resolved_by, a.created_at, a.resolved_at
+		FROM task_asks a
+		JOIN tasks t ON t.id = a.task_id
+		WHERE a.status = ? AND t.archived = 0`
+	args := []any{AskStatusOpen}
+	if projectRoot != "" {
+		query += ` AND t.project_root = ?`
+		args = append(args, projectRoot)
+	}
+	query += ` ORDER BY a.created_at ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]TaskAsk, 0)
+	for rows.Next() {
+		a, err := scanAsk(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ResolveAsk(ctx context.Context, askID, resolvedBy string, resolution map[string]any) (*TaskAsk, error) {
+	resJSON, err := marshalJSONString(resolution, "{}")
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE task_asks SET status = ?, resolution_json = ?, resolved_by = ?, resolved_at = ?
+		WHERE id = ? AND status = ?`,
+		AskStatusResolved, resJSON, resolvedBy, now, askID, AskStatusOpen,
+	)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetAsk(ctx, askID)
+}
+
+func (s *Store) ExpireOpenAsksForTask(ctx context.Context, taskID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE task_asks SET status = ?, resolved_at = ? WHERE task_id = ? AND status = ?`,
+		AskStatusExpired, time.Now().Unix(), taskID, AskStatusOpen,
+	)
+	return err
+}
+
+func (s *Store) UpsertBotTrust(ctx context.Context, rec BotTrustRecord) error {
+	if rec.TrustedAt == 0 {
+		rec.TrustedAt = time.Now().Unix()
+	}
+	if rec.TrustedBy == "" {
+		rec.TrustedBy = "owner"
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO bot_trust (scope_root, bot_id, trusted_hash, enabled, trusted_by, trusted_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(scope_root, bot_id) DO UPDATE SET
+			trusted_hash = excluded.trusted_hash,
+			enabled = excluded.enabled,
+			trusted_by = excluded.trusted_by,
+			trusted_at = excluded.trusted_at`,
+		rec.ScopeRoot, rec.BotID, rec.TrustedHash, boolToInt(rec.Enabled), rec.TrustedBy, rec.TrustedAt,
+	)
+	return err
+}
+
+func (s *Store) SetBotEnabled(ctx context.Context, scopeRoot, botID string, enabled bool) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE bot_trust SET enabled = ? WHERE scope_root = ? AND bot_id = ?`,
+		boolToInt(enabled), scopeRoot, botID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) GetBotTrust(ctx context.Context, scopeRoot, botID string) (*BotTrustRecord, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT scope_root, bot_id, trusted_hash, enabled, trusted_by, trusted_at
+		FROM bot_trust WHERE scope_root = ? AND bot_id = ?`, scopeRoot, botID)
+	var (
+		rec        BotTrustRecord
+		enabledInt int
+	)
+	err := row.Scan(&rec.ScopeRoot, &rec.BotID, &rec.TrustedHash, &enabledInt, &rec.TrustedBy, &rec.TrustedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	rec.Enabled = enabledInt != 0
+	return &rec, nil
+}
+
+func (s *Store) ListKnownProjectRoots(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT project_root FROM (
+			SELECT project_root FROM tasks WHERE project_root != ''
+			UNION
+			SELECT scope_root AS project_root FROM bot_trust WHERE scope_root != ''
+		) ORDER BY project_root ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0)
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetCronCursor(ctx context.Context, scopeRoot, botID, triggerID string) (*CronCursor, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT scope_root, bot_id, trigger_id, last_fired_at, last_task_id
+		FROM cron_cursors WHERE scope_root = ? AND bot_id = ? AND trigger_id = ?`,
+		scopeRoot, botID, triggerID)
+	var c CronCursor
+	err := row.Scan(&c.ScopeRoot, &c.BotID, &c.TriggerID, &c.LastFiredAt, &c.LastTaskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (s *Store) UpsertCronCursor(ctx context.Context, c CronCursor) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO cron_cursors (scope_root, bot_id, trigger_id, last_fired_at, last_task_id)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(scope_root, bot_id, trigger_id) DO UPDATE SET
+			last_fired_at = excluded.last_fired_at,
+			last_task_id = excluded.last_task_id`,
+		c.ScopeRoot, c.BotID, c.TriggerID, c.LastFiredAt, c.LastTaskID,
+	)
+	return err
+}
+
+func (s *Store) RecoverInterruptedRuns(ctx context.Context) ([]TaskRun, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, branch_name, status, error_msg, started_at, finished_at
+		FROM task_runs WHERE status = ?`, RunStatusRunning)
+	if err != nil {
+		return nil, err
+	}
+	stale := make([]TaskRun, 0)
+	for rows.Next() {
+		var r TaskRun
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID, &r.WorktreePath, &r.BranchName, &r.Status, &r.ErrorMsg, &r.StartedAt, &r.FinishedAt); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		stale = append(stale, r)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	now := time.Now().Unix()
+	for i := range stale {
+		stale[i].Status = RunStatusInterrupted
+		stale[i].ErrorMsg = "agent-server restarted mid-run"
+		stale[i].FinishedAt = now
+		if _, err := tx.ExecContext(ctx, `UPDATE task_runs SET status = ?, error_msg = ?, finished_at = ? WHERE id = ?`,
+			stale[i].Status, stale[i].ErrorMsg, now, stale[i].ID); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = ?, active_run_id = '', updated_at = ? WHERE id = ? AND status IN (?, ?)`,
+			TaskStatusFailed, now, stale[i].TaskID, TaskStatusRunning, TaskStatusGateChecking); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return stale, nil
+}
+
+func (s *Store) ListWorktreeRecords(ctx context.Context, projectRoot string) ([]protocol.WorktreeInfo, error) {
+	query := `
+		SELECT r.task_id, t.title, t.status, r.bot_id, t.project_root, r.worktree_path, r.branch_name, r.started_at
+		FROM task_runs r
+		JOIN tasks t ON t.id = r.task_id
+		WHERE r.worktree_path != ''`
+	args := make([]any, 0, 1)
+	if projectRoot != "" {
+		query += ` AND t.project_root = ?`
+		args = append(args, projectRoot)
+	}
+	query += ` ORDER BY r.started_at DESC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := make(map[string]bool)
+	out := make([]protocol.WorktreeInfo, 0)
+	for rows.Next() {
+		var w protocol.WorktreeInfo
+		if err := rows.Scan(&w.TaskID, &w.TaskTitle, &w.TaskStatus, &w.BotID, &w.ProjectRoot, &w.WorktreePath, &w.BranchName, &w.CreatedAt); err != nil {
+			return nil, err
+		}
+		if seen[w.WorktreePath] {
+			continue
+		}
+		seen[w.WorktreePath] = true
+		_, statErr := os.Stat(w.WorktreePath)
+		w.ExistsOnDisk = statErr == nil
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetMetrics(ctx context.Context, machineID, projectRoot string, windowHours int) (*protocol.TaskMetricsResponse, error) {
+	since := int64(0)
+	if windowHours > 0 {
+		since = time.Now().Add(-time.Duration(windowHours) * time.Hour).Unix()
+	}
+	resp := &protocol.TaskMetricsResponse{
+		MachineID:   machineID,
+		ProjectRoot: projectRoot,
+		ByBot:       make(map[string]int),
+		ByStatus:    make(map[string]int),
+	}
+
+	where := []string{"1=1"}
+	args := make([]any, 0, 2)
+	if projectRoot != "" {
+		where = append(where, "project_root = ?")
+		args = append(args, projectRoot)
+	}
+	if since > 0 {
+		where = append(where, "created_at >= ?")
+		args = append(args, since)
+	}
+
+	rows, err := s.db.QueryContext(ctx, `SELECT status, assigned_bot_id, archived FROM tasks WHERE `+strings.Join(where, " AND "), args...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var status, botID string
+		var archived int
+		if err := rows.Scan(&status, &botID, &archived); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if archived != 0 {
+			resp.ArchivedCount++
+			continue
+		}
+		resp.TotalTasks++
+		resp.ByStatus[status]++
+		if botID != "" {
+			resp.ByBot[botID]++
+		}
+		switch status {
+		case TaskStatusCompleted:
+			resp.CompletedTasks++
+		case TaskStatusFailed:
+			resp.FailedTasks++
+		case TaskStatusCancelled:
+			resp.CancelledTasks++
+		case TaskStatusRunning, TaskStatusGateChecking:
+			resp.RunningTasks++
+		case TaskStatusReady, TaskStatusPendingApproval, TaskStatusStaged:
+			resp.QueuedTasks++
+		case TaskStatusNeedsYou:
+			resp.NeedsYouTasks++
+		}
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	denom := resp.CompletedTasks + resp.FailedTasks
+	if denom > 0 {
+		resp.SuccessRatePct = float64(resp.CompletedTasks) * 100.0 / float64(denom)
+	}
+
+	// Average run duration over finished runs.
+	runWhere := []string{"r.finished_at > r.started_at"}
+	runArgs := make([]any, 0, 2)
+	if projectRoot != "" {
+		runWhere = append(runWhere, "t.project_root = ?")
+		runArgs = append(runArgs, projectRoot)
+	}
+	if since > 0 {
+		runWhere = append(runWhere, "r.started_at >= ?")
+		runArgs = append(runArgs, since)
+	}
+	var avgDur sql.NullFloat64
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT AVG(r.finished_at - r.started_at) FROM task_runs r
+		JOIN tasks t ON t.id = r.task_id
+		WHERE `+strings.Join(runWhere, " AND "), runArgs...).Scan(&avgDur); err == nil && avgDur.Valid {
+		resp.AvgDurationSec = avgDur.Float64
+	}
+
+	// Gate block rate from task_events.
+	evWhere := []string{"e.kind = 'gate'"}
+	evArgs := make([]any, 0, 2)
+	if projectRoot != "" {
+		evWhere = append(evWhere, "t.project_root = ?")
+		evArgs = append(evArgs, projectRoot)
+	}
+	if since > 0 {
+		evWhere = append(evWhere, "e.created_at >= ?")
+		evArgs = append(evArgs, since)
+	}
+	evRows, err := s.db.QueryContext(ctx, `
+		SELECT e.summary FROM task_events e
+		JOIN tasks t ON t.id = e.task_id
+		WHERE `+strings.Join(evWhere, " AND "), evArgs...)
+	if err == nil {
+		for evRows.Next() {
+			var summary string
+			if evRows.Scan(&summary) == nil {
+				lower := strings.ToLower(summary)
+				if strings.Contains(lower, "passed") {
+					resp.GateRuns++
+				} else if strings.Contains(lower, "failed") {
+					resp.GateRuns++
+					resp.GateFailures++
+				}
+			}
+		}
+		_ = evRows.Close()
+	}
+	if resp.GateRuns > 0 {
+		resp.GateBlockPct = float64(resp.GateFailures) * 100.0 / float64(resp.GateRuns)
+	}
+
+	return resp, nil
+}
+
+func (s *Store) ArchiveTasks(ctx context.Context, projectRoot string, olderThanHours int, purgeArchived bool) (int, int, error) {
+	cutoff := time.Now().Unix()
+	if olderThanHours > 0 {
+		cutoff = time.Now().Add(-time.Duration(olderThanHours) * time.Hour).Unix()
+	}
+	args := []any{cutoff, TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled}
+	where := `archived = 0 AND updated_at <= ? AND status IN (?, ?, ?)`
+	if projectRoot != "" {
+		where += ` AND project_root = ?`
+		args = append(args, projectRoot)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET archived = 1 WHERE `+where, args...)
+	if err != nil {
+		return 0, 0, err
+	}
+	archived, _ := res.RowsAffected()
+
+	var purged int64
+	if purgeArchived {
+		// Collect task IDs referenced by any active task's depends_on so purging never blocks downstream tasks.
+		depRefs := make(map[string]bool)
+		depRows, err := s.db.QueryContext(ctx, `SELECT depends_on_json FROM tasks WHERE archived = 0 AND depends_on_json != '[]'`)
+		if err == nil {
+			for depRows.Next() {
+				var raw string
+				if depRows.Scan(&raw) == nil {
+					var ids []string
+					if json.Unmarshal([]byte(raw), &ids) == nil {
+						for _, id := range ids {
+							depRefs[id] = true
+						}
+					}
+				}
+			}
+			_ = depRows.Close()
+		}
+
+		pArgs := []any{}
+		pWhere := `archived = 1`
+		if projectRoot != "" {
+			pWhere += ` AND project_root = ?`
+			pArgs = append(pArgs, projectRoot)
+		}
+		candRows, err := s.db.QueryContext(ctx, `SELECT id FROM tasks WHERE `+pWhere, pArgs...)
+		if err != nil {
+			return int(archived), 0, err
+		}
+		var purgeIDs []string
+		for candRows.Next() {
+			var id string
+			if candRows.Scan(&id) == nil && !depRefs[id] {
+				purgeIDs = append(purgeIDs, id)
+			}
+		}
+		_ = candRows.Close()
+		for _, id := range purgeIDs {
+			if pRes, err := s.db.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, id); err == nil {
+				n, _ := pRes.RowsAffected()
+				purged += n
+			}
+		}
+	}
+	return int(archived), int(purged), nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
+}

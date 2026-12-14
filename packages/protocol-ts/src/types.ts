@@ -352,3 +352,327 @@ export interface CachedSnapshot {
   machines: MachineInfo[];
   sessions_by_machine: Record<string, SessionSummary[]>;
 }
+
+// ---- Autonomous Bots & Typed Task Hub ----
+
+export type TaskStatus =
+  | "staged"
+  | "pending_approval"
+  | "ready"
+  | "running"
+  | "gate_checking"
+  | "needs_you"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface TaskFieldSchema {
+  type: "string" | "number" | "boolean" | "enum" | "path" | "string[]";
+  required?: boolean;
+  default?: unknown;
+  values?: string[];
+  description?: string;
+}
+
+export interface TaskTypeSummary {
+  name: string;
+  scope_root: string;
+  description?: string;
+  fields?: Record<string, TaskFieldSchema>;
+}
+
+export interface BotRuntimeSummary {
+  cli: string;
+  model?: string;
+  effort?: string;
+  agent_mode?: string;
+  timeout_sec?: number;
+}
+
+export interface BotWorkspaceSummary {
+  mode: "none" | "readonly" | "worktree" | "direct";
+  shared_paths?: string[];
+  retain_hours?: number;
+}
+
+export interface BotPermissionsSummary {
+  cli_permission: string;
+  emit_tasks: boolean;
+  network: boolean;
+  notify_owner: boolean;
+  approval_on_start: boolean;
+  approval_on_complete: boolean;
+}
+
+export interface BotCronSummary {
+  id: string;
+  schedule: string;
+  task_type: string;
+  title: string;
+  timezone?: string;
+  skip_if_running: boolean;
+  last_fired_at?: number;
+}
+
+export interface BotSummary {
+  id: string;
+  scope_root: string;
+  project_name?: string;
+  name: string;
+  description?: string;
+  enabled: boolean;
+  trust_status: "trusted" | "untrusted" | "modified";
+  config_hash: string;
+  accepts: string[];
+  emits: string[];
+  group_id: string;
+  runtime: BotRuntimeSummary;
+  workspace: BotWorkspaceSummary;
+  permissions: BotPermissionsSummary;
+  gate_commands?: string[];
+  triggers?: BotCronSummary[];
+  max_concurrency: number;
+  max_retries: number;
+  max_hops: number;
+  active_runs: number;
+  validation_error?: string;
+}
+
+export interface BotGroupEdge {
+  from_bot_id?: string;
+  task_type: string;
+  to_bot_id?: string;
+}
+
+export interface BotGroupSummary {
+  id: string;
+  scope_root: string;
+  name: string;
+  entry_types: string[];
+  bot_ids: string[];
+  edges: BotGroupEdge[];
+  has_cycle?: boolean;
+}
+
+export interface ProjectScopeSummary {
+  scope_root: string;
+  name: string;
+  is_git_repo: boolean;
+  bot_count: number;
+  running_tasks: number;
+  needs_you_count: number;
+}
+
+export interface ListBotsResponse {
+  machine_id: string;
+  scopes: ProjectScopeSummary[];
+  bots: BotSummary[];
+  groups: BotGroupSummary[];
+  task_types: TaskTypeSummary[];
+  validation_issues?: string[];
+}
+
+export interface TaskPermissionGrant {
+  workspace_mode?: "none" | "readonly" | "worktree" | "direct";
+  cli_permission?: string;
+  emit_tasks?: boolean;
+  network?: boolean;
+  approval_on_start?: boolean;
+  approval_on_complete?: boolean;
+}
+
+export interface TaskRuntimeOverride {
+  model?: string;
+  effort?: string;
+}
+
+export interface TaskSummary {
+  id: string;
+  root_id: string;
+  parent_id?: string;
+  hop_count: number;
+  type: string;
+  title: string;
+  project_root: string;
+  project_name?: string;
+  group_id?: string;
+  target_bot_id?: string;
+  assigned_bot_id?: string;
+  assigned_cli?: string;
+  status: TaskStatus;
+  active_run_id?: string;
+  active_session_id?: string;
+  branch_name?: string;
+  result_summary?: string;
+  deliverables?: Record<string, string>;
+  depends_on?: string[];
+  open_ask_count?: number;
+  created_by: string;
+  archived?: boolean;
+  created_at: number;
+  updated_at: number;
+  runtime_override?: TaskRuntimeOverride;
+}
+
+export interface TaskRunSummary {
+  id: string;
+  task_id: string;
+  bot_id: string;
+  attempt: number;
+  agent_type: string;
+  session_id?: string;
+  worktree_path?: string;
+  branch_name?: string;
+  status: string;
+  error_msg?: string;
+  started_at: number;
+  finished_at?: number;
+}
+
+export interface TaskEventItem {
+  id: number;
+  task_id: string;
+  run_id?: string;
+  seq: number;
+  kind: string;
+  summary: string;
+  detail?: Record<string, unknown>;
+  created_at: number;
+}
+
+export interface TaskAskItem {
+  id: string;
+  task_id: string;
+  run_id?: string;
+  kind: "approval_start" | "approval_complete" | "bot_question" | "gate_exhausted" | "bot_untrusted" | "human_finish";
+  prompt: string;
+  options?: string[];
+  context?: Record<string, unknown>;
+  status: "open" | "resolved" | "expired";
+  resolution?: Record<string, unknown>;
+  resolved_by?: string;
+  created_at: number;
+  resolved_at?: number;
+}
+
+export interface ListTasksRequest {
+  scope?: "all" | "global" | "project";
+  project_root?: string;
+  group_id?: string;
+  bot_id?: string;
+  status?: string;
+  root_id?: string;
+  include_archived?: boolean;
+  limit?: number;
+}
+
+export interface ListTasksResponse {
+  machine_id: string;
+  tasks: TaskSummary[];
+  open_asks: TaskAskItem[];
+}
+
+export interface TaskDetailResponse {
+  machine_id: string;
+  task: TaskSummary;
+  fields?: Record<string, unknown>;
+  body_md: string;
+  permission_grant?: TaskPermissionGrant;
+  runs: TaskRunSummary[];
+  events: TaskEventItem[];
+  asks: TaskAskItem[];
+  children?: TaskSummary[];
+}
+
+export interface CreateTaskRequest {
+  type: string;
+  title: string;
+  project_root?: string;
+  target_bot_id?: string;
+  fields?: Record<string, unknown>;
+  body_md?: string;
+  depends_on?: string[];
+  permission_grant?: TaskPermissionGrant;
+  runtime_override?: TaskRuntimeOverride;
+}
+
+export interface ResumeTaskRequest {
+  task_id: string;
+  note?: string;
+}
+
+export interface ResolveTaskAskRequest {
+  ask_id: string;
+  decision: "approve" | "reject" | "cancel" | "reply" | "retry" | "acknowledge";
+  note?: string;
+}
+
+export interface TrustBotRequest {
+  scope_root?: string;
+  bot_id: string;
+  config_hash?: string;
+  enabled?: boolean;
+}
+
+export interface SetBotEnabledRequest {
+  scope_root?: string;
+  bot_id: string;
+  enabled: boolean;
+}
+
+export interface InitBotPackRequest {
+  scope_root?: string;
+  pack: "solo" | "dev-pr-flow" | "cron-ops" | "pr-ci-hardened";
+  auto_trust?: boolean;
+}
+
+export interface WorktreeInfo {
+  task_id: string;
+  task_title?: string;
+  task_status?: string;
+  bot_id?: string;
+  project_root: string;
+  worktree_path: string;
+  branch_name: string;
+  exists_on_disk: boolean;
+  created_at: number;
+  retain_until?: number;
+}
+
+export interface ListWorktreesResponse {
+  machine_id: string;
+  worktrees: WorktreeInfo[];
+}
+
+export interface BotMemoryResponse {
+  scope_root: string;
+  bot_id: string;
+  path: string;
+  content: string;
+  updated_at?: number;
+}
+
+export interface TaskMetricsResponse {
+  machine_id: string;
+  project_root?: string;
+  total_tasks: number;
+  completed_tasks: number;
+  failed_tasks: number;
+  cancelled_tasks: number;
+  running_tasks: number;
+  queued_tasks: number;
+  needs_you_tasks: number;
+  success_rate_pct: number;
+  avg_duration_sec: number;
+  gate_runs: number;
+  gate_failures: number;
+  gate_block_pct: number;
+  by_bot?: Record<string, number>;
+  by_status?: Record<string, number>;
+  archived_count: number;
+}
+
+export interface ArchiveTasksResponse {
+  archived: number;
+  purged: number;
+}

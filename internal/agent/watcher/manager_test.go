@@ -2404,6 +2404,132 @@ func TestWatcherMultimodalAttachmentsValidationAndBudget(t *testing.T) {
 	}
 }
 
+func TestBotAndACPChildSessionInboxIsolation(t *testing.T) {
+	t.Run("bot session stays automated even while running in native runtime", func(t *testing.T) {
+		sessDir := t.TempDir()
+		projDir := t.TempDir()
+		fpath := filepath.Join(sessDir, "rollout-bot.jsonl")
+		if err := os.WriteFile(fpath, []byte(
+			`{"type":"session_meta","payload":{"session_id":"bot-sess-1","cwd":"`+projDir+`"}}`+"\n"+
+				`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"bot prompt"}]}}`+"\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rec := &eventRecorder{}
+		mgr, st, cfg := newTestCodexManager(t, sessDir, projDir, &mockTmux{}, rec)
+		mgr.SetBotSessionLookup(func(agentType, sessionID string) bool {
+			return agentType == "codex" && sessionID == "bot-sess-1"
+		})
+		drv := &stubNativeDriver{agent: "codex"}
+		rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{})
+		mgr.SetRuntime(rtMgr)
+
+		ctx := context.Background()
+		mgr.scanAll(ctx, true)
+
+		// Simulate bot session actively running in native runtime.
+		if rpcErr := rtMgr.SendPrompt(ctx, "codex", "bot-sess-1", projDir, runtime.PromptInput{Text: "do work"}, runtime.ConfigPatch{}); rpcErr != nil {
+			t.Fatalf("rtMgr.SendPrompt: %+v", rpcErr)
+		}
+		mgr.scanAll(ctx, false)
+
+		sessions, err := mgr.ListSessions(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sessions) != 1 {
+			t.Fatalf("expected 1 session, got %d", len(sessions))
+		}
+		if !sessions[0].IsAutomated {
+			t.Fatalf("expected bot session IsAutomated=true even when active in runtime, got %+v", sessions[0])
+		}
+		if sessions[0].HasUnread {
+			t.Fatalf("expected bot session HasUnread=false, got %+v", sessions[0])
+		}
+
+		// Finish turn with new assistant content -> must NOT emit turn_completed or mark unread.
+		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"bot finished"}]}}`)
+		mgr.scanAll(ctx, false)
+
+		if got := rec.countAction("session.turn_completed"); got != 0 {
+			t.Fatalf("expected 0 session.turn_completed for bot session, got %d", got)
+		}
+		sessions, _ = mgr.ListSessions(ctx)
+		if !sessions[0].IsAutomated || sessions[0].HasUnread {
+			t.Fatalf("expected bot session to remain automated & read after reply, got %+v", sessions[0])
+		}
+	})
+
+	t.Run("newly spawned CLI session in project with active native runtime turn is marked automated", func(t *testing.T) {
+		sessDir := t.TempDir()
+		projDir := t.TempDir()
+		parentPath := filepath.Join(sessDir, "rollout-parent.jsonl")
+		if err := os.WriteFile(parentPath, []byte(
+			`{"type":"session_meta","payload":{"session_id":"parent-1","cwd":"`+projDir+`"}}`+"\n"+
+				`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"review repo"}]}}`+"\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rec := &eventRecorder{}
+		mgr, st, cfg := newTestCodexManager(t, sessDir, projDir, &mockTmux{}, rec)
+		drv := &stubNativeDriver{agent: "codex"}
+		rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{})
+		mgr.SetRuntime(rtMgr)
+
+		ctx := context.Background()
+		mgr.scanAll(ctx, true)
+
+		// Parent session starts a native runtime turn in projDir (simulating ACP turn running `kimi -p`).
+		if rpcErr := rtMgr.SendPrompt(ctx, "codex", "parent-1", projDir, runtime.PromptInput{Text: "run kimi review"}, runtime.ConfigPatch{}); rpcErr != nil {
+			t.Fatalf("rtMgr.SendPrompt: %+v", rpcErr)
+		}
+
+		// Child non-tmux CLI session suddenly appears in projDir while parent is active.
+		childPath := filepath.Join(sessDir, "rollout-child.jsonl")
+		if err := os.WriteFile(childPath, []byte(
+			`{"type":"session_meta","payload":{"session_id":"child-review-1","cwd":"`+projDir+`"}}`+"\n"+
+				`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Review git diff"}]}}`+"\n"+
+				`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"No blocking issues."}]}}`+"\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr.scanAll(ctx, false)
+
+		sessions, err := mgr.ListSessions(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parent, child *protocol.SessionSummary
+		for i := range sessions {
+			switch sessions[i].SessionID {
+			case "parent-1":
+				parent = &sessions[i]
+			case "child-review-1":
+				child = &sessions[i]
+			}
+		}
+		if parent == nil || child == nil {
+			t.Fatalf("expected both parent and child sessions, got %+v", sessions)
+		}
+		if parent.IsAutomated {
+			t.Fatalf("expected parent session IsAutomated=false, got true")
+		}
+		if !child.IsAutomated {
+			t.Fatalf("expected child CLI session spawned during active native turn to have IsAutomated=true, got %+v", child)
+		}
+		if child.HasUnread {
+			t.Fatalf("expected child CLI session HasUnread=false, got %+v", child)
+		}
+		if got := rec.countAction("session.turn_completed"); got != 0 {
+			t.Fatalf("expected 0 session.turn_completed for child CLI session, got %d", got)
+		}
+	})
+}
+
+
 
 
 

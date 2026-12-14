@@ -16,6 +16,7 @@ import {
   selectWorkbenchTab,
   sessionTabFromSummary,
   splitActivePaneTab,
+  tasksTab,
 } from "./workbenchState.js";
 
 const mockSession = (over: Partial<SessionSummary> = {}): SessionSummary => ({
@@ -293,5 +294,20 @@ describe("Desktop Workbench state machine", () => {
     expect(st.panes[0].tabs.map((t) => t.id)).toEqual([sTab.id]);
     expect(st.panes[1].tabs.map((t) => t.id)).toEqual([fTab.id, "inbox"]);
     expect(st.panes[1].activeTabId).toBe(fTab.id);
+  });
+
+  it("opens, deduplicates, and closes standalone tasks tab cleanly", () => {
+    let st = createInitialWorkbenchState();
+    const tTab = tasksTab();
+    st = openWorkbenchTab(st, tTab, "active");
+    expect(getActiveTab(st)?.kind).toBe("tasks");
+    expect(st.panes[0].tabs.filter((t) => t.kind === "tasks")).toHaveLength(1);
+
+    // Re-opening tasksTab focuses without duplicating.
+    st = openWorkbenchTab(st, tasksTab(), "active");
+    expect(st.panes[0].tabs.filter((t) => t.kind === "tasks")).toHaveLength(1);
+
+    st = closeWorkbenchTab(st, "primary", tTab.id);
+    expect(st.panes[0].tabs.some((t) => t.kind === "tasks")).toBe(false);
   });
 });

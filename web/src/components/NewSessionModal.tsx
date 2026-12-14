@@ -72,12 +72,14 @@ export function NewSessionModal({
   onCreated,
 }: Props) {
   const onlineMachines = useMemo(() => machines.filter((m) => m.online), [machines]);
-  const initialMachine =
-    defaultMachineId && onlineMachines.some((m) => m.machine_id === defaultMachineId)
-      ? defaultMachineId
-      : onlineMachines[0]?.machine_id ?? "";
-
-  const [machineId, setMachineId] = useState(initialMachine);
+  const selectedMachine = useMemo(() => {
+    if (defaultMachineId) {
+      return machines.find((m) => m.machine_id === defaultMachineId) ?? null;
+    }
+    return onlineMachines[0] ?? null;
+  }, [machines, onlineMachines, defaultMachineId]);
+  const targetMachine = selectedMachine?.online ? selectedMachine : null;
+  const machineId = targetMachine?.machine_id ?? "";
   const [agent, setAgent] = useState(defaultAgent || "codex");
   const [projectPath, setProjectPath] = useState(defaultProjectPath || "");
   const [pickerOpen, setPickerOpen] = useState(!defaultProjectPath);
@@ -123,21 +125,14 @@ export function NewSessionModal({
     setActiveSlash(null);
   }, [machineId, projectPath]);
 
+  const prevMachineIdRef = useRef(machineId);
   useEffect(() => {
-    if (onlineMachines.length === 0) {
-      if (machineId !== "") setMachineId("");
-      return;
-    }
-    if (!onlineMachines.some((m) => m.machine_id === machineId)) {
-      const next =
-        defaultMachineId && onlineMachines.some((m) => m.machine_id === defaultMachineId)
-          ? defaultMachineId
-          : onlineMachines[0].machine_id;
-      setMachineId(next);
+    if (prevMachineIdRef.current !== machineId) {
+      prevMachineIdRef.current = machineId;
       setProjectPath("");
       setPickerOpen(true);
     }
-  }, [onlineMachines, machineId, defaultMachineId]);
+  }, [machineId]);
 
   useEffect(() => {
     if (!machineId || !agent) {
@@ -461,31 +456,26 @@ export function NewSessionModal({
           </div>
         )}
 
-        {onlineMachines.length === 0 ? (
+        {!targetMachine ? (
           <p className="text-xs text-amber-300">
-            No online machines available. Connect an agent-server before creating a session.
+            {selectedMachine
+              ? `${selectedMachine.name} is currently offline. Close this modal and switch to an online machine in the header to start a new session.`
+              : "No online machines available. Connect an agent-server before creating a session."}
           </p>
         ) : (
           <>
-            <label className="block space-y-1.5">
-              <span className="text-[11px] font-medium text-zinc-400">Machine</span>
-              <select
-                value={machineId}
-                onChange={(e) => {
-                  setMachineId(e.target.value);
-                  setProjectPath("");
-                  setPickerOpen(true);
-                }}
-                required
-                className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 focus:border-white/25 focus:outline-none"
-              >
-                {onlineMachines.map((m) => (
-                  <option key={m.machine_id} value={m.machine_id}>
-                    {m.name} ({m.os})
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#090A0D] px-3 py-2 text-xs">
+              <span className="text-zinc-500">Machine</span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200 min-w-0">
+                <span className="h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
+                <span className="truncate">{targetMachine.name}</span>
+                {targetMachine.os && (
+                  <span className="text-[11px] font-normal text-zinc-500 shrink-0">
+                    ({targetMachine.os})
+                  </span>
+                )}
+              </span>
+            </div>
 
             <div className="grid grid-cols-2 gap-3">
               <label className="block space-y-1.5">

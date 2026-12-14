@@ -7,8 +7,6 @@ import {
   Pin,
   Plus,
   Server,
-  Shield,
-  ShieldOff,
 } from "lucide-react";
 import type { MachineInfo, SessionSummary } from "@actrls/protocol";
 import {
@@ -31,12 +29,10 @@ interface Props {
   selectedMachineId: string | null;
   expandedProjectIds: Record<string, boolean>;
   activeSessionKey: string | null;
-  onSelectMachine: (machineId: string) => void;
   onToggleExpandProject: (machineId: string, projectId: string) => void;
   onOpenProjectHistory: (machineId: string, projectId: string) => void;
   onSelectSession: (s: SessionSummary) => void;
   onTogglePin: (s: SessionSummary) => void;
-  onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
   onOpenNewSession: (opts?: { machineId?: string; projectPath?: string }) => void;
 }
@@ -47,16 +43,13 @@ export function WorkspaceView({
   selectedMachineId,
   expandedProjectIds,
   activeSessionKey,
-  onSelectMachine,
   onToggleExpandProject,
   onOpenProjectHistory,
   onSelectSession,
   onTogglePin,
-  onToggleMode,
   onOpenAddMachine,
   onOpenNewSession,
 }: Props) {
-  const [machineMenuOpen, setMachineMenuOpen] = useState(false);
   const [showInactiveProjects, setShowInactiveProjects] = useState(false);
 
   const activeMachine = useMemo(() => {
@@ -239,18 +232,6 @@ export function WorkspaceView({
     );
   };
 
-  const unreadByMachine = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const s of sessions) {
-      if (!s.is_automated && (s.has_unread || s.status === "waiting_input")) {
-        counts[s.machine_id] = (counts[s.machine_id] ?? 0) + 1;
-      }
-    }
-    return counts;
-  }, [sessions]);
-
-  const isRO = activeMachine?.mode === "readonly";
-
   return (
     <div className="px-3 py-4 md:px-6 md:py-5 max-w-3xl mx-auto space-y-4">
       {/* Mobile compact Pinned strip (desktop displays Pinned in left rail) */}
@@ -262,116 +243,21 @@ export function WorkspaceView({
         />
       </div>
 
-      {/* Machine bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="relative min-w-0">
-          {machines.length === 0 ? (
-            <span className="text-sm font-semibold tracking-tight text-zinc-200">Workspace</span>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setMachineMenuOpen((v) => !v)}
-              aria-expanded={machineMenuOpen}
-              className="h-9 inline-flex items-center gap-2 rounded-lg border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] px-3 text-xs font-medium text-zinc-100 transition max-w-[230px]"
-            >
-              <span
-                className={`h-2 w-2 rounded-full shrink-0 ${
-                  activeMachine?.online ? "bg-emerald-400" : "bg-zinc-600"
-                }`}
-              />
-              <span className="truncate">{activeMachine?.name ?? "Select machine"}</span>
-              {activeMachine && (unreadByMachine[activeMachine.machine_id] ?? 0) > 0 && (
-                <span className="tabular-nums rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                  {unreadByMachine[activeMachine.machine_id]}
-                </span>
-              )}
-              <ChevronDown className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
-            </button>
-          )}
-
-          {machineMenuOpen && machines.length > 0 && (
-            <>
-              <div
-                className="fixed inset-0 z-30"
-                onClick={() => setMachineMenuOpen(false)}
-                aria-hidden="true"
-              />
-              <div className="absolute left-0 top-10 z-40 w-64 rounded-xl border border-white/[0.08] bg-[#111318] p-1.5 shadow-2xl space-y-0.5">
-                {machines.map((m) => {
-                  const isSelected = m.machine_id === activeMachine?.machine_id;
-                  const unread = unreadByMachine[m.machine_id] ?? 0;
-                  return (
-                    <button
-                      key={m.machine_id}
-                      type="button"
-                      onClick={() => {
-                        onSelectMachine(m.machine_id);
-                        setMachineMenuOpen(false);
-                      }}
-                      className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
-                        isSelected
-                          ? "bg-white/[0.07] text-zinc-100"
-                          : "text-zinc-300 hover:bg-white/[0.04]"
-                      }`}
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className={`h-2 w-2 rounded-full shrink-0 ${
-                            m.online ? "bg-emerald-400" : "bg-zinc-600"
-                          }`}
-                        />
-                        <span className="truncate font-medium">{m.name}</span>
-                        <span className="text-[10px] text-zinc-500 shrink-0">{m.os}</span>
-                      </div>
-                      {unread > 0 && (
-                        <span className="tabular-nums rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300 shrink-0">
-                          {unread}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-                <div className="pt-1 mt-1 border-t border-white/[0.06]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMachineMenuOpen(false);
-                      onOpenAddMachine();
-                    }}
-                    className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100 transition"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>Enroll New Machine</span>
-                  </button>
-                </div>
-              </div>
-            </>
+      {/* Workspace Header (machine is selected globally in top header) */}
+      <div className="flex items-center justify-between gap-2 px-1">
+        <div className="flex items-center gap-2 min-w-0">
+          <h1 className="text-sm font-semibold tracking-tight text-zinc-100">Workspace</h1>
+          {projectGroups.length > 0 && (
+            <span className="tabular-nums text-xs text-zinc-500">{projectGroups.length}</span>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
-          {activeMachine?.online && (
-            <button
-              type="button"
-              onClick={() =>
-                onToggleMode(activeMachine.machine_id, isRO ? "control" : "readonly")
-              }
-              title={isRO ? "Machine is Read-Only; click to enable Control" : "Control enabled; click for Read-Only"}
-              className={`h-9 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-xs transition ${
-                isRO
-                  ? "border-amber-500/30 bg-amber-950/30 text-amber-300"
-                  : "border-white/[0.08] bg-[#111318] text-zinc-300 hover:bg-[#171A21]"
-              }`}
-            >
-              {isRO ? <ShieldOff className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
-              <span>{isRO ? "Read-Only" : "Control"}</span>
-            </button>
-          )}
+        <div className="flex items-center gap-1.5 shrink-0">
           {activeMachine?.online && (
             <button
               type="button"
               onClick={() => onOpenNewSession({ machineId: activeMachine.machine_id })}
-              className="h-9 inline-flex items-center gap-1 rounded-lg bg-zinc-100 hover:bg-white px-3 text-xs font-semibold text-zinc-950 transition"
+              className="h-8 inline-flex items-center gap-1 rounded-lg bg-zinc-100 hover:bg-white px-3 text-xs font-semibold text-zinc-950 transition"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>New</span>
@@ -381,7 +267,7 @@ export function WorkspaceView({
             <button
               type="button"
               onClick={onOpenAddMachine}
-              className="h-9 inline-flex items-center gap-1.5 rounded-lg bg-zinc-100 hover:bg-white px-3 text-xs font-semibold text-zinc-950 transition"
+              className="h-8 inline-flex items-center gap-1.5 rounded-lg bg-zinc-100 hover:bg-white px-3 text-xs font-semibold text-zinc-950 transition"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>Add Machine</span>

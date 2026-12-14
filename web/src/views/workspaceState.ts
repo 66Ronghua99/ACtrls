@@ -1,8 +1,8 @@
 import type { SessionSummary } from "@actrls/protocol";
 import { sessionCompositeKey } from "./sorting.js";
 
-export type MainSection = "inbox" | "workspace";
-export type ReturnTarget = "inbox" | "workspace" | "project";
+export type MainSection = "inbox" | "workspace" | "tasks";
+export type ReturnTarget = "inbox" | "workspace" | "project" | "tasks";
 
 export interface FocusedProject {
   machineId: string;
@@ -61,6 +61,13 @@ export function closeSessionNav(prev: WorkspaceNavState): WorkspaceNavState {
     return {
       ...prev,
       section: "inbox",
+      activeSessionKey: null,
+    };
+  }
+  if (prev.returnTo === "tasks") {
+    return {
+      ...prev,
+      section: "tasks",
       activeSessionKey: null,
     };
   }
@@ -146,9 +153,13 @@ export function parseNavFromHash(hash: string): WorkspaceNavState {
   const base = initialNavState();
   const trimmed = hash.replace(/^#/, "").trim();
   if (!trimmed) return base;
+  if (trimmed === "tasks") {
+    base.section = "tasks";
+    return base;
+  }
   const params = new URLSearchParams(trimmed);
   const s = params.get("s");
-  if (s === "inbox" || s === "workspace") {
+  if (s === "inbox" || s === "workspace" || s === "tasks") {
     base.section = s;
   }
   const m = params.get("m");
@@ -165,7 +176,7 @@ export function parseNavFromHash(hash: string): WorkspaceNavState {
   const chat = params.get("chat");
   if (chat) base.activeSessionKey = chat;
   const ret = params.get("ret");
-  if (ret === "inbox" || ret === "workspace" || ret === "project") {
+  if (ret === "inbox" || ret === "workspace" || ret === "project" || ret === "tasks") {
     base.returnTo = ret;
   }
   return base;

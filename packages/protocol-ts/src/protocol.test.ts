@@ -836,3 +836,44 @@ describe("ACtrlsClient", () => {
     await expect(client.clearCachedSnapshot()).resolves.toBeUndefined();
   });
 });
+
+describe("taskhub signed write canonicalization", () => {
+  it("canonicalizes create_task and resolve_task_ask deterministically", () => {
+    const createOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-ct",
+        machine_id: "m-01",
+        action: "create_task",
+        issued_at: 1796220050,
+        nonce: "nonce-ct",
+        payload: {
+          title: "Build bot panel",
+          type: "dev.code",
+          fields: { base_branch: "main", kind: "feature" },
+          runtime_override: { effort: "high", model: "gemini-4-neon" },
+        },
+      })
+    );
+    expect(createOut).toBe(
+      `{"action":"create_task","issued_at":1796220050,"machine_id":"m-01","nonce":"nonce-ct","payload":{"fields":{"base_branch":"main","kind":"feature"},"runtime_override":{"effort":"high","model":"gemini-4-neon"},"title":"Build bot panel","type":"dev.code"},"req_id":"req-ct"}`
+    );
+
+    const askOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-ask",
+        machine_id: "m-01",
+        action: "resolve_task_ask",
+        issued_at: 1796220051,
+        nonce: "nonce-ask",
+        payload: {
+          note: "Ship it",
+          decision: "approve",
+          ask_id: "ask-1",
+        },
+      })
+    );
+    expect(askOut).toBe(
+      `{"action":"resolve_task_ask","issued_at":1796220051,"machine_id":"m-01","nonce":"nonce-ask","payload":{"ask_id":"ask-1","decision":"approve","note":"Ship it"},"req_id":"req-ask"}`
+    );
+  });
+});

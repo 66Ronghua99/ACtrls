@@ -24,6 +24,7 @@ import (
 	"github.com/cory/actrls/internal/agent/guard"
 	"github.com/cory/actrls/internal/agent/runtime"
 	"github.com/cory/actrls/internal/agent/store"
+	"github.com/cory/actrls/internal/agent/taskhub"
 	"github.com/cory/actrls/internal/agent/tmux"
 	"github.com/cory/actrls/internal/agent/watcher"
 	"github.com/cory/actrls/internal/protocol"
@@ -31,7 +32,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatalf("usage: agent-server <enroll|serve|mode> [flags]")
+		log.Fatalf("usage: agent-server <enroll|serve|mode|bot-trust> [flags]")
 	}
 	switch os.Args[1] {
 	case "enroll":
@@ -40,9 +41,44 @@ func main() {
 		runServe(os.Args[2:])
 	case "mode":
 		runMode(os.Args[2:])
+	case "bot-trust":
+		runBotTrust(os.Args[2:])
 	default:
-		log.Fatalf("unknown subcommand %q (expected enroll, serve, or mode)", os.Args[1])
+		log.Fatalf("unknown subcommand %q (expected enroll, serve, mode, or bot-trust)", os.Args[1])
 	}
+}
+
+func runBotTrust(args []string) {
+	fs := flag.NewFlagSet("bot-trust", flag.ExitOnError)
+	dir := fs.String("dir", config.DefaultConfigDir(), "ACtrls agent data directory")
+	botID := fs.String("bot", "", "Bot ID to trust and activate")
+	project := fs.String("project", "", "Project path (empty for Global scope)")
+	_ = fs.Parse(args)
+	if strings.TrimSpace(*botID) == "" {
+		log.Fatalf("--bot is required")
+	}
+	cfg, err := config.Load(filepath.Join(*dir, "config.yaml"))
+	if err != nil {
+		log.Fatalf("load config: %v", err)
+	}
+	g, err := guard.New(cfg, filepath.Join(*dir, "audit.jsonl"))
+	if err != nil {
+		log.Fatalf("init control guard: %v", err)
+	}
+	st, err := taskhub.OpenStore(filepath.Join(*dir, "tasks.db"))
+	if err != nil {
+		log.Fatalf("open tasks db: %v", err)
+	}
+	defer st.Close()
+	th := taskhub.NewManager(cfg, g, st, nil, taskhub.ManagerOptions{GlobalDir: *dir})
+	summary, err := th.TrustBot(context.Background(), protocol.TrustBotRequest{
+		ScopeRoot: strings.TrimSpace(*project),
+		BotID:     strings.TrimSpace(*botID),
+	}, "local-owner-cli")
+	if err != nil {
+		log.Fatalf("trust bot: %v", err)
+	}
+	fmt.Printf("Trusted bot %q (scope=%q, hash=%s)\n", summary.ID, summary.ScopeRoot, summary.ConfigHash[:12])
 }
 
 func runEnroll(args []string) {
@@ -159,11 +195,14 @@ func runServe(args []string) {
 	cpMgr := checkpoint.NewManager(filepath.Join(*dir, "checkpoints"), cfg.EffectiveCheckpoints(), g, cfg.SecretDenyGlobs)
 	mgr.SetCheckpoints(cpMgr)
 
+	sockPath := filepath.Join(*dir, "run", "control.sock")
+	runSockPath := filepath.Join(*dir, "run", "run.sock")
+	driverExtraEnv := []string{"ACTRL_SOCK=" + sockPath}
 	rtDrivers := []runtime.Driver{
-		runtime.NewCodexDriver(runtime.CodexDriverOptions{DefaultBinary: "codex"}),
-		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy"}),
-		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp"}),
-		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi"}),
+		runtime.NewCodexDriver(runtime.CodexDriverOptions{DefaultBinary: "codex", ExtraEnv: driverExtraEnv}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy", ExtraEnv: driverExtraEnv}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp", ExtraEnv: driverExtraEnv}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi", ExtraEnv: driverExtraEnv}),
 	}
 	rtMgr := runtime.NewManager(cfg, st, rtDrivers, runtime.ManagerCallbacks{
 		OnSessionUpdated: func(evCtx context.Context, agentType, sessionID string) {
@@ -190,6 +229,27 @@ func runServe(args []string) {
 	mgr.SetRuntime(rtMgr)
 	tc.SetSessionProvider(mgr)
 
+	taskStore, err := taskhub.OpenStore(filepath.Join(*dir, "tasks.db"))
+	if err != nil {
+		log.Fatalf("open tasks db: %v", err)
+	}
+	defer taskStore.Close()
+
+	thMgr := taskhub.NewManager(cfg, g, taskStore, rtMgr, taskhub.ManagerOptions{
+		GlobalDir:   *dir,
+		WorktreeDir: filepath.Join(*dir, "worktrees"),
+		SockPath:    sockPath,
+		RunSockPath: runSockPath,
+		TokenDir:    filepath.Join(*dir, "run", "tokens"),
+		OnEvent: func(action string, payload any) {
+			_ = tc.EmitEvent(context.Background(), action, payload)
+		},
+	})
+	mgr.SetBotSessionLookup(thMgr.IsBotSession)
+	tc.SetTaskHub(thMgr)
+	udsSrv := taskhub.NewUDSServer(sockPath, thMgr)
+	runUdsSrv := taskhub.NewRunUDSServer(runSockPath, thMgr)
+
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithCancel(sigCtx)
@@ -197,7 +257,28 @@ func runServe(args []string) {
 
 	// Complete initial baseline scan before accepting RPCs over the tunnel.
 	mgr.InitBaseline(ctx)
+	if existing, err := mgr.ListSessions(ctx); err == nil {
+		seenProj := make(map[string]struct{})
+		for _, s := range existing {
+			p := strings.TrimSpace(s.ProjectPath)
+			if p == "" {
+				continue
+			}
+			if _, ok := seenProj[p]; ok {
+				continue
+			}
+			seenProj[p] = struct{}{}
+			thMgr.RegisterProject(p)
+		}
+	}
 	rtMgr.Start(ctx)
+	if err := udsSrv.Start(ctx); err != nil {
+		log.Printf("warning: taskhub control UDS server failed to start (%s): %v", sockPath, err)
+	}
+	if err := runUdsSrv.Start(ctx); err != nil {
+		log.Printf("warning: taskhub run UDS server failed to start (%s): %v", runSockPath, err)
+	}
+	thMgr.Start(ctx)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -211,6 +292,9 @@ func runServe(args []string) {
 	log.Printf("agent-server %s (%s) connecting to %s", cfg.MachineID, cfg.MachineName, cfg.HubURL)
 	runErr := tc.Run(ctx)
 	cancel()
+	_ = runUdsSrv.Close()
+	_ = udsSrv.Close()
+	thMgr.Shutdown()
 	rtMgr.Shutdown(context.Background())
 	wg.Wait()
 	if runErr != nil && sigCtx.Err() == nil {

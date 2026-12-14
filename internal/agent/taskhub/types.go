@@ -1,0 +1,298 @@
+package taskhub
+
+import "github.com/cory/actrls/internal/protocol"
+
+const (
+	TaskStatusStaged          = "staged"
+	TaskStatusPendingApproval = "pending_approval"
+	TaskStatusReady           = "ready"
+	TaskStatusRunning         = "running"
+	TaskStatusGateChecking    = "gate_checking"
+	TaskStatusNeedsYou        = "needs_you"
+	TaskStatusCompleted       = "completed"
+	TaskStatusFailed          = "failed"
+	TaskStatusCancelled       = "cancelled"
+
+	RunStatusRunning     = "running"
+	RunStatusCompleted   = "completed"
+	RunStatusFailed      = "failed"
+	RunStatusInterrupted = "interrupted"
+	RunStatusCancelled   = "cancelled"
+
+	AskKindApprovalStart    = "approval_start"
+	AskKindApprovalComplete = "approval_complete"
+	AskKindBotQuestion      = "bot_question"
+	AskKindGateExhausted    = "gate_exhausted"
+	AskKindBotUntrusted     = "bot_untrusted"
+	AskKindHumanFinish      = "human_finish"
+
+	AskStatusOpen     = "open"
+	AskStatusResolved = "resolved"
+	AskStatusExpired  = "expired"
+
+	TrustStatusTrusted   = "trusted"
+	TrustStatusUntrusted = "untrusted"
+	TrustStatusModified  = "modified"
+
+	WorkspaceNone     = "none"
+	WorkspaceReadOnly = "readonly"
+	WorkspaceWorktree = "worktree"
+	WorkspaceDirect   = "direct"
+
+	DefaultTaskTypeGeneral = "general.task"
+	DefaultTaskTypeFinish  = "finish"
+	HumanConsumerID        = "human"
+
+	MaxEventDetailBytes = 4096
+)
+
+type TaskFieldSpec struct {
+	Type        string   `yaml:"type" json:"type"`
+	Required    bool     `yaml:"required,omitempty" json:"required,omitempty"`
+	Default     any      `yaml:"default,omitempty" json:"default,omitempty"`
+	Values      []string `yaml:"values,omitempty" json:"values,omitempty"`
+	Description string   `yaml:"description,omitempty" json:"description,omitempty"`
+}
+
+type TaskTypeSpec struct {
+	Name        string                   `yaml:"-" json:"name"`
+	ScopeRoot   string                   `yaml:"-" json:"scope_root"`
+	Description string                   `yaml:"description,omitempty" json:"description,omitempty"`
+	Fields      map[string]TaskFieldSpec `yaml:"fields,omitempty" json:"fields,omitempty"`
+}
+
+type TaskTypesFile struct {
+	Version int                     `yaml:"version"`
+	Types   map[string]TaskTypeSpec `yaml:"types"`
+}
+
+type BotRuntimeSpec struct {
+	CLI        string `yaml:"cli" json:"cli"`
+	Model      string `yaml:"model,omitempty" json:"model,omitempty"`
+	Effort     string `yaml:"effort,omitempty" json:"effort,omitempty"`
+	AgentMode  string `yaml:"agent_mode,omitempty" json:"agent_mode,omitempty"`
+	TimeoutSec int    `yaml:"timeout_sec,omitempty" json:"timeout_sec,omitempty"`
+}
+
+type BotWorkspaceSpec struct {
+	Mode        string   `yaml:"mode" json:"mode"`
+	SharedPaths []string `yaml:"shared_paths,omitempty" json:"shared_paths,omitempty"`
+	RetainHours int      `yaml:"retain_hours,omitempty" json:"retain_hours,omitempty"`
+}
+
+type BotActionsSpec struct {
+	EmitTasks   bool `yaml:"emit_tasks" json:"emit_tasks"`
+	Network     bool `yaml:"network" json:"network"`
+	NotifyOwner bool `yaml:"notify_owner" json:"notify_owner"`
+}
+
+type BotApprovalSpec struct {
+	OnStart    bool `yaml:"on_start" json:"on_start"`
+	OnComplete bool `yaml:"on_complete" json:"on_complete"`
+}
+
+type BotPermissionsSpec struct {
+	CLIPermission string          `yaml:"cli_permission" json:"cli_permission"`
+	Actions       BotActionsSpec  `yaml:"actions" json:"actions"`
+	Approval      BotApprovalSpec `yaml:"approval" json:"approval"`
+}
+
+type CommandGateSpec struct {
+	Name       string `yaml:"name" json:"name"`
+	Cmd        string `yaml:"cmd" json:"cmd"`
+	TimeoutSec int    `yaml:"timeout_sec,omitempty" json:"timeout_sec,omitempty"`
+}
+
+type BotGatesSpec struct {
+	Commands []CommandGateSpec `yaml:"commands,omitempty" json:"commands,omitempty"`
+}
+
+type CronTriggerSpec struct {
+	ID            string         `yaml:"id" json:"id"`
+	Schedule      string         `yaml:"schedule" json:"schedule"`
+	Timezone      string         `yaml:"timezone,omitempty" json:"timezone,omitempty"`
+	TaskType      string         `yaml:"task_type" json:"task_type"`
+	Title         string         `yaml:"title" json:"title"`
+	Fields        map[string]any `yaml:"fields,omitempty" json:"fields,omitempty"`
+	BodyMD        string         `yaml:"body_md,omitempty" json:"body_md,omitempty"`
+	SkipIfRunning *bool          `yaml:"skip_if_running,omitempty" json:"skip_if_running,omitempty"`
+}
+
+func (c CronTriggerSpec) EffectiveSkipIfRunning() bool {
+	if c.SkipIfRunning == nil {
+		return true
+	}
+	return *c.SkipIfRunning
+}
+
+type BotBudgetSpec struct {
+	MaxConcurrency  int `yaml:"max_concurrency,omitempty" json:"max_concurrency,omitempty"`
+	MaxRetries      int `yaml:"max_retries,omitempty" json:"max_retries,omitempty"`
+	MaxHops         int `yaml:"max_hops,omitempty" json:"max_hops,omitempty"`
+	MaxQueued       int `yaml:"max_queued,omitempty" json:"max_queued,omitempty"`
+	RateLimitPerHr  int `yaml:"rate_limit_per_hour,omitempty" json:"rate_limit_per_hour,omitempty"`
+}
+
+func (b BotBudgetSpec) EffectiveConcurrency() int {
+	if b.MaxConcurrency <= 0 {
+		return 1
+	}
+	return b.MaxConcurrency
+}
+
+type BotSpec struct {
+	ID          string             `yaml:"id" json:"id"`
+	Name        string             `yaml:"name" json:"name"`
+	Description string             `yaml:"description,omitempty" json:"description,omitempty"`
+	Enabled     *bool              `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Accepts     []string           `yaml:"accepts" json:"accepts"`
+	Emits       []string           `yaml:"emits,omitempty" json:"emits,omitempty"`
+	Runtime     BotRuntimeSpec     `yaml:"runtime" json:"runtime"`
+	Workspace   BotWorkspaceSpec   `yaml:"workspace" json:"workspace"`
+	Permissions BotPermissionsSpec `yaml:"permissions" json:"permissions"`
+	Gates       BotGatesSpec       `yaml:"gates,omitempty" json:"gates,omitempty"`
+	Triggers    []CronTriggerSpec  `yaml:"triggers,omitempty" json:"triggers,omitempty"`
+	Budget      BotBudgetSpec      `yaml:"budget,omitempty" json:"budget,omitempty"`
+
+	// Loaded runtime metadata (not parsed from YAML)
+	ScopeRoot  string `yaml:"-" json:"scope_root"`
+	DirPath    string `yaml:"-" json:"-"`
+	SoulMD     string `yaml:"-" json:"-"`
+	MemoryPath string `yaml:"-" json:"-"`
+	ConfigHash string `yaml:"-" json:"config_hash"`
+}
+
+func (b BotSpec) DefaultEnabled() bool {
+	if b.Enabled == nil {
+		return true
+	}
+	return *b.Enabled
+}
+
+type BotGroup struct {
+	ID         string                  `json:"id"`
+	ScopeRoot  string                  `json:"scope_root"`
+	Name       string                  `json:"name"`
+	EntryTypes []string                `json:"entry_types"`
+	BotIDs     []string                `json:"bot_ids"`
+	Edges      []protocol.BotGroupEdge `json:"edges"`
+	HasCycle   bool                    `json:"has_cycle,omitempty"`
+}
+
+type ScopeRegistry struct {
+	ScopeRoot string
+	IsGitRepo bool
+	TaskTypes map[string]TaskTypeSpec
+	Bots      map[string]BotSpec
+	Groups    []BotGroup
+	BotGroup  map[string]string // botID -> groupID
+}
+
+type ValidationReport struct {
+	Valid    bool
+	Errors   []string
+	Warnings []string
+	BotErrs  map[string]string
+}
+
+type Task struct {
+	ID              string                        `json:"id"`
+	RootID          string                        `json:"root_id"`
+	ParentID        string                        `json:"parent_id,omitempty"`
+	HopCount        int                           `json:"hop_count"`
+	Type            string                        `json:"type"`
+	Title           string                        `json:"title"`
+	ProjectRoot     string                        `json:"project_root"`
+	GroupID         string                        `json:"group_id,omitempty"`
+	TargetBotID     string                        `json:"target_bot_id,omitempty"`
+	AssignedBotID   string                        `json:"assigned_bot_id,omitempty"`
+	AssignedCLI     string                        `json:"assigned_cli,omitempty"`
+	Status          string                        `json:"status"`
+	Fields          map[string]any                `json:"fields,omitempty"`
+	BodyMD          string                        `json:"body_md"`
+	PermissionGrant *protocol.TaskPermissionGrant `json:"permission_grant,omitempty"`
+	RuntimeOverride *protocol.TaskRuntimeOverride `json:"runtime_override,omitempty"`
+	DependsOn       []string                      `json:"depends_on,omitempty"`
+	ResultSummary   string                        `json:"result_summary,omitempty"`
+	Deliverables    map[string]string             `json:"deliverables,omitempty"`
+	ActiveRunID     string                        `json:"active_run_id,omitempty"`
+	ActiveSessionID string                        `json:"active_session_id,omitempty"`
+	BranchName      string                        `json:"branch_name,omitempty"`
+	CreatedBy       string                        `json:"created_by"`
+	Archived        bool                          `json:"archived,omitempty"`
+	CreatedAt       int64                         `json:"created_at"`
+	UpdatedAt       int64                         `json:"updated_at"`
+}
+
+type TaskRun struct {
+	ID           string `json:"id"`
+	TaskID       string `json:"task_id"`
+	BotID        string `json:"bot_id"`
+	Attempt      int    `json:"attempt"`
+	AgentType    string `json:"agent_type"`
+	SessionID    string `json:"session_id,omitempty"`
+	WorktreePath string `json:"worktree_path,omitempty"`
+	BranchName   string `json:"branch_name,omitempty"`
+	Status       string `json:"status"`
+	ErrorMsg     string `json:"error_msg,omitempty"`
+	StartedAt    int64  `json:"started_at"`
+	FinishedAt   int64  `json:"finished_at,omitempty"`
+}
+
+type TaskEvent struct {
+	ID        int64          `json:"id"`
+	TaskID    string         `json:"task_id"`
+	RunID     string         `json:"run_id,omitempty"`
+	Seq       int            `json:"seq"`
+	Kind      string         `json:"kind"`
+	Summary   string         `json:"summary"`
+	Detail    map[string]any `json:"detail,omitempty"`
+	CreatedAt int64          `json:"created_at"`
+}
+
+type TaskAsk struct {
+	ID         string         `json:"id"`
+	TaskID     string         `json:"task_id"`
+	RunID      string         `json:"run_id,omitempty"`
+	Kind       string         `json:"kind"`
+	Prompt     string         `json:"prompt"`
+	Options    []string       `json:"options,omitempty"`
+	Context    map[string]any `json:"context,omitempty"`
+	Status     string         `json:"status"`
+	Resolution map[string]any `json:"resolution,omitempty"`
+	ResolvedBy string         `json:"resolved_by,omitempty"`
+	CreatedAt  int64          `json:"created_at"`
+	ResolvedAt int64          `json:"resolved_at,omitempty"`
+}
+
+type BotTrustRecord struct {
+	ScopeRoot   string
+	BotID       string
+	TrustedHash string
+	Enabled     bool
+	TrustedBy   string
+	TrustedAt   int64
+}
+
+type CronCursor struct {
+	ScopeRoot   string
+	BotID       string
+	TriggerID   string
+	LastFiredAt int64
+	LastTaskID  string
+}
+
+type TaskFilter struct {
+	Scope           string // all | global | project
+	ProjectRoot     string
+	GroupID         string
+	BotID           string
+	Status          string
+	RootID          string
+	IncludeArchived bool
+	Limit           int
+}
+
+func IsTerminalTaskStatus(status string) bool {
+	return status == TaskStatusCompleted || status == TaskStatusFailed || status == TaskStatusCancelled
+}

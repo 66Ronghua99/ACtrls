@@ -1,0 +1,103 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type { MachineInfo } from "@actrls/protocol";
+import { GlobalMachineSelector } from "./GlobalMachineSelector.js";
+import { DesktopSidebar } from "./DesktopSidebar.js";
+import { WorkspaceView } from "../views/WorkspaceView.js";
+
+const m1: MachineInfo = {
+  machine_id: "m-1",
+  name: "mac-mini",
+  os: "darwin",
+  mode: "control",
+  online: true,
+  last_seen_at: 1796220000,
+};
+
+const m2: MachineInfo = {
+  machine_id: "m-2",
+  name: "aliyun-box",
+  os: "linux",
+  mode: "readonly",
+  online: true,
+  last_seen_at: 1796220000,
+};
+
+describe("GlobalMachineSelector & single-source machine selection", () => {
+  it("renders active machine, mode toggle, and other-machine unread indicator", () => {
+    const html = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[m1, m2]}
+        activeMachine={m1}
+        unreadByMachine={{ "m-2": 3 }}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+      />
+    );
+    expect(html).toContain('aria-label="Select active machine"');
+    expect(html).toContain('aria-haspopup="menu"');
+    expect(html).toContain("mac-mini");
+    expect(html).toContain("darwin");
+    expect(html).toContain("Control");
+    expect(html).toContain("3 unread on other machine(s)");
+    expect(html).toContain("sr-only");
+  });
+
+  it("renders Add Machine CTA when no machines are enrolled", () => {
+    const html = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[]}
+        activeMachine={null}
+        unreadByMachine={{}}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+      />
+    );
+    expect(html).toContain("Add Machine");
+    expect(html).not.toContain('aria-label="Select active machine"');
+  });
+
+  it("omits local machine selectors from DesktopSidebar and WorkspaceView", () => {
+    const sidebarHtml = renderToStaticMarkup(
+      <DesktopSidebar
+        machines={[m1, m2]}
+        sessions={[]}
+        actionableCount={0}
+        section="workspace"
+        selectedMachineId="m-1"
+        expandedProjectIds={{}}
+        focusedProject={null}
+        activeSessionKey={null}
+        onOpenInbox={() => {}}
+        onOpenTasks={() => {}}
+        onToggleExpandProject={() => {}}
+        onOpenProjectHistory={() => {}}
+        onSelectSession={() => {}}
+      />
+    );
+    expect(sidebarHtml).not.toContain("+ Machine");
+    expect(sidebarHtml).not.toContain("mac-mini");
+
+    const workspaceHtml = renderToStaticMarkup(
+      <WorkspaceView
+        machines={[m1, m2]}
+        sessions={[]}
+        selectedMachineId="m-1"
+        expandedProjectIds={{}}
+        activeSessionKey={null}
+        onToggleExpandProject={() => {}}
+        onOpenProjectHistory={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onOpenAddMachine={() => {}}
+        onOpenNewSession={() => {}}
+      />
+    );
+    expect(workspaceHtml).toContain("Workspace");
+    expect(workspaceHtml).not.toContain("mac-mini");
+    expect(workspaceHtml).not.toContain("Enroll New Machine");
+  });
+});

@@ -1170,3 +1170,30 @@ func TestIsKnownActionIncludesFileSearch(t *testing.T) {
 		t.Fatalf("expected Hub router allowlist to reject unknown actions")
 	}
 }
+
+func TestIsKnownActionIncludesTaskHubActions(t *testing.T) {
+	actions := []string{
+		protocol.ActionListBots,
+		protocol.ActionListTasks,
+		protocol.ActionGetTaskDetail,
+		protocol.ActionListWorktrees,
+		protocol.ActionGetBotMemory,
+		protocol.ActionGetTaskMetrics,
+		protocol.ActionCreateTask,
+		protocol.ActionCancelTask,
+		protocol.ActionRetryTask,
+		protocol.ActionResumeTask,
+		protocol.ActionResolveTaskAsk,
+		protocol.ActionTrustBot,
+		protocol.ActionSetBotEnabled,
+		protocol.ActionInitBotPack,
+		protocol.ActionCleanupWorktree,
+		protocol.ActionSaveBotMemory,
+		protocol.ActionArchiveTasks,
+	}
+	for _, a := range actions {
+		if !isKnownAction(a) {
+			t.Fatalf("expected Hub router allowlist to accept %q", a)
+		}
+	}
+}

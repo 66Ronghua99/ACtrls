@@ -93,6 +93,10 @@ type Manager struct {
 	catalogCache map[catalogCacheKey]catalogCacheEntry
 	stopping     bool
 
+	listenersMu           sync.RWMutex
+	activityListeners     []func(key SessionKey, act protocol.LiveActivity)
+	turnFinishedListeners []func(key SessionKey, err error)
+
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 	bgWG       sync.WaitGroup
@@ -1194,6 +1198,31 @@ func (m *Manager) IsSessionBusy(agentType, sessionID string) bool {
 	return ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0
 }
 
+// RunningProjectPaths returns the project paths of all sessions currently running
+// or awaiting input in the native runtime.
+func (m *Manager) RunningProjectPaths() []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var paths []string
+	seen := make(map[string]struct{})
+	for _, ms := range m.sessions {
+		if ms == nil || ms.projectPath == "" {
+			continue
+		}
+		if ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0 {
+			clean := filepath.Clean(ms.projectPath)
+			if _, ok := seen[clean]; !ok {
+				seen[clean] = struct{}{}
+				paths = append(paths, clean)
+			}
+		}
+	}
+	return paths
+}
+
 // EvictIdleSessions closes idle native sessions whose inactivity exceeds RuntimeIdleEvictSec.
 func (m *Manager) EvictIdleSessions(ctx context.Context) int {
 	ttl := time.Duration(m.cfg.EffectiveRuntimeIdleEvictSec()) * time.Second
@@ -1327,6 +1356,34 @@ func (m *Manager) handleActivity(key SessionKey, act protocol.LiveActivity) {
 			StreamingMarkdown: streamText,
 		})
 	}
+
+	m.listenersMu.RLock()
+	listeners := make([]func(SessionKey, protocol.LiveActivity), len(m.activityListeners))
+	copy(listeners, m.activityListeners)
+	m.listenersMu.RUnlock()
+	for _, fn := range listeners {
+		fn(key, act)
+	}
+}
+
+// AddActivityListener registers a callback invoked on every driver LiveActivity event.
+func (m *Manager) AddActivityListener(fn func(key SessionKey, act protocol.LiveActivity)) {
+	if fn == nil {
+		return
+	}
+	m.listenersMu.Lock()
+	m.activityListeners = append(m.activityListeners, fn)
+	m.listenersMu.Unlock()
+}
+
+// AddTurnFinishedListener registers a callback invoked whenever a native session turn completes.
+func (m *Manager) AddTurnFinishedListener(fn func(key SessionKey, err error)) {
+	if fn == nil {
+		return
+	}
+	m.listenersMu.Lock()
+	m.turnFinishedListeners = append(m.turnFinishedListeners, fn)
+	m.listenersMu.Unlock()
 }
 
 func (m *Manager) handleContentDelta(key SessionKey, turnID, delta string) {
@@ -1591,6 +1648,14 @@ func (m *Manager) handleTurnFinished(key SessionKey, _ string, err error) {
 	}
 	if m.callbacks.OnSessionUpdated != nil {
 		m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
+	}
+
+	m.listenersMu.RLock()
+	turnListeners := make([]func(SessionKey, error), len(m.turnFinishedListeners))
+	copy(turnListeners, m.turnFinishedListeners)
+	m.listenersMu.RUnlock()
+	for _, fn := range turnListeners {
+		fn(key, err)
 	}
 }
 

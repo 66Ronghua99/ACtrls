@@ -183,7 +183,7 @@ export function RightFileTreeSidebar({
   return (
     <aside
       aria-label="Project File Tree"
-      className="w-64 lg:w-72 shrink-0 h-dvh border-l border-white/[0.06] bg-[#0D0F14] flex flex-col select-none"
+      className="w-64 lg:w-72 shrink-0 h-full border-l border-white/[0.06] bg-[#0D0F14] flex flex-col select-none"
     >
       {/* Header */}
       <div className="h-9 px-3 flex items-center justify-between gap-2 border-b border-white/[0.06] shrink-0">

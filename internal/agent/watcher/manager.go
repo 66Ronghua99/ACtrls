@@ -120,6 +120,7 @@ type Manager struct {
 	sampleDesktopIdle func(ctx context.Context) (int64, bool)
 	auditFn           func(action, status, detail string)
 	nowFunc           func() time.Time
+	botSessionLookup  func(agentType, sessionID string) bool
 	debounceInterval  time.Duration
 	fallbackInterval  time.Duration
 
@@ -130,9 +131,11 @@ type Manager struct {
 	scanMu        sync.Mutex
 	baselined bool
 
-	mu           sync.RWMutex
-	sessions     map[string]cachedSession // key: agent:sessionID
-	staleRunning map[string]staleRunningSuppression
+	mu                 sync.RWMutex
+	sessions           map[string]cachedSession // key: agent:sessionID
+	staleRunning       map[string]staleRunningSuppression
+	childAutomated     map[string]bool      // key: agent:sessionID spawned under an active managed runtime turn
+	recentRuntimePaths map[string]time.Time // clean projectPath -> last time a native/managed session was running there
 
 	pendingMu      sync.Mutex
 	pendingCreates []*pendingCreate
@@ -191,9 +194,11 @@ func NewManager(
 		fallbackInterval:  fallbackScanInterval,
 		tmuxBusy:          make(map[string]bool),
 		sessionOpBusy:     make(map[string]bool),
-		sessions:          make(map[string]cachedSession),
-		staleRunning:      make(map[string]staleRunningSuppression),
-		baseCtx:           baseCtx,
+		sessions:           make(map[string]cachedSession),
+		staleRunning:       make(map[string]staleRunningSuppression),
+		childAutomated:     make(map[string]bool),
+		recentRuntimePaths: make(map[string]time.Time),
+		baseCtx:            baseCtx,
 		baseCancel:        baseCancel,
 		graces:            make(map[string]*activeGrace),
 	}
@@ -204,6 +209,104 @@ func (m *Manager) SetRuntime(rt *runtime.Manager) {
 	m.lifeMu.Lock()
 	m.rt = rt
 	m.lifeMu.Unlock()
+}
+
+// SetBotSessionLookup attaches a predicate identifying autonomous Task Hub Bot sessions.
+// Bot sessions are always treated as automated so they stay out of the human Inbox.
+func (m *Manager) SetBotSessionLookup(fn func(agentType, sessionID string) bool) {
+	m.lifeMu.Lock()
+	m.botSessionLookup = fn
+	m.lifeMu.Unlock()
+}
+
+func (m *Manager) isBotSession(agentType, sessionID string) bool {
+	m.lifeMu.Lock()
+	fn := m.botSessionLookup
+	m.lifeMu.Unlock()
+	if fn == nil {
+		return false
+	}
+	return fn(agentType, sessionID)
+}
+
+func (m *Manager) isChildAutomated(key string) bool {
+	m.mu.RLock()
+	v := m.childAutomated[key]
+	m.mu.RUnlock()
+	return v
+}
+
+const childAutomatedGraceWindow = 15 * time.Second
+
+func (m *Manager) collectActiveRuntimePaths() []string {
+	now := m.now()
+	activeSet := make(map[string]struct{})
+	addPath := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		activeSet[filepath.Clean(p)] = struct{}{}
+	}
+	if rt := m.runtimeMgr(); rt != nil {
+		for _, p := range rt.RunningProjectPaths() {
+			addPath(p)
+		}
+	}
+	type sessRef struct {
+		agentType   string
+		sessionID   string
+		projectPath string
+	}
+	m.mu.RLock()
+	refs := make([]sessRef, 0, len(m.sessions))
+	for _, cs := range m.sessions {
+		if cs.rec.ProjectPath != "" {
+			refs = append(refs, sessRef{
+				agentType:   cs.rec.AgentType,
+				sessionID:   cs.rec.SessionID,
+				projectPath: cs.rec.ProjectPath,
+			})
+		}
+	}
+	m.mu.RUnlock()
+	for _, ref := range refs {
+		if m.isSessionRunning(ref.agentType, ref.sessionID) {
+			addPath(ref.projectPath)
+		}
+	}
+	m.mu.Lock()
+	for p := range activeSet {
+		m.recentRuntimePaths[p] = now
+	}
+	for p, ts := range m.recentRuntimePaths {
+		if now.Sub(ts) <= childAutomatedGraceWindow {
+			activeSet[p] = struct{}{}
+		} else {
+			delete(m.recentRuntimePaths, p)
+		}
+	}
+	m.mu.Unlock()
+	if len(activeSet) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(activeSet))
+	for p := range activeSet {
+		out = append(out, p)
+	}
+	return out
+}
+
+func matchesAnyActiveRuntimePath(activePaths []string, candidate string) bool {
+	if len(activePaths) == 0 || strings.TrimSpace(candidate) == "" {
+		return false
+	}
+	for _, ap := range activePaths {
+		if sameOrSubPath(ap, candidate) {
+			return true
+		}
+	}
+	return false
 }
 
 // SetFileResolver attaches the read-only ContextFileResolver used to validate project file attachments.
@@ -832,6 +935,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 
 	seen := make(map[string]struct{})
 	succeededAdapters := make(map[string]bool, len(m.adapters))
+	activeRuntimePaths := m.collectActiveRuntimePaths()
 
 	for _, a := range m.adapters {
 		if ctx.Err() != nil {
@@ -846,6 +950,10 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 		type preparedRec struct {
 			rec                  adapters.SessionRecord
 			key                  string
+			hadPrevBefore        bool
+			hasOverlay           bool
+			isRunning            bool
+			isBot                bool
 			everRemote           bool
 			createdRemotely      bool
 			nativeTakeoverPaneID string
@@ -862,6 +970,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 
 			m.mu.RLock()
 			_, hadPrevBefore := m.sessions[key]
+			wasChildAuto := m.childAutomated[key]
 			m.mu.RUnlock()
 
 			if !initialBaseline && !hadPrevBefore {
@@ -881,12 +990,14 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 					takeoverPaneID = existingSt.NativeTakeoverPaneID
 				}
 			}
-			effectiveAutomated := rec.IsAutomated && !everRemote
+			isBot := m.isBotSession(rec.AgentType, rec.SessionID)
+			effectiveAutomated := (rec.IsAutomated || wasChildAuto) && !everRemote
 			var ov runtime.SessionOverlay
 			var hasOverlay bool
 			if rt := m.runtimeMgr(); rt != nil {
 				ov, hasOverlay = rt.OverlaySummary(rec.AgentType, rec.SessionID)
 			}
+			isRunning := m.isSessionRunning(rec.AgentType, rec.SessionID)
 			switch {
 			case hasOverlay:
 				if ov.Status != "" {
@@ -896,7 +1007,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 					effectiveAutomated = false
 					m.clearStaleRunning(key)
 				}
-			case m.isSessionRunning(rec.AgentType, rec.SessionID):
+			case isRunning:
 				rec.Status = "running"
 				effectiveAutomated = false
 				m.clearStaleRunning(key)
@@ -911,9 +1022,16 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				}
 				m.mu.Unlock()
 			}
+			if isBot {
+				effectiveAutomated = true
+			}
 			prepared = append(prepared, preparedRec{
 				rec:                  rec,
 				key:                  key,
+				hadPrevBefore:        hadPrevBefore,
+				hasOverlay:           hasOverlay,
+				isRunning:            isRunning,
+				isBot:                isBot,
 				everRemote:           everRemote,
 				createdRemotely:      createdRemotely,
 				nativeTakeoverPaneID: takeoverPaneID,
@@ -1004,6 +1122,14 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			key := item.key
 			effectiveAutomated := item.effectiveAutomated
 			matchedPane := paneBySession[key]
+			if !initialBaseline && !item.hadPrevBefore && !item.isBot && !item.everRemote && !item.createdRemotely && !item.hasOverlay && !item.isRunning && matchedPane == nil {
+				if matchesAnyActiveRuntimePath(activeRuntimePaths, rec.ProjectPath) {
+					m.mu.Lock()
+					m.childAutomated[key] = true
+					m.mu.Unlock()
+					effectiveAutomated = true
+				}
+			}
 			mode := defaultMode
 			if matchedPane != nil {
 				mode = "local_tmux"
@@ -1093,6 +1219,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 		}
 		delete(m.sessions, key)
 		delete(m.staleRunning, key)
+		delete(m.childAutomated, key)
 		prunedKeys = append(prunedKeys, key)
 	}
 	m.mu.Unlock()
@@ -1508,7 +1635,9 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		effort = st.Effort
 		agentMode = st.AgentMode
 	}
-	effectiveAutomated := cs.rec.IsAutomated && !everRemote
+	key := m.runs.Key(cs.rec.AgentType, cs.rec.SessionID)
+	isBot := m.isBotSession(cs.rec.AgentType, cs.rec.SessionID)
+	effectiveAutomated := (cs.rec.IsAutomated || m.isChildAutomated(key)) && !everRemote
 	status := cs.rec.Status
 	controlMode := cs.mode
 	var pendingInteractionCount int
@@ -1543,6 +1672,9 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 	if status != "waiting_input" && m.isSessionRunning(cs.rec.AgentType, cs.rec.SessionID) {
 		status = "running"
 		effectiveAutomated = false
+	}
+	if isBot {
+		effectiveAutomated = true
 	}
 	if effectiveAutomated {
 		hasUnread = false
@@ -1609,13 +1741,20 @@ func (m *Manager) NotifySessionStateChanged(ctx context.Context, agentType, sess
 	}
 	var emitCS cachedSession
 	var found bool
+	isBot := m.isBotSession(agentType, sessionID)
 	m.mu.Lock()
 	if cur, ok := m.sessions[key]; ok {
+		if isBot {
+			cur.effectiveAutomated = true
+		}
 		if st != nil {
 			cur.hasUnread = st.HasUnread() && !cur.effectiveAutomated
 		}
 		if hasOverlay && overlay.Status != "" {
 			cur.rec.Status = overlay.Status
+			if (overlay.Status == "running" || overlay.Status == "waiting_input") && cur.rec.ProjectPath != "" {
+				m.recentRuntimePaths[filepath.Clean(cur.rec.ProjectPath)] = m.now()
+			}
 		}
 		m.sessions[key] = cur
 		emitCS = cur
@@ -2433,6 +2572,23 @@ func samePath(a, b string) bool {
 	ra, errA := filepath.EvalSymlinks(ca)
 	rb, errB := filepath.EvalSymlinks(cb)
 	return errA == nil && errB == nil && filepath.Clean(ra) == filepath.Clean(rb)
+}
+
+func sameOrSubPath(parent, child string) bool {
+	if samePath(parent, child) {
+		return true
+	}
+	cp, cc := filepath.Clean(parent), filepath.Clean(child)
+	if rp, err := filepath.EvalSymlinks(cp); err == nil {
+		cp = filepath.Clean(rp)
+	}
+	if rc, err := filepath.EvalSymlinks(cc); err == nil {
+		cc = filepath.Clean(rc)
+	}
+	if cp == cc {
+		return true
+	}
+	return strings.HasPrefix(cc, cp+string(filepath.Separator))
 }
 
 func projectName(projectPath string) string {

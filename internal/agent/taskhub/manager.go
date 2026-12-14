@@ -1,0 +1,3006 @@
+package taskhub
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/agent/guard"
+	"github.com/cory/actrls/internal/agent/runtime"
+	"github.com/cory/actrls/internal/protocol"
+)
+
+const (
+	defaultSchedTickInterval = 5 * time.Second
+	defaultCronTickInterval  = 30 * time.Second
+	defaultJanitorInterval   = 10 * time.Minute
+	defaultMaxHops           = 16
+	maxBotMemoryBytes        = 256 * 1024
+
+	runStateActive     = "active"
+	runStateCompleting = "completing"
+	runStateClosed     = "closed"
+)
+
+// RuntimeExecutor abstracts internal/agent/runtime.Manager for clean testing and wiring.
+type RuntimeExecutor interface {
+	CreateSession(ctx context.Context, agentType, projectPath string, input runtime.PromptInput, patch runtime.ConfigPatch) (string, *protocol.SessionConfigState, *protocol.RPCError)
+	SendPrompt(ctx context.Context, agentType, sessionID, projectPath string, input runtime.PromptInput, patch runtime.ConfigPatch) *protocol.RPCError
+	CancelTurn(ctx context.Context, agentType, sessionID string) *protocol.RPCError
+	CloseSession(ctx context.Context, agentType, sessionID string)
+	AddActivityListener(fn func(key runtime.SessionKey, act protocol.LiveActivity))
+	AddTurnFinishedListener(fn func(key runtime.SessionKey, err error))
+}
+
+// RunTokenContext binds an in-memory short-lived ACTRL_RUN_TOKEN to a live Bot execution.
+// Mutable fields (State, SessionID, MaxHops, ReminderSent, LastActivityKey, GateCancel)
+// are strictly guarded by Manager.mu.
+type RunTokenContext struct {
+	Token              string
+	TokenFile          string
+	EphemeralDir       string
+	RunID              string
+	TaskID             string
+	BotID              string
+	ScopeRoot          string
+	RootID             string
+	HopCount           int
+	MaxHops            int
+	CanEmit            bool
+	AllowedEmits       map[string]bool
+	CanNotify          bool
+	WorkDir            string
+	ProjectRoot        string
+	BranchName         string
+	CLI                string
+	SessionID          string
+	State              string // active | completing | closed
+	GateCommands       []CommandGateSpec
+	ApprovalOnComplete bool
+	MaxRetries         int
+	Attempt            int
+	ReminderSent       bool
+	LastActivityKey    string
+	CancelTimeout      context.CancelFunc
+	GateCancel         context.CancelFunc
+}
+
+type ManagerOptions struct {
+	GlobalDir    string // e.g. ~/.actrl
+	WorktreeDir  string // e.g. ~/.actrl/worktrees
+	SockPath     string // e.g. ~/.actrl/run/control.sock
+	RunSockPath  string // e.g. ~/.actrl/run/run.sock (bot-only restricted socket)
+	TokenDir     string // e.g. ~/.actrl/run/tokens (0700 dir for per-run 0600 token files)
+	SchedTick    time.Duration
+	CronTick     time.Duration
+	JanitorTick  time.Duration
+	OnEvent      func(action string, payload any)
+	NowFunc      func() time.Time
+}
+
+type Manager struct {
+	cfg     *config.Config
+	guard   *guard.Guard
+	store   *Store
+	rt      RuntimeExecutor
+	wt      *WorktreeManager
+	opts    ManagerOptions
+	nowFunc func() time.Time
+
+	wakeCh chan struct{}
+
+	mu             sync.Mutex
+	tokens         map[string]*RunTokenContext
+	runsByID       map[string]*RunTokenContext
+	runsBySession  map[runtime.SessionKey]*RunTokenContext
+	untrustedAlert map[string]string // scope|botID -> alerted hash
+	knownProjects  map[string]bool
+	started        bool
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	wg         sync.WaitGroup
+}
+
+func NewManager(
+	cfg *config.Config,
+	g *guard.Guard,
+	st *Store,
+	rt RuntimeExecutor,
+	opts ManagerOptions,
+) *Manager {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	if opts.WorktreeDir == "" && opts.GlobalDir != "" {
+		opts.WorktreeDir = filepath.Join(opts.GlobalDir, "worktrees")
+	}
+	if opts.TokenDir == "" && opts.GlobalDir != "" {
+		opts.TokenDir = filepath.Join(opts.GlobalDir, "run", "tokens")
+	}
+	if opts.RunSockPath == "" {
+		opts.RunSockPath = opts.SockPath
+	}
+	if opts.SchedTick <= 0 {
+		opts.SchedTick = defaultSchedTickInterval
+	}
+	if opts.CronTick <= 0 {
+		opts.CronTick = defaultCronTickInterval
+	}
+	if opts.JanitorTick <= 0 {
+		opts.JanitorTick = defaultJanitorInterval
+	}
+	nowFn := opts.NowFunc
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	m := &Manager{
+		cfg:            cfg,
+		guard:          g,
+		store:          st,
+		rt:             rt,
+		opts:           opts,
+		nowFunc:        nowFn,
+		wakeCh:         make(chan struct{}, 1),
+		tokens:         make(map[string]*RunTokenContext),
+		runsByID:       make(map[string]*RunTokenContext),
+		runsBySession:  make(map[runtime.SessionKey]*RunTokenContext),
+		untrustedAlert: make(map[string]string),
+		knownProjects:  make(map[string]bool),
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
+	}
+	m.wt = NewWorktreeManager(opts.WorktreeDir, m.isPathAllowed)
+
+	if rt != nil {
+		rt.AddActivityListener(m.onRuntimeActivity)
+		rt.AddTurnFinishedListener(m.onRuntimeTurnFinished)
+	}
+	return m
+}
+
+func (m *Manager) isPathAllowed(path string) bool {
+	if m.guard != nil {
+		return m.guard.IsPathAllowed(path)
+	}
+	// Fail closed if no ControlGuard is attached.
+	return false
+}
+
+func (m *Manager) isReadOnly() bool {
+	return m.guard != nil && m.guard.Mode() == config.ModeReadOnly
+}
+
+func (m *Manager) checkWritable() error {
+	if m.isReadOnly() {
+		return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only mode"}
+	}
+	return nil
+}
+
+func (m *Manager) emitEvent(action string, payload any) {
+	if m.opts.OnEvent != nil {
+		m.opts.OnEvent(action, payload)
+	}
+}
+
+func (m *Manager) triggerSchedule() {
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// RegisterProject remembers an allowed project root so ListBots and Cron discover its `.actrl/bots/`.
+func (m *Manager) RegisterProject(projectPath string) {
+	canon, _, err := CanonicalProjectRoot(projectPath)
+	if err != nil || canon == "" || !m.isPathAllowed(canon) {
+		return
+	}
+	m.mu.Lock()
+	m.knownProjects[canon] = true
+	m.mu.Unlock()
+}
+
+// IsBotSession reports whether (agentType, sessionID) belongs to an autonomous Task Hub Bot run.
+// Used by watcher.Manager to keep Bot sessions isolated from the human Inbox and turn notifications.
+func (m *Manager) IsBotSession(agentType, sessionID string) bool {
+	if m == nil {
+		return false
+	}
+	agentType = strings.TrimSpace(agentType)
+	sessionID = strings.TrimSpace(sessionID)
+	if agentType == "" || sessionID == "" {
+		return false
+	}
+	m.mu.Lock()
+	_, active := m.runsBySession[runtime.SessionKey{AgentType: agentType, SessionID: sessionID}]
+	m.mu.Unlock()
+	if active {
+		return true
+	}
+	if m.store == nil {
+		return false
+	}
+	ok, err := m.store.HasRunWithSession(context.Background(), agentType, sessionID)
+	return err == nil && ok
+}
+
+func (m *Manager) Start(ctx context.Context) {
+	m.mu.Lock()
+	if m.started {
+		m.mu.Unlock()
+		return
+	}
+	m.started = true
+	m.mu.Unlock()
+
+	m.cleanupStaleTokenFiles()
+
+	if stale, err := m.store.RecoverInterruptedRuns(ctx); err == nil {
+		for _, r := range stale {
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  r.TaskID,
+				RunID:   r.ID,
+				Kind:    "error",
+				Summary: "Run interrupted by agent-server restart",
+			})
+			_ = m.store.CancelStagedChildren(ctx, r.TaskID)
+		}
+	}
+
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		ticker := time.NewTicker(m.opts.SchedTick)
+		defer ticker.Stop()
+		m.scheduleOnce(m.baseCtx)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-m.baseCtx.Done():
+				return
+			case <-m.wakeCh:
+				m.scheduleOnce(m.baseCtx)
+			case <-ticker.C:
+				m.scheduleOnce(m.baseCtx)
+			}
+		}
+	}()
+
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		ticker := time.NewTicker(m.opts.CronTick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-m.baseCtx.Done():
+				return
+			case <-ticker.C:
+				m.EvaluateCronTriggers(m.baseCtx, m.nowFunc())
+			}
+		}
+	}()
+
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		ticker := time.NewTicker(m.opts.JanitorTick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-m.baseCtx.Done():
+				return
+			case <-ticker.C:
+				m.RunWorktreeJanitor(m.baseCtx)
+			}
+		}
+	}()
+}
+
+// AbortAllActiveRuns immediately terminates all in-flight autonomous Bot runs
+// (invoked when the Owner trips the emergency ModeReadOnly kill switch).
+func (m *Manager) AbortAllActiveRuns(ctx context.Context, reason string) {
+	m.mu.Lock()
+	runIDs := make([]string, 0, len(m.runsByID))
+	for id := range m.runsByID {
+		runIDs = append(runIDs, id)
+	}
+	m.mu.Unlock()
+
+	for _, runID := range runIDs {
+		m.mu.Lock()
+		rc := m.runsByID[runID]
+		taskID := ""
+		if rc != nil {
+			taskID = rc.TaskID
+		}
+		m.mu.Unlock()
+
+		m.abortActiveRun(ctx, runID, RunStatusCancelled, reason)
+		if taskID != "" {
+			_ = m.store.CancelStagedChildren(ctx, taskID)
+			_ = m.store.ExpireOpenAsksForTask(ctx, taskID)
+			_ = m.store.UpdateTaskStatus(ctx, taskID, TaskStatusCancelled)
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  taskID,
+				RunID:   runID,
+				Kind:    "lifecycle",
+				Summary: "Aborted: " + reason,
+			})
+			if updated, err := m.store.GetTask(ctx, taskID); err == nil {
+				m.emitTaskUpdated(*updated)
+			}
+		}
+	}
+}
+
+func (m *Manager) Shutdown() {
+	m.baseCancel()
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.runsByID))
+	for id := range m.runsByID {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		m.revokeRun(id, true)
+	}
+	m.wg.Wait()
+}
+
+func (m *Manager) collectScopes(ctx context.Context) []string {
+	seen := map[string]bool{"": true}
+	scopes := []string{""}
+
+	if dbProjs, err := m.store.ListKnownProjectRoots(ctx); err == nil {
+		for _, p := range dbProjs {
+			if p != "" && !seen[p] && m.isPathAllowed(p) {
+				seen[p] = true
+				scopes = append(scopes, p)
+			}
+		}
+	}
+	m.mu.Lock()
+	for p := range m.knownProjects {
+		if p != "" && !seen[p] && m.isPathAllowed(p) {
+			seen[p] = true
+			scopes = append(scopes, p)
+		}
+	}
+	m.mu.Unlock()
+
+	sort.Strings(scopes[1:])
+	return scopes
+}
+
+func (m *Manager) loadRegistryForScope(scopeRoot string) (*ScopeRegistry, error) {
+	if scopeRoot != "" {
+		canon, _, err := CanonicalProjectRoot(scopeRoot)
+		if err != nil {
+			return nil, err
+		}
+		if !m.isPathAllowed(canon) {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project_root outside allowed_roots"}
+		}
+		scopeRoot = canon
+	}
+	return LoadScopeRegistry(m.opts.GlobalDir, scopeRoot)
+}
+
+func (m *Manager) trustStateForBot(ctx context.Context, bot BotSpec) (status string, enabled bool) {
+	rec, err := m.store.GetBotTrust(ctx, bot.ScopeRoot, bot.ID)
+	if err != nil {
+		return TrustStatusUntrusted, false
+	}
+	if rec.TrustedHash != bot.ConfigHash {
+		return TrustStatusModified, false
+	}
+	return TrustStatusTrusted, rec.Enabled && bot.DefaultEnabled()
+}
+
+func (m *Manager) ValidateScope(projectRoot string) (*ScopeRegistry, ValidationReport, error) {
+	reg, err := m.loadRegistryForScope(projectRoot)
+	if err != nil {
+		return nil, ValidationReport{}, err
+	}
+	rep := ValidateRegistry(reg, m.cfg)
+	return reg, rep, nil
+}
+
+// InitPack scaffolds a built-in Starter Pack into Global or Project scope.
+// When AutoTrust is true, ONLY newly scaffolded, validation-passing pack bots are trusted—never pre-existing untrusted bots.
+func (m *Manager) InitPack(ctx context.Context, req protocol.InitBotPackRequest, actor string) (*protocol.ListBotsResponse, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	canon, _, err := CanonicalProjectRoot(req.ScopeRoot)
+	if err != nil {
+		return nil, err
+	}
+	targetDir := m.opts.GlobalDir
+	if canon != "" {
+		if !m.isPathAllowed(canon) {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project_root outside allowed_roots"}
+		}
+		targetDir = filepath.Join(canon, ".actrl")
+		m.RegisterProject(canon)
+	}
+	createdBotIDs, err := InitStarterPack(targetDir, req.Pack, m.cfg.EnabledCLIs)
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+	}
+	if req.AutoTrust && len(createdBotIDs) > 0 {
+		reg, err := m.loadRegistryForScope(canon)
+		if err == nil {
+			rep := ValidateRegistry(reg, m.cfg)
+			for _, bid := range createdBotIDs {
+				b, ok := reg.Bots[bid]
+				if !ok || rep.BotErrs[bid] != "" {
+					continue
+				}
+				_ = m.store.UpsertBotTrust(ctx, BotTrustRecord{
+					ScopeRoot:   b.ScopeRoot,
+					BotID:       b.ID,
+					TrustedHash: b.ConfigHash,
+					Enabled:     b.DefaultEnabled(),
+					TrustedBy:   actor,
+					TrustedAt:   m.nowFunc().Unix(),
+				})
+			}
+		}
+	}
+	m.emitEvent(protocol.EventBotRegistryUpdated, map[string]any{"scope_root": canon})
+	m.triggerSchedule()
+	return m.ListBots(ctx, canon)
+}
+
+func (m *Manager) TrustBot(ctx context.Context, req protocol.TrustBotRequest, actor string) (*protocol.BotSummary, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	canon, _, err := CanonicalProjectRoot(req.ScopeRoot)
+	if err != nil {
+		return nil, err
+	}
+	if canon != "" {
+		if !m.isPathAllowed(canon) {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "scope_root outside allowed_roots"}
+		}
+		m.RegisterProject(canon)
+	}
+	reg, err := m.loadRegistryForScope(canon)
+	if err != nil {
+		return nil, err
+	}
+	bot, ok := reg.Bots[req.BotID]
+	if !ok {
+		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: fmt.Sprintf("bot %q not found in scope %q", req.BotID, canon)}
+	}
+	rep := ValidateRegistry(reg, m.cfg)
+	if bErr := rep.BotErrs[bot.ID]; bErr != "" {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("bot %q failed validation: %s", bot.ID, bErr)}
+	}
+	if req.ConfigHash != "" && req.ConfigHash != bot.ConfigHash {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "config_hash mismatch; reload bot definition before trusting"}
+	}
+	enabled := bot.DefaultEnabled()
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	if err := m.store.UpsertBotTrust(ctx, BotTrustRecord{
+		ScopeRoot:   bot.ScopeRoot,
+		BotID:       bot.ID,
+		TrustedHash: bot.ConfigHash,
+		Enabled:     enabled,
+		TrustedBy:   actor,
+		TrustedAt:   m.nowFunc().Unix(),
+	}); err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	delete(m.untrustedAlert, bot.ScopeRoot+"|"+bot.ID)
+	m.mu.Unlock()
+
+	m.emitEvent(protocol.EventBotRegistryUpdated, map[string]any{"scope_root": bot.ScopeRoot, "bot_id": bot.ID})
+	m.triggerSchedule()
+
+	summary := m.buildBotSummary(ctx, bot, reg.BotGroup[bot.ID], rep.BotErrs[bot.ID])
+	return &summary, nil
+}
+
+func (m *Manager) SetBotEnabled(ctx context.Context, req protocol.SetBotEnabledRequest) error {
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	canon, _, err := CanonicalProjectRoot(req.ScopeRoot)
+	if err != nil {
+		return err
+	}
+	if canon != "" && !m.isPathAllowed(canon) {
+		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "scope_root outside allowed_roots"}
+	}
+	if err := m.store.SetBotEnabled(ctx, canon, req.BotID, req.Enabled); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "bot must be trusted before toggling enabled state"}
+		}
+		return err
+	}
+	m.emitEvent(protocol.EventBotRegistryUpdated, map[string]any{"scope_root": canon, "bot_id": req.BotID})
+	if req.Enabled {
+		m.triggerSchedule()
+	}
+	return nil
+}
+
+func (m *Manager) buildBotSummary(ctx context.Context, b BotSpec, groupID, valErr string) protocol.BotSummary {
+	trustStatus, enabled := m.trustStateForBot(ctx, b)
+	activeRuns, _ := m.store.CountActiveRunsForBot(ctx, b.ID, b.ScopeRoot)
+	gateCmds := make([]string, 0, len(b.Gates.Commands))
+	for _, g := range b.Gates.Commands {
+		label := g.Name
+		if label == "" {
+			label = g.Cmd
+		}
+		gateCmds = append(gateCmds, label)
+	}
+	triggers := make([]protocol.BotCronSummary, 0, len(b.Triggers))
+	for _, tr := range b.Triggers {
+		var lastFired int64
+		if cur, err := m.store.GetCronCursor(ctx, b.ScopeRoot, b.ID, tr.ID); err == nil {
+			lastFired = cur.LastFiredAt
+		}
+		triggers = append(triggers, protocol.BotCronSummary{
+			ID:            tr.ID,
+			Schedule:      tr.Schedule,
+			TaskType:      tr.TaskType,
+			Title:         tr.Title,
+			Timezone:      tr.Timezone,
+			SkipIfRunning: tr.EffectiveSkipIfRunning(),
+			LastFiredAt:   lastFired,
+		})
+	}
+	projName := "Global"
+	if b.ScopeRoot != "" {
+		projName = filepath.Base(b.ScopeRoot)
+	}
+	return protocol.BotSummary{
+		ID:          b.ID,
+		ScopeRoot:   b.ScopeRoot,
+		ProjectName: projName,
+		Name:        b.Name,
+		Description: b.Description,
+		Enabled:     enabled,
+		TrustStatus: trustStatus,
+		ConfigHash:  b.ConfigHash,
+		Accepts:     append([]string(nil), b.Accepts...),
+		Emits:       append([]string(nil), b.Emits...),
+		GroupID:     groupID,
+		Runtime: protocol.BotRuntimeSummary{
+			CLI:        b.Runtime.CLI,
+			Model:      b.Runtime.Model,
+			Effort:     b.Runtime.Effort,
+			AgentMode:  b.Runtime.AgentMode,
+			TimeoutSec: b.Runtime.TimeoutSec,
+		},
+		Workspace: protocol.BotWorkspaceSummary{
+			Mode:        b.Workspace.Mode,
+			SharedPaths: append([]string(nil), b.Workspace.SharedPaths...),
+			RetainHours: b.Workspace.RetainHours,
+		},
+		Permissions: protocol.BotPermissionsSummary{
+			CLIPermission:      b.Permissions.CLIPermission,
+			EmitTasks:          b.Permissions.Actions.EmitTasks,
+			Network:            b.Permissions.Actions.Network,
+			NotifyOwner:        b.Permissions.Actions.NotifyOwner,
+			ApprovalOnStart:    b.Permissions.Approval.OnStart,
+			ApprovalOnComplete: b.Permissions.Approval.OnComplete,
+		},
+		GateCommands:    gateCmds,
+		Triggers:        triggers,
+		MaxConcurrency:  b.Budget.EffectiveConcurrency(),
+		MaxRetries:      b.Budget.MaxRetries,
+		MaxHops:         b.Budget.MaxHops,
+		ActiveRuns:      activeRuns,
+		ValidationError: valErr,
+	}
+}
+
+func (m *Manager) ListBots(ctx context.Context, extraProjectRoot string) (*protocol.ListBotsResponse, error) {
+	scopes := m.collectScopes(ctx)
+	if strings.TrimSpace(extraProjectRoot) != "" {
+		canon, _, err := CanonicalProjectRoot(extraProjectRoot)
+		if err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+		}
+		if canon != "" {
+			if !m.isPathAllowed(canon) {
+				return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project_root outside allowed_roots"}
+			}
+			found := false
+			for _, s := range scopes {
+				if s == canon {
+					found = true
+					break
+				}
+			}
+			if !found {
+				scopes = append(scopes, canon)
+				sort.Strings(scopes[1:])
+			}
+		}
+	}
+
+	resp := &protocol.ListBotsResponse{
+		MachineID: m.cfg.MachineID,
+		Scopes:    make([]protocol.ProjectScopeSummary, 0, len(scopes)),
+		Bots:      make([]protocol.BotSummary, 0),
+		Groups:    make([]protocol.BotGroupSummary, 0),
+		TaskTypes: make([]protocol.TaskTypeSummary, 0),
+	}
+
+	seenTypes := make(map[string]bool)
+	for _, sc := range scopes {
+		reg, err := m.loadRegistryForScope(sc)
+		if err != nil {
+			resp.ValidationIssues = append(resp.ValidationIssues, fmt.Sprintf("scope %q: %v", sc, err))
+			continue
+		}
+		rep := ValidateRegistry(reg, m.cfg)
+		resp.ValidationIssues = append(resp.ValidationIssues, rep.Errors...)
+
+		botIDs := make([]string, 0, len(reg.Bots))
+		for id := range reg.Bots {
+			botIDs = append(botIDs, id)
+		}
+		sort.Strings(botIDs)
+		for _, id := range botIDs {
+			resp.Bots = append(resp.Bots, m.buildBotSummary(ctx, reg.Bots[id], reg.BotGroup[id], rep.BotErrs[id]))
+		}
+		for _, g := range reg.Groups {
+			resp.Groups = append(resp.Groups, protocol.BotGroupSummary{
+				ID:         g.ID,
+				ScopeRoot:  g.ScopeRoot,
+				Name:       g.Name,
+				EntryTypes: g.EntryTypes,
+				BotIDs:     g.BotIDs,
+				Edges:      g.Edges,
+				HasCycle:   g.HasCycle,
+			})
+		}
+
+		typeNames := make([]string, 0, len(reg.TaskTypes))
+		for tn := range reg.TaskTypes {
+			typeNames = append(typeNames, tn)
+		}
+		sort.Strings(typeNames)
+		for _, tn := range typeNames {
+			ts := reg.TaskTypes[tn]
+			key := ts.ScopeRoot + "|" + ts.Name
+			if seenTypes[key] {
+				continue
+			}
+			seenTypes[key] = true
+			fields := make(map[string]protocol.TaskFieldSchema, len(ts.Fields))
+			for fn, fs := range ts.Fields {
+				fields[fn] = protocol.TaskFieldSchema{
+					Type:        fs.Type,
+					Required:    fs.Required,
+					Default:     fs.Default,
+					Values:      fs.Values,
+					Description: fs.Description,
+				}
+			}
+			resp.TaskTypes = append(resp.TaskTypes, protocol.TaskTypeSummary{
+				Name:        ts.Name,
+				ScopeRoot:   ts.ScopeRoot,
+				Description: ts.Description,
+				Fields:      fields,
+			})
+		}
+
+		tasks, _ := m.store.ListTasks(ctx, TaskFilter{
+			Scope:       scopeFilterKind(sc),
+			ProjectRoot: sc,
+			Limit:       500,
+		})
+		runningCount := 0
+		needsYouCount := 0
+		for _, t := range tasks {
+			if t.Status == TaskStatusRunning || t.Status == TaskStatusGateChecking {
+				runningCount++
+			}
+			if t.Status == TaskStatusNeedsYou || t.Status == TaskStatusPendingApproval {
+				needsYouCount++
+			}
+		}
+		scopeName := "Global"
+		if sc != "" {
+			scopeName = filepath.Base(sc)
+		}
+		resp.Scopes = append(resp.Scopes, protocol.ProjectScopeSummary{
+			ScopeRoot:     sc,
+			Name:          scopeName,
+			IsGitRepo:     reg.IsGitRepo,
+			BotCount:      len(reg.Bots),
+			RunningTasks:  runningCount,
+			NeedsYouCount: needsYouCount,
+		})
+	}
+
+	return resp, nil
+}
+
+func scopeFilterKind(scopeRoot string) string {
+	if scopeRoot == "" {
+		return "global"
+	}
+	return "project"
+}
+
+func (m *Manager) resolveBotForTask(ctx context.Context, projectRoot, taskType, targetBotID string) (*ScopeRegistry, *BotSpec, bool, error) {
+	reg, err := m.loadRegistryForScope(projectRoot)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if bot := matchBotInRegistry(reg, taskType, targetBotID); bot != nil {
+		return reg, bot, projectRoot == "", nil
+	}
+	if projectRoot != "" {
+		gReg, gErr := m.loadRegistryForScope("")
+		if gErr == nil {
+			if bot := matchBotInRegistry(gReg, taskType, targetBotID); bot != nil {
+				return gReg, bot, true, nil
+			}
+		}
+	}
+	return reg, nil, projectRoot == "", nil
+}
+
+func matchBotInRegistry(reg *ScopeRegistry, taskType, targetBotID string) *BotSpec {
+	if reg == nil {
+		return nil
+	}
+	if targetBotID != "" {
+		if b, ok := reg.Bots[targetBotID]; ok {
+			for _, a := range b.Accepts {
+				if a == taskType {
+					cp := b
+					return &cp
+				}
+			}
+		}
+		return nil
+	}
+	ids := make([]string, 0, len(reg.Bots))
+	for id := range reg.Bots {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		b := reg.Bots[id]
+		for _, a := range b.Accepts {
+			if a == taskType {
+				cp := b
+				return &cp
+			}
+		}
+	}
+	return nil
+}
+
+// CreateTask validates task type, fields, permission intersection, queue limits, and enqueues a Task.
+func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest, createdBy string) (*Task, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	taskType := strings.TrimSpace(req.Type)
+	title := strings.TrimSpace(req.Title)
+	if taskType == "" || title == "" {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "type and title are required"}
+	}
+	if taskType == DefaultTaskTypeFinish {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: `task type "finish" is reserved for Bot-to-Human terminal handoff and cannot be enqueued directly`}
+	}
+
+	canonProj, _, err := CanonicalProjectRoot(req.ProjectRoot)
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+	}
+	if canonProj != "" {
+		if !m.isPathAllowed(canonProj) {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project_root outside allowed_roots"}
+		}
+		m.RegisterProject(canonProj)
+	}
+
+	reg, bot, _, err := m.resolveBotForTask(ctx, canonProj, taskType, req.TargetBotID)
+	if err != nil {
+		return nil, err
+	}
+	typeSpec, ok := reg.TaskTypes[taskType]
+	if !ok {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("unknown task type %q", taskType)}
+	}
+	fields, err := ValidateTaskFields(typeSpec, req.Fields)
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+	}
+
+	initialStatus := TaskStatusReady
+	groupID := ""
+	notifyOwner := true
+	if createdBy == "local-cli" && bot == nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("no trusted bot configured to accept task type %q", taskType)}
+	}
+	if bot != nil {
+		// Unprivileged local CLI callers may only enqueue tasks targeting already-trusted, valid bots.
+		if createdBy == "local-cli" {
+			trustStatus, enabled := m.trustStateForBot(ctx, *bot)
+			if trustStatus != TrustStatusTrusted || !enabled {
+				return nil, &protocol.RPCError{Code: protocol.ErrUnauthorized, Message: fmt.Sprintf("bot %q is not trusted/enabled; activate trust first", bot.ID)}
+			}
+		}
+		eff, err := ResolveEffectivePolicy(m.cfg, *bot, req.PermissionGrant, req.RuntimeOverride)
+		if err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+		}
+		notifyOwner = eff.NotifyOwner
+		if bot.Budget.MaxQueued > 0 {
+			queued, _ := m.store.CountQueuedForType(ctx, canonProj, taskType)
+			if queued >= bot.Budget.MaxQueued {
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("queue limit (%d) reached for bot %q", bot.Budget.MaxQueued, bot.ID)}
+			}
+		}
+		if eff.ApprovalOnStart {
+			initialStatus = TaskStatusPendingApproval
+		}
+		// Prevent prompt-injected bots from escalating via unauthenticated control.sock POST /v1/tasks:
+		// local-cli tasks targeting write-capable bots require Owner Ed25519 sign-off before execution.
+		if createdBy == "local-cli" &&
+			(eff.WorkspaceMode == WorkspaceWorktree || eff.WorkspaceMode == WorkspaceDirect || eff.CLIPermission != "default") {
+			initialStatus = TaskStatusPendingApproval
+		}
+		groupID = reg.BotGroup[bot.ID]
+	}
+
+	task, err := m.store.CreateTask(ctx, Task{
+		Type:            taskType,
+		Title:           title,
+		ProjectRoot:     canonProj,
+		GroupID:         groupID,
+		TargetBotID:     strings.TrimSpace(req.TargetBotID),
+		Status:          initialStatus,
+		Fields:          fields,
+		BodyMD:          req.BodyMD,
+		PermissionGrant: req.PermissionGrant,
+		RuntimeOverride: req.RuntimeOverride,
+		DependsOn:       req.DependsOn,
+		CreatedBy:       createdBy,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	_, _ = m.store.AppendEvent(ctx, TaskEvent{
+		TaskID:  task.ID,
+		Kind:    "lifecycle",
+		Summary: fmt.Sprintf("Task created (%s) by %s", task.Type, task.CreatedBy),
+	})
+
+	if initialStatus == TaskStatusPendingApproval {
+		ask, _ := m.store.CreateAsk(ctx, TaskAsk{
+			TaskID:  task.ID,
+			Kind:    AskKindApprovalStart,
+			Prompt:  fmt.Sprintf("Approve starting task %q (%s)?", task.Title, task.Type),
+			Options: []string{"Approve", "Cancel"},
+			Context: map[string]any{"type": task.Type, "project_root": task.ProjectRoot},
+		})
+		if ask != nil {
+			m.emitAskOpened(*task, *ask, notifyOwner)
+		}
+	}
+
+	m.emitTaskUpdated(*task)
+	m.triggerSchedule()
+	return task, nil
+}
+
+func (m *Manager) CancelTask(ctx context.Context, taskID, reason string) (*Task, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	task, err := m.store.GetTask(ctx, taskID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	if task.ActiveRunID != "" {
+		m.abortActiveRun(ctx, task.ActiveRunID, RunStatusCancelled, reason)
+	}
+	_ = m.store.CancelStagedChildren(ctx, task.ID)
+	_ = m.store.ExpireOpenAsksForTask(ctx, task.ID)
+	if err := m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusCancelled); err != nil {
+		return nil, err
+	}
+	summary := "Task cancelled"
+	if strings.TrimSpace(reason) != "" {
+		summary += ": " + strings.TrimSpace(reason)
+	}
+	_, _ = m.store.AppendEvent(ctx, TaskEvent{TaskID: task.ID, Kind: "lifecycle", Summary: summary})
+	updated, _ := m.store.GetTask(ctx, task.ID)
+	if updated != nil {
+		m.emitTaskUpdated(*updated)
+	}
+	return updated, nil
+}
+
+func (m *Manager) RetryTask(ctx context.Context, taskID string) (*Task, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	task, err := m.store.GetTask(ctx, taskID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	if task.Status == TaskStatusRunning || task.Status == TaskStatusGateChecking {
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task is currently running"}
+	}
+	if task.ActiveRunID != "" {
+		m.abortActiveRun(ctx, task.ActiveRunID, RunStatusCancelled, "superseded by manual retry")
+	}
+	_ = m.store.CancelStagedChildren(ctx, task.ID)
+	_ = m.store.ExpireOpenAsksForTask(ctx, task.ID)
+	if err := m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady); err != nil {
+		return nil, err
+	}
+	_, _ = m.store.AppendEvent(ctx, TaskEvent{TaskID: task.ID, Kind: "lifecycle", Summary: "Task queued for manual retry"})
+	updated, _ := m.store.GetTask(ctx, task.ID)
+	if updated != nil {
+		m.emitTaskUpdated(*updated)
+	}
+	m.triggerSchedule()
+	return updated, nil
+}
+
+// ResumeTask continues an interrupted/failed/cancelled task in-place by sending a continuation
+// prompt to the prior native runtime session inside the existing worktree/workspace, preserving
+// half-finished edits and conversation context.
+func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	if m.rt == nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "native runtime is unavailable"}
+	}
+	task, err := m.store.GetTask(ctx, taskID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	if task.Type == DefaultTaskTypeFinish {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: `terminal "finish" tasks cannot be resumed`}
+	}
+	if task.Status == TaskStatusRunning || task.Status == TaskStatusGateChecking {
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task is currently running"}
+	}
+
+	runs, err := m.store.ListRuns(ctx, task.ID)
+	if err != nil {
+		return nil, err
+	}
+	var prevRun *TaskRun
+	for i := len(runs) - 1; i >= 0; i-- {
+		if strings.TrimSpace(runs[i].SessionID) != "" && strings.TrimSpace(runs[i].AgentType) != "" {
+			cp := runs[i]
+			prevRun = &cp
+			break
+		}
+	}
+	if prevRun == nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "no prior bot session found for this task; use Retry instead"}
+	}
+
+	botID := strings.TrimSpace(prevRun.BotID)
+	if botID == "" {
+		botID = strings.TrimSpace(task.AssignedBotID)
+	}
+	if botID == "" {
+		botID = strings.TrimSpace(task.TargetBotID)
+	}
+	_, bot, _, err := m.resolveBotForTask(ctx, task.ProjectRoot, task.Type, botID)
+	if err != nil {
+		return nil, err
+	}
+	if bot == nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: fmt.Sprintf("bot %q is no longer configured", botID)}
+	}
+	trustStatus, enabled := m.trustStateForBot(ctx, *bot)
+	if trustStatus != TrustStatusTrusted || !enabled {
+		return nil, &protocol.RPCError{Code: protocol.ErrUnauthorized, Message: fmt.Sprintf("bot %q is not trusted/enabled; activate trust before resuming", bot.ID)}
+	}
+	eff, err := ResolveEffectivePolicy(m.cfg, *bot, task.PermissionGrant, task.RuntimeOverride)
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+	}
+	if eff.CLI != prevRun.AgentType {
+		return nil, &protocol.RPCError{
+			Code:    protocol.ErrBadRequest,
+			Message: fmt.Sprintf("bot CLI changed from %q to %q; use Retry instead of Resume", prevRun.AgentType, eff.CLI),
+		}
+	}
+
+	workDir := ""
+	wtPath := ""
+	branchName := prevRun.BranchName
+	ephemeralDir := ""
+	switch eff.WorkspaceMode {
+	case WorkspaceWorktree:
+		if strings.TrimSpace(prevRun.WorktreePath) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "previous run had no worktree; use Retry instead"}
+		}
+		if err := m.validateResumableWorktree(prevRun.WorktreePath); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+		}
+		wtPath = prevRun.WorktreePath
+		workDir = wtPath
+	case WorkspaceNone:
+		ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
+		if err != nil {
+			return nil, fmt.Errorf("create ephemeral workspace: %w", err)
+		}
+		_ = os.Chmod(ephemeralDir, 0o700)
+		workDir = ephemeralDir
+	case WorkspaceReadOnly, WorkspaceDirect:
+		if task.ProjectRoot != "" {
+			if !m.isPathAllowed(task.ProjectRoot) {
+				return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project_root outside allowed_roots"}
+			}
+			workDir = task.ProjectRoot
+		} else {
+			ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
+			if err != nil {
+				return nil, fmt.Errorf("create ephemeral workspace: %w", err)
+			}
+			_ = os.Chmod(ephemeralDir, 0o700)
+			workDir = ephemeralDir
+		}
+	}
+
+	if task.ActiveRunID != "" {
+		m.abortActiveRun(ctx, task.ActiveRunID, RunStatusCancelled, "superseded by resume")
+	}
+	updatedTask, newRun, err := m.store.StartResumedRun(ctx, task.ID, bot.ID, eff.CLI, prevRun.SessionID, wtPath, branchName)
+	if err != nil {
+		if ephemeralDir != "" {
+			_ = os.RemoveAll(ephemeralDir)
+		}
+		if errors.Is(err, ErrConflict) {
+			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task is currently running"}
+		}
+		return nil, mapStoreErr(err)
+	}
+	_ = m.store.CancelStagedChildren(ctx, task.ID)
+	_ = m.store.ExpireOpenAsksForTask(ctx, task.ID)
+
+	token := mintRunToken()
+	tokenFile, err := m.writeRunTokenFile(newRun.ID, token)
+	if err != nil {
+		if ephemeralDir != "" {
+			_ = os.RemoveAll(ephemeralDir)
+		}
+		_ = m.store.FinishRun(ctx, newRun.ID, RunStatusFailed, err.Error())
+		_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusFailed)
+		return nil, err
+	}
+
+	allowedEmits := make(map[string]bool, len(bot.Emits))
+	for _, e := range bot.Emits {
+		allowedEmits[e] = true
+	}
+	maxHops := bot.Budget.MaxHops
+	if maxHops <= 0 {
+		maxHops = defaultMaxHops
+	}
+
+	runCtx, cancelTimeout := context.WithTimeout(m.baseCtx, time.Duration(eff.TimeoutSec)*time.Second)
+	rc := &RunTokenContext{
+		Token:              token,
+		TokenFile:          tokenFile,
+		EphemeralDir:       ephemeralDir,
+		RunID:              newRun.ID,
+		TaskID:             updatedTask.ID,
+		BotID:              bot.ID,
+		ScopeRoot:          bot.ScopeRoot,
+		RootID:             updatedTask.RootID,
+		HopCount:           updatedTask.HopCount,
+		MaxHops:            maxHops,
+		CanEmit:            eff.EmitTasks,
+		AllowedEmits:       allowedEmits,
+		CanNotify:          eff.NotifyOwner,
+		WorkDir:            workDir,
+		ProjectRoot:        updatedTask.ProjectRoot,
+		BranchName:         branchName,
+		CLI:                eff.CLI,
+		SessionID:          prevRun.SessionID,
+		State:              runStateActive,
+		GateCommands:       append([]CommandGateSpec(nil), bot.Gates.Commands...),
+		ApprovalOnComplete: eff.ApprovalOnComplete,
+		MaxRetries:         bot.Budget.MaxRetries,
+		Attempt:            newRun.Attempt,
+		CancelTimeout:      cancelTimeout,
+	}
+
+	sKey := runtime.SessionKey{AgentType: eff.CLI, SessionID: prevRun.SessionID}
+	m.mu.Lock()
+	m.tokens[token] = rc
+	m.runsByID[newRun.ID] = rc
+	m.runsBySession[sKey] = rc
+	m.mu.Unlock()
+
+	patch := runtime.ConfigPatch{}
+	if eff.CLIPermission == "full-access" {
+		v := "full-access"
+		patch.PermissionMode = &v
+	} else {
+		v := "default"
+		patch.PermissionMode = &v
+	}
+	if eff.Model != "" {
+		v := eff.Model
+		patch.Model = &v
+	}
+	if eff.Effort != "" {
+		v := eff.Effort
+		patch.Effort = &v
+	}
+	if eff.AgentMode != "" {
+		v := eff.AgentMode
+		patch.AgentMode = &v
+	}
+
+	resumePrompt := m.buildResumePrompt(*updatedTask, *newRun, *prevRun, rc, note)
+	if rpcErr := m.rt.SendPrompt(runCtx, eff.CLI, prevRun.SessionID, workDir, runtime.PromptInput{Text: resumePrompt}, patch); rpcErr != nil {
+		m.revokeRun(newRun.ID, false)
+		_ = m.store.FinishRun(ctx, newRun.ID, RunStatusFailed, "resume SendPrompt failed: "+rpcErr.Message)
+		_ = m.store.UpdateTaskStatus(ctx, updatedTask.ID, TaskStatusFailed)
+		_, _ = m.store.AppendEvent(ctx, TaskEvent{
+			TaskID:  updatedTask.ID,
+			RunID:   newRun.ID,
+			Kind:    "error",
+			Summary: "In-place resume failed: " + truncateUTF8(rpcErr.Message, 240),
+		})
+		if failedTask, getErr := m.store.GetTask(ctx, updatedTask.ID); getErr == nil {
+			m.emitTaskUpdated(*failedTask)
+		}
+		return nil, rpcErr
+	}
+
+	_, _ = m.store.AppendEvent(ctx, TaskEvent{
+		TaskID:  updatedTask.ID,
+		RunID:   newRun.ID,
+		Kind:    "lifecycle",
+		Summary: fmt.Sprintf("Resumed in-place (attempt %d, session %s)", newRun.Attempt, prevRun.SessionID),
+	})
+	m.emitTaskUpdated(*updatedTask)
+
+	// Watchdog for resumed run timeout.
+	botCopy := *bot
+	taskCopy := *updatedTask
+	runCopy := *newRun
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		<-runCtx.Done()
+		m.mu.Lock()
+		active := m.runsByID[runCopy.ID] == rc && rc.State != runStateClosed
+		m.mu.Unlock()
+		if active && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			m.abortActiveRun(m.baseCtx, runCopy.ID, RunStatusFailed, "run timed out")
+			m.failRunAndMaybeRetry(m.baseCtx, taskCopy, runCopy, botCopy, fmt.Sprintf("run exceeded timeout (%ds)", eff.TimeoutSec))
+		}
+	}()
+
+	return updatedTask, nil
+}
+
+func (m *Manager) validateResumableWorktree(wtPath string) error {
+	cleanWT := filepath.Clean(strings.TrimSpace(wtPath))
+	if cleanWT == "" || !filepath.IsAbs(cleanWT) {
+		return errors.New("previous worktree path is invalid; use Retry instead")
+	}
+	info, err := os.Lstat(cleanWT)
+	if err != nil {
+		return errors.New("previous worktree no longer exists on disk; use Retry to provision a fresh worktree")
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return errors.New("previous worktree path is not a regular directory; use Retry instead")
+	}
+	if strings.TrimSpace(m.opts.WorktreeDir) != "" {
+		baseReal, errB := filepath.EvalSymlinks(m.opts.WorktreeDir)
+		wtReal, errW := filepath.EvalSymlinks(cleanWT)
+		if errB != nil || errW != nil {
+			return errors.New("previous worktree path cannot be resolved safely; use Retry instead")
+		}
+		baseReal = filepath.Clean(baseReal)
+		wtReal = filepath.Clean(wtReal)
+		if wtReal != baseReal && !strings.HasPrefix(wtReal, baseReal+string(filepath.Separator)) {
+			return errors.New("previous worktree is outside managed worktree directory; use Retry instead")
+		}
+	}
+	return nil
+}
+
+func (m *Manager) buildResumePrompt(task Task, run, prevRun TaskRun, rc *RunTokenContext, note string) string {
+	var b strings.Builder
+	b.WriteString("Your previous attempt was interrupted and is now being RESUMED IN-PLACE in the same session and workspace.\n\n")
+	fmt.Fprintf(&b, "- Task ID: `%s` (Attempt: %d)\n", task.ID, run.Attempt)
+	fmt.Fprintf(&b, "- Working Directory: `%s`\n", rc.WorkDir)
+	if rc.BranchName != "" {
+		fmt.Fprintf(&b, "- Existing Branch: `%s`\n", rc.BranchName)
+	}
+	if strings.TrimSpace(prevRun.ErrorMsg) != "" {
+		fmt.Fprintf(&b, "- Previous Interruption: %s\n", truncateUTF8(strings.TrimSpace(prevRun.ErrorMsg), 300))
+	}
+	if strings.TrimSpace(note) != "" {
+		fmt.Fprintf(&b, "- Resume Note: %s\n", truncateUTF8(strings.TrimSpace(note), 600))
+	}
+	b.WriteString("\nInstructions:\n")
+	b.WriteString("1. Inspect existing files / git status in the workspace first so you build on already completed work instead of redoing it.\n")
+	b.WriteString("2. Any previously staged downstream emits were cleared on interruption; re-emit downstream tasks if still needed.\n")
+	prefix := m.runCLIPrefix(rc.TokenFile)
+	fmt.Fprintf(&b, "3. Use this refreshed run CLI prefix (your previous run token expired):\n   - Progress: `%s task progress --message \"...\"`\n", prefix)
+	if rc.CanEmit {
+		fmt.Fprintf(&b, "   - Emit: `%s task emit --type <type> --title \"...\"`\n", prefix)
+	}
+	fmt.Fprintf(&b, "   - Ask Human: `%s task ask --prompt \"...\"`\n", prefix)
+	fmt.Fprintf(&b, "   - Complete (required): `%s task complete --summary \"...\"`\n", prefix)
+	return b.String()
+}
+
+// ResolveAsk processes an Owner's signed resolution on a Needs You Ask.
+func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskRequest, resolvedBy string) (*Task, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	ask, err := m.store.ResolveAsk(ctx, req.AskID, resolvedBy, map[string]any{
+		"decision": req.Decision,
+		"note":     req.Note,
+	})
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	task, err := m.store.GetTask(ctx, ask.TaskID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+
+	_, _ = m.store.AppendEvent(ctx, TaskEvent{
+		TaskID:  task.ID,
+		RunID:   ask.RunID,
+		Kind:    "ask",
+		Summary: fmt.Sprintf("Owner resolved %s: %s", ask.Kind, req.Decision),
+		Detail:  map[string]any{"decision": req.Decision, "note": req.Note},
+	})
+
+	switch ask.Kind {
+	case AskKindApprovalStart:
+		if req.Decision == "approve" {
+			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
+			m.triggerSchedule()
+		} else {
+			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusCancelled)
+		}
+	case AskKindApprovalComplete:
+		if req.Decision == "approve" {
+			summary, _ := ask.Context["summary"].(string)
+			delivs := map[string]string{}
+			if rawD, ok := ask.Context["deliverables"].(map[string]any); ok {
+				for k, v := range rawD {
+					if s, ok := v.(string); ok {
+						delivs[k] = s
+					}
+				}
+			}
+			m.finalizeTaskCompleted(ctx, task.ID, ask.RunID, TaskStatusNeedsYou, summary, delivs)
+		} else if req.Decision == "cancel" {
+			_ = m.store.CancelStagedChildren(ctx, task.ID)
+			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusCancelled)
+		} else {
+			_ = m.store.CancelStagedChildren(ctx, task.ID)
+			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
+			m.triggerSchedule()
+		}
+	case AskKindBotQuestion:
+		if req.Decision == "cancel" {
+			return m.CancelTask(ctx, task.ID, req.Note)
+		}
+		m.mu.Lock()
+		rc := m.runsByID[ask.RunID]
+		var sessID, cli, workDir, tokenFile string
+		if rc != nil && rc.State == runStateActive {
+			if req.Decision == "approve" {
+				// If this question was a hop-limit escalation, grant +2 extra hops.
+				if _, isHop := ask.Context["hop_limit"]; isHop {
+					rc.MaxHops += 2
+				}
+			}
+			sessID = rc.SessionID
+			cli = rc.CLI
+			workDir = rc.WorkDir
+			tokenFile = rc.TokenFile
+		}
+		m.mu.Unlock()
+
+		if sessID != "" && m.rt != nil {
+			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusRunning)
+			replyText := fmt.Sprintf("Owner replied to your ask (%s): decision=%s\n%s\nPlease continue and finalize with `%s task complete --summary \"...\"`.",
+				ask.Prompt, req.Decision, req.Note, m.runCLIPrefix(tokenFile))
+			_ = m.rt.SendPrompt(ctx, cli, sessID, workDir, runtime.PromptInput{Text: replyText}, runtime.ConfigPatch{})
+		} else {
+			_ = m.store.CancelStagedChildren(ctx, task.ID)
+			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
+			m.triggerSchedule()
+		}
+	case AskKindGateExhausted:
+		if req.Decision == "approve" || req.Decision == "retry" {
+			_ = m.store.CancelStagedChildren(ctx, task.ID)
+			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
+			m.triggerSchedule()
+		} else {
+			_ = m.store.CancelStagedChildren(ctx, task.ID)
+			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusCancelled)
+		}
+	case AskKindHumanFinish:
+		if req.Decision == "approve" || req.Decision == "acknowledge" {
+			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusCompleted)
+		} else {
+			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusCancelled)
+		}
+		if updatedFinish, getErr := m.store.GetTask(ctx, task.ID); getErr == nil {
+			m.emitTaskUpdated(*updatedFinish)
+			m.checkRootChainCompletion(ctx, updatedFinish.RootID)
+		}
+	default:
+		if req.Decision == "approve" {
+			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
+			m.triggerSchedule()
+		}
+	}
+
+	updated, _ := m.store.GetTask(ctx, task.ID)
+	if updated != nil {
+		m.emitTaskUpdated(*updated)
+	}
+	return updated, nil
+}
+
+// --- Scheduler & Execution ---
+
+func (m *Manager) scheduleOnce(ctx context.Context) {
+	if m.isReadOnly() || m.rt == nil {
+		return
+	}
+	scopes := m.collectScopes(ctx)
+
+	// Load global registry once so global bots can also serve project scopes lacking a local acceptor.
+	globalReg, _ := m.loadRegistryForScope("")
+	var globalRep ValidationReport
+	if globalReg != nil {
+		globalRep = ValidateRegistry(globalReg, m.cfg)
+	}
+
+	for _, sc := range scopes {
+		reg, err := m.loadRegistryForScope(sc)
+		if err != nil {
+			continue
+		}
+		rep := ValidateRegistry(reg, m.cfg)
+		localAccepts := make(map[string]bool)
+		for _, b := range reg.Bots {
+			for _, a := range b.Accepts {
+				localAccepts[a] = true
+			}
+		}
+
+		// 1. Schedule scope-local bots.
+		m.scheduleRegistryForScope(ctx, sc, sc == "", reg, rep, nil)
+
+		// 2. For project scopes, let trusted global bots claim task types not accepted by any local project bot.
+		if sc != "" && globalReg != nil && len(globalReg.Bots) > 0 {
+			m.scheduleRegistryForScope(ctx, sc, true, globalReg, globalRep, localAccepts)
+		}
+	}
+}
+
+func (m *Manager) scheduleRegistryForScope(
+	ctx context.Context,
+	taskScope string,
+	isGlobalBot bool,
+	reg *ScopeRegistry,
+	rep ValidationReport,
+	excludeTypes map[string]bool,
+) {
+	botIDs := make([]string, 0, len(reg.Bots))
+	for id := range reg.Bots {
+		botIDs = append(botIDs, id)
+	}
+	sort.Strings(botIDs)
+
+	for _, id := range botIDs {
+		bot := reg.Bots[id]
+		if rep.BotErrs[id] != "" {
+			continue
+		}
+		trustStatus, enabled := m.trustStateForBot(ctx, bot)
+		if trustStatus != TrustStatusTrusted {
+			if trustStatus == TrustStatusModified {
+				m.notifyModifiedBot(ctx, bot)
+			}
+			continue
+		}
+		if !enabled {
+			continue
+		}
+
+		accepts := bot.Accepts
+		if len(excludeTypes) > 0 {
+			filtered := make([]string, 0, len(bot.Accepts))
+			for _, a := range bot.Accepts {
+				if !excludeTypes[a] {
+					filtered = append(filtered, a)
+				}
+			}
+			accepts = filtered
+		}
+		if len(accepts) == 0 {
+			continue
+		}
+
+		var recentRuns int
+		if bot.Budget.RateLimitPerHr > 0 {
+			since := m.nowFunc().Add(-1 * time.Hour).Unix()
+			recentRuns, _ = m.store.CountBotTasksSince(ctx, bot.ID, bot.ScopeRoot, since)
+		}
+
+		for {
+			if bot.Budget.RateLimitPerHr > 0 && recentRuns >= bot.Budget.RateLimitPerHr {
+				break
+			}
+			task, run, err := m.store.ClaimNextReady(
+				ctx,
+				taskScope,
+				isGlobalBot,
+				bot.ID,
+				reg.BotGroup[bot.ID],
+				accepts,
+				bot.Budget.EffectiveConcurrency(),
+			)
+			if err != nil || task == nil || run == nil {
+				break
+			}
+			recentRuns++
+			m.wg.Add(1)
+			go func(t Task, r TaskRun, b BotSpec, registry *ScopeRegistry) {
+				defer m.wg.Done()
+				m.launchRun(m.baseCtx, t, r, b, registry)
+			}(*task, *run, bot, reg)
+		}
+	}
+}
+
+func (m *Manager) notifyModifiedBot(ctx context.Context, bot BotSpec) {
+	key := bot.ScopeRoot + "|" + bot.ID
+	m.mu.Lock()
+	if m.untrustedAlert[key] == bot.ConfigHash {
+		m.mu.Unlock()
+		return
+	}
+	m.untrustedAlert[key] = bot.ConfigHash
+	m.mu.Unlock()
+
+	m.emitEvent(protocol.EventBotRegistryUpdated, map[string]any{
+		"scope_root":   bot.ScopeRoot,
+		"bot_id":       bot.ID,
+		"trust_status": TrustStatusModified,
+	})
+}
+
+func (m *Manager) runCLIPrefix(tokenFile string) string {
+	sock := m.opts.RunSockPath
+	if sock == "" {
+		sock = m.opts.SockPath
+	}
+	sockFlag := ""
+	if sock != "" {
+		sockFlag = fmt.Sprintf(" --sock %q", sock)
+	}
+	return fmt.Sprintf("actrl%s --token-file %q", sockFlag, tokenFile)
+}
+
+func (m *Manager) writeRunTokenFile(runID, token string) (string, error) {
+	dir := m.opts.TokenDir
+	if dir == "" {
+		tmpDir, err := os.MkdirTemp("", "actrl-tokens-*")
+		if err != nil {
+			return "", err
+		}
+		dir = tmpDir
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(dir, 0o700)
+	relName := sanitizeSlug(runID) + ".tok"
+	if _, err := writeFileNoSymlink(dir, relName, []byte(token+"\n"), true); err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, relName), nil
+}
+
+// cleanupStaleTokenFiles removes any leftover *.tok files in TokenDir left behind by a prior crash/SIGKILL.
+func (m *Manager) cleanupStaleTokenFiles() {
+	dir := strings.TrimSpace(m.opts.TokenDir)
+	if dir == "" {
+		return
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tok") {
+			continue
+		}
+		full := filepath.Join(dir, entry.Name())
+		if fi, statErr := os.Lstat(full); statErr == nil && fi.Mode().IsRegular() {
+			_ = os.Remove(full)
+		}
+	}
+}
+
+func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot BotSpec, reg *ScopeRegistry) {
+	eff, err := ResolveEffectivePolicy(m.cfg, bot, task.PermissionGrant, task.RuntimeOverride)
+	if err != nil {
+		m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("policy error: %v", err))
+		return
+	}
+
+	token := mintRunToken()
+	tokenFile, err := m.writeRunTokenFile(run.ID, token)
+	if err != nil {
+		m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("mint run token file: %v", err))
+		return
+	}
+
+	allowedEmits := make(map[string]bool, len(bot.Emits))
+	for _, e := range bot.Emits {
+		allowedEmits[e] = true
+	}
+	maxHops := bot.Budget.MaxHops
+	if maxHops <= 0 {
+		maxHops = defaultMaxHops
+	}
+
+	runCtx, cancelTimeout := context.WithTimeout(ctx, time.Duration(eff.TimeoutSec)*time.Second)
+	rc := &RunTokenContext{
+		Token:              token,
+		TokenFile:          tokenFile,
+		RunID:              run.ID,
+		TaskID:             task.ID,
+		BotID:              bot.ID,
+		ScopeRoot:          bot.ScopeRoot,
+		RootID:             task.RootID,
+		HopCount:           task.HopCount,
+		MaxHops:            maxHops,
+		CanEmit:            eff.EmitTasks,
+		AllowedEmits:       allowedEmits,
+		CanNotify:          eff.NotifyOwner,
+		ProjectRoot:        task.ProjectRoot,
+		CLI:                eff.CLI,
+		State:              runStateActive,
+		GateCommands:       append([]CommandGateSpec(nil), bot.Gates.Commands...),
+		ApprovalOnComplete: eff.ApprovalOnComplete,
+		MaxRetries:         bot.Budget.MaxRetries,
+		Attempt:            run.Attempt,
+		CancelTimeout:      cancelTimeout,
+	}
+
+	// Register run BEFORE provisioning worktree so CancelTask/ModeReadOnly can always find & abort it.
+	m.mu.Lock()
+	m.tokens[token] = rc
+	m.runsByID[run.ID] = rc
+	m.mu.Unlock()
+
+	workDir := ""
+	branchName := ""
+	wtPath := ""
+	ephemeralDir := ""
+
+	switch eff.WorkspaceMode {
+	case WorkspaceWorktree:
+		if task.ProjectRoot == "" {
+			m.failRunAndMaybeRetry(ctx, task, run, bot, "worktree mode requires a git project_root")
+			return
+		}
+		baseBranch := "HEAD"
+		if b, ok := task.Fields["base_branch"].(string); ok && strings.TrimSpace(b) != "" {
+			baseBranch = strings.TrimSpace(b)
+		}
+		wtSlug := task.ID
+		if run.Attempt > 1 {
+			wtSlug = fmt.Sprintf("%s-a%d", task.ID, run.Attempt)
+		}
+		wtPath, branchName, err = m.wt.Provision(runCtx, task.ProjectRoot, bot.ID, wtSlug, baseBranch, bot.Workspace.SharedPaths)
+		if err != nil {
+			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("worktree provision failed: %v", err))
+			return
+		}
+		workDir = wtPath
+		_, _ = m.store.AppendEvent(ctx, TaskEvent{
+			TaskID:  task.ID,
+			RunID:   run.ID,
+			Kind:    "lifecycle",
+			Summary: fmt.Sprintf("Worktree provisioned on branch %s", branchName),
+			Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName},
+		})
+	case WorkspaceNone:
+		// Never expose ~/.actrl as workspace; use an isolated empty ephemeral sandbox directory.
+		ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
+		if err != nil {
+			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("create ephemeral workspace: %v", err))
+			return
+		}
+		_ = os.Chmod(ephemeralDir, 0o700)
+		workDir = ephemeralDir
+	case WorkspaceReadOnly, WorkspaceDirect:
+		if task.ProjectRoot != "" {
+			if !m.isPathAllowed(task.ProjectRoot) {
+				m.failRunAndMaybeRetry(ctx, task, run, bot, "project_root outside allowed_roots")
+				return
+			}
+			workDir = task.ProjectRoot
+		} else {
+			ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
+			if err != nil {
+				m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("create ephemeral workspace: %v", err))
+				return
+			}
+			_ = os.Chmod(ephemeralDir, 0o700)
+			workDir = ephemeralDir
+		}
+	}
+
+	m.mu.Lock()
+	stillActive := m.runsByID[run.ID] == rc && rc.State == runStateActive
+	if stillActive {
+		rc.WorkDir = workDir
+		rc.BranchName = branchName
+		rc.EphemeralDir = ephemeralDir
+	}
+	m.mu.Unlock()
+
+	if !stillActive || m.isReadOnly() {
+		if ephemeralDir != "" {
+			_ = os.RemoveAll(ephemeralDir)
+		}
+		m.revokeRun(run.ID, true)
+		return
+	}
+
+	_, _ = m.store.AppendEvent(ctx, TaskEvent{
+		TaskID:  task.ID,
+		RunID:   run.ID,
+		Kind:    "lifecycle",
+		Summary: fmt.Sprintf("Claimed by %s (%s, attempt %d)", bot.ID, eff.CLI, run.Attempt),
+	})
+
+	preamble := m.buildBotPreamble(task, run, bot, reg, rc)
+	patch := runtime.ConfigPatch{}
+	// Map bot.yaml cli_permission into runtime.Manager's accepted PermissionMode values ("default" | "full-access").
+	if eff.CLIPermission == "full-access" {
+		v := "full-access"
+		patch.PermissionMode = &v
+	} else {
+		v := "default"
+		patch.PermissionMode = &v
+	}
+	if eff.Model != "" {
+		v := eff.Model
+		patch.Model = &v
+	}
+	if eff.Effort != "" {
+		v := eff.Effort
+		patch.Effort = &v
+	}
+	if eff.AgentMode != "" {
+		v := eff.AgentMode
+		patch.AgentMode = &v
+	}
+
+	sessionID, _, rpcErr := m.rt.CreateSession(runCtx, eff.CLI, workDir, runtime.PromptInput{Text: preamble}, patch)
+	if rpcErr != nil {
+		m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("runtime CreateSession failed: %s", rpcErr.Message))
+		return
+	}
+
+	sKey := runtime.SessionKey{AgentType: eff.CLI, SessionID: sessionID}
+	m.mu.Lock()
+	if m.runsByID[run.ID] != rc || rc.State == runStateClosed {
+		m.mu.Unlock()
+		// Run was cancelled or completed while CreateSession was in flight: close orphan session immediately.
+		m.rt.CloseSession(m.baseCtx, eff.CLI, sessionID)
+		return
+	}
+	rc.SessionID = sessionID
+	m.runsBySession[sKey] = rc
+	m.mu.Unlock()
+
+	_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, sessionID, wtPath, branchName)
+	_ = m.store.UpdateTaskRunBinding(ctx, task.ID, run.ID, sessionID, branchName, eff.CLI)
+
+	if updated, err := m.store.GetTask(ctx, task.ID); err == nil {
+		m.emitTaskUpdated(*updated)
+	}
+
+	// Watchdog for run timeout.
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		<-runCtx.Done()
+		m.mu.Lock()
+		active := m.runsByID[run.ID] == rc && rc.State != runStateClosed
+		m.mu.Unlock()
+		if active && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			m.abortActiveRun(m.baseCtx, run.ID, RunStatusFailed, "run timed out")
+			m.failRunAndMaybeRetry(m.baseCtx, task, run, bot, fmt.Sprintf("run exceeded timeout (%ds)", eff.TimeoutSec))
+		}
+	}()
+}
+
+func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *ScopeRegistry, rc *RunTokenContext) string {
+	var b strings.Builder
+	b.WriteString("You are operating as an autonomous ACtrls Bot.\n\n")
+	if strings.TrimSpace(bot.SoulMD) != "" {
+		b.WriteString("## Bot Role & Instructions (SOUL.md)\n")
+		b.WriteString(strings.TrimSpace(bot.SoulMD))
+		b.WriteString("\n\n")
+	}
+	b.WriteString("## Task Assignment\n")
+	fmt.Fprintf(&b, "- Task ID: `%s` (Root: `%s`, Hop: %d, Attempt: %d)\n", task.ID, task.RootID, task.HopCount, run.Attempt)
+	fmt.Fprintf(&b, "- Type: `%s`\n", task.Type)
+	fmt.Fprintf(&b, "- Title: %s\n", task.Title)
+	if task.ProjectRoot != "" {
+		fmt.Fprintf(&b, "- Project Root: `%s`\n", task.ProjectRoot)
+	}
+	if rc.WorkDir != "" {
+		fmt.Fprintf(&b, "- Working Directory: `%s`\n", rc.WorkDir)
+	}
+	if rc.BranchName != "" {
+		fmt.Fprintf(&b, "- Isolated Branch: `%s`\n", rc.BranchName)
+	}
+	if bot.MemoryPath != "" {
+		fmt.Fprintf(&b, "- Persistent Memory File: `%s`\n", bot.MemoryPath)
+	}
+	if len(task.Fields) > 0 {
+		fb, _ := json.MarshalIndent(task.Fields, "", "  ")
+		b.WriteString("- Structured Fields:\n```json\n")
+		b.Write(fb)
+		b.WriteString("\n```\n")
+	}
+	if strings.TrimSpace(task.BodyMD) != "" {
+		b.WriteString("\n### Task Specification\n")
+		b.WriteString(task.BodyMD)
+		b.WriteString("\n")
+	}
+
+	if run.Attempt > 1 {
+		if evs, err := m.store.ListEvents(context.Background(), task.ID, 50); err == nil {
+			var failNotes []string
+			for _, ev := range evs {
+				if ev.Kind == "gate" || ev.Kind == "error" || ev.Kind == "ask" {
+					failNotes = append(failNotes, fmt.Sprintf("- [%s] %s", ev.Kind, ev.Summary))
+				}
+			}
+			if len(failNotes) > 0 {
+				b.WriteString("\n### Prior Attempt Feedback\n")
+				b.WriteString(strings.Join(failNotes, "\n"))
+				b.WriteString("\n")
+			}
+		}
+	}
+
+	b.WriteString("\n## ACtrls Task Control CLI (Mandatory Protocol)\n")
+	prefix := m.runCLIPrefix(rc.TokenFile)
+	fmt.Fprintf(&b, "- Report milestone: `%s task progress --message \"...\"`\n", prefix)
+	if rc.CanEmit && len(bot.Emits) > 0 {
+		fmt.Fprintf(&b, "- Stage downstream task (allowed types: %s): `%s task emit --type <type> --title \"...\" [--field k=v] [--body \"...\"]`\n",
+			strings.Join(bot.Emits, ", "), prefix)
+		if reg != nil {
+			for _, et := range bot.Emits {
+				if spec, ok := reg.TaskTypes[et]; ok && len(spec.Fields) > 0 {
+					var fnames []string
+					for fn, fs := range spec.Fields {
+						reqMark := ""
+						if fs.Required {
+							reqMark = " (required)"
+						}
+						fnames = append(fnames, fmt.Sprintf("%s:%s%s", fn, fs.Type, reqMark))
+					}
+					sort.Strings(fnames)
+					fmt.Fprintf(&b, "  - `%s` fields: %s\n", et, strings.Join(fnames, ", "))
+				}
+			}
+		}
+	}
+	fmt.Fprintf(&b, "- Ask Owner / escalate blocker: `%s task ask --prompt \"...\" --option \"Approve\" --option \"Reject\"`\n", prefix)
+	fmt.Fprintf(&b, "- Complete task (REQUIRED when done): `%s task complete --summary \"...\" [--deliverable key=val]`\n", prefix)
+	return b.String()
+}
+
+// --- Bot Run Token APIs (invoked by restricted Run UDS server) ---
+
+func (m *Manager) LookupRunToken(token string) (*RunTokenContext, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rc, ok := m.tokens[token]
+	if !ok || rc.State == runStateClosed {
+		return nil, false
+	}
+	return rc, true
+}
+
+func (m *Manager) RecordProgress(ctx context.Context, rc *RunTokenContext, message string) error {
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	active := rc.State == runStateActive
+	m.mu.Unlock()
+	if !active {
+		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "run is no longer active"}
+	}
+	ev, err := m.store.AppendEvent(ctx, TaskEvent{
+		TaskID:  rc.TaskID,
+		RunID:   rc.RunID,
+		Kind:    "lifecycle",
+		Summary: strings.TrimSpace(message),
+	})
+	if err != nil {
+		return err
+	}
+	m.emitEvent(protocol.EventTaskEventAppended, ev)
+	return nil
+}
+
+func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protocol.CreateTaskRequest) (*Task, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	state := rc.State
+	maxHops := rc.MaxHops
+	m.mu.Unlock()
+	if state != runStateActive {
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "cannot emit after task completion started"}
+	}
+	if !rc.CanEmit {
+		return nil, &protocol.RPCError{Code: protocol.ErrUnauthorized, Message: "this bot run is not permitted to emit downstream tasks"}
+	}
+	targetType := strings.TrimSpace(req.Type)
+	if !rc.AllowedEmits[targetType] {
+		return nil, &protocol.RPCError{Code: protocol.ErrUnauthorized, Message: fmt.Sprintf("bot %q is not allowed to emit task type %q", rc.BotID, targetType)}
+	}
+	nextHop := rc.HopCount + 1
+	if maxHops > 0 && nextHop > maxHops {
+		ask, _ := m.store.CreateAsk(ctx, TaskAsk{
+			TaskID:  rc.TaskID,
+			RunID:   rc.RunID,
+			Kind:    AskKindBotQuestion,
+			Prompt:  fmt.Sprintf("Max hop limit (%d) reached while emitting %q (%s). Approve continuing?", maxHops, req.Title, targetType),
+			Options: []string{"Approve", "Cancel"},
+			Context: map[string]any{"hop_limit": maxHops, "target_type": targetType},
+		})
+		_ = m.store.UpdateTaskStatus(ctx, rc.TaskID, TaskStatusNeedsYou)
+		if task, err := m.store.GetTask(ctx, rc.TaskID); err == nil {
+			m.emitTaskUpdated(*task)
+			if ask != nil {
+				m.emitAskOpened(*task, *ask, rc.CanNotify)
+			}
+		}
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("max_hops (%d) exceeded", maxHops)}
+	}
+
+	// Confine emitted child tasks strictly to the parent's project scope (prevent cross-project escape).
+	projRoot := rc.ProjectRoot
+	if strings.TrimSpace(req.ProjectRoot) != "" {
+		canon, _, err := CanonicalProjectRoot(req.ProjectRoot)
+		if err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+		}
+		if rc.ProjectRoot != "" && canon != rc.ProjectRoot {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "bot cannot emit tasks into a different project_root"}
+		}
+		if canon != "" && !m.isPathAllowed(canon) {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project_root outside allowed_roots"}
+		}
+		projRoot = canon
+	}
+
+	reg, childBot, _, err := m.resolveBotForTask(ctx, projRoot, targetType, req.TargetBotID)
+	if err != nil {
+		return nil, err
+	}
+	typeSpec, ok := reg.TaskTypes[targetType]
+	if !ok {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("unknown task type %q", targetType)}
+	}
+	fields, err := ValidateTaskFields(typeSpec, req.Fields)
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+	}
+	groupID := ""
+	targetBotID := strings.TrimSpace(req.TargetBotID)
+	if targetType == DefaultTaskTypeFinish {
+		targetBotID = HumanConsumerID
+		if parentTask, pErr := m.store.GetTask(ctx, rc.TaskID); pErr == nil && parentTask != nil {
+			groupID = parentTask.GroupID
+		}
+	} else if childBot != nil {
+		if _, err := ResolveEffectivePolicy(m.cfg, *childBot, req.PermissionGrant, req.RuntimeOverride); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+		}
+		groupID = reg.BotGroup[childBot.ID]
+	}
+
+	child, err := m.store.CreateTask(ctx, Task{
+		RootID:          rc.RootID,
+		ParentID:        rc.TaskID,
+		HopCount:        nextHop,
+		Type:            targetType,
+		Title:           strings.TrimSpace(req.Title),
+		ProjectRoot:     projRoot,
+		GroupID:         groupID,
+		TargetBotID:     targetBotID,
+		Status:          TaskStatusStaged,
+		Fields:          fields,
+		BodyMD:          req.BodyMD,
+		DependsOn:       req.DependsOn,
+		PermissionGrant: req.PermissionGrant,
+		RuntimeOverride: req.RuntimeOverride,
+		CreatedBy:       "bot:" + rc.BotID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	ev, _ := m.store.AppendEvent(ctx, TaskEvent{
+		TaskID:  rc.TaskID,
+		RunID:   rc.RunID,
+		Kind:    "emit",
+		Summary: fmt.Sprintf("Staged downstream task %s (%s): %s", child.ID, child.Type, child.Title),
+		Detail:  map[string]any{"child_task_id": child.ID, "child_type": child.Type},
+	})
+	if ev != nil {
+		m.emitEvent(protocol.EventTaskEventAppended, ev)
+	}
+	m.emitTaskUpdated(*child)
+	return child, nil
+}
+
+func (m *Manager) RaiseAsk(ctx context.Context, rc *RunTokenContext, prompt string, options []string) (*TaskAsk, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	active := rc.State == runStateActive
+	m.mu.Unlock()
+	if !active {
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "run is no longer active"}
+	}
+	if len(options) == 0 {
+		options = []string{"Approve", "Reject"}
+	}
+	ask, err := m.store.CreateAsk(ctx, TaskAsk{
+		TaskID:  rc.TaskID,
+		RunID:   rc.RunID,
+		Kind:    AskKindBotQuestion,
+		Prompt:  strings.TrimSpace(prompt),
+		Options: options,
+		Context: map[string]any{"bot_id": rc.BotID, "branch": rc.BranchName},
+	})
+	if err != nil {
+		return nil, err
+	}
+	_ = m.store.UpdateTaskStatus(ctx, rc.TaskID, TaskStatusNeedsYou)
+	_, _ = m.store.AppendEvent(ctx, TaskEvent{
+		TaskID:  rc.TaskID,
+		RunID:   rc.RunID,
+		Kind:    "ask",
+		Summary: fmt.Sprintf("Needs You: %s", truncateUTF8(prompt, 160)),
+		Detail:  map[string]any{"ask_id": ask.ID},
+	})
+	if task, err := m.store.GetTask(ctx, rc.TaskID); err == nil {
+		m.emitTaskUpdated(*task)
+		m.emitAskOpened(*task, *ask, rc.CanNotify)
+	}
+	return ask, nil
+}
+
+// CompleteRun runs deterministic command gates under a manager-owned context (cancelled only by run abort/timeout),
+// rejects duplicate completion calls, and atomically transitions the task only if still in gate_checking.
+func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary string, deliverables map[string]string) (*Task, []GateResult, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, nil, err
+	}
+
+	// Atomically claim the single completing slot on this run.
+	gateCtx, gateCancel := context.WithCancel(m.baseCtx)
+	m.mu.Lock()
+	if rc.State != runStateActive {
+		m.mu.Unlock()
+		gateCancel()
+		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task completion already in progress or closed"}
+	}
+	rc.State = runStateCompleting
+	rc.GateCancel = gateCancel
+	workDir := rc.WorkDir
+	gates := append([]CommandGateSpec(nil), rc.GateCommands...)
+	m.mu.Unlock()
+	defer gateCancel()
+
+	task, err := m.store.GetTask(m.baseCtx, rc.TaskID)
+	if err != nil {
+		m.revokeRun(rc.RunID, true)
+		return nil, nil, mapStoreErr(err)
+	}
+	if task.Status == TaskStatusCancelled {
+		m.revokeRun(rc.RunID, true)
+		return task, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task was cancelled"}
+	}
+
+	_ = m.store.UpdateTaskStatus(m.baseCtx, task.ID, TaskStatusGateChecking)
+	if cur, err := m.store.GetTask(m.baseCtx, task.ID); err == nil {
+		m.emitTaskUpdated(*cur)
+	}
+
+	gateResults, allPassed := RunCommandGates(gateCtx, workDir, gates)
+	for _, gr := range gateResults {
+		state := "passed"
+		if !gr.Passed {
+			state = "failed"
+		}
+		ev, _ := m.store.AppendEvent(m.baseCtx, TaskEvent{
+			TaskID:  task.ID,
+			RunID:   rc.RunID,
+			Kind:    "gate",
+			Summary: fmt.Sprintf("Gate %q %s (exit=%d, %dms)", gr.Name, state, gr.ExitCode, gr.DurationMs),
+			Detail: map[string]any{
+				"cmd":         gr.Cmd,
+				"exit_code":   gr.ExitCode,
+				"duration_ms": gr.DurationMs,
+				"timed_out":   gr.TimedOut,
+				"output_tail": gr.OutputTail,
+			},
+		})
+		if ev != nil {
+			m.emitEvent(protocol.EventTaskEventAppended, ev)
+		}
+	}
+
+	// Re-check run state after gates finish: if cancelled/aborted mid-gate, do NOT overwrite cancelled status!
+	m.mu.Lock()
+	stillCompleting := m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting
+	m.mu.Unlock()
+	if !stillCompleting || m.isReadOnly() {
+		updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+		return updated, gateResults, nil
+	}
+
+	if !allPassed {
+		lastGate := gateResults[len(gateResults)-1]
+		reason := fmt.Sprintf("command gate %q failed (exit=%d): %s", lastGate.Name, lastGate.ExitCode, truncateUTF8(lastGate.OutputTail, 300))
+		m.revokeRun(rc.RunID, true)
+		_ = m.store.FinishRun(m.baseCtx, rc.RunID, RunStatusFailed, reason)
+		_ = m.store.CancelStagedChildren(m.baseCtx, task.ID)
+
+		if rc.Attempt <= rc.MaxRetries {
+			ok, _ := m.store.UpdateTaskResultIfStatus(m.baseCtx, task.ID, TaskStatusGateChecking, TaskStatusReady, "", nil)
+			if ok {
+				_, _ = m.store.AppendEvent(m.baseCtx, TaskEvent{
+					TaskID:  task.ID,
+					RunID:   rc.RunID,
+					Kind:    "lifecycle",
+					Summary: fmt.Sprintf("Auto-retrying task (attempt %d/%d) after gate failure", rc.Attempt+1, rc.MaxRetries+1),
+				})
+				updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+				if updated != nil {
+					m.emitTaskUpdated(*updated)
+				}
+				m.triggerSchedule()
+				return updated, gateResults, nil
+			}
+			updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+			return updated, gateResults, nil
+		}
+
+		ok, _ := m.store.UpdateTaskResultIfStatus(m.baseCtx, task.ID, TaskStatusGateChecking, TaskStatusNeedsYou, "", nil)
+		if ok {
+			ask, _ := m.store.CreateAsk(m.baseCtx, TaskAsk{
+				TaskID:  task.ID,
+				RunID:   rc.RunID,
+				Kind:    AskKindGateExhausted,
+				Prompt:  fmt.Sprintf("Task %q failed verification gate %q after %d attempts.", task.Title, lastGate.Name, rc.Attempt),
+				Options: []string{"Retry", "Cancel"},
+				Context: map[string]any{"gate": lastGate.Name, "output_tail": truncateUTF8(lastGate.OutputTail, 800)},
+			})
+			updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+			if updated != nil {
+				m.emitTaskUpdated(*updated)
+				if ask != nil {
+					m.emitAskOpened(*updated, *ask, rc.CanNotify)
+				}
+			}
+			return updated, gateResults, nil
+		}
+		updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+		return updated, gateResults, nil
+	}
+
+	if rc.ApprovalOnComplete {
+		m.revokeRun(rc.RunID, true)
+		_ = m.store.FinishRun(m.baseCtx, rc.RunID, RunStatusCompleted, "")
+		ok, _ := m.store.UpdateTaskResultIfStatus(m.baseCtx, task.ID, TaskStatusGateChecking, TaskStatusNeedsYou, summary, deliverables)
+		if ok {
+			ask, _ := m.store.CreateAsk(m.baseCtx, TaskAsk{
+				TaskID:  task.ID,
+				RunID:   rc.RunID,
+				Kind:    AskKindApprovalComplete,
+				Prompt:  fmt.Sprintf("Approve completion of %q?\n%s", task.Title, truncateUTF8(summary, 280)),
+				Options: []string{"Approve", "Reject", "Cancel"},
+				Context: map[string]any{
+					"summary":      summary,
+					"deliverables": deliverables,
+					"branch":       rc.BranchName,
+					"gates":        gateResults,
+				},
+			})
+			updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+			if updated != nil {
+				m.emitTaskUpdated(*updated)
+				if ask != nil {
+					m.emitAskOpened(*updated, *ask, rc.CanNotify)
+				}
+			}
+			return updated, gateResults, nil
+		}
+		updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+		return updated, gateResults, nil
+	}
+
+	m.finalizeTaskCompleted(m.baseCtx, task.ID, rc.RunID, TaskStatusGateChecking, summary, deliverables)
+	updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+	return updated, gateResults, nil
+}
+
+func (m *Manager) finalizeTaskCompleted(ctx context.Context, taskID, runID, expectedStatus, summary string, deliverables map[string]string) {
+	m.revokeRun(runID, true)
+	ok, err := m.store.UpdateTaskResultIfStatus(ctx, taskID, expectedStatus, TaskStatusCompleted, summary, deliverables)
+	if err != nil || !ok {
+		// Task was concurrently cancelled or transitioned elsewhere; do not overwrite or promote children.
+		return
+	}
+	_ = m.store.FinishRun(ctx, runID, RunStatusCompleted, "")
+	_, _ = m.store.AppendEvent(ctx, TaskEvent{
+		TaskID:  taskID,
+		RunID:   runID,
+		Kind:    "lifecycle",
+		Summary: "Task completed: " + truncateUTF8(summary, 240),
+	})
+
+	// Precompute child start-approval flags OUTSIDE SQLite write transaction (no git subprocess inside tx!).
+	stagedChildren, _ := m.store.ListStagedChildren(ctx, taskID)
+	statusMap := make(map[string]string, len(stagedChildren))
+	notifyMap := make(map[string]bool, len(stagedChildren))
+	finishSummaryMap := make(map[string]string)
+	for _, child := range stagedChildren {
+		if child.Type == DefaultTaskTypeFinish {
+			finishSummary := ""
+			if s, ok := child.Fields["summary"].(string); ok && strings.TrimSpace(s) != "" {
+				finishSummary = strings.TrimSpace(s)
+			} else if strings.TrimSpace(child.BodyMD) != "" {
+				finishSummary = strings.TrimSpace(child.BodyMD)
+			} else {
+				finishSummary = child.Title
+			}
+			delivs := map[string]string{}
+			if arts, ok := child.Fields["artifacts"].([]any); ok && len(arts) > 0 {
+				var lines []string
+				for _, a := range arts {
+					if s, ok := a.(string); ok && strings.TrimSpace(s) != "" {
+						lines = append(lines, strings.TrimSpace(s))
+					}
+				}
+				if len(lines) > 0 {
+					delivs["artifacts"] = strings.Join(lines, "\n")
+				}
+			} else if arts, ok := child.Fields["artifacts"].([]string); ok && len(arts) > 0 {
+				delivs["artifacts"] = strings.Join(arts, "\n")
+			}
+			// Populate assigned_bot_id="human" and summary BEFORE promoting status so readers never see partial state.
+			_ = m.store.UpdateTaskHumanDelivery(ctx, child.ID, HumanConsumerID, finishSummary, delivs)
+			finishSummaryMap[child.ID] = finishSummary
+			requiresAck, _ := child.Fields["requires_ack"].(bool)
+			if requiresAck {
+				statusMap[child.ID] = TaskStatusNeedsYou
+			} else {
+				statusMap[child.ID] = TaskStatusCompleted
+			}
+			notifyMap[child.ID] = true
+			continue
+		}
+		nextSt := TaskStatusReady
+		notify := true
+		if _, bot, _, err := m.resolveBotForTask(ctx, child.ProjectRoot, child.Type, child.TargetBotID); err == nil && bot != nil {
+			if eff, err := ResolveEffectivePolicy(m.cfg, *bot, child.PermissionGrant, child.RuntimeOverride); err == nil {
+				notify = eff.NotifyOwner
+				if eff.ApprovalOnStart {
+					nextSt = TaskStatusPendingApproval
+				}
+			}
+		}
+		statusMap[child.ID] = nextSt
+		notifyMap[child.ID] = notify
+	}
+
+	promoted, _ := m.store.PromoteStagedChildren(ctx, taskID, statusMap)
+	for _, ch := range promoted {
+		if ch.Type == DefaultTaskTypeFinish {
+			finishSummary := finishSummaryMap[ch.ID]
+			if finishSummary == "" {
+				finishSummary = ch.ResultSummary
+			}
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  ch.ID,
+				Kind:    "lifecycle",
+				Summary: "Delivered final handoff to Human: " + truncateUTF8(finishSummary, 200),
+			})
+			m.emitTaskUpdated(ch)
+			if ch.Status == TaskStatusNeedsYou {
+				ask, _ := m.store.CreateAsk(ctx, TaskAsk{
+					TaskID:  ch.ID,
+					Kind:    AskKindHumanFinish,
+					Prompt:  fmt.Sprintf("Final handoff ready for Human: %s", ch.Title),
+					Options: []string{"Acknowledge", "Close"},
+					Context: map[string]any{"summary": finishSummary},
+				})
+				if ask != nil {
+					m.emitAskOpened(ch, *ask, true)
+				}
+			}
+			continue
+		}
+		m.emitTaskUpdated(ch)
+		if ch.Status == TaskStatusPendingApproval {
+			ask, _ := m.store.CreateAsk(ctx, TaskAsk{
+				TaskID:  ch.ID,
+				Kind:    AskKindApprovalStart,
+				Prompt:  fmt.Sprintf("Approve starting downstream task %q (%s)?", ch.Title, ch.Type),
+				Options: []string{"Approve", "Cancel"},
+			})
+			if ask != nil {
+				m.emitAskOpened(ch, *ask, notifyMap[ch.ID])
+			}
+		}
+	}
+
+	if updated, err := m.store.GetTask(ctx, taskID); err == nil {
+		m.emitTaskUpdated(*updated)
+		m.checkRootChainCompletion(ctx, updated.RootID)
+	}
+	m.triggerSchedule()
+}
+
+func (m *Manager) checkRootChainCompletion(ctx context.Context, rootID string) {
+	chain, err := m.store.ListTasksByRoot(ctx, rootID)
+	if err != nil || len(chain) == 0 {
+		return
+	}
+	anyFailed := false
+	for _, t := range chain {
+		if !IsTerminalTaskStatus(t.Status) {
+			return
+		}
+		if t.Status == TaskStatusFailed {
+			anyFailed = true
+		}
+	}
+	root := chain[0]
+	status := TaskStatusCompleted
+	if anyFailed {
+		status = TaskStatusFailed
+	}
+
+	notify := true
+	if _, bot, _, err := m.resolveBotForTask(ctx, root.ProjectRoot, root.Type, root.AssignedBotID); err == nil && bot != nil {
+		notify = bot.Permissions.Actions.NotifyOwner
+	}
+
+	projName := ""
+	if root.ProjectRoot != "" {
+		projName = filepath.Base(root.ProjectRoot)
+	}
+	m.emitEvent(protocol.EventTaskChainCompleted, protocol.TaskChainCompletedEvent{
+		MachineID:   m.cfg.MachineID,
+		MachineName: m.cfg.MachineName,
+		ProjectName: projName,
+		RootID:      rootID,
+		Title:       root.Title,
+		Status:      status,
+		TaskCount:   len(chain),
+		Notify:      notify,
+	})
+}
+
+func (m *Manager) failRunAndMaybeRetry(ctx context.Context, task Task, run TaskRun, bot BotSpec, reason string) {
+	m.revokeRun(run.ID, true)
+	_ = m.store.FinishRun(ctx, run.ID, RunStatusFailed, reason)
+	_ = m.store.CancelStagedChildren(ctx, task.ID)
+	_, _ = m.store.AppendEvent(ctx, TaskEvent{
+		TaskID:  task.ID,
+		RunID:   run.ID,
+		Kind:    "error",
+		Summary: truncateUTF8(reason, 300),
+	})
+
+	if run.Attempt <= bot.Budget.MaxRetries {
+		_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
+		m.triggerSchedule()
+	} else {
+		_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusFailed)
+	}
+	if updated, err := m.store.GetTask(ctx, task.ID); err == nil {
+		m.emitTaskUpdated(*updated)
+	}
+}
+
+func (m *Manager) abortActiveRun(ctx context.Context, runID, runStatus, reason string) {
+	m.mu.Lock()
+	rc := m.runsByID[runID]
+	var cli, sessID string
+	var gateCancel context.CancelFunc
+	if rc != nil {
+		cli = rc.CLI
+		sessID = rc.SessionID
+		gateCancel = rc.GateCancel
+	}
+	m.mu.Unlock()
+
+	if gateCancel != nil {
+		gateCancel()
+	}
+	m.revokeRun(runID, false)
+	if sessID != "" && m.rt != nil {
+		_ = m.rt.CancelTurn(ctx, cli, sessID)
+		m.rt.CloseSession(ctx, cli, sessID)
+	}
+	_ = m.store.FinishRun(ctx, runID, runStatus, reason)
+}
+
+func (m *Manager) revokeRun(runID string, closeSession bool) {
+	m.mu.Lock()
+	rc := m.runsByID[runID]
+	var cli, sessID, tokFile, ephDir string
+	if rc != nil {
+		rc.State = runStateClosed
+		delete(m.runsByID, runID)
+		delete(m.tokens, rc.Token)
+		if rc.SessionID != "" {
+			delete(m.runsBySession, runtime.SessionKey{AgentType: rc.CLI, SessionID: rc.SessionID})
+			cli = rc.CLI
+			sessID = rc.SessionID
+		}
+		tokFile = rc.TokenFile
+		ephDir = rc.EphemeralDir
+		if rc.CancelTimeout != nil {
+			rc.CancelTimeout()
+		}
+		if rc.GateCancel != nil {
+			rc.GateCancel()
+		}
+	}
+	m.mu.Unlock()
+
+	if tokFile != "" {
+		_ = os.Remove(tokFile)
+	}
+	if ephDir != "" {
+		_ = os.RemoveAll(ephDir)
+	}
+	if closeSession && sessID != "" && m.rt != nil {
+		m.rt.CloseSession(m.baseCtx, cli, sessID)
+	}
+}
+
+// --- Runtime Listeners ---
+
+func (m *Manager) onRuntimeActivity(key runtime.SessionKey, act protocol.LiveActivity) {
+	m.mu.Lock()
+	rc := m.runsBySession[key]
+	if rc == nil || rc.State != runStateActive {
+		m.mu.Unlock()
+		return
+	}
+	label := strings.TrimSpace(act.Label)
+	if label == "" || act.Phase == "idle" || act.Phase == "thinking" {
+		m.mu.Unlock()
+		return
+	}
+	dedupKey := act.Phase + "|" + label
+	if rc.LastActivityKey == dedupKey {
+		m.mu.Unlock()
+		return
+	}
+	rc.LastActivityKey = dedupKey
+	taskID := rc.TaskID
+	runID := rc.RunID
+	m.mu.Unlock()
+
+	kind := "tool"
+	lower := strings.ToLower(act.Phase + " " + label)
+	if strings.Contains(lower, "command") || strings.Contains(lower, "bash") || strings.Contains(lower, "shell") {
+		kind = "command"
+	} else if strings.Contains(lower, "edit") || strings.Contains(lower, "write") || strings.Contains(lower, "file") {
+		kind = "file"
+	}
+	ev, err := m.store.AppendEvent(m.baseCtx, TaskEvent{
+		TaskID:  taskID,
+		RunID:   runID,
+		Kind:    kind,
+		Summary: label,
+		Detail:  map[string]any{"phase": act.Phase},
+	})
+	if err == nil && ev != nil {
+		m.emitEvent(protocol.EventTaskEventAppended, ev)
+	}
+}
+
+func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
+	m.mu.Lock()
+	rc := m.runsBySession[key]
+	if rc == nil || rc.State != runStateActive {
+		m.mu.Unlock()
+		return
+	}
+	alreadyReminded := rc.ReminderSent
+	if !alreadyReminded && turnErr == nil {
+		rc.ReminderSent = true
+	}
+	taskID := rc.TaskID
+	runID := rc.RunID
+	botID := rc.BotID
+	attempt := rc.Attempt
+	cli := rc.CLI
+	sessID := rc.SessionID
+	workDir := rc.WorkDir
+	tokenFile := rc.TokenFile
+	m.mu.Unlock()
+
+	if m.isReadOnly() {
+		return
+	}
+	task, err := m.store.GetTask(m.baseCtx, taskID)
+	if err != nil || task.Status != TaskStatusRunning {
+		return
+	}
+	if turnErr != nil {
+		_, bot, _, _ := m.resolveBotForTask(m.baseCtx, task.ProjectRoot, task.Type, botID)
+		var bSpec BotSpec
+		if bot != nil {
+			bSpec = *bot
+		}
+		errMsg := "runtime turn error: " + turnErr.Error()
+		// Prefer automatic in-place resume (preserving session & worktree) on transient runtime turn errors
+		// before falling back to a clean fresh-worktree retry.
+		if attempt <= bSpec.Budget.MaxRetries && sessID != "" && m.rt != nil {
+			m.revokeRun(runID, false)
+			_ = m.store.FinishRun(m.baseCtx, runID, RunStatusInterrupted, errMsg)
+			_ = m.store.CancelStagedChildren(m.baseCtx, taskID)
+			_, _ = m.store.AppendEvent(m.baseCtx, TaskEvent{
+				TaskID:  taskID,
+				RunID:   runID,
+				Kind:    "error",
+				Summary: truncateUTF8(errMsg+" (attempting automatic in-place resume)", 300),
+			})
+			_ = m.store.UpdateTaskStatus(m.baseCtx, taskID, TaskStatusFailed)
+			m.wg.Add(1)
+			go func() {
+				defer m.wg.Done()
+				if m.isReadOnly() || m.baseCtx.Err() != nil {
+					return
+				}
+				if _, resErr := m.ResumeTask(m.baseCtx, taskID, "Automatic in-place resume after "+errMsg); resErr != nil {
+					// Fall back to clean retry if the session or worktree could not be resumed.
+					if cur, getErr := m.store.GetTask(m.baseCtx, taskID); getErr == nil && cur.Status == TaskStatusFailed {
+						_ = m.store.UpdateTaskStatus(m.baseCtx, taskID, TaskStatusReady)
+						if updated, uErr := m.store.GetTask(m.baseCtx, taskID); uErr == nil {
+							m.emitTaskUpdated(*updated)
+						}
+						m.triggerSchedule()
+					}
+				}
+			}()
+			return
+		}
+		m.failRunAndMaybeRetry(m.baseCtx, *task, TaskRun{ID: runID, TaskID: taskID, BotID: botID, Attempt: attempt}, bSpec, errMsg)
+		return
+	}
+	if !alreadyReminded && m.rt != nil && sessID != "" {
+		prefix := m.runCLIPrefix(tokenFile)
+		reminder := fmt.Sprintf("Reminder: your turn ended without finalizing the task. Please run `%s task complete --summary \"...\"` or `%s task ask --prompt \"...\"`.", prefix, prefix)
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			if m.isReadOnly() {
+				return
+			}
+			_ = m.rt.SendPrompt(m.baseCtx, cli, sessID, workDir, runtime.PromptInput{Text: reminder}, runtime.ConfigPatch{})
+		}()
+		return
+	}
+	_, bot, _, _ := m.resolveBotForTask(m.baseCtx, task.ProjectRoot, task.Type, botID)
+	var bSpec BotSpec
+	if bot != nil {
+		bSpec = *bot
+	}
+	m.failRunAndMaybeRetry(m.baseCtx, *task, TaskRun{ID: runID, TaskID: taskID, BotID: botID, Attempt: attempt}, bSpec, "bot exited without calling actrl task complete")
+}
+
+// --- Cron Triggers & Worktree Janitor (Phase 2) ---
+
+func (m *Manager) EvaluateCronTriggers(ctx context.Context, now time.Time) int {
+	if m.isReadOnly() {
+		return 0
+	}
+	fired := 0
+	for _, sc := range m.collectScopes(ctx) {
+		reg, err := m.loadRegistryForScope(sc)
+		if err != nil {
+			continue
+		}
+		rep := ValidateRegistry(reg, m.cfg)
+		for _, bot := range reg.Bots {
+			if len(bot.Triggers) == 0 || rep.BotErrs[bot.ID] != "" {
+				continue
+			}
+			trustStatus, enabled := m.trustStateForBot(ctx, bot)
+			if trustStatus != TrustStatusTrusted || !enabled {
+				continue
+			}
+			for _, tr := range bot.Triggers {
+				sched, err := ParseCron(tr.Schedule)
+				if err != nil {
+					continue
+				}
+				var lastFired int64
+				if cur, err := m.store.GetCronCursor(ctx, bot.ScopeRoot, bot.ID, tr.ID); err == nil {
+					lastFired = cur.LastFiredAt
+				}
+				due, fireMinute, err := sched.IsDue(lastFired, now, tr.Timezone)
+				if err != nil || !due {
+					continue
+				}
+				creator := fmt.Sprintf("cron:%s:%s:%s", bot.ScopeRoot, bot.ID, tr.ID)
+				if tr.EffectiveSkipIfRunning() {
+					active, _ := m.store.HasActiveTaskByCreator(ctx, bot.ScopeRoot, creator)
+					if active {
+						_ = m.store.UpsertCronCursor(ctx, CronCursor{
+							ScopeRoot:   bot.ScopeRoot,
+							BotID:       bot.ID,
+							TriggerID:   tr.ID,
+							LastFiredAt: fireMinute.Unix(),
+						})
+						continue
+					}
+				}
+				title := strings.TrimSpace(tr.Title)
+				if title == "" {
+					title = fmt.Sprintf("[%s] %s", bot.Name, tr.ID)
+				}
+				task, err := m.CreateTask(ctx, protocol.CreateTaskRequest{
+					Type:        tr.TaskType,
+					Title:       title,
+					ProjectRoot: bot.ScopeRoot,
+					TargetBotID: bot.ID,
+					Fields:      tr.Fields,
+					BodyMD:      tr.BodyMD,
+				}, creator)
+				if err == nil && task != nil {
+					_ = m.store.UpsertCronCursor(ctx, CronCursor{
+						ScopeRoot:   bot.ScopeRoot,
+						BotID:       bot.ID,
+						TriggerID:   tr.ID,
+						LastFiredAt: fireMinute.Unix(),
+						LastTaskID:  task.ID,
+					})
+					fired++
+				}
+			}
+		}
+	}
+	return fired
+}
+
+func (m *Manager) RunWorktreeJanitor(ctx context.Context) int {
+	if m.isReadOnly() {
+		return 0
+	}
+	recs, err := m.store.ListWorktreeRecords(ctx, "")
+	if err != nil {
+		return 0
+	}
+	cleaned := 0
+	now := m.nowFunc().Unix()
+	for _, rec := range recs {
+		if !rec.ExistsOnDisk || !IsTerminalTaskStatus(rec.TaskStatus) {
+			continue
+		}
+		if active, _ := m.store.HasActiveTaskUsingWorktree(ctx, rec.WorktreePath); active {
+			continue
+		}
+		retainHours := 24
+		if reg, err := m.loadRegistryForScope(rec.ProjectRoot); err == nil {
+			if b, ok := reg.Bots[rec.BotID]; ok && b.Workspace.RetainHours > 0 {
+				retainHours = b.Workspace.RetainHours
+			}
+		}
+		if now-rec.CreatedAt >= int64(retainHours)*3600 {
+			if err := m.wt.Cleanup(ctx, rec.ProjectRoot, rec.WorktreePath); err == nil {
+				cleaned++
+			}
+		}
+	}
+	return cleaned
+}
+
+// --- Read / Phase 2 & 3 Management APIs ---
+
+func (m *Manager) ListTasks(ctx context.Context, req protocol.ListTasksRequest) (*protocol.ListTasksResponse, error) {
+	proj := req.ProjectRoot
+	if proj != "" {
+		if canon, _, err := CanonicalProjectRoot(proj); err == nil {
+			proj = canon
+		}
+	}
+	tasks, err := m.store.ListTasks(ctx, TaskFilter{
+		Scope:           req.Scope,
+		ProjectRoot:     proj,
+		GroupID:         req.GroupID,
+		BotID:           req.BotID,
+		Status:          req.Status,
+		RootID:          req.RootID,
+		IncludeArchived: req.IncludeArchived,
+		Limit:           req.Limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	openAsks, _ := m.store.ListOpenAsks(ctx, proj)
+	asksByTask := make(map[string]int)
+	askItems := make([]protocol.TaskAskItem, 0, len(openAsks))
+	for _, a := range openAsks {
+		asksByTask[a.TaskID]++
+		askItems = append(askItems, toProtocolAsk(a))
+	}
+	items := make([]protocol.TaskSummary, 0, len(tasks))
+	for _, t := range tasks {
+		s := toProtocolTaskSummary(t)
+		s.OpenAskCount = asksByTask[t.ID]
+		items = append(items, s)
+	}
+	return &protocol.ListTasksResponse{
+		MachineID: m.cfg.MachineID,
+		Tasks:     items,
+		OpenAsks:  askItems,
+	}, nil
+}
+
+func (m *Manager) GetTaskDetail(ctx context.Context, taskID string) (*protocol.TaskDetailResponse, error) {
+	task, err := m.store.GetTask(ctx, taskID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	runs, _ := m.store.ListRuns(ctx, task.ID)
+	events, _ := m.store.ListEvents(ctx, task.ID, 300)
+	asks, _ := m.store.ListAsksByTask(ctx, task.ID)
+	children, _ := m.store.ListChildren(ctx, task.ID)
+
+	runItems := make([]protocol.TaskRunSummary, 0, len(runs))
+	for _, r := range runs {
+		runItems = append(runItems, protocol.TaskRunSummary{
+			ID:           r.ID,
+			TaskID:       r.TaskID,
+			BotID:        r.BotID,
+			Attempt:      r.Attempt,
+			AgentType:    r.AgentType,
+			SessionID:    r.SessionID,
+			WorktreePath: r.WorktreePath,
+			BranchName:   r.BranchName,
+			Status:       r.Status,
+			ErrorMsg:     r.ErrorMsg,
+			StartedAt:    r.StartedAt,
+			FinishedAt:   r.FinishedAt,
+		})
+	}
+	evItems := make([]protocol.TaskEventItem, 0, len(events))
+	for _, e := range events {
+		evItems = append(evItems, protocol.TaskEventItem{
+			ID:        e.ID,
+			TaskID:    e.TaskID,
+			RunID:     e.RunID,
+			Seq:       e.Seq,
+			Kind:      e.Kind,
+			Summary:   e.Summary,
+			Detail:    e.Detail,
+			CreatedAt: e.CreatedAt,
+		})
+	}
+	askItems := make([]protocol.TaskAskItem, 0, len(asks))
+	openCount := 0
+	for _, a := range asks {
+		if a.Status == AskStatusOpen {
+			openCount++
+		}
+		askItems = append(askItems, toProtocolAsk(a))
+	}
+	childItems := make([]protocol.TaskSummary, 0, len(children))
+	for _, c := range children {
+		childItems = append(childItems, toProtocolTaskSummary(c))
+	}
+
+	ts := toProtocolTaskSummary(*task)
+	ts.OpenAskCount = openCount
+	return &protocol.TaskDetailResponse{
+		MachineID:       m.cfg.MachineID,
+		Task:            ts,
+		Fields:          task.Fields,
+		BodyMD:          task.BodyMD,
+		PermissionGrant: task.PermissionGrant,
+		Runs:            runItems,
+		Events:          evItems,
+		Asks:            askItems,
+		Children:        childItems,
+	}, nil
+}
+
+func (m *Manager) ListWorktrees(ctx context.Context, projectRoot string) (*protocol.ListWorktreesResponse, error) {
+	if projectRoot != "" {
+		if canon, _, err := CanonicalProjectRoot(projectRoot); err == nil {
+			projectRoot = canon
+		}
+	}
+	recs, err := m.store.ListWorktreeRecords(ctx, projectRoot)
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.ListWorktreesResponse{
+		MachineID: m.cfg.MachineID,
+		Worktrees: recs,
+	}, nil
+}
+
+func (m *Manager) CleanupWorktree(ctx context.Context, req protocol.CleanupWorktreeRequest) error {
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	canonWT := filepath.Clean(strings.TrimSpace(req.WorktreePath))
+	if abs, err := filepath.Abs(canonWT); err == nil {
+		canonWT = filepath.Clean(abs)
+	}
+	if eval, err := filepath.EvalSymlinks(canonWT); err == nil {
+		canonWT = filepath.Clean(eval)
+	}
+	if active, err := m.store.HasActiveTaskUsingWorktree(ctx, canonWT); err == nil && active {
+		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "worktree is currently in use by a running task"}
+	}
+	if req.ProjectRoot != "" && !m.isPathAllowed(req.ProjectRoot) {
+		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project_root outside allowed_roots"}
+	}
+	return m.wt.Cleanup(ctx, req.ProjectRoot, canonWT)
+}
+
+func (m *Manager) GetBotMemory(ctx context.Context, scopeRoot, botID string) (*protocol.BotMemoryResponse, error) {
+	canon, _, err := CanonicalProjectRoot(scopeRoot)
+	if err != nil {
+		return nil, err
+	}
+	if canon != "" && !m.isPathAllowed(canon) {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "scope_root outside allowed_roots"}
+	}
+	reg, err := m.loadRegistryForScope(canon)
+	if err != nil {
+		return nil, err
+	}
+	bot, ok := reg.Bots[botID]
+	if !ok {
+		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "bot not found"}
+	}
+	content := ""
+	var updatedAt int64
+	data, rErr := readFileNoSymlink(bot.DirPath, "MEMORY.md", maxBotMemoryBytes)
+	if rErr != nil && !os.IsNotExist(rErr) {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: rErr.Error()}
+	}
+	if rErr == nil {
+		content = string(data)
+		if info, err := os.Lstat(bot.MemoryPath); err == nil {
+			updatedAt = info.ModTime().Unix()
+		}
+	}
+	return &protocol.BotMemoryResponse{
+		ScopeRoot: bot.ScopeRoot,
+		BotID:     bot.ID,
+		Path:      bot.MemoryPath,
+		Content:   content,
+		UpdatedAt: updatedAt,
+	}, nil
+}
+
+func (m *Manager) SaveBotMemory(ctx context.Context, req protocol.SaveBotMemoryRequest) (*protocol.BotMemoryResponse, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	if len(req.Content) > maxBotMemoryBytes {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "MEMORY.md exceeds 256 KiB size limit"}
+	}
+	canon, _, err := CanonicalProjectRoot(req.ScopeRoot)
+	if err != nil {
+		return nil, err
+	}
+	if canon != "" && !m.isPathAllowed(canon) {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "scope_root outside allowed_roots"}
+	}
+	reg, err := m.loadRegistryForScope(canon)
+	if err != nil {
+		return nil, err
+	}
+	bot, ok := reg.Bots[req.BotID]
+	if !ok {
+		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "bot not found"}
+	}
+	if _, err := writeFileNoSymlink(bot.DirPath, "MEMORY.md", []byte(req.Content), true); err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: err.Error()}
+	}
+	return m.GetBotMemory(ctx, canon, req.BotID)
+}
+
+func (m *Manager) GetTaskMetrics(ctx context.Context, req protocol.GetTaskMetricsRequest) (*protocol.TaskMetricsResponse, error) {
+	proj := req.ProjectRoot
+	if proj != "" {
+		if canon, _, err := CanonicalProjectRoot(proj); err == nil {
+			proj = canon
+		}
+	}
+	return m.store.GetMetrics(ctx, m.cfg.MachineID, proj, req.WindowHours)
+}
+
+func (m *Manager) ArchiveTasks(ctx context.Context, req protocol.ArchiveTasksRequest) (*protocol.ArchiveTasksResponse, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	proj := req.ProjectRoot
+	if proj != "" {
+		if canon, _, err := CanonicalProjectRoot(proj); err == nil {
+			proj = canon
+		}
+	}
+	archived, purged, err := m.store.ArchiveTasks(ctx, proj, req.OlderThanHours, req.PurgeArchived)
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.ArchiveTasksResponse{Archived: archived, Purged: purged}, nil
+}
+
+// --- Helpers ---
+
+func (m *Manager) emitTaskUpdated(t Task) {
+	m.emitEvent(protocol.EventTaskUpdated, toProtocolTaskSummary(t))
+}
+
+func (m *Manager) emitAskOpened(t Task, a TaskAsk, notify bool) {
+	projName := ""
+	if t.ProjectRoot != "" {
+		projName = filepath.Base(t.ProjectRoot)
+	}
+	m.emitEvent(protocol.EventTaskAskOpened, protocol.TaskAskOpenedEvent{
+		MachineID:   m.cfg.MachineID,
+		MachineName: m.cfg.MachineName,
+		ProjectName: projName,
+		TaskTitle:   t.Title,
+		Ask:         toProtocolAsk(a),
+		Notify:      notify,
+	})
+}
+
+func toProtocolTaskSummary(t Task) protocol.TaskSummary {
+	projName := "Global"
+	if t.ProjectRoot != "" {
+		projName = filepath.Base(t.ProjectRoot)
+	}
+	return protocol.TaskSummary{
+		ID:              t.ID,
+		RootID:          t.RootID,
+		ParentID:        t.ParentID,
+		HopCount:        t.HopCount,
+		Type:            t.Type,
+		Title:           t.Title,
+		ProjectRoot:     t.ProjectRoot,
+		ProjectName:     projName,
+		GroupID:         t.GroupID,
+		TargetBotID:     t.TargetBotID,
+		AssignedBotID:   t.AssignedBotID,
+		AssignedCLI:     t.AssignedCLI,
+		Status:          t.Status,
+		ActiveRunID:     t.ActiveRunID,
+		ActiveSessionID: t.ActiveSessionID,
+		BranchName:      t.BranchName,
+		ResultSummary:   t.ResultSummary,
+		Deliverables:    t.Deliverables,
+		DependsOn:       t.DependsOn,
+		CreatedBy:       t.CreatedBy,
+		Archived:        t.Archived,
+		CreatedAt:       t.CreatedAt,
+		UpdatedAt:       t.UpdatedAt,
+		RuntimeOverride: t.RuntimeOverride,
+	}
+}
+
+func toProtocolAsk(a TaskAsk) protocol.TaskAskItem {
+	return protocol.TaskAskItem{
+		ID:         a.ID,
+		TaskID:     a.TaskID,
+		RunID:      a.RunID,
+		Kind:       a.Kind,
+		Prompt:     a.Prompt,
+		Options:    a.Options,
+		Context:    a.Context,
+		Status:     a.Status,
+		Resolution: a.Resolution,
+		ResolvedBy: a.ResolvedBy,
+		CreatedAt:  a.CreatedAt,
+		ResolvedAt: a.ResolvedAt,
+	}
+}
+
+func mapStoreErr(err error) error {
+	if errors.Is(err, ErrNotFound) {
+		return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "resource not found"}
+	}
+	return err
+}
+
+func mintRunToken() string {
+	var b [24]byte
+	_, _ = rand.Read(b[:])
+	return "rtk_" + hex.EncodeToString(b[:])
+}

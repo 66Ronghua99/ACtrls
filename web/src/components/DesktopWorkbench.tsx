@@ -1,14 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
+  Bot,
   Columns2,
   FileCode2,
   FileText,
   Folder,
   GitCompare,
   Inbox as InboxIcon,
+  KeyRound,
+  Lock,
+  LogOut,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
+  Plus,
   X,
 } from "lucide-react";
 import type {
@@ -19,6 +26,7 @@ import type {
   VaultKeyManager,
 } from "@actrls/protocol";
 import { DesktopSidebar } from "./DesktopSidebar.js";
+import { GlobalMachineSelector } from "./GlobalMachineSelector.js";
 import { RightFileTreeSidebar } from "./RightFileTreeSidebar.js";
 import { FileViewerContent } from "./FileViewerContent.js";
 import { GitDiffContent } from "./GitDiffContent.js";
@@ -26,6 +34,7 @@ import { AgentDot, StatusDot } from "./AgentBadge.js";
 import { InboxView } from "../views/InboxView.js";
 import { ProjectDetailView } from "../views/ProjectDetailView.js";
 import { SessionChatView, type ExternalFileAttachmentRequest } from "../views/SessionChatView.js";
+import { TasksView } from "../views/TasksView.js";
 import {
   filterPinnedSessions,
   groupProjectsForMachine,
@@ -58,6 +67,7 @@ import {
   selectWorkbenchTab,
   sessionTabFromSummary,
   splitActivePaneTab,
+  tasksTab,
 } from "../workbench/workbenchState.js";
 
 interface Props {
@@ -123,7 +133,16 @@ export function DesktopWorkbench({
   externalOpenSession,
   onConsumeExternalOpenSession,
 }: Props) {
-  const [wb, setWb] = useState<WorkbenchState>(() => createInitialWorkbenchState());
+  const [wb, setWb] = useState<WorkbenchState>(() => {
+    const base = createInitialWorkbenchState();
+    if (
+      typeof window !== "undefined" &&
+      (window.location.hash === "#tasks" || window.location.hash.includes("s=tasks"))
+    ) {
+      return openWorkbenchTab(base, tasksTab(), "active");
+    }
+    return base;
+  });
   const [manualProjectCtx, setManualProjectCtx] = useState<ActiveProjectContext | null>(null);
   const [projectFilters, setProjectFilters] = useState<
     Record<string, { agentFilter: string; showAutomated: boolean }>
@@ -135,6 +154,7 @@ export function DesktopWorkbench({
   const [pendingChatFile, setPendingChatFile] = useState<
     (ExternalFileAttachmentRequest & { sessionKey: string }) | null
   >(null);
+  const [tasksNeedsYouCount, setTasksNeedsYouCount] = useState(0);
   const extFileSeqRef = useRef(0);
 
   const findVisibleNativeSessionKey = useCallback(
@@ -307,18 +327,52 @@ export function DesktopWorkbench({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const pinnedSessions = useMemo(() => filterPinnedSessions(sessions), [sessions]);
-
-  const activeMachineId = useMemo(() => {
-    if (selectedMachineId && machines.some((m) => m.machine_id === selectedMachineId)) {
-      return selectedMachineId;
+  const activeMachine = useMemo(() => {
+    if (machines.length === 0) return null;
+    if (selectedMachineId) {
+      const found = machines.find((m) => m.machine_id === selectedMachineId);
+      if (found) return found;
     }
-    return machines.find((m) => m.online)?.machine_id ?? machines[0]?.machine_id ?? null;
+    return machines.find((m) => m.online) ?? machines[0];
   }, [machines, selectedMachineId]);
+
+  const activeMachineId = activeMachine?.machine_id ?? null;
+
+  const machineSessions = useMemo(
+    () => (activeMachineId ? sessions.filter((s) => s.machine_id === activeMachineId) : []),
+    [sessions, activeMachineId]
+  );
+
+  const pinnedSessions = useMemo(
+    () => filterPinnedSessions(machineSessions),
+    [machineSessions]
+  );
+
+  const unreadByMachine = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const s of sessions) {
+      if (!s.is_automated && (s.has_unread || s.status === "waiting_input")) {
+        counts[s.machine_id] = (counts[s.machine_id] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [sessions]);
+
+  // Reset manual right-sidebar project override when switching the global machine.
+  useEffect(() => {
+    setManualProjectCtx((prev) =>
+      prev && prev.machineId !== activeMachineId ? null : prev
+    );
+  }, [activeMachineId]);
+
+  // Reset tasks Needs You badge when switching the global machine so stale counts never leak.
+  useEffect(() => {
+    setTasksNeedsYouCount(0);
+  }, [activeMachineId]);
 
   const availableProjects = useMemo<ActiveProjectContext[]>(() => {
     if (!activeMachineId) return [];
-    const groups = groupProjectsForMachine(sessions, activeMachineId, 1);
+    const groups = groupProjectsForMachine(machineSessions, activeMachineId, 1);
     const { active } = splitProjectsByActivity(groups);
     const source = active.length > 0 ? active : groups;
     return source.map((g) => ({
@@ -327,7 +381,7 @@ export function DesktopWorkbench({
       projectName: g.projectName,
       projectPath: g.projectPath,
     }));
-  }, [sessions, activeMachineId]);
+  }, [machineSessions, activeMachineId]);
 
   const derivedProjectCtx = useMemo(() => resolveActiveProjectContext(wb), [wb]);
   const rightFileTreeProject = derivedProjectCtx ?? manualProjectCtx ?? availableProjects[0] ?? null;
@@ -432,6 +486,8 @@ export function DesktopWorkbench({
     switch (tab.kind) {
       case "inbox":
         return <InboxIcon className="h-3.5 w-3.5 text-zinc-400 shrink-0" />;
+      case "tasks":
+        return <Bot className="h-3.5 w-3.5 text-indigo-400 shrink-0" />;
       case "project":
         return <Folder className="h-3.5 w-3.5 text-zinc-400 shrink-0" />;
       case "session": {
@@ -466,12 +522,49 @@ export function DesktopWorkbench({
           <div className="h-full overflow-y-auto">
             <InboxView
               machines={machines}
-              sessions={sessions}
+              sessions={machineSessions}
               activeSessionKey={activeSessionKey}
               onSelectSession={(s) => openSession(s, pane.id)}
               onTogglePin={onTogglePin}
             />
           </div>
+        );
+
+      case "tasks":
+        return (
+          <TasksView
+            key={activeMachineId ?? "none"}
+            client={client}
+            vault={vault}
+            machines={machines}
+            selectedMachineId={activeMachineId}
+            onRequestUnlock={onRequestUnlock}
+            onNeedsYouCountChange={setTasksNeedsYouCount}
+            onOpenBotSession={(opts) => {
+              const sKey = `${opts.machineId}:${opts.agentType}:${opts.sessionId}`;
+              const existing = sessions.find((s) => sessionCompositeKey(s) === sKey);
+              const target: SessionSummary = existing ?? {
+                machine_id: opts.machineId,
+                agent_type: opts.agentType,
+                project_id: opts.projectPath || "bot-task",
+                project_name: opts.projectPath.split("/").filter(Boolean).pop() || "Bot Task",
+                project_path: opts.projectPath,
+                is_git_repo: true,
+                session_id: opts.sessionId,
+                title: opts.title,
+                status: "running",
+                control_mode: "managed",
+                is_automated: true,
+                last_content_seq: 0,
+                last_read_seq: 0,
+                has_unread: false,
+                watched: false,
+                last_completed_at: Math.floor(Date.now() / 1000),
+              };
+              setFallbackSessions((prev) => ({ ...prev, [sKey]: target }));
+              openSession(target, "side");
+            }}
+          />
         );
 
       case "project": {
@@ -611,38 +704,122 @@ export function DesktopWorkbench({
   };
 
   const isSplit = wb.panes.length === 2;
+  const onlineCount = useMemo(() => machines.filter((m) => m.online).length, [machines]);
 
   return (
-    <div className="h-dvh w-screen flex bg-[#090A0D] text-zinc-100 overflow-hidden">
-      {/* Zone 1: Left Collapsible Rail (Project / Session perspective ONLY) */}
-      <DesktopSidebar
-        machines={machines}
-        sessions={sessions}
-        actionableCount={actionableCount}
-        section={activeTab?.kind === "inbox" ? "inbox" : "workspace"}
-        selectedMachineId={activeMachineId}
-        expandedProjectIds={expandedProjectIds}
-        focusedProject={focusedProject}
-        activeSessionKey={activeSessionKey}
-        unlocked={unlocked}
-        collapsed={!wb.leftSidebarOpen}
-        onToggleCollapse={() =>
-          setWb((prev) => ({ ...prev, leftSidebarOpen: !prev.leftSidebarOpen }))
-        }
-        onOpenInbox={() => setWb((prev) => openWorkbenchTab(prev, inboxTab(), "active"))}
-        onSelectMachine={onSelectMachine}
-        onToggleExpandProject={onToggleExpandProject}
-        onOpenProjectHistory={openProject}
-        onSelectSession={(s) => openSession(s, "active")}
-        onToggleMode={onToggleMode}
-        onOpenAddMachine={onOpenAddMachine}
-        onOpenNewSession={onOpenNewSession}
-        onToggleUnlock={onToggleUnlock}
-        onLogout={onLogout}
-      />
+    <div className="h-dvh w-screen flex flex-col bg-[#090A0D] text-zinc-100 overflow-hidden">
+      {/* Global Top Header Bar: Brand + Global Machine Selector + Session/Vault Controls */}
+      <header className="h-11 shrink-0 border-b border-white/[0.06] bg-[#0D0F14] px-3 flex items-center justify-between gap-3 select-none z-30">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() =>
+              setWb((prev) => ({ ...prev, leftSidebarOpen: !prev.leftSidebarOpen }))
+            }
+            title={
+              wb.leftSidebarOpen
+                ? "Collapse sidebar (Cmd/Ctrl+B)"
+                : "Expand sidebar (Cmd/Ctrl+B)"
+            }
+            aria-label={wb.leftSidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+            className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition shrink-0"
+          >
+            {wb.leftSidebarOpen ? (
+              <PanelLeftClose className="h-4 w-4" />
+            ) : (
+              <PanelLeftOpen className="h-4 w-4" />
+            )}
+          </button>
 
-      {/* Zone 2: Center Multi-Tab + Resizable Split Panes */}
-      <div className="flex-1 min-w-0 flex flex-col h-dvh overflow-hidden">
+          <div className="flex items-center gap-2 shrink-0">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                onlineCount > 0 ? "bg-emerald-400/90" : "bg-zinc-600"
+              }`}
+            />
+            <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
+              ACtrls
+            </span>
+          </div>
+
+          <span className="h-4 w-px bg-white/[0.08] mx-0.5 shrink-0" aria-hidden="true" />
+
+          <GlobalMachineSelector
+            machines={machines}
+            activeMachine={activeMachine}
+            unreadByMachine={unreadByMachine}
+            onSelectMachine={onSelectMachine}
+            onToggleMode={onToggleMode}
+            onOpenAddMachine={onOpenAddMachine}
+          />
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {activeMachine?.online && (
+            <button
+              type="button"
+              onClick={() => onOpenNewSession({ machineId: activeMachine.machine_id })}
+              title="New Agent Session"
+              className="h-7 inline-flex items-center gap-1 rounded-lg border border-white/[0.09] bg-white/[0.05] hover:bg-white/[0.1] px-2.5 text-xs font-medium text-zinc-100 transition"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>New Session</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onToggleUnlock}
+            title={unlocked ? "Signing Key Unlocked" : "Unlock Signing Key"}
+            className={`h-7 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
+              unlocked
+                ? "border-emerald-500/25 bg-emerald-950/25 text-emerald-300 hover:bg-emerald-950/40"
+                : "border-amber-500/25 bg-amber-950/25 text-amber-300 hover:bg-amber-950/40"
+            }`}
+          >
+            {unlocked ? <KeyRound className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+            <span>{unlocked ? "Unlocked" : "Unlock Key"}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onLogout}
+            title="Logout"
+            aria-label="Logout"
+            className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-white/[0.07] text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100 transition"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main 3-Zone Workbench Body */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        {/* Zone 1: Left Collapsible Rail (Project / Session perspective for active machine) */}
+        <DesktopSidebar
+          machines={machines}
+          sessions={machineSessions}
+          actionableCount={actionableCount}
+          section={
+            activeTab?.kind === "inbox"
+              ? "inbox"
+              : activeTab?.kind === "tasks"
+              ? "tasks"
+              : "workspace"
+          }
+          selectedMachineId={activeMachineId}
+          expandedProjectIds={expandedProjectIds}
+          focusedProject={focusedProject}
+          activeSessionKey={activeSessionKey}
+          collapsed={!wb.leftSidebarOpen}
+          onOpenInbox={() => setWb((prev) => openWorkbenchTab(prev, inboxTab(), "active"))}
+          onOpenTasks={() => setWb((prev) => openWorkbenchTab(prev, tasksTab(), "active"))}
+          tasksNeedsYouCount={tasksNeedsYouCount}
+          onToggleExpandProject={onToggleExpandProject}
+          onOpenProjectHistory={openProject}
+          onSelectSession={(s) => openSession(s, "active")}
+        />
+
+        {/* Zone 2: Center Multi-Tab + Resizable Split Panes */}
+        <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
         {bannerErr && (
           <div role="alert" className="shrink-0 px-3 py-2 border-b border-rose-500/20 bg-rose-950/30">
             <div className="flex items-center justify-between gap-2 text-xs text-rose-200">
@@ -1051,6 +1228,7 @@ export function DesktopWorkbench({
           onClose={() => setWb((prev) => ({ ...prev, rightSidebarOpen: false }))}
         />
       )}
+      </div>
     </div>
   );
 }

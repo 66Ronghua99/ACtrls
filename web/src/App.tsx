@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut } from "lucide-react";
+import { Bot, FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut } from "lucide-react";
 import {
   ACtrlsClient,
   VaultKeyManager,
@@ -11,10 +11,12 @@ import { LoginView } from "./components/LoginView.js";
 import { VaultUnlockModal } from "./components/VaultUnlockModal.js";
 import { NewSessionModal } from "./components/NewSessionModal.js";
 import { DesktopWorkbench } from "./components/DesktopWorkbench.js";
+import { GlobalMachineSelector } from "./components/GlobalMachineSelector.js";
 import { InboxView } from "./views/InboxView.js";
 import { WorkspaceView } from "./views/WorkspaceView.js";
 import { ProjectDetailView } from "./views/ProjectDetailView.js";
 import { SessionChatView } from "./views/SessionChatView.js";
+import { TasksView } from "./views/TasksView.js";
 import {
   filterActionableInbox,
   filterPinnedSessions,
@@ -108,6 +110,7 @@ export function App() {
   const [fallbackActiveSession, setFallbackActiveSession] = useState<SessionSummary | null>(null);
   const [bannerErr, setBannerErr] = useState("");
   const [syncGeneration, setSyncGeneration] = useState(0);
+  const [tasksNeedsYouCount, setTasksNeedsYouCount] = useState(0);
 
   const sessionsRef = useRef<Record<string, SessionSummary[]>>({});
   sessionsRef.current = sessionsByMachine;
@@ -569,12 +572,56 @@ export function App() {
     [sessionsByMachine]
   );
 
-  const actionableCount = useMemo(
-    () => filterActionableInbox(allSessions).length,
-    [allSessions]
+  const activeMachine = useMemo(() => {
+    if (machines.length === 0) return null;
+    if (nav.selectedMachineId) {
+      const found = machines.find((m) => m.machine_id === nav.selectedMachineId);
+      if (found) return found;
+    }
+    return machines.find((m) => m.online) ?? machines[0];
+  }, [machines, nav.selectedMachineId]);
+
+  const activeMachineId = activeMachine?.machine_id ?? null;
+
+  const machineSessions = useMemo(
+    () => (activeMachineId ? sessionsByMachine[activeMachineId] ?? [] : []),
+    [sessionsByMachine, activeMachineId]
   );
 
-  const pinnedSessions = useMemo(() => filterPinnedSessions(allSessions), [allSessions]);
+  const unreadByMachine = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const s of allSessions) {
+      if (!s.is_automated && (s.has_unread || s.status === "waiting_input")) {
+        counts[s.machine_id] = (counts[s.machine_id] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [allSessions]);
+
+  const actionableCount = useMemo(
+    () => filterActionableInbox(machineSessions).length,
+    [machineSessions]
+  );
+
+  const pinnedSessions = useMemo(
+    () => filterPinnedSessions(machineSessions),
+    [machineSessions]
+  );
+
+  useEffect(() => {
+    setTasksNeedsYouCount(0);
+  }, [activeMachineId]);
+
+  const handleSelectMachine = useCallback((id: string) => {
+    setNav((prev) => ({
+      ...prev,
+      selectedMachineId: id,
+      focusedProject:
+        prev.focusedProject && prev.focusedProject.machineId !== id
+          ? null
+          : prev.focusedProject,
+    }));
+  }, []);
 
   const syncedActiveSession = useMemo(() => {
     if (!nav.activeSessionKey) return null;
@@ -590,10 +637,12 @@ export function App() {
   const currentMainViewKey = syncedActiveSession
     ? `chat:${nav.activeSessionKey}`
     : nav.section === "inbox"
-      ? "inbox"
-      : nav.focusedProject
-        ? `project:${nav.focusedProject.machineId}:${nav.focusedProject.projectId}`
-        : `workspace:${nav.selectedMachineId ?? "default"}`;
+      ? `inbox:${activeMachineId ?? "default"}`
+      : nav.section === "tasks"
+        ? `tasks:${activeMachineId ?? "default"}`
+        : nav.focusedProject
+          ? `project:${nav.focusedProject.machineId}:${nav.focusedProject.projectId}`
+          : `workspace:${activeMachineId ?? "default"}`;
 
   const saveCurrentScroll = useCallback(() => {
     const el = mainScrollRef.current;
@@ -762,19 +811,19 @@ export function App() {
   return (
     <>
       {isDesktop ? (
-        /* Desktop (>= 768px): Orca / VS Code 3-zone Workbench */
+        /* Desktop (>= 1024px): Global Header + Orca / VS Code 3-zone Workbench */
         <DesktopWorkbench
           client={client}
           vault={vault}
           machines={machines}
           sessions={allSessions}
           actionableCount={actionableCount}
-          selectedMachineId={nav.selectedMachineId}
+          selectedMachineId={activeMachineId}
           expandedProjectIds={nav.expandedProjectIds}
           unlocked={unlocked}
           bannerErr={bannerErr}
           onDismissBannerErr={() => setBannerErr("")}
-          onSelectMachine={(id) => setNav((prev) => ({ ...prev, selectedMachineId: id }))}
+          onSelectMachine={handleSelectMachine}
           onToggleExpandProject={(mId, pId) =>
             setNav((prev) => toggleProjectExpandedNav(prev, mId, pId))
           }
@@ -793,35 +842,46 @@ export function App() {
           onConsumeExternalOpenSession={() => setCreatedSessionForDesktop(null)}
         />
       ) : (
-        /* Mobile (< 768px): Standalone Full-Screen Pages */
+        /* Mobile (< 1024px): Global Header + Standalone Full-Screen Pages */
         <div className="h-dvh flex flex-col bg-[#090A0D] text-zinc-100 overflow-hidden">
           {!syncedActiveSession && (
-            <header className="h-12 shrink-0 border-b border-white/[0.06] bg-[#0D0F14]/95 backdrop-blur px-3.5 flex items-center justify-between gap-2">
+            <header className="h-12 shrink-0 border-b border-white/[0.06] bg-[#0D0F14] px-3 flex items-center justify-between gap-2 z-30">
               <div className="flex items-center gap-2 min-w-0">
-                <span
-                  className={`h-2 w-2 rounded-full shrink-0 ${
-                    onlineCount > 0 ? "bg-emerald-400" : "bg-zinc-600"
-                  }`}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span
+                    className={`h-2 w-2 rounded-full shrink-0 ${
+                      onlineCount > 0 ? "bg-emerald-400" : "bg-zinc-600"
+                    }`}
+                  />
+                  <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
+                    ACtrls
+                  </span>
+                </div>
+                <span className="h-4 w-px bg-white/[0.08] shrink-0" aria-hidden="true" />
+                <GlobalMachineSelector
+                  machines={machines}
+                  activeMachine={activeMachine}
+                  unreadByMachine={unreadByMachine}
+                  onSelectMachine={handleSelectMachine}
+                  onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
+                  onOpenAddMachine={() => void openAddMachine()}
+                  compact
                 />
-                <span className="text-[13.5px] font-semibold tracking-tight text-zinc-100">
-                  ACtrls
-                </span>
-                <span className="text-[11px] tabular-nums text-zinc-500">
-                  {onlineCount}/{machines.length}
-                </span>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={toggleUnlock}
-                  className={`h-8 inline-flex items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium transition ${
+                  aria-label={unlocked ? "Signing Key Unlocked" : "Unlock Signing Key"}
+                  title={unlocked ? "Signing Key Unlocked" : "Unlock Signing Key"}
+                  className={`h-8 inline-flex items-center justify-center gap-1 rounded-lg border px-2 sm:px-2.5 text-[11px] font-medium transition ${
                     unlocked
                       ? "border-emerald-500/25 bg-emerald-950/25 text-emerald-300"
                       : "border-amber-500/25 bg-amber-950/25 text-amber-300"
                   }`}
                 >
-                  {unlocked ? <KeyRound className="h-3 w-3" /> : <Lock className="h-3 w-3" />}
-                  <span>{unlocked ? "Unlocked" : "Unlock"}</span>
+                  {unlocked ? <KeyRound className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+                  <span className="hidden sm:inline">{unlocked ? "Unlocked" : "Unlock"}</span>
                 </button>
                 <button
                   type="button"
@@ -871,10 +931,45 @@ export function App() {
               {nav.section === "inbox" ? (
                 <InboxView
                   machines={machines}
-                  sessions={allSessions}
+                  sessions={machineSessions}
                   activeSessionKey={nav.activeSessionKey}
                   onSelectSession={(s) => handleSelectSession(s, "inbox")}
                   onTogglePin={(s) => void handleTogglePin(s)}
+                />
+              ) : nav.section === "tasks" ? (
+                <TasksView
+                  key={activeMachineId ?? "none"}
+                  client={client}
+                  vault={vault}
+                  machines={machines}
+                  selectedMachineId={activeMachineId}
+                  onRequestUnlock={() => setShowUnlock(true)}
+                  onNeedsYouCountChange={setTasksNeedsYouCount}
+                  onOpenBotSession={(opts) => {
+                    const sKey = `${opts.machineId}:${opts.agentType}:${opts.sessionId}`;
+                    const existing = allSessions.find((s) => sessionCompositeKey(s) === sKey);
+                    const target: SessionSummary = existing ?? {
+                      machine_id: opts.machineId,
+                      agent_type: opts.agentType,
+                      project_id: opts.projectPath || "bot-task",
+                      project_name:
+                        opts.projectPath.split("/").filter(Boolean).pop() || "Bot Task",
+                      project_path: opts.projectPath,
+                      is_git_repo: true,
+                      session_id: opts.sessionId,
+                      title: opts.title,
+                      status: "running",
+                      control_mode: "managed",
+                      is_automated: true,
+                      last_content_seq: 0,
+                      last_read_seq: 0,
+                      has_unread: false,
+                      watched: false,
+                      last_completed_at: Math.floor(Date.now() / 1000),
+                    };
+                    setFallbackActiveSession(target);
+                    handleSelectSession(target, "tasks");
+                  }}
                 />
               ) : nav.focusedProject ? (
                 <ProjectDetailView
@@ -902,13 +997,10 @@ export function App() {
               ) : (
                 <WorkspaceView
                   machines={machines}
-                  sessions={allSessions}
-                  selectedMachineId={nav.selectedMachineId}
+                  sessions={machineSessions}
+                  selectedMachineId={activeMachineId}
                   expandedProjectIds={nav.expandedProjectIds}
                   activeSessionKey={nav.activeSessionKey}
-                  onSelectMachine={(id) =>
-                    setNav((prev) => ({ ...prev, selectedMachineId: id }))
-                  }
                   onToggleExpandProject={(mId, pId) =>
                     setNav((prev) => toggleProjectExpandedNav(prev, mId, pId))
                   }
@@ -918,7 +1010,6 @@ export function App() {
                   }}
                   onSelectSession={(s) => handleSelectSession(s, "workspace")}
                   onTogglePin={(s) => void handleTogglePin(s)}
-                  onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
                   onOpenAddMachine={() => void openAddMachine()}
                   onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
                 />
@@ -931,7 +1022,7 @@ export function App() {
               aria-label="Primary navigation"
               className="fixed bottom-0 left-0 right-0 z-30 border-t border-white/[0.06] bg-[#0D0F14]/95 backdrop-blur safe-nav-pb"
             >
-              <div className="grid grid-cols-2 px-2 pt-1.5">
+              <div className="grid grid-cols-3 px-2 pt-1.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -965,6 +1056,26 @@ export function App() {
                   <FolderKanban className="h-4 w-4" />
                   <span>Workspace</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    saveCurrentScroll();
+                    setNav((prev) => ({ ...prev, section: "tasks" }));
+                  }}
+                  className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
+                    nav.section === "tasks" ? "text-zinc-100" : "text-zinc-500"
+                  }`}
+                >
+                  <span className="relative">
+                    <Bot className="h-4 w-4" />
+                    {tasksNeedsYouCount > 0 && (
+                      <span className="absolute -top-1.5 -right-3 min-w-[16px] h-4 rounded-full bg-amber-500 px-1 text-[9.5px] font-bold text-zinc-950 flex items-center justify-center tabular-nums">
+                        {tasksNeedsYouCount > 99 ? "99+" : tasksNeedsYouCount}
+                      </span>
+                    )}
+                  </span>
+                  <span>Tasks</span>
+                </button>
               </div>
             </nav>
           )}
@@ -978,7 +1089,7 @@ export function App() {
           vault={vault}
           machines={machines}
           sessions={allSessions}
-          defaultMachineId={newSessionDefaults.machineId ?? nav.selectedMachineId ?? undefined}
+          defaultMachineId={newSessionDefaults.machineId ?? activeMachineId ?? undefined}
           defaultProjectPath={newSessionDefaults.projectPath}
           defaultAgent={newSessionDefaults.agent}
           onClose={() => setNewSessionDefaults(null)}

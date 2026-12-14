@@ -819,6 +819,56 @@ func (rt *Router) handleAgentEvent(frame protocol.WireFrame) {
 				rt.notifier.Send(ctx, title, body, clickURL)
 			}()
 		}
+	case protocol.EventTaskAskOpened:
+		var ev protocol.TaskAskOpenedEvent
+		if json.Unmarshal(frame.Payload, &ev) == nil && ev.Notify {
+			machineLabel := ev.MachineName
+			if machineLabel == "" {
+				machineLabel = frame.MachineID
+			}
+			title := fmt.Sprintf("[%s · Tasks] Needs You", machineLabel)
+			if ev.ProjectName != "" {
+				title = fmt.Sprintf("[%s · %s] Needs You", machineLabel, ev.ProjectName)
+			}
+			detail := strings.TrimSpace(ev.Ask.Prompt)
+			if detail == "" {
+				detail = strings.TrimSpace(ev.TaskTitle)
+			}
+			if runes := []rune(detail); len(runes) > 180 {
+				detail = string(runes[:180]) + "..."
+			}
+			clickURL := fmt.Sprintf("%s/#tasks", rt.publicBaseURL)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
+				defer cancel()
+				rt.notifier.Send(ctx, title, detail, clickURL)
+			}()
+		}
+	case protocol.EventTaskChainCompleted:
+		var ev protocol.TaskChainCompletedEvent
+		if json.Unmarshal(frame.Payload, &ev) == nil && ev.Notify {
+			machineLabel := ev.MachineName
+			if machineLabel == "" {
+				machineLabel = frame.MachineID
+			}
+			title := fmt.Sprintf("[%s · Tasks] %s", machineLabel, ev.Status)
+			if ev.ProjectName != "" {
+				title = fmt.Sprintf("[%s · %s] Task %s", machineLabel, ev.ProjectName, ev.Status)
+			}
+			body := strings.TrimSpace(ev.Title)
+			if body == "" {
+				body = fmt.Sprintf("Task chain %s (%d tasks)", ev.Status, ev.TaskCount)
+			}
+			if runes := []rune(body); len(runes) > 180 {
+				body = string(runes[:180]) + "..."
+			}
+			clickURL := fmt.Sprintf("%s/#tasks", rt.publicBaseURL)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
+				defer cancel()
+				rt.notifier.Send(ctx, title, body, clickURL)
+			}()
+		}
 	}
 }
 
@@ -882,7 +932,24 @@ func isKnownAction(action string) bool {
 		protocol.ActionListDirs,
 		protocol.ActionTmuxTail,
 		protocol.ActionGetCLICatalog,
-		protocol.ActionGetSessionLiveState:
+		protocol.ActionGetSessionLiveState,
+		protocol.ActionListBots,
+		protocol.ActionListTasks,
+		protocol.ActionGetTaskDetail,
+		protocol.ActionListWorktrees,
+		protocol.ActionGetBotMemory,
+		protocol.ActionGetTaskMetrics,
+		protocol.ActionCreateTask,
+		protocol.ActionCancelTask,
+		protocol.ActionRetryTask,
+		protocol.ActionResumeTask,
+		protocol.ActionResolveTaskAsk,
+		protocol.ActionTrustBot,
+		protocol.ActionSetBotEnabled,
+		protocol.ActionInitBotPack,
+		protocol.ActionCleanupWorktree,
+		protocol.ActionSaveBotMemory,
+		protocol.ActionArchiveTasks:
 		return true
 	default:
 		return false

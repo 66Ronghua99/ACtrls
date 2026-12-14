@@ -1,0 +1,273 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, Plus, Server, Shield, ShieldOff } from "lucide-react";
+import type { MachineInfo } from "@actrls/protocol";
+
+interface Props {
+  machines: MachineInfo[];
+  activeMachine: MachineInfo | null;
+  unreadByMachine: Record<string, number>;
+  onSelectMachine: (machineId: string) => void;
+  onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
+  onOpenAddMachine: () => void;
+  compact?: boolean;
+}
+
+export function GlobalMachineSelector({
+  machines,
+  activeMachine,
+  unreadByMachine,
+  onSelectMachine,
+  onToggleMode,
+  onOpenAddMachine,
+  compact = false,
+}: Props) {
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const getMenuItems = (): HTMLButtonElement[] =>
+      menuRef.current
+        ? Array.from(
+            menuRef.current.querySelectorAll<HTMLButtonElement>(
+              'button[role="menuitemradio"], button[role="menuitem"]'
+            )
+          )
+        : [];
+
+    // Focus the currently selected machine option (or first item) on open.
+    const items = getMenuItems();
+    const selectedItem =
+      items.find((el) => el.getAttribute("aria-checked") === "true") ?? items[0];
+    selectedItem?.focus();
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+        triggerRef.current?.focus();
+        return;
+      }
+      if (
+        e.key === "ArrowDown" ||
+        e.key === "ArrowUp" ||
+        e.key === "Home" ||
+        e.key === "End"
+      ) {
+        const currentItems = getMenuItems();
+        if (currentItems.length === 0) return;
+        e.preventDefault();
+        const activeIdx = currentItems.indexOf(document.activeElement as HTMLButtonElement);
+        let nextIdx = 0;
+        if (e.key === "ArrowDown") {
+          nextIdx = activeIdx >= 0 ? (activeIdx + 1) % currentItems.length : 0;
+        } else if (e.key === "ArrowUp") {
+          nextIdx =
+            activeIdx >= 0
+              ? (activeIdx - 1 + currentItems.length) % currentItems.length
+              : currentItems.length - 1;
+        } else if (e.key === "End") {
+          nextIdx = currentItems.length - 1;
+        }
+        currentItems[nextIdx]?.focus();
+      }
+    };
+
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const onlineCount = useMemo(() => machines.filter((m) => m.online).length, [machines]);
+  const otherUnreadCount = useMemo(() => {
+    let sum = 0;
+    for (const m of machines) {
+      if (m.machine_id !== activeMachine?.machine_id) {
+        sum += unreadByMachine[m.machine_id] ?? 0;
+      }
+    }
+    return sum;
+  }, [machines, activeMachine, unreadByMachine]);
+
+  const isRO = activeMachine?.mode === "readonly";
+
+  if (machines.length === 0) {
+    return (
+      <button
+        type="button"
+        onClick={onOpenAddMachine}
+        className={`inline-flex items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.04] hover:bg-white/[0.08] px-2.5 text-xs font-medium text-zinc-200 transition shrink-0 ${
+          compact ? "h-8" : "h-7"
+        }`}
+      >
+        <Plus className="h-3.5 w-3.5" />
+        <span>Add Machine</span>
+      </button>
+    );
+  }
+
+  return (
+    <div className="flex items-center gap-1.5 min-w-0">
+      <div ref={containerRef} className="relative min-w-0">
+        <button
+          ref={triggerRef}
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-label="Select active machine"
+          className={`inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#13161E] hover:bg-[#191D28] text-xs text-zinc-100 transition min-w-0 ${
+            compact ? "h-8 px-2 max-w-[165px]" : "h-7 px-2.5 max-w-[260px]"
+          }`}
+        >
+          <span
+            className={`h-2 w-2 rounded-full shrink-0 ${
+              activeMachine?.online ? "bg-emerald-400" : "bg-zinc-600"
+            }`}
+          />
+          {!compact && <Server className="h-3 w-3 text-zinc-500 shrink-0" />}
+          <span className="truncate font-medium">
+            {activeMachine?.name ?? "Select machine"}
+          </span>
+          {!compact && activeMachine?.os && (
+            <span className="text-[10px] text-zinc-500 shrink-0 hidden sm:inline">
+              {activeMachine.os}
+            </span>
+          )}
+          {!activeMachine?.online && (
+            <span className="text-[10px] text-zinc-500 shrink-0 hidden sm:inline">offline</span>
+          )}
+          {otherUnreadCount > 0 && (
+            <>
+              <span
+                title={`${otherUnreadCount} unread on other machine(s)`}
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"
+              />
+              <span className="sr-only">
+                {otherUnreadCount} unread on other machine(s)
+              </span>
+            </>
+          )}
+          <ChevronDown className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+        </button>
+
+        {open && (
+          <div
+            ref={menuRef}
+            role="menu"
+            aria-label="Machines"
+            className={`absolute left-0 z-50 mt-1.5 w-64 max-h-[calc(100dvh-4rem)] flex flex-col rounded-xl border border-white/[0.09] bg-[#111318] p-1.5 shadow-2xl ${
+              compact ? "top-8" : "top-7"
+            }`}
+          >
+            <div className="px-2.5 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-500 shrink-0">
+              <span>Machines</span>
+              <span className="tabular-nums">
+                {onlineCount}/{machines.length} online
+              </span>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto space-y-0.5 py-0.5">
+              {machines.map((m) => {
+                const isSelected = m.machine_id === activeMachine?.machine_id;
+                const unread = unreadByMachine[m.machine_id] ?? 0;
+                return (
+                  <button
+                    key={m.machine_id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isSelected}
+                    onClick={() => {
+                      onSelectMachine(m.machine_id);
+                      setOpen(false);
+                      triggerRef.current?.focus();
+                    }}
+                    className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition focus:outline-none focus:ring-1 focus:ring-indigo-400/60 ${
+                      isSelected
+                        ? "bg-white/[0.08] text-zinc-100"
+                        : "text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          m.online ? "bg-emerald-400" : "bg-zinc-600"
+                        }`}
+                      />
+                      <span className="truncate font-medium">{m.name}</span>
+                      {m.os && <span className="text-[10px] text-zinc-500 shrink-0">{m.os}</span>}
+                      {m.online && m.mode === "readonly" && (
+                        <span className="rounded bg-amber-500/15 px-1 py-0.2 text-[9.5px] font-medium text-amber-300 shrink-0">
+                          RO
+                        </span>
+                      )}
+                    </span>
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      {unread > 0 && (
+                        <span className="tabular-nums rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                          {unread}
+                        </span>
+                      )}
+                      {isSelected && <Check className="h-3.5 w-3.5 text-indigo-400" />}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="pt-1 mt-1 border-t border-white/[0.06] shrink-0">
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenAddMachine();
+                }}
+                className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100 transition focus:outline-none focus:ring-1 focus:ring-indigo-400/60"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Enroll New Machine</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {activeMachine?.online && (
+        <button
+          type="button"
+          onClick={() => onToggleMode(activeMachine.machine_id, isRO ? "control" : "readonly")}
+          title={
+            isRO
+              ? "Machine is Read-Only; click to enable Control"
+              : "Control enabled; click for Read-Only"
+          }
+          aria-label={isRO ? "Switch machine to Control mode" : "Switch machine to Read-Only mode"}
+          className={`shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border text-[11px] font-medium transition ${
+            compact ? "h-8 w-8" : "h-7 px-2"
+          } ${
+            isRO
+              ? "border-amber-500/30 bg-amber-950/30 text-amber-300 hover:bg-amber-950/45"
+              : "border-white/[0.08] bg-[#13161E] text-zinc-400 hover:bg-[#191D28] hover:text-zinc-200"
+          }`}
+        >
+          {isRO ? <ShieldOff className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
+          {!compact && <span className="hidden md:inline">{isRO ? "Read-Only" : "Control"}</span>}
+        </button>
+      )}
+    </div>
+  );
+}

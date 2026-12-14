@@ -1,0 +1,236 @@
+package taskhub
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var safeRefRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+
+type WorktreeManager struct {
+	baseDir     string
+	pathAllowed func(string) bool
+}
+
+func NewWorktreeManager(baseDir string, pathAllowed func(string) bool) *WorktreeManager {
+	resolvedBase := filepath.Clean(baseDir)
+	if abs, err := filepath.Abs(resolvedBase); err == nil {
+		resolvedBase = abs
+	}
+	if eval, err := filepath.EvalSymlinks(resolvedBase); err == nil {
+		resolvedBase = filepath.Clean(eval)
+	}
+	return &WorktreeManager{
+		baseDir:     resolvedBase,
+		pathAllowed: pathAllowed,
+	}
+}
+
+func (w *WorktreeManager) BaseDir() string {
+	return w.baseDir
+}
+
+func (w *WorktreeManager) isPathAllowed(target string) bool {
+	if w.pathAllowed == nil {
+		// Fail closed when no allowlist predicate is configured.
+		return false
+	}
+	return w.pathAllowed(target)
+}
+
+func isSubPath(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func sanitizeSlug(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "item"
+	}
+	return out
+}
+
+func validateGitRef(ref string) error {
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.Contains(ref, "..") || !safeRefRe.MatchString(ref) {
+		return fmt.Errorf("invalid git ref %q", ref)
+	}
+	return nil
+}
+
+// Provision creates an isolated Git worktree and dedicated task branch under baseDir.
+func (w *WorktreeManager) Provision(
+	ctx context.Context,
+	repoRoot string,
+	botID string,
+	taskID string,
+	baseBranch string,
+	sharedPaths []string,
+) (string, string, error) {
+	resolvedRepo, err := filepath.EvalSymlinks(repoRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve repo root: %w", err)
+	}
+	resolvedRepo = filepath.Clean(resolvedRepo)
+	if !w.isPathAllowed(resolvedRepo) {
+		return "", "", fmt.Errorf("repo root %q outside allowed_roots", resolvedRepo)
+	}
+
+	if err := os.MkdirAll(w.baseDir, 0o700); err != nil {
+		return "", "", fmt.Errorf("mkdir worktree base: %w", err)
+	}
+	resolvedBase := w.baseDir
+	if eval, err := filepath.EvalSymlinks(w.baseDir); err == nil {
+		resolvedBase = filepath.Clean(eval)
+	}
+
+	if strings.TrimSpace(baseBranch) == "" {
+		baseBranch = "HEAD"
+	} else if err := validateGitRef(baseBranch); err != nil {
+		return "", "", err
+	}
+
+	repoSum := sha256.Sum256([]byte(resolvedRepo))
+	repoKey := hex.EncodeToString(repoSum[:6])
+	wtDir := filepath.Join(resolvedBase, repoKey, sanitizeSlug(taskID))
+	if !isSubPath(wtDir, resolvedBase) {
+		return "", "", fmt.Errorf("worktree path escapes base dir")
+	}
+	if _, err := os.Lstat(wtDir); err == nil {
+		return "", "", fmt.Errorf("worktree path %q already exists", wtDir)
+	}
+	if err := os.MkdirAll(filepath.Dir(wtDir), 0o700); err != nil {
+		return "", "", err
+	}
+
+	branchName := fmt.Sprintf("actrl/%s/%s", sanitizeSlug(botID), sanitizeSlug(taskID))
+	if err := validateGitRef(branchName); err != nil {
+		return "", "", err
+	}
+
+	cmd := exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", "-b", branchName, wtDir, baseBranch)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", "", fmt.Errorf("git worktree add failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	// Safely symlink shared dependency directories inside the repo.
+	for _, rel := range sharedPaths {
+		rel = strings.TrimSpace(rel)
+		if rel == "" {
+			continue
+		}
+		cleanRel := filepath.Clean(rel)
+		if filepath.IsAbs(cleanRel) || cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+			_ = w.Cleanup(ctx, resolvedRepo, wtDir)
+			return "", "", fmt.Errorf("shared_path %q must be relative inside repo", rel)
+		}
+		src := filepath.Join(resolvedRepo, cleanRel)
+		if _, err := os.Lstat(src); os.IsNotExist(err) {
+			continue
+		}
+		evalSrc, err := filepath.EvalSymlinks(src)
+		if err != nil {
+			_ = w.Cleanup(ctx, resolvedRepo, wtDir)
+			return "", "", fmt.Errorf("resolve shared_path %q: %w", rel, err)
+		}
+		evalSrc = filepath.Clean(evalSrc)
+		if !isSubPath(evalSrc, resolvedRepo) {
+			_ = w.Cleanup(ctx, resolvedRepo, wtDir)
+			return "", "", fmt.Errorf("shared_path %q resolves outside repo root", rel)
+		}
+
+		// Verify no parent component inside wtDir is a symlink pointing outside the worktree.
+		parts := strings.Split(cleanRel, string(filepath.Separator))
+		cur := wtDir
+		for i := 0; i < len(parts)-1; i++ {
+			cur = filepath.Join(cur, parts[i])
+			if info, err := os.Lstat(cur); err == nil {
+				if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+					_ = w.Cleanup(ctx, resolvedRepo, wtDir)
+					return "", "", fmt.Errorf("shared_path target parent %q is a symlink or non-directory inside worktree", cur)
+				}
+			} else if os.IsNotExist(err) {
+				if err := os.Mkdir(cur, 0o700); err != nil {
+					_ = w.Cleanup(ctx, resolvedRepo, wtDir)
+					return "", "", err
+				}
+			} else {
+				_ = w.Cleanup(ctx, resolvedRepo, wtDir)
+				return "", "", err
+			}
+		}
+
+		dst := filepath.Join(wtDir, cleanRel)
+		if !isSubPath(dst, wtDir) {
+			_ = w.Cleanup(ctx, resolvedRepo, wtDir)
+			return "", "", fmt.Errorf("shared_path target %q escapes worktree", rel)
+		}
+		if _, err := os.Lstat(dst); err == nil {
+			continue
+		}
+		if err := os.Symlink(evalSrc, dst); err != nil {
+			_ = w.Cleanup(ctx, resolvedRepo, wtDir)
+			return "", "", fmt.Errorf("symlink shared_path %q: %w", rel, err)
+		}
+	}
+
+	return wtDir, branchName, nil
+}
+
+// Cleanup removes a single managed leaf worktree strictly 2 segments under baseDir (<repoKey>/<slug>)
+// and prunes Git metadata.
+func (w *WorktreeManager) Cleanup(ctx context.Context, repoRoot, worktreePath string) error {
+	if strings.TrimSpace(worktreePath) == "" {
+		return fmt.Errorf("worktree path is required")
+	}
+	resolvedBase := w.baseDir
+	if eval, err := filepath.EvalSymlinks(w.baseDir); err == nil {
+		resolvedBase = filepath.Clean(eval)
+	}
+	absWT, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return err
+	}
+	cleanWT := filepath.Clean(absWT)
+	if eval, err := filepath.EvalSymlinks(cleanWT); err == nil {
+		cleanWT = filepath.Clean(eval)
+	}
+	rel, err := filepath.Rel(resolvedBase, cleanWT)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("refusing to remove unmanaged path %q outside %q", cleanWT, resolvedBase)
+	}
+	// Require exact 2-level leaf path (<repoKey>/<taskSlug>) so callers cannot delete an entire repoKey parent directory.
+	segs := strings.Split(rel, string(filepath.Separator))
+	if len(segs) != 2 || segs[0] == "" || segs[1] == "" {
+		return fmt.Errorf("refusing to remove non-leaf worktree path %q", cleanWT)
+	}
+
+	if strings.TrimSpace(repoRoot) != "" {
+		if resolvedRepo, err := filepath.EvalSymlinks(repoRoot); err == nil && w.isPathAllowed(resolvedRepo) {
+			_ = exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "remove", "--force", cleanWT).Run()
+			_ = exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "prune").Run()
+		}
+	}
+	if err := os.RemoveAll(cleanWT); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove worktree dir: %w", err)
+	}
+	return nil
+}

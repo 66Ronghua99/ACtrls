@@ -63,6 +63,34 @@ const (
 	ActionTmuxTail            = "tmux_tail"
 	ActionGetCLICatalog       = "get_cli_catalog"
 	ActionGetSessionLiveState = "get_session_live_state"
+
+	// Task Hub read actions
+	ActionListBots       = "list_bots"
+	ActionListTasks      = "list_tasks"
+	ActionGetTaskDetail  = "get_task_detail"
+	ActionListWorktrees  = "list_worktrees"
+	ActionGetBotMemory   = "get_bot_memory"
+	ActionGetTaskMetrics = "get_task_metrics"
+
+	// Task Hub signed write actions
+	ActionCreateTask      = "create_task"
+	ActionCancelTask      = "cancel_task"
+	ActionRetryTask       = "retry_task"
+	ActionResumeTask      = "resume_task"
+	ActionResolveTaskAsk  = "resolve_task_ask"
+	ActionTrustBot        = "trust_bot"
+	ActionSetBotEnabled   = "set_bot_enabled"
+	ActionInitBotPack     = "init_bot_pack"
+	ActionCleanupWorktree = "cleanup_worktree"
+	ActionSaveBotMemory   = "save_bot_memory"
+	ActionArchiveTasks    = "archive_tasks"
+
+	// Task Hub ephemeral live events
+	EventTaskUpdated        = "task.updated"
+	EventTaskEventAppended  = "task.event"
+	EventTaskAskOpened      = "task.ask"
+	EventTaskChainCompleted = "task.chain_completed"
+	EventBotRegistryUpdated = "bot.registry"
 )
 
 type RPCError struct {
@@ -418,7 +446,18 @@ func IsControlWriteAction(action string) bool {
 		ActionRespondInteraction,
 		ActionTakeoverNative,
 		ActionRewindSession,
-		ActionForkSession:
+		ActionForkSession,
+		ActionCreateTask,
+		ActionCancelTask,
+		ActionRetryTask,
+		ActionResumeTask,
+		ActionResolveTaskAsk,
+		ActionTrustBot,
+		ActionSetBotEnabled,
+		ActionInitBotPack,
+		ActionCleanupWorktree,
+		ActionSaveBotMemory,
+		ActionArchiveTasks:
 		return true
 	default:
 		return false

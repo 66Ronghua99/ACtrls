@@ -1,0 +1,627 @@
+package taskhub
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/agent/guard"
+	"github.com/cory/actrls/internal/agent/runtime"
+	"github.com/cory/actrls/internal/protocol"
+)
+
+var tokenFileExtractRe = regexp.MustCompile(`--token-file\s+"([^"]+)"`)
+
+type fakeRuntime struct {
+	mu            sync.Mutex
+	nextSeq       int
+	sessions      map[string]string // sessionID -> prompt
+	actListeners  []func(runtime.SessionKey, protocol.LiveActivity)
+	turnListeners []func(runtime.SessionKey, error)
+	onCreate      func(sessionID, agentType, projectPath, prompt string, patch runtime.ConfigPatch)
+	onSendPrompt  func(agentType, sessionID, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
+}
+
+func (f *fakeRuntime) CreateSession(_ context.Context, agentType, projectPath string, input runtime.PromptInput, patch runtime.ConfigPatch) (string, *protocol.SessionConfigState, *protocol.RPCError) {
+	f.mu.Lock()
+	f.nextSeq++
+	sid := "sess-" + string(rune('a'+f.nextSeq-1))
+	if f.sessions == nil {
+		f.sessions = make(map[string]string)
+	}
+	f.sessions[sid] = input.Text
+	cb := f.onCreate
+	f.mu.Unlock()
+
+	if cb != nil {
+		go cb(sid, agentType, projectPath, input.Text, patch)
+	}
+	return sid, &protocol.SessionConfigState{CurrentModel: "gemini-4-neon"}, nil
+}
+
+func (f *fakeRuntime) SendPrompt(_ context.Context, agentType, sessionID, projectPath string, input runtime.PromptInput, patch runtime.ConfigPatch) *protocol.RPCError {
+	f.mu.Lock()
+	cb := f.onSendPrompt
+	f.mu.Unlock()
+	if cb != nil {
+		return cb(agentType, sessionID, projectPath, input.Text, patch)
+	}
+	return nil
+}
+
+func (f *fakeRuntime) CancelTurn(_ context.Context, _, _ string) *protocol.RPCError { return nil }
+func (f *fakeRuntime) CloseSession(_ context.Context, _, _ string)                 {}
+
+func (f *fakeRuntime) AddActivityListener(fn func(runtime.SessionKey, protocol.LiveActivity)) {
+	f.mu.Lock()
+	f.actListeners = append(f.actListeners, fn)
+	f.mu.Unlock()
+}
+
+func (f *fakeRuntime) AddTurnFinishedListener(fn func(runtime.SessionKey, error)) {
+	f.mu.Lock()
+	f.turnListeners = append(f.turnListeners, fn)
+	f.mu.Unlock()
+}
+
+func (f *fakeRuntime) emitTurnFinished(agentType, sid string, err error) {
+	f.mu.Lock()
+	ls := append([]func(runtime.SessionKey, error){}, f.turnListeners...)
+	f.mu.Unlock()
+	for _, fn := range ls {
+		fn(runtime.SessionKey{AgentType: agentType, SessionID: sid}, err)
+	}
+}
+
+func (f *fakeRuntime) emitActivity(agentType, sid, phase, label string) {
+	f.mu.Lock()
+	ls := append([]func(runtime.SessionKey, protocol.LiveActivity){}, f.actListeners...)
+	f.mu.Unlock()
+	for _, fn := range ls {
+		fn(runtime.SessionKey{AgentType: agentType, SessionID: sid}, protocol.LiveActivity{Phase: phase, Label: label})
+	}
+}
+
+func newTestGuard(t *testing.T, allowedRoots []string) (*config.Config, *guard.Guard) {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		MachineID:    "m-test",
+		MachineName:  "test-box",
+		OwnerPubKey:  base64.StdEncoding.EncodeToString(pub),
+		Mode:         config.ModeControl,
+		AllowedRoots: allowedRoots,
+		EnabledCLIs:  []string{"agy"},
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {DefaultPermission: "workspace-write", AllowFullAccess: false},
+		},
+	}
+	g, err := guard.New(cfg, filepath.Join(t.TempDir(), "audit.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg, g
+}
+
+func TestManagerEndToEndGateRetryStagedEmitAndApproval(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Initialize dev-pr-flow pack and add a deterministic command gate to dev-bot that fails on attempt 1 and passes on attempt 2.
+	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+		t.Fatal(err)
+	}
+	gateFlagFile := filepath.Join(t.TempDir(), "gate-pass-flag")
+	devYAMLPath := filepath.Join(repo, ".actrl", "bots", "dev-bot", "bot.yaml")
+	rawDev, err := os.ReadFile(devYAMLPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patchedDev := strings.Replace(string(rawDev), "gates:\n  commands: []",
+		"gates:\n  commands:\n    - name: check-flag\n      cmd: \"test -f "+gateFlagFile+"\"\n      timeout_sec: 5", 1)
+	if err := os.WriteFile(devYAMLPath, []byte(patchedDev), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mgr *Manager
+	frt := &fakeRuntime{}
+	var attemptMu sync.Mutex
+	devAttempts := 0
+	frt.onCreate = func(sid, agentType, _ string, prompt string, _ runtime.ConfigPatch) {
+		m := tokenFileExtractRe.FindStringSubmatch(prompt)
+		if len(m) != 2 {
+			return
+		}
+		tokBytes, err := os.ReadFile(m[1])
+		if err != nil {
+			return
+		}
+		tok := strings.TrimSpace(string(tokBytes))
+		rc, ok := mgr.LookupRunToken(tok)
+		if !ok {
+			return
+		}
+		frt.emitActivity(agentType, sid, "tool", "Edited internal/app.go")
+
+		switch rc.BotID {
+		case "dev-bot":
+			attemptMu.Lock()
+			devAttempts++
+			cur := devAttempts
+			attemptMu.Unlock()
+			if cur == 2 {
+				_ = os.WriteFile(gateFlagFile, []byte("ok"), 0o644)
+			}
+			_, _ = mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
+				Type:   "code.review",
+				Title:  "Review feature",
+				Fields: map[string]any{"branch": rc.BranchName},
+			})
+			_, _, _ = mgr.CompleteRun(ctx, rc, "implemented feature", map[string]string{"branch": rc.BranchName})
+		case "review-bot":
+			_, _ = mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
+				Type:   "pr.merge",
+				Title:  "Merge PR #1",
+				Fields: map[string]any{"branch": "actrl/dev-bot/tsk", "pr_url": "https://github.com/example/repo/pull/1"},
+			})
+			_, _, _ = mgr.CompleteRun(ctx, rc, "LGTM", nil)
+		case "merge-bot":
+			_, _, _ = mgr.CompleteRun(ctx, rc, "ready to merge PR #1", map[string]string{"pr_url": "https://github.com/example/repo/pull/1"})
+		}
+	}
+
+	mgr = NewManager(cfg, g, st, frt, ManagerOptions{
+		GlobalDir: globalDir,
+		SchedTick: 50 * time.Millisecond,
+		CronTick:  1 * time.Hour,
+	})
+	mgr.RegisterProject(repo)
+
+	// Trust all 3 bots.
+	for _, bid := range []string{"dev-bot", "review-bot", "merge-bot"} {
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: bid}, "owner"); err != nil {
+			t.Fatalf("TrustBot(%s): %v", bid, err)
+		}
+	}
+
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	// Dispatch initial dev.code task.
+	rootTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Add dark mode",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"acceptance": []string{"tests pass"}},
+		BodyMD:      "Implement dark mode toggle.",
+	}, "session:user")
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	// Wait until merge-bot reaches Needs You (approval_complete).
+	deadline := time.Now().Add(8 * time.Second)
+	var mergeAsk *protocol.TaskAskItem
+	for time.Now().Before(deadline) {
+		list, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo})
+		if err == nil {
+			for i := range list.OpenAsks {
+				if list.OpenAsks[i].Kind == AskKindApprovalComplete {
+					cp := list.OpenAsks[i]
+					mergeAsk = &cp
+					break
+				}
+			}
+		}
+		if mergeAsk != nil {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if mergeAsk == nil {
+		list, _ := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo})
+		t.Fatalf("timed out waiting for merge-bot approval_complete ask; tasks=%+v", list.Tasks)
+	}
+
+	// Verify dev-bot ran 2 attempts (attempt 1 failed gate -> auto-retry -> attempt 2 passed) and recorded activity event.
+	detail, err := mgr.GetTaskDetail(ctx, rootTask.ID)
+	if err != nil {
+		t.Fatalf("GetTaskDetail: %v", err)
+	}
+	if len(detail.Runs) != 2 {
+		t.Fatalf("expected 2 dev-bot attempts (1 gate fail + 1 pass), got %d", len(detail.Runs))
+	}
+	foundFileEvent := false
+	for _, ev := range detail.Events {
+		if ev.Kind == "file" && strings.Contains(ev.Summary, "internal/app.go") {
+			foundFileEvent = true
+		}
+	}
+	if !foundFileEvent {
+		t.Fatalf("expected compact OnActivity file event in trace, got %+v", detail.Events)
+	}
+
+	// Owner approves merge-bot completion!
+	merged, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+		AskID:    mergeAsk.ID,
+		Decision: "approve",
+		Note:     "Ship it!",
+	}, "owner")
+	if err != nil {
+		t.Fatalf("ResolveAsk: %v", err)
+	}
+	if merged.Status != TaskStatusCompleted {
+		t.Fatalf("expected merge task completed after approval, got %s", merged.Status)
+	}
+
+	// Verify Bot Memory read/save (Phase 3).
+	if _, err := mgr.SaveBotMemory(ctx, protocol.SaveBotMemoryRequest{
+		ScopeRoot: repo,
+		BotID:     "dev-bot",
+		Content:   "# Dev Memory\nAlways run go test -race.\n",
+	}); err != nil {
+		t.Fatalf("SaveBotMemory: %v", err)
+	}
+	mem, err := mgr.GetBotMemory(ctx, repo, "dev-bot")
+	if err != nil || !strings.Contains(mem.Content, "go test -race") {
+		t.Fatalf("GetBotMemory mismatch: err=%v mem=%+v", err, mem)
+	}
+
+	// Verify readonly kill switch blocks new tasks.
+	if err := g.SetMode(config.ModeReadOnly); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Blocked task",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"acceptance": []string{"x"}},
+	}, "owner"); err == nil {
+		t.Fatalf("expected CreateTask to fail in readonly mode")
+	}
+}
+
+func TestManagerCronTriggerFiresOnceAndSkipsIfRunning(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackCronOps, cfg.EnabledCLIs); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(cfg, g, st, nil, ManagerOptions{GlobalDir: globalDir})
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "ops-watch-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Monday 09:00 local time (cron-ops is "0 9 * * 1-5").
+	mon9 := time.Date(2026, 12, 14, 9, 0, 10, 0, time.Local)
+	if n := mgr.EvaluateCronTriggers(ctx, mon9); n != 1 {
+		t.Fatalf("expected 1 cron trigger fired, got %d", n)
+	}
+	// Same minute -> should not double-fire.
+	if n := mgr.EvaluateCronTriggers(ctx, mon9.Add(20*time.Second)); n != 0 {
+		t.Fatalf("expected 0 on duplicate minute, got %d", n)
+	}
+	// Next day 09:00 while previous task is still active (ready) -> skip_if_running skips it!
+	tue9 := mon9.Add(24 * time.Hour)
+	if n := mgr.EvaluateCronTriggers(ctx, tue9); n != 0 {
+		t.Fatalf("expected skip_if_running to skip while previous task active, got %d", n)
+	}
+}
+
+func TestManagerFinishTaskDeliversToHuman(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackSolo, cfg.EnabledCLIs); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &fakeRuntime{}
+	mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: filepath.Join(globalDir, "worktrees"),
+		SockPath:    filepath.Join(globalDir, "control.sock"),
+		RunSockPath: filepath.Join(globalDir, "run.sock"),
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		SchedTick:   30 * time.Millisecond,
+	})
+
+	// Directly creating a top-level "finish" task must be rejected.
+	if _, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeFinish,
+		Title:       "Invalid direct finish",
+		ProjectRoot: repo,
+	}, "owner"); err == nil {
+		t.Fatalf("expected direct CreateTask(type=finish) to fail")
+	}
+
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "solo-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	requiresAck := false
+	rt.onCreate = func(sid, agentType, projectPath, prompt string, _ runtime.ConfigPatch) {
+		m := tokenFileExtractRe.FindStringSubmatch(prompt)
+		if len(m) != 2 {
+			return
+		}
+		tokBytes, err := os.ReadFile(m[1])
+		if err != nil {
+			return
+		}
+		tok := strings.TrimSpace(string(tokBytes))
+		time.Sleep(15 * time.Millisecond)
+		rc, ok := mgr.LookupRunToken(tok)
+		if !ok {
+			return
+		}
+		mu.Lock()
+		ack := requiresAck
+		mu.Unlock()
+		_, err = mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
+			Type:        DefaultTaskTypeFinish,
+			Title:       "Final Report for Human",
+			ProjectRoot: repo,
+			Fields: map[string]any{
+				"summary":      "All checks passed and PR #99 is ready.",
+				"artifacts":    []string{"https://example.com/pr/99"},
+				"requires_ack": ack,
+			},
+		})
+		if err != nil {
+			t.Errorf("StageEmit(finish): %v", err)
+			return
+		}
+		_, _, _ = mgr.CompleteRun(ctx, rc, "Solo bot completed and handed off to Human", nil)
+	}
+
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	// Case 1: requires_ack=false -> finish child auto-completes with assigned_bot_id="human".
+	root1, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Generate report",
+		ProjectRoot: repo,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var finish1 *Task
+	for time.Now().Before(deadline) {
+		children, _ := st.ListChildren(ctx, root1.ID)
+		if len(children) == 1 && children[0].Status == TaskStatusCompleted {
+			cp := children[0]
+			finish1 = &cp
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if finish1 == nil {
+		t.Fatalf("timed out waiting for auto-completed finish task")
+	}
+	if finish1.AssignedBotID != HumanConsumerID {
+		t.Fatalf("expected finish task assigned_bot_id=%q, got %q", HumanConsumerID, finish1.AssignedBotID)
+	}
+	if !strings.Contains(finish1.ResultSummary, "PR #99") {
+		t.Fatalf("expected finish summary preserved, got %q", finish1.ResultSummary)
+	}
+
+	// Case 2: requires_ack=true -> finish child pauses in needs_you with human_finish Ask until acknowledged.
+	mu.Lock()
+	requiresAck = true
+	mu.Unlock()
+	root2, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Release checklist",
+		ProjectRoot: repo,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	var askID string
+	var finish2ID string
+	for time.Now().Before(deadline) {
+		list, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo})
+		if err == nil {
+			for _, a := range list.OpenAsks {
+				if a.Kind == AskKindHumanFinish {
+					askID = a.ID
+					finish2ID = a.TaskID
+					break
+				}
+			}
+		}
+		if askID != "" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if askID == "" {
+		t.Fatalf("timed out waiting for human_finish ask for root2=%s", root2.ID)
+	}
+	resolved, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+		AskID:    askID,
+		Decision: "acknowledge",
+		Note:     "Got it",
+	}, "owner")
+	if err != nil {
+		t.Fatalf("ResolveAsk(human_finish): %v", err)
+	}
+	if resolved.ID != finish2ID || resolved.Status != TaskStatusCompleted {
+		t.Fatalf("expected acknowledged finish task completed, got %+v", resolved)
+	}
+}
+
+func TestManagerResumeTaskInPlacePreservesSessionAndWorktree(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &fakeRuntime{}
+	mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: filepath.Join(globalDir, "worktrees"),
+		SockPath:    filepath.Join(globalDir, "control.sock"),
+		RunSockPath: filepath.Join(globalDir, "run.sock"),
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		SchedTick:   30 * time.Millisecond,
+	})
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var firstSessID, firstWorktree string
+	var resumedSessID, resumedWorktree string
+	var wipPreserved bool
+	resumeCompleteMode := true
+
+	rt.onCreate = func(sid, agentType, projectPath, prompt string, _ runtime.ConfigPatch) {
+		mu.Lock()
+		firstSessID = sid
+		firstWorktree = projectPath
+		mu.Unlock()
+
+		// Write an uncommitted work-in-progress file in the provisioned worktree.
+		if err := os.WriteFile(filepath.Join(projectPath, "wip.txt"), []byte("half-finished work\n"), 0o600); err != nil {
+			t.Errorf("write wip.txt: %v", err)
+			return
+		}
+		// Wait briefly for runsBySession registration, then simulate a transient network error.
+		time.Sleep(30 * time.Millisecond)
+		rt.emitTurnFinished(agentType, sid, errors.New("network stream reset"))
+	}
+
+	rt.onSendPrompt = func(agentType, sessionID, projectPath, prompt string, _ runtime.ConfigPatch) *protocol.RPCError {
+		data, readErr := os.ReadFile(filepath.Join(projectPath, "wip.txt"))
+		mu.Lock()
+		resumedSessID = sessionID
+		resumedWorktree = projectPath
+		wipPreserved = readErr == nil && strings.Contains(string(data), "half-finished work")
+		shouldComplete := resumeCompleteMode
+		mu.Unlock()
+
+		if shouldComplete {
+			m := tokenFileExtractRe.FindStringSubmatch(prompt)
+			if len(m) == 2 {
+				if tokBytes, err := os.ReadFile(m[1]); err == nil {
+					tok := strings.TrimSpace(string(tokBytes))
+					go func() {
+						time.Sleep(15 * time.Millisecond)
+						if rc, ok := mgr.LookupRunToken(tok); ok {
+							_, _, _ = mgr.CompleteRun(ctx, rc, "Completed after in-place resume", nil)
+						}
+					}()
+				}
+			}
+		}
+		return nil
+	}
+
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Implement resumable feature",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"acceptance": []string{"wip preserved"}},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for automatic in-place resume + completion.
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, err := st.GetTask(ctx, task.ID)
+		if err == nil && cur.Status == TaskStatusCompleted {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	detail, err := mgr.GetTaskDetail(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Task.Status != TaskStatusCompleted {
+		t.Fatalf("expected task completed after auto in-place resume, got status=%s events=%+v", detail.Task.Status, detail.Events)
+	}
+	if len(detail.Runs) != 2 {
+		t.Fatalf("expected 2 runs (interrupted + in-place resumed), got %d", len(detail.Runs))
+	}
+
+	mu.Lock()
+	fs, fw, rs, rw, preserved := firstSessID, firstWorktree, resumedSessID, resumedWorktree, wipPreserved
+	mu.Unlock()
+	if fs == "" || rs != fs {
+		t.Fatalf("expected in-place resume to reuse session_id %q, got %q", fs, rs)
+	}
+	if fw == "" || rw != fw {
+		t.Fatalf("expected in-place resume to reuse worktree %q, got %q", fw, rw)
+	}
+	if !preserved {
+		t.Fatalf("expected wip.txt in worktree %q to be preserved across in-place resume", fw)
+	}
+
+	// Manual ResumeTask must reject if the worktree has been deleted from disk.
+	if err := os.RemoveAll(fw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.ResumeTask(ctx, task.ID, "try after cleanup"); err == nil {
+		t.Fatalf("expected ResumeTask to fail when previous worktree no longer exists on disk")
+	}
+}

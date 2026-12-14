@@ -15,6 +15,10 @@ export function inboxTab(): WorkbenchTab {
   return { id: "inbox", kind: "inbox", title: "Inbox" };
 }
 
+export function tasksTab(): WorkbenchTab {
+  return { id: "tasks", kind: "tasks", title: "Tasks" };
+}
+
 export function sessionTabFromSummary(s: SessionSummary): WorkbenchTab {
   return {
     id: `session:${s.machine_id}:${s.agent_type}:${s.session_id}`,
@@ -419,7 +423,7 @@ export function resolveActiveProjectContext(
   state: WorkbenchState
 ): ActiveProjectContext | null {
   const checkTab = (tab: WorkbenchTab | null | undefined): ActiveProjectContext | null => {
-    if (!tab || tab.kind === "inbox") return null;
+    if (!tab || tab.kind === "inbox" || tab.kind === "tasks") return null;
     if (!tab.projectPath) return null;
     return {
       machineId: tab.machineId,
