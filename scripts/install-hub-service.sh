@@ -463,9 +463,10 @@ EOF
       systemctl --user enable "${SERVICE_NAME}.service" >/dev/null
 
       if command -v loginctl >/dev/null 2>&1; then
-        if ! loginctl enable-linger "${USER}" >/dev/null 2>&1; then
+        CURRENT_USER="${USER:-$(id -un)}"
+        if ! loginctl enable-linger "${CURRENT_USER}" >/dev/null 2>&1; then
           echo "Note: could not enable linger automatically. For headless persistence across logout, run:"
-          echo "  sudo loginctl enable-linger ${USER}"
+          echo "  sudo loginctl enable-linger ${CURRENT_USER}"
         fi
       fi
 

@@ -82,8 +82,8 @@ major=$((10#${major}))
 minor=$((10#${minor}))
 patch=$((10#${patch}))
 
-if git -C "${REPO_DIR}" log "${prev_tag}..HEAD" --pretty=format:%s \
-  | grep -Eq '^feat(\([^)]+\))?!?:'; then
+if git -C "${REPO_DIR}" log "${prev_tag}..HEAD" --pretty=tformat:%s \
+  | grep -E '^feat(\([^)]+\))?!?:' >/dev/null; then
   minor=$((minor + 1))
   patch=0
 else

@@ -9,14 +9,13 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: dev-build
-  cancel-in-progress: true
-
 jobs:
   test:
     name: Go & TypeScript Verification
     runs-on: ubuntu-latest
+    concurrency:
+      group: dev-build-test
+      cancel-in-progress: true
     permissions:
       contents: read
     steps:
@@ -63,6 +62,9 @@ jobs:
     needs: test
     if: github.repository == '66Ronghua99/ACtrls'
     runs-on: ubuntu-latest
+    concurrency:
+      group: dev-build-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -107,18 +109,13 @@ jobs:
             --repo "${REPO_SLUG}" \
             --out dist/dev
 
-      - name: Move dev-latest tag and update GitHub Pre-release
+      - name: Upload artifacts and update dev-latest Pre-release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.build.outputs.version }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -f dev-latest HEAD
-          git push origin refs/tags/dev-latest --force
-
           NOTES_FILE="$(mktemp)"
           trap 'rm -f "${NOTES_FILE}"' EXIT
           python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["notes"])' dist/dev/manifest.json > "${NOTES_FILE}"
@@ -126,6 +123,12 @@ jobs:
           if gh release view dev-latest >/dev/null 2>&1; then
             gh release upload dev-latest dist/dev/*.tar.gz dist/dev/checksums.txt --clobber
             gh release upload dev-latest dist/dev/manifest.json --clobber
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f dev-latest HEAD
+            git push origin refs/tags/dev-latest --force
+
             gh release edit dev-latest \
               --prerelease \
               --title "Dev Build (${VERSION})" \

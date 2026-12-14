@@ -98,6 +98,111 @@ func TestNextSemVerScript(t *testing.T) {
 	}
 }
 
+func TestNextSemVerScriptLargeLogNoSIGPIPE(t *testing.T) {
+	script := filepath.Join(repoRoot(t), "scripts", "next-semver.sh")
+	repo := t.TempDir()
+
+	runCmd(t, repo, "git", "init", "-b", "main")
+	runCmd(t, repo, "git", "config", "user.name", "Test Bot")
+	runCmd(t, repo, "git", "config", "user.email", "test@example.com")
+	runCmd(t, repo, "git", "config", "commit.gpgsign", "false")
+	runCmd(t, repo, "git", "config", "tag.gpgsign", "false")
+
+	// Build >128 KB of commit subjects (>64 KB OS pipe buffer) via git fast-import
+	// with a feat: commit at HEAD so grep matches on line 1.
+	var stream bytes.Buffer
+	writeCommit := func(mark int, parentMark int, ts int64, msg string) {
+		fmt.Fprintf(&stream, "commit refs/heads/main\n")
+		fmt.Fprintf(&stream, "mark :%d\n", mark)
+		fmt.Fprintf(&stream, "committer Test Bot <test@example.com> %d +0000\n", ts)
+		fmt.Fprintf(&stream, "data %d\n%s\n", len(msg), msg)
+		if parentMark > 0 {
+			fmt.Fprintf(&stream, "from :%d\n", parentMark)
+		} else {
+			content := "init\n"
+			fmt.Fprintf(&stream, "M 100644 inline a.txt\ndata %d\n%s", len(content), content)
+		}
+	}
+
+	baseTS := int64(1700000000)
+	writeCommit(1, 0, baseTS, "chore: initial release")
+	const paddingCommits = 1500
+	padSuffix := strings.Repeat("x", 80)
+	for i := 1; i <= paddingCommits; i++ {
+		msg := fmt.Sprintf("chore: padding commit %04d %s", i, padSuffix)
+		writeCommit(i+1, i, baseTS+int64(i), msg)
+	}
+	featMark := paddingCommits + 2
+	writeCommit(featMark, paddingCommits+1, baseTS+int64(paddingCommits+1), "feat: latest feature at top of log")
+
+	cmd := exec.Command("git", "fast-import", "--quiet")
+	cmd.Dir = repo
+	cmd.Stdin = &stream
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git fast-import failed: %v\n%s", err, string(out))
+	}
+	runCmd(t, repo, "git", "checkout", "-f", "main")
+
+	// Tag the root commit as v0.1.0.
+	firstSHA := runCmd(t, repo, "git", "rev-list", "--max-parents=0", "HEAD")
+	runCmd(t, repo, "git", "tag", "v0.1.0", firstSHA)
+
+	logOut := runCmd(t, repo, "git", "log", "v0.1.0..HEAD", "--pretty=format:%s")
+	if len(logOut) <= 65536 {
+		t.Fatalf("expected >64 KB of commit subjects for SIGPIPE regression test, got %d bytes", len(logOut))
+	}
+
+	if got := runCmd(t, repo, script, "--repo-dir", repo); got != "v0.2.0" {
+		t.Fatalf("large log with feat at HEAD: got %q, want %q (possible pipefail+SIGPIPE bug)", got, "v0.2.0")
+	}
+
+	// Verify >64 KB of non-feat commits still produces a clean PATCH bump.
+	runCmd(t, repo, "git", "tag", "v0.2.0", "HEAD")
+	headSHA := runCmd(t, repo, "git", "rev-parse", "HEAD")
+	stream.Reset()
+	for i := 1; i <= paddingCommits; i++ {
+		msg := fmt.Sprintf("fix: large patch batch %04d %s", i, padSuffix)
+		fmt.Fprintf(&stream, "commit refs/heads/main\n")
+		fmt.Fprintf(&stream, "mark :%d\n", i)
+		fmt.Fprintf(&stream, "committer Test Bot <test@example.com> %d +0000\n", baseTS+10000+int64(i))
+		fmt.Fprintf(&stream, "data %d\n%s\n", len(msg), msg)
+		if i == 1 {
+			fmt.Fprintf(&stream, "from %s\n", headSHA)
+		} else {
+			fmt.Fprintf(&stream, "from :%d\n", i-1)
+		}
+	}
+	cmd2 := exec.Command("git", "fast-import", "--quiet")
+	cmd2.Dir = repo
+	cmd2.Stdin = &stream
+	if out, err := cmd2.CombinedOutput(); err != nil {
+		t.Fatalf("git fast-import (patch batch) failed: %v\n%s", err, string(out))
+	}
+	runCmd(t, repo, "git", "checkout", "-f", "main")
+
+	if got := runCmd(t, repo, script, "--repo-dir", repo); got != "v0.2.1" {
+		t.Fatalf("large log without feat: got %q, want %q", got, "v0.2.1")
+	}
+}
+
+func TestInstallHubServiceNoUnboundUser(t *testing.T) {
+	scriptPath := filepath.Join(repoRoot(t), "scripts", "install-hub-service.sh")
+	raw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", scriptPath, err)
+	}
+	content := string(raw)
+	if strings.Contains(content, "${USER}") {
+		t.Fatalf("%s must not reference unbound ${USER} directly under set -u; use CURRENT_USER=\"${USER:-$(id -un)}\"", scriptPath)
+	}
+	if !strings.Contains(content, `CURRENT_USER="${USER:-$(id -un)}"`) {
+		t.Fatalf("%s missing safe CURRENT_USER=\"${USER:-$(id -un)}\" fallback for Linux loginctl enable-linger", scriptPath)
+	}
+	if !strings.Contains(content, `loginctl enable-linger "${CURRENT_USER}"`) {
+		t.Fatalf("%s must pass \"${CURRENT_USER}\" to loginctl enable-linger", scriptPath)
+	}
+}
+
 func TestReleaseScriptsSyntaxAndHelp(t *testing.T) {
 	root := repoRoot(t)
 	scripts := []string{
@@ -319,6 +424,7 @@ type workflowFile struct {
 	Jobs        map[string]struct {
 		Needs       any               `yaml:"needs"`
 		If          string            `yaml:"if"`
+		Concurrency map[string]any    `yaml:"concurrency"`
 		Permissions map[string]string `yaml:"permissions"`
 		Steps       []struct {
 			Name string `yaml:"name"`
@@ -409,6 +515,11 @@ func TestGitHubWorkflowsYAMLAndGuards(t *testing.T) {
 
 	// 2. dev-build.yml
 	dev := parseWorkflow("dev-build.yml")
+	if dev.Concurrency != nil {
+		if cancel, ok := dev.Concurrency["cancel-in-progress"].(bool); ok && cancel {
+			t.Fatalf("dev-build.yml top-level concurrency must not set cancel-in-progress: true (would cancel publish-dev mid-upload)")
+		}
+	}
 	assertHasTestGate("dev-build.yml", dev)
 	pubDev, ok := dev.Jobs["publish-dev"]
 	if !ok {
@@ -420,6 +531,35 @@ func TestGitHubWorkflowsYAMLAndGuards(t *testing.T) {
 	}
 	if pubDev.Permissions["contents"] != "write" || len(pubDev.Permissions) != 1 {
 		t.Fatalf("dev-build.yml publish-dev permissions = %v, want {contents: write}", pubDev.Permissions)
+	}
+	if pubDev.Concurrency == nil {
+		t.Fatal("dev-build.yml publish-dev must define job-level concurrency with cancel-in-progress: false")
+	}
+	if group, _ := pubDev.Concurrency["group"].(string); strings.TrimSpace(group) == "" {
+		t.Fatalf("dev-build.yml publish-dev concurrency missing non-empty group: %v", pubDev.Concurrency)
+	}
+	if cancel, ok := pubDev.Concurrency["cancel-in-progress"].(bool); !ok || cancel {
+		t.Fatalf("dev-build.yml publish-dev concurrency must explicitly set cancel-in-progress: false (got %v)", pubDev.Concurrency)
+	}
+
+	var pubDevRun strings.Builder
+	for _, step := range pubDev.Steps {
+		pubDevRun.WriteString(step.Run)
+		pubDevRun.WriteByte('\n')
+	}
+	pubScript := pubDevRun.String()
+	uploadTarIdx := strings.Index(pubScript, "gh release upload dev-latest dist/dev/*.tar.gz dist/dev/checksums.txt --clobber")
+	uploadManifestIdx := strings.Index(pubScript, "gh release upload dev-latest dist/dev/manifest.json --clobber")
+	gitTagIdx := strings.Index(pubScript, "git tag -f dev-latest")
+	gitPushTagIdx := strings.Index(pubScript, "git push origin refs/tags/dev-latest --force")
+	releaseEditIdx := strings.Index(pubScript, "gh release edit dev-latest")
+	if uploadTarIdx < 0 || uploadManifestIdx < 0 || gitTagIdx < 0 || gitPushTagIdx < 0 || releaseEditIdx < 0 {
+		t.Fatalf("dev-build.yml publish-dev missing expected upload/tag/edit commands (indices: tar=%d manifest=%d tag=%d push=%d edit=%d)",
+			uploadTarIdx, uploadManifestIdx, gitTagIdx, gitPushTagIdx, releaseEditIdx)
+	}
+	if !(uploadTarIdx < uploadManifestIdx && uploadManifestIdx < gitTagIdx && gitTagIdx < gitPushTagIdx && gitPushTagIdx < releaseEditIdx) {
+		t.Fatalf("dev-build.yml publish-dev must upload tarballs/checksums, then manifest.json, then move dev-latest tag and edit release metadata (indices: tar=%d manifest=%d tag=%d push=%d edit=%d)",
+			uploadTarIdx, uploadManifestIdx, gitTagIdx, gitPushTagIdx, releaseEditIdx)
 	}
 
 	// 3. release.yml
