@@ -39,7 +39,11 @@ const (
 	clientWriteTimeout    = 5 * time.Second
 )
 
-var errMachineDisconnected = errors.New("machine disconnected")
+var (
+	errMachineDisconnected = errors.New("machine disconnected")
+	// ErrMachineOffline indicates the target machine is not currently connected to the Hub.
+	ErrMachineOffline = errors.New("machine is offline")
+)
 
 // MachineRuntimeMeta holds ephemeral in-memory runtime metadata reported by
 // an online agent-server during WebSocket handshake (never persisted to Hub DB).
@@ -348,6 +352,25 @@ func (rt *Router) ListMachineRuntimeMeta() map[string]MachineRuntimeMeta {
 		}
 	}
 	return out
+}
+
+// CallMachineRPC dispatches a single RPC request to a currently connected machine
+// over its outbound agent WebSocket tunnel and waits for the response frame.
+func (rt *Router) CallMachineRPC(ctx context.Context, machineID, action string, payload json.RawMessage) (protocol.WireFrame, error) {
+	id := strings.TrimSpace(machineID)
+	if id == "" {
+		return protocol.WireFrame{}, ErrMachineOffline
+	}
+	if strings.TrimSpace(action) == "" {
+		return protocol.WireFrame{}, fmt.Errorf("rpc action must not be empty")
+	}
+	rt.mu.RLock()
+	mc, ok := rt.machines[id]
+	rt.mu.RUnlock()
+	if !ok || mc == nil {
+		return protocol.WireFrame{}, ErrMachineOffline
+	}
+	return mc.callRPC(ctx, action, payload)
 }
 
 func (rt *Router) handleListMachines(w http.ResponseWriter, r *http.Request) {
@@ -960,6 +983,31 @@ func (rt *Router) broadcastMachineStatus(machineID string, online bool) {
 		Action:    "machine.status",
 		MachineID: machineID,
 		Payload:   payload,
+	})
+}
+
+// BroadcastEvent marshals payload and sends a FrameTypeEvent WireFrame to all
+// connected /ws/client WebSocket clients.
+func (rt *Router) BroadcastEvent(action string, payload any) int {
+	var raw json.RawMessage
+	switch v := payload.(type) {
+	case nil:
+		raw = nil
+	case json.RawMessage:
+		raw = v
+	case []byte:
+		raw = json.RawMessage(v)
+	default:
+		b, err := marshalNoEscape(v)
+		if err != nil {
+			return 0
+		}
+		raw = b
+	}
+	return rt.broadcastToClients(protocol.WireFrame{
+		Type:    protocol.FrameTypeEvent,
+		Action:  action,
+		Payload: raw,
 	})
 }
 

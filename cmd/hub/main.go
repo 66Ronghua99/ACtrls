@@ -8,9 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -19,7 +22,9 @@ import (
 	"github.com/cory/actrls/internal/hub/notify"
 	"github.com/cory/actrls/internal/hub/relay"
 	"github.com/cory/actrls/internal/hub/store"
+	hubupdater "github.com/cory/actrls/internal/hub/updater"
 	"github.com/cory/actrls/internal/hub/webui"
+	"github.com/cory/actrls/internal/updater"
 	"github.com/cory/actrls/internal/version"
 )
 
@@ -133,6 +138,10 @@ func runServe(args []string) {
 	secureCookies := fs.Bool("secure-cookies", true, "Set Secure flag on auth cookies")
 	tlsCert := fs.String("tls-cert", "", "Optional TLS certificate PEM path (for direct HTTPS)")
 	tlsKey := fs.String("tls-key", "", "Optional TLS private key PEM path")
+	updateRepo := fs.String("update-repo", updater.DefaultRepo, "GitHub owner/repo for release and dev self-updates")
+	hubServiceLabel := fs.String("hub-service-label", updater.DefaultHubLabel, "macOS launchd service label for Hub self-updates")
+	hubServiceName := fs.String("hub-service-name", updater.DefaultHubService, "Linux systemd unit name for Hub self-updates")
+	hubSystemdSystem := fs.Bool("hub-systemd-system", false, "Use system-wide systemd unit instead of user unit for Hub self-updates")
 	if err := fs.Parse(args); err != nil {
 		log.Fatalf("parse flags: %v", err)
 	}
@@ -157,9 +166,38 @@ func runServe(args []string) {
 	})
 	router := relay.NewRouter(st, authSvc, disp, *publicURL)
 
+	hubSelfUpdater := updater.New(updater.Options{
+		Role:          updater.RoleHub,
+		Repo:          *updateRepo,
+		ServiceLabel:  *hubServiceLabel,
+		ServiceName:   *hubServiceName,
+		SystemdSystem: *hubSystemdSystem,
+		HealthURL:     deriveLocalHealthURL(*addr, *tlsCert != ""),
+	})
+	rolloutCoord := hubupdater.NewCoordinator(hubupdater.CoordinatorOptions{
+		Repo:       *updateRepo,
+		Store:      st,
+		Router:     router,
+		HubUpdater: hubSelfUpdater,
+	})
+	manifestSvc := hubupdater.NewManifestService(hubupdater.ManifestOptions{
+		Repo:       *updateRepo,
+		Store:      st,
+		Router:     router,
+		HubUpdater: hubSelfUpdater,
+		Rollouts:   rolloutCoord,
+	})
+	updateHandler := hubupdater.NewHandler(hubupdater.HandlerOptions{
+		Auth:        authSvc,
+		Manifests:   manifestSvc,
+		Coordinator: rolloutCoord,
+		HubUpdater:  hubSelfUpdater,
+	})
+
 	mux := http.NewServeMux()
 	authSvc.RegisterRoutes(mux)
 	router.RegisterRoutes(mux)
+	updateHandler.RegisterRoutes(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -207,4 +245,31 @@ func runServe(args []string) {
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		log.Fatalf("listen: %v", serveErr)
 	}
+}
+
+// deriveLocalHealthURL computes a loopback /healthz URL for post-restart Hub verification.
+// When direct TLS is enabled on Hub, returns empty so the detached updater falls back to
+// OS-service PID stability checks rather than failing TLS SAN verification on 127.0.0.1.
+func deriveLocalHealthURL(addr string, tlsEnabled bool) string {
+	if tlsEnabled {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || strings.TrimSpace(port) == "" {
+		return ""
+	}
+	host = strings.TrimSpace(host)
+	switch {
+	case host == "" || host == "0.0.0.0" || host == "::":
+		host = "127.0.0.1"
+	case strings.EqualFold(host, "localhost"):
+		host = "localhost"
+	default:
+		parsed, parseErr := netip.ParseAddr(host)
+		if parseErr != nil || !parsed.Unmap().IsLoopback() {
+			return ""
+		}
+		host = parsed.Unmap().String()
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/healthz"
 }

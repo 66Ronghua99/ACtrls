@@ -300,6 +300,8 @@ case "${OS_NAME}" in
     <string>--public-url</string>
     <string>$(xml_escape "${PUBLIC_URL}")</string>
     <string>--secure-cookies=$(xml_escape "${SECURE_COOKIES}")</string>
+    <string>--hub-service-label</string>
+    <string>$(xml_escape "${SERVICE_LABEL}")</string>
 EOF
       if [[ -n "${TLS_ARGS_XML}" ]]; then
         printf '%s\n' "${TLS_ARGS_XML}"
@@ -365,7 +367,10 @@ EOF
     ;;
 
   Linux)
-    EXEC_START="\"$(systemd_escape "${HUB_BIN}")\" serve --db \"$(systemd_escape "${DB_PATH}")\" --addr \"$(systemd_escape "${ADDR}")\" --public-url \"$(systemd_escape "${PUBLIC_URL}")\" --secure-cookies=${SECURE_COOKIES}"
+    EXEC_START="\"$(systemd_escape "${HUB_BIN}")\" serve --db \"$(systemd_escape "${DB_PATH}")\" --addr \"$(systemd_escape "${ADDR}")\" --public-url \"$(systemd_escape "${PUBLIC_URL}")\" --secure-cookies=${SECURE_COOKIES} --hub-service-name \"$(systemd_escape "${SERVICE_NAME}")\""
+    if [[ "${SYSTEM_MODE}" == "1" ]]; then
+      EXEC_START="${EXEC_START} --hub-systemd-system=true"
+    fi
     if [[ -n "${TLS_CERT}" ]]; then
       EXEC_START="${EXEC_START} --tls-cert \"$(systemd_escape "${TLS_CERT}")\" --tls-key \"$(systemd_escape "${TLS_KEY}")\""
     fi
