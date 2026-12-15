@@ -19,12 +19,16 @@ import {
 } from "@actrls/protocol";
 import { TasksView } from "./TasksView.js";
 import {
+  botTrustBadgeClass,
   computeNeedsYouCount,
   dispatchSignedTaskAction,
   formatDuration,
   hasNonTerminalGroupTasks,
   shouldRefreshTasksOnEvent,
+  statusBadgeClass as utilsStatusBadgeClass,
   TASK_STATUS_FILTER_OPTIONS,
+  taskGroupStatusBadgeClass,
+  waitingReasonBadgeClass,
 } from "../components/tasks/tasksUtils.js";
 import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
 import { TaskGroupCard, TaskGroupsAndStandaloneSection } from "../components/tasks/TaskGroupSection.js";
@@ -168,8 +172,48 @@ describe("canResumeTask & queued statusBadgeClass", () => {
     expect(canResumeTask("needs_you", "pr.merge", withSession)).toBe(true);
   });
 
-  it("styles ready queued tasks distinctly", () => {
-    expect(statusBadgeClass("ready")).toContain("indigo");
+  it("styles ready queued tasks and status/trust badges using semantic theme tokens", () => {
+    expect(statusBadgeClass("ready")).toBe("bg-accent-subtle text-accent-text border-accent-line");
+    expect(utilsStatusBadgeClass("queued")).toBe(
+      "bg-accent-subtle text-accent-text border-accent-line"
+    );
+    expect(utilsStatusBadgeClass("running")).toBe("bg-info-subtle text-info border-info-line");
+    expect(utilsStatusBadgeClass("completed")).toBe(
+      "bg-success-subtle text-success border-success-line"
+    );
+    expect(utilsStatusBadgeClass("failed")).toBe(
+      "bg-danger-subtle text-danger border-danger-line"
+    );
+    expect(utilsStatusBadgeClass("waiting_human")).toBe(
+      "bg-warning-subtle text-warning border-warning-line"
+    );
+    expect(utilsStatusBadgeClass("pending_approval")).toBe(
+      "bg-warning-subtle text-warning border-warning-line"
+    );
+    expect(utilsStatusBadgeClass("cancelled")).toBe("bg-elevated text-fg-muted border-line");
+
+    expect(taskGroupStatusBadgeClass("active")).toBe(
+      "bg-success-subtle text-success border-success-line"
+    );
+    expect(taskGroupStatusBadgeClass("pending_approval")).toBe(
+      "bg-warning-subtle text-warning border-warning-line"
+    );
+    expect(waitingReasonBadgeClass("lock")).toBe(
+      "bg-warning-subtle text-warning border-warning-line"
+    );
+    expect(waitingReasonBadgeClass("deps")).toBe(
+      "bg-accent-subtle text-accent-text border-accent-line"
+    );
+    expect(waitingReasonBadgeClass("group")).toBe("bg-info-subtle text-info border-info-line");
+
+    expect(botTrustBadgeClass("trusted", true)).toContain("bg-success-subtle");
+    expect(botTrustBadgeClass("trusted", false)).toContain("bg-elevated");
+    expect(botTrustBadgeClass("untrusted")).toBe(
+      "border-warning-line bg-warning-subtle text-warning"
+    );
+    expect(botTrustBadgeClass("modified")).toBe(
+      "border-warning-line bg-warning-subtle text-warning"
+    );
   });
 });
 

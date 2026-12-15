@@ -206,24 +206,24 @@ export function NewTaskModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-overlay backdrop-blur-xs p-4"
       onClick={onClose}
     >
       <div
         role="dialog"
         aria-label="New Task"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg rounded-2xl border border-white/[0.1] bg-[#10131B] shadow-2xl overflow-hidden"
+        className="w-full max-w-lg rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden"
       >
-        <div className="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between">
-          <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-            <Plus className="h-4 w-4 text-indigo-400" />
+        <div className="px-4 py-3 border-b border-line-subtle flex items-center justify-between">
+          <div className="flex items-center gap-2 text-sm font-semibold text-fg">
+            <Plus className="h-4 w-4 text-accent-text" />
             <span>Dispatch Task</span>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="h-7 w-7 inline-flex items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+            className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
           >
             <X className="h-4 w-4" />
           </button>
@@ -231,21 +231,21 @@ export function NewTaskModal({
 
         <form onSubmit={(e) => void handleSubmit(e)} className="p-4 space-y-3 max-h-[80vh] overflow-y-auto">
           {err && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+            <div className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger">
               {err}
             </div>
           )}
 
           <div className="grid grid-cols-2 gap-2.5">
             <label className="space-y-1 text-xs">
-              <span className="text-zinc-400">Scope / Project</span>
+              <span className="text-fg-muted">Scope / Project</span>
               <select
                 value={scopeRoot}
                 onChange={(e) => {
                   setScopeRoot(e.target.value);
                   setTaskGroupId("");
                 }}
-                className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2.5 py-1.5 text-xs text-zinc-100"
+                className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg"
               >
                 {scopes.map((sc) => (
                   <option key={sc.scope_root || "__global"} value={sc.scope_root}>
@@ -256,11 +256,11 @@ export function NewTaskModal({
             </label>
 
             <label className="space-y-1 text-xs">
-              <span className="text-zinc-400">Task Type</span>
+              <span className="text-fg-muted">Task Type</span>
               <select
                 value={selectedTypeSpec?.name || taskType}
                 onChange={(e) => setTaskType(e.target.value)}
-                className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+                className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 font-mono text-xs text-fg"
               >
                 {availableTypes.map((t) => (
                   <option key={t.name} value={t.name}>
@@ -272,12 +272,12 @@ export function NewTaskModal({
           </div>
 
           <label className="block space-y-1 text-xs">
-            <span className="text-zinc-400">Task Group (optional)</span>
+            <span className="text-fg-muted">Task Group (optional)</span>
             <select
               aria-label="Task Group"
               value={effectiveTaskGroupId}
               onChange={(e) => setTaskGroupId(e.target.value)}
-              className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2.5 py-1.5 text-xs text-zinc-100"
+              className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg"
             >
               <option value="">Standalone (None)</option>
               {availableTaskGroups.map((g) => (
@@ -289,34 +289,34 @@ export function NewTaskModal({
           </label>
 
           {selectedTypeSpec?.description && (
-            <p className="text-[11px] text-zinc-400">{selectedTypeSpec.description}</p>
+            <p className="text-[11px] text-fg-muted">{selectedTypeSpec.description}</p>
           )}
 
           <label className="block space-y-1 text-xs">
-            <span className="text-zinc-400">Title *</span>
+            <span className="text-fg-muted">Title *</span>
             <input
               type="text"
               required
               placeholder="Short, clear task title..."
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-400/50"
+              className="w-full rounded-lg border border-line bg-input px-3 py-2 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
             />
           </label>
 
           {/* Dynamic typed fields */}
           {selectedTypeSpec?.fields && Object.keys(selectedTypeSpec.fields).length > 0 && (
-            <div className="space-y-2 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
-              <div className="text-[10.5px] font-medium uppercase tracking-wider text-zinc-500">
+            <div className="space-y-2 rounded-xl border border-line-subtle bg-surface-subtle p-3">
+              <div className="text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
                 Typed Fields
               </div>
               {Object.entries(selectedTypeSpec.fields).map(([fname, fschema]) => (
                 <label key={fname} className="block space-y-1 text-xs">
-                  <span className="text-zinc-300 font-mono text-[11px]">
+                  <span className="text-fg-secondary font-mono text-[11px]">
                     {fname}
-                    {fschema.required && <span className="text-amber-400 ml-0.5">*</span>}
+                    {fschema.required && <span className="text-warning ml-0.5">*</span>}
                     {fschema.description && (
-                      <span className="font-sans text-zinc-500 ml-1.5">
+                      <span className="font-sans text-fg-muted ml-1.5">
                         — {fschema.description}
                       </span>
                     )}
@@ -327,7 +327,7 @@ export function NewTaskModal({
                       onChange={(e) =>
                         setFieldValues((prev) => ({ ...prev, [fname]: e.target.value }))
                       }
-                      className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2.5 py-1.5 text-xs text-zinc-100"
+                      className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg"
                     >
                       <option value="">(default)</option>
                       {fschema.values.map((v) => (
@@ -342,7 +342,7 @@ export function NewTaskModal({
                       onChange={(e) =>
                         setFieldValues((prev) => ({ ...prev, [fname]: e.target.value }))
                       }
-                      className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2.5 py-1.5 text-xs text-zinc-100"
+                      className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg"
                     >
                       <option value="">(default)</option>
                       <option value="true">true</option>
@@ -363,7 +363,7 @@ export function NewTaskModal({
                       onChange={(e) =>
                         setFieldValues((prev) => ({ ...prev, [fname]: e.target.value }))
                       }
-                      className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600"
+                      className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint"
                     />
                   )}
                 </label>
@@ -372,33 +372,33 @@ export function NewTaskModal({
           )}
 
           <label className="block space-y-1 text-xs">
-            <span className="text-zinc-400">Specification (Markdown)</span>
+            <span className="text-fg-muted">Specification (Markdown)</span>
             <textarea
               rows={4}
               placeholder="Context, goals, constraints, acceptance details..."
               value={bodyMD}
               onChange={(e) => setBodyMD(e.target.value)}
-              className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-400/50"
+              className="w-full rounded-lg border border-line bg-input px-3 py-2 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
             />
           </label>
 
           <button
             type="button"
             onClick={() => setShowAdvanced((v) => !v)}
-            className="text-[11px] text-zinc-400 hover:text-zinc-200 underline"
+            className="text-[11px] text-fg-muted hover:text-fg underline"
           >
             {showAdvanced ? "Hide" : "Show"} permission narrowing & runtime override
           </button>
 
           {showAdvanced && (
-            <div className="space-y-2.5 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
+            <div className="space-y-2.5 rounded-xl border border-line-subtle bg-surface-subtle p-3">
               <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-1 text-xs">
-                  <span className="text-zinc-400">Narrow Workspace</span>
+                  <span className="text-fg-muted">Narrow Workspace</span>
                   <select
                     value={narrowWorkspace}
                     onChange={(e) => setNarrowWorkspace(e.target.value)}
-                    className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2 py-1.5 text-xs text-zinc-100"
+                    className="w-full rounded-lg border border-line bg-input px-2 py-1.5 text-xs text-fg"
                   >
                     <option value="">Inherit Bot Default</option>
                     <option value="none">none</option>
@@ -407,11 +407,11 @@ export function NewTaskModal({
                   </select>
                 </label>
                 <label className="space-y-1 text-xs">
-                  <span className="text-zinc-400">Effort Override</span>
+                  <span className="text-fg-muted">Effort Override</span>
                   <select
                     value={effortOverride}
                     onChange={(e) => setEffortOverride(e.target.value)}
-                    className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2 py-1.5 text-xs text-zinc-100"
+                    className="w-full rounded-lg border border-line bg-input px-2 py-1.5 text-xs text-fg"
                   >
                     <option value="">Bot Default</option>
                     <option value="low">low</option>
@@ -422,16 +422,16 @@ export function NewTaskModal({
                 </label>
               </div>
               <label className="block space-y-1 text-xs">
-                <span className="text-zinc-400">Model Override (optional)</span>
+                <span className="text-fg-muted">Model Override (optional)</span>
                 <input
                   type="text"
                   placeholder="e.g. gemini-4-neon"
                   value={modelOverride}
                   onChange={(e) => setModelOverride(e.target.value)}
-                  className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+                  className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-faint"
                 />
               </label>
-              <label className="flex items-center gap-2 text-xs text-zinc-300">
+              <label className="flex items-center gap-2 text-xs text-fg-secondary">
                 <input
                   type="checkbox"
                   checked={requireCompleteApproval}
@@ -442,18 +442,18 @@ export function NewTaskModal({
             </div>
           )}
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-white/[0.06]">
+          <div className="flex justify-end gap-2 pt-2 border-t border-line-subtle">
             <button
               type="button"
               onClick={onClose}
-              className="h-8 rounded-lg border border-white/[0.08] px-3 text-xs text-zinc-300 hover:bg-white/[0.05]"
+              className="h-8 rounded-lg border border-line px-3 text-xs text-fg-secondary hover:bg-hover"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={submitting}
-              className="h-8 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-4 text-xs font-medium text-white disabled:opacity-50"
+              className="h-8 rounded-lg bg-accent hover:bg-accent-hover px-4 text-xs font-medium text-accent-fg disabled:opacity-50"
             >
               {submitting ? "Dispatching..." : "Create Task"}
             </button>
