@@ -10,6 +10,7 @@ export interface SessionAlertBannersProps {
   errorAt?: number;
   onContinue: () => void;
   onDismissError: () => void;
+  dismissBusy?: boolean;
   hasPendingInteractions: boolean;
   liveActivity: LiveActivity | null;
   stallState: StallState;
@@ -23,6 +24,7 @@ export function SessionAlertBanners({
   errorAt,
   onContinue,
   onDismissError,
+  dismissBusy = false,
   hasPendingInteractions,
   liveActivity,
   stallState,
@@ -67,10 +69,12 @@ export function SessionAlertBanners({
             </button>
             <button
               type="button"
+              disabled={dismissBusy}
               onClick={onDismissError}
-              className="rounded-lg px-2 py-1 text-[11.5px] text-rose-300/80 hover:text-white transition"
+              data-testid="session-dismiss-error-button"
+              className="rounded-lg px-2 py-1 text-[11.5px] text-rose-300/80 hover:text-white disabled:opacity-50 transition"
             >
-              Dismiss
+              {dismissBusy ? "Dismissing..." : "Dismiss"}
             </button>
           </div>
         </div>

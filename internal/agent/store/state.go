@@ -40,6 +40,7 @@ type SessionState struct {
 	PendingContextSeed     bool
 	SeededProjectPath      string
 	SeededTitle            string
+	DismissedErrorAt       int64
 }
 
 // SessionCheckpoint persists a local Shadow Git workspace tree snapshot tied to a session turn.
@@ -150,6 +151,7 @@ CREATE TABLE IF NOT EXISTS session_state (
 	pending_context_seed INTEGER NOT NULL DEFAULT 0,
 	seeded_project_path TEXT NOT NULL DEFAULT '',
 	seeded_title TEXT NOT NULL DEFAULT '',
+	dismissed_error_at INTEGER NOT NULL DEFAULT 0,
 	updated_at INTEGER NOT NULL,
 	PRIMARY KEY (agent_type, session_id)
 );
@@ -246,7 +248,7 @@ func migrateSessionStateColumns(db *sql.DB) error {
 			}
 		}
 	}
-	for _, col := range []string{"hidden", "pending_rewind_before_seq", "pending_context_seed"} {
+	for _, col := range []string{"hidden", "pending_rewind_before_seq", "pending_context_seed", "dismissed_error_at"} {
 		if !cols[col] {
 			if _, err := db.Exec(`ALTER TABLE session_state ADD COLUMN ` + col + ` INTEGER NOT NULL DEFAULT 0`); err != nil {
 				return err
@@ -273,7 +275,8 @@ func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, 
 		        watched, pinned, ever_remote, created_remotely, last_origin,
 		        permission_mode, model, effort, agent_mode, native_takeover_pane_id,
 		        hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt,
-		        history_prefix_json, pending_context_seed, seeded_project_path, seeded_title
+		        history_prefix_json, pending_context_seed, seeded_project_path, seeded_title,
+		        dismissed_error_at
 		 FROM session_state WHERE agent_type = ? AND session_id = ?`,
 		agentType, sessionID,
 	).Scan(
@@ -282,6 +285,7 @@ func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, 
 		&st.PermissionMode, &st.Model, &st.Effort, &st.AgentMode, &st.NativeTakeoverPaneID,
 		&hidden, &st.SupersededBy, &st.PendingRewindBeforeSeq, &st.PendingRewindPrompt,
 		&st.HistoryPrefixJSON, &pendingContextSeed, &st.SeededProjectPath, &st.SeededTitle,
+		&st.DismissedErrorAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -471,6 +475,24 @@ func (s *StateStore) SetPinned(agentType, sessionID string, pinned bool) error {
 			pinned = excluded.pinned,
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, p, time.Now().Unix(),
+	)
+	return err
+}
+
+// DismissError advances dismissed_error_at monotonically to at least dismissedAt,
+// upserting the session row if needed.
+func (s *StateStore) DismissError(agentType, sessionID string, dismissedAt int64) error {
+	now := time.Now().Unix()
+	if dismissedAt <= 0 {
+		dismissedAt = now
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO session_state (agent_type, session_id, dismissed_error_at, updated_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(agent_type, session_id) DO UPDATE SET
+			dismissed_error_at = MAX(session_state.dismissed_error_at, excluded.dismissed_error_at),
+			updated_at = excluded.updated_at`,
+		agentType, sessionID, dismissedAt, now,
 	)
 	return err
 }
@@ -675,8 +697,8 @@ func (s *StateStore) SaveReboundSession(st SessionState) error {
 			watched, pinned, ever_remote, created_remotely, last_origin,
 			permission_mode, model, effort, agent_mode, native_takeover_pane_id,
 			hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt,
-			history_prefix_json, pending_context_seed, seeded_project_path, seeded_title, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			history_prefix_json, pending_context_seed, seeded_project_path, seeded_title, dismissed_error_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(agent_type, session_id) DO UPDATE SET
 			last_content_seq = excluded.last_content_seq,
 			last_content_hash = excluded.last_content_hash,
@@ -699,12 +721,13 @@ func (s *StateStore) SaveReboundSession(st SessionState) error {
 			pending_context_seed = excluded.pending_context_seed,
 			seeded_project_path = excluded.seeded_project_path,
 			seeded_title = excluded.seeded_title,
+			dismissed_error_at = MAX(session_state.dismissed_error_at, excluded.dismissed_error_at),
 			updated_at = excluded.updated_at`,
 		st.AgentType, st.SessionID, st.LastContentSeq, st.LastContentHash, st.LastUserSeq, st.LastReadSeq,
 		watched, pinned, everRemote, createdRemotely, origin,
 		st.PermissionMode, st.Model, st.Effort, st.AgentMode, st.NativeTakeoverPaneID,
 		hidden, st.SupersededBy, st.PendingRewindBeforeSeq, st.PendingRewindPrompt,
-		st.HistoryPrefixJSON, pendingSeed, st.SeededProjectPath, st.SeededTitle, time.Now().Unix(),
+		st.HistoryPrefixJSON, pendingSeed, st.SeededProjectPath, st.SeededTitle, st.DismissedErrorAt, time.Now().Unix(),
 	)
 	return err
 }
@@ -725,7 +748,8 @@ func (s *StateStore) ListSeededSessions() ([]SessionState, error) {
 		        watched, pinned, ever_remote, created_remotely, last_origin,
 		        permission_mode, model, effort, agent_mode, native_takeover_pane_id,
 		        hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt,
-		        history_prefix_json, pending_context_seed, seeded_project_path, seeded_title
+		        history_prefix_json, pending_context_seed, seeded_project_path, seeded_title,
+		        dismissed_error_at
 		 FROM session_state WHERE hidden = 0 AND pending_context_seed = 1`,
 	)
 	if err != nil {
@@ -742,6 +766,7 @@ func (s *StateStore) ListSeededSessions() ([]SessionState, error) {
 			&st.PermissionMode, &st.Model, &st.Effort, &st.AgentMode, &st.NativeTakeoverPaneID,
 			&hidden, &st.SupersededBy, &st.PendingRewindBeforeSeq, &st.PendingRewindPrompt,
 			&st.HistoryPrefixJSON, &pendingSeed, &st.SeededProjectPath, &st.SeededTitle,
+			&st.DismissedErrorAt,
 		); err != nil {
 			return nil, err
 		}

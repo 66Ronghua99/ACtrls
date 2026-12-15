@@ -56,6 +56,7 @@ const (
 	ActionMarkRead            = "mark_read"
 	ActionSetWatch            = "set_watch"
 	ActionSetPin              = "set_pin"
+	ActionDismissError        = "dismiss_error"
 	ActionGitDiff             = "git_diff"
 	ActionCheckpointDiff      = "checkpoint_diff"
 	ActionFileTree            = "file_tree"

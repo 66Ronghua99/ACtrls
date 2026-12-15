@@ -853,6 +853,90 @@ export function App() {
     }
   };
 
+  const handleDismissError = useCallback(
+    async (session: SessionSummary): Promise<string | null> => {
+      setBannerErr("");
+      const prevStatus = session.status;
+      const prevLastError = session.last_error;
+      const prevLastErrorAt = session.last_error_at;
+
+      const clearErrorFields = (item: SessionSummary): SessionSummary =>
+        item.status === "error"
+          ? { ...item, status: "idle", last_error: undefined, last_error_at: undefined }
+          : item;
+
+      setSessionsByMachine((prev) => {
+        const list = prev[session.machine_id];
+        if (!list) return prev;
+        return {
+          ...prev,
+          [session.machine_id]: list.map((item) =>
+            item.agent_type === session.agent_type && item.session_id === session.session_id
+              ? clearErrorFields(item)
+              : item
+          ),
+        };
+      });
+      setFallbackActiveSession((prev) =>
+        prev &&
+        prev.machine_id === session.machine_id &&
+        prev.agent_type === session.agent_type &&
+        prev.session_id === session.session_id
+          ? clearErrorFields(prev)
+          : prev
+      );
+
+      const revertOnError = (msg: string): string => {
+        const restore = (item: SessionSummary): SessionSummary =>
+          item.status === "idle"
+            ? {
+                ...item,
+                status: prevStatus,
+                last_error: prevLastError,
+                last_error_at: prevLastErrorAt,
+              }
+            : item;
+        setSessionsByMachine((prev) => {
+          const list = prev[session.machine_id];
+          if (!list) return prev;
+          return {
+            ...prev,
+            [session.machine_id]: list.map((item) =>
+              item.agent_type === session.agent_type && item.session_id === session.session_id
+                ? restore(item)
+                : item
+            ),
+          };
+        });
+        setFallbackActiveSession((prev) =>
+          prev &&
+          prev.machine_id === session.machine_id &&
+          prev.agent_type === session.agent_type &&
+          prev.session_id === session.session_id
+            ? restore(prev)
+            : prev
+        );
+        setBannerErr(msg);
+        return msg;
+      };
+
+      try {
+        const resp = await client.dismissError(
+          session.machine_id,
+          session.agent_type,
+          session.session_id
+        );
+        if (resp.error) {
+          return revertOnError(`${resp.error.code}: ${resp.error.message}`);
+        }
+        return null;
+      } catch (e) {
+        return revertOnError(e instanceof Error ? e.message : "Failed to dismiss error");
+      }
+    },
+    [client]
+  );
+
   const openAddMachine = async () => {
     setBannerErr("");
     try {
@@ -915,6 +999,7 @@ export function App() {
             setNav((prev) => toggleProjectExpandedNav(prev, mId, pId))
           }
           onTogglePin={(s) => void handleTogglePin(s)}
+          onDismissError={handleDismissError}
           onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
           onOpenAddMachine={() => void openAddMachine()}
           onOpenSettings={openSettings}
@@ -1013,6 +1098,7 @@ export function App() {
                 onBack={handleBackFromSession}
                 onSelectSession={(s) => handleSelectSession(s, nav.returnTo)}
                 onTogglePin={(s) => void handleTogglePin(s)}
+                onDismissError={handleDismissError}
                 onRequestUnlock={() => setShowUnlock(true)}
                 onSessionChanged={handleSessionChanged}
                 onSessionRebound={handleSessionRebound}
@@ -1028,6 +1114,7 @@ export function App() {
                   activeSessionKey={nav.activeSessionKey}
                   onSelectSession={(s) => handleSelectSession(s, "inbox")}
                   onTogglePin={(s) => void handleTogglePin(s)}
+                  onDismissError={handleDismissError}
                 />
               ) : nav.section === "tasks" ? (
                 <TasksView

@@ -477,6 +477,111 @@ func (m *Manager) ClearNativeTurnError(agentType, sessionID string) {
 	m.mu.Unlock()
 }
 
+func effectiveErrorTimestamp(lastErrorAt, updatedAt int64) int64 {
+	if lastErrorAt > 0 {
+		return lastErrorAt
+	}
+	if updatedAt > 0 {
+		return updatedAt
+	}
+	return 0
+}
+
+func isErrorDismissed(lastErrorAt, updatedAt, dismissedErrorAt int64) bool {
+	if dismissedErrorAt <= 0 {
+		return false
+	}
+	return effectiveErrorTimestamp(lastErrorAt, updatedAt) <= dismissedErrorAt
+}
+
+func (m *Manager) hasNativeError(key string) bool {
+	m.mu.RLock()
+	_, ok := m.nativeErrors[key]
+	m.mu.RUnlock()
+	return ok
+}
+
+// DismissSessionError persists a per-session error dismissal watermark, clears
+// runtime and watcher in-memory error state (without interrupting running or
+// waiting_input sessions), and immediately emits session.updated.
+func (m *Manager) DismissSessionError(ctx context.Context, agentType, sessionID string) error {
+	if m.state == nil {
+		return &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}
+	}
+	key := m.runs.Key(agentType, sessionID)
+	nowUnix := m.now().Unix()
+
+	dismissedAt := nowUnix
+	rtBusy := false
+	if rt := m.runtimeMgr(); rt != nil {
+		if ov, ok := rt.OverlaySummary(agentType, sessionID); ok {
+			if ov.Status == "running" || ov.Status == "waiting_input" || ov.PendingInteractionCount > 0 {
+				rtBusy = true
+			} else if ov.LastErrorAt > dismissedAt {
+				dismissedAt = ov.LastErrorAt
+			}
+		}
+	}
+
+	m.mu.RLock()
+	cur, hasCur := m.sessions[key]
+	ne, hasNE := m.nativeErrors[key]
+	m.mu.RUnlock()
+
+	if rtBusy || m.isSessionRunning(agentType, sessionID) ||
+		(hasCur && (cur.rec.Status == "running" || cur.rec.Status == "waiting_input")) {
+		m.NotifySessionStateChanged(ctx, agentType, sessionID)
+		return nil
+	}
+
+	if hasCur {
+		if cur.rec.Status == "error" {
+			if errAt := effectiveErrorTimestamp(cur.rec.LastErrorAt, cur.rec.UpdatedAt); errAt > dismissedAt {
+				dismissedAt = errAt
+			}
+		} else if cur.rec.LastErrorAt > dismissedAt {
+			dismissedAt = cur.rec.LastErrorAt
+		}
+	}
+	if hasNE && ne.occurredAt > dismissedAt {
+		dismissedAt = ne.occurredAt
+	}
+
+	if err := m.state.DismissError(agentType, sessionID, dismissedAt); err != nil {
+		return err
+	}
+
+	if rt := m.runtimeMgr(); rt != nil {
+		if clearedErrAt, _ := rt.ClearSessionError(ctx, agentType, sessionID); clearedErrAt > dismissedAt {
+			dismissedAt = clearedErrAt
+			if err := m.state.DismissError(agentType, sessionID, dismissedAt); err != nil {
+				return err
+			}
+		}
+	}
+
+	m.mu.Lock()
+	if curNE, ok := m.nativeErrors[key]; ok && curNE.occurredAt <= dismissedAt {
+		delete(m.nativeErrors, key)
+	}
+	if sup, ok := m.staleRunning[key]; ok && sup.status == "error" {
+		sup.status = "idle"
+		m.staleRunning[key] = sup
+	}
+	if latest, ok := m.sessions[key]; ok && latest.rec.Status == "error" {
+		if isErrorDismissed(latest.rec.LastErrorAt, latest.rec.UpdatedAt, dismissedAt) {
+			latest.rec.Status = "idle"
+			latest.rec.LastError = ""
+			latest.rec.LastErrorAt = 0
+			m.sessions[key] = latest
+		}
+	}
+	m.mu.Unlock()
+
+	m.NotifySessionStateChanged(ctx, agentType, sessionID)
+	return nil
+}
+
 // MarkNativeTurnFailed resets a cached session's status to "error" and records its sanitized
 // ephemeral diagnostic error when a native turn/process fails before disk reflects completion.
 func (m *Manager) MarkNativeTurnFailed(ctx context.Context, agentType, sessionID, errMsg string) {
@@ -522,14 +627,14 @@ func (m *Manager) MarkNativeTurnFailed(ctx context.Context, agentType, sessionID
 	}
 }
 
-func (m *Manager) applyNativeErrorLocked(key string, rec *adapters.SessionRecord) {
+func (m *Manager) applyNativeErrorLocked(key string, rec *adapters.SessionRecord) bool {
 	ne, hasErr := m.nativeErrors[key]
 	if !hasErr {
-		return
+		return false
 	}
 	if rec.Status == "running" {
 		delete(m.nativeErrors, key)
-		return
+		return false
 	}
 	baselineUpdatedAt := ne.baselineUpdatedAt
 	if baselineUpdatedAt == 0 {
@@ -545,13 +650,14 @@ func (m *Manager) applyNativeErrorLocked(key string, rec *adapters.SessionRecord
 		m.nativeErrors[key] = ne
 	} else if rec.LatestAssistantSeq > ne.baselineSeq || rec.LatestUserSeq > ne.baselineUserSeq {
 		delete(m.nativeErrors, key)
-		return
+		return false
 	}
 	rec.Status = "error"
 	if rec.LastError == "" {
 		rec.LastError = ne.message
 		rec.LastErrorAt = ne.occurredAt
 	}
+	return true
 }
 
 // TriggerScan runs a non-baseline discovery scan (e.g. immediately after a native turn completes).
@@ -1211,6 +1317,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			key                  string
 			hadPrevBefore        bool
 			hasOverlay           bool
+			hasLiveError         bool
 			isRunning            bool
 			isBot                bool
 			everRemote           bool
@@ -1245,17 +1352,25 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 
 			var everRemote, createdRemotely bool
 			var takeoverPaneID string
+			var dismissedErrorAt int64
 			if m.state != nil {
 				if existingSt, getErr := m.state.Get(rec.AgentType, rec.SessionID); getErr == nil && existingSt != nil {
 					everRemote = existingSt.EverRemote
 					createdRemotely = existingSt.CreatedRemotely
 					takeoverPaneID = existingSt.NativeTakeoverPaneID
+					dismissedErrorAt = existingSt.DismissedErrorAt
 				}
+			}
+			if rec.Status == "error" && isErrorDismissed(rec.LastErrorAt, rec.UpdatedAt, dismissedErrorAt) {
+				rec.Status = "idle"
+				rec.LastError = ""
+				rec.LastErrorAt = 0
 			}
 			isBot := m.isBotSession(rec.AgentType, rec.SessionID)
 			effectiveAutomated := (rec.IsAutomated || wasChildAuto) && !everRemote
 			var ov runtime.SessionOverlay
 			var hasOverlay bool
+			hasLiveError := false
 			if rt := m.runtimeMgr(); rt != nil {
 				ov, hasOverlay = rt.OverlaySummary(rec.AgentType, rec.SessionID)
 				// If an external isolated host (e.g. Orca) started a newer turn on disk while ACtrls
@@ -1278,6 +1393,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 					m.ClearNativeTurnError(rec.AgentType, rec.SessionID)
 				case "error":
 					rec.Status = "error"
+					hasLiveError = true
 					if ov.LastError != "" {
 						rec.LastError = ov.LastError
 						rec.LastErrorAt = ov.LastErrorAt
@@ -1294,7 +1410,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 							rec.Status = "idle"
 						}
 						m.mu.Lock()
-						m.applyNativeErrorLocked(key, &rec)
+						hasLiveError = m.applyNativeErrorLocked(key, &rec)
 						m.mu.Unlock()
 					}
 				default:
@@ -1318,7 +1434,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 						rec.Status = sup.status
 					}
 				}
-				m.applyNativeErrorLocked(key, &rec)
+				hasLiveError = m.applyNativeErrorLocked(key, &rec)
 				m.mu.Unlock()
 			}
 			if isBot {
@@ -1329,6 +1445,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				key:                  key,
 				hadPrevBefore:        hadPrevBefore,
 				hasOverlay:           hasOverlay,
+				hasLiveError:         hasLiveError,
 				isRunning:            isRunning,
 				isBot:                isBot,
 				everRemote:           everRemote,
@@ -1448,6 +1565,11 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			)
 			if err != nil {
 				continue
+			}
+			if !item.hasLiveError && rec.Status == "error" && isErrorDismissed(rec.LastErrorAt, rec.UpdatedAt, st.DismissedErrorAt) {
+				rec.Status = "idle"
+				rec.LastError = ""
+				rec.LastErrorAt = 0
 			}
 
 			hasUnread := st.HasUnread() && !effectiveAutomated
@@ -1955,6 +2077,11 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 	status := cs.rec.Status
 	lastError := cs.rec.LastError
 	lastErrorAt := cs.rec.LastErrorAt
+	if status == "error" && st != nil && !m.hasNativeError(key) && isErrorDismissed(lastErrorAt, cs.rec.UpdatedAt, st.DismissedErrorAt) {
+		status = "idle"
+		lastError = ""
+		lastErrorAt = 0
+	}
 	lastActivityAt := cs.rec.UpdatedAt
 	controlMode := cs.mode
 	var pendingInteractionCount int
@@ -2128,6 +2255,13 @@ func (m *Manager) NotifySessionStateChanged(ctx context.Context, agentType, sess
 				}
 			default:
 				cur.rec.Status = overlay.Status
+			}
+		}
+		if cur.rec.Status == "error" && !(hasOverlay && overlay.Status == "error") {
+			if _, hasNE := m.nativeErrors[key]; !hasNE && st != nil && isErrorDismissed(cur.rec.LastErrorAt, cur.rec.UpdatedAt, st.DismissedErrorAt) {
+				cur.rec.Status = "idle"
+				cur.rec.LastError = ""
+				cur.rec.LastErrorAt = 0
 			}
 		}
 		m.sessions[key] = cur
@@ -2306,20 +2440,30 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 		return live
 	}
 	rt := m.runtimeMgr()
+	key := m.runs.Key(agentType, sessionID)
+	diskErrDismissed := st != nil && !m.hasNativeError(key) && isErrorDismissed(cs.rec.LastErrorAt, cs.rec.UpdatedAt, st.DismissedErrorAt)
 	if rt == nil {
 		policy := m.cfg.CLIPolicies[agentType]
+		status := cs.rec.Status
+		lastErr := cs.rec.LastError
+		lastErrAt := cs.rec.LastErrorAt
+		if status == "error" && diskErrDismissed {
+			status = "idle"
+			lastErr = ""
+			lastErrAt = 0
+		}
 		return attachPendingRewind(&protocol.SessionLiveState{
 			AgentType: agentType,
 			SessionID: sessionID,
-			Status:    cs.rec.Status,
+			Status:    status,
 			Config: protocol.SessionConfigState{
 				PermissionMode:  "default",
 				AllowFullAccess: policy.AllowFullAccess,
 				AvailableModels: []protocol.ModelOption{},
 			},
 			PendingInteractions: []protocol.PendingInteraction{},
-			LastError:           cs.rec.LastError,
-			LastErrorAt:         cs.rec.LastErrorAt,
+			LastError:           lastErr,
+			LastErrorAt:         lastErrAt,
 		}), nil
 	}
 	// Do not eagerly spawn an isolated CLI process (e.g. Orca agy-sessions/<hash>) merely
@@ -2328,7 +2472,7 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 	live, rpcErr := rt.GetSessionLiveState(ctx, agentType, sessionID, cs.rec.ProjectPath, openIfInactive)
 	if rpcErr == nil && live != nil {
 		ov, hasOv := rt.OverlaySummary(agentType, sessionID)
-		preserveDiskErr := cs.rec.Status == "error" && live.Status == "idle" && (!hasOv || !ov.HasExecutedTurn)
+		preserveDiskErr := cs.rec.Status == "error" && !diskErrDismissed && live.Status == "idle" && (!hasOv || !ov.HasExecutedTurn)
 		preserveDiskRunning := cs.rec.Status == "running" && live.Status == "idle" && !live.Config.RuntimeActive && !hasOv
 		if preserveDiskErr {
 			live.Status = "error"

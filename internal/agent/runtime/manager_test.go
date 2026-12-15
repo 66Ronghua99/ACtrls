@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -649,5 +650,91 @@ func TestManagerCancelTurnSuppressesTrailingDeltasTimersAndActivities(t *testing
 	})
 	if _, exists := mgr.OverlaySummary("agy", "s-closed"); exists {
 		t.Fatalf("expected closed session not to be resurrected by trailing interaction")
+	}
+}
+
+func TestClearSessionErrorClearsErrorWithoutInterruptingActiveSessions(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{MachineID: "m-clear-err"}
+	drv := newFakeDriver("agy")
+	var evMu sync.Mutex
+	var liveEvents []protocol.SessionLiveUpdateEvent
+	mgr := NewManager(cfg, st, []Driver{drv}, ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			evMu.Lock()
+			liveEvents = append(liveEvents, ev)
+			evMu.Unlock()
+		},
+	})
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+	now := time.Unix(1_700_000_500, 0)
+	mgr.nowFunc = func() time.Time { return now }
+
+	// 1. Session fails -> enters error state with error LiveActivity.
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-err", "/proj", PromptInput{Text: "go"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt: %+v", rpcErr)
+	}
+	drv.cb.OnTurnFinished(SessionKey{AgentType: "agy", SessionID: "s-err"}, "t1", errors.New("upstream 502"))
+
+	ovErr, ok := mgr.OverlaySummary("agy", "s-err")
+	if !ok || ovErr.Status != "error" || !strings.Contains(ovErr.LastError, "502") || ovErr.LastErrorAt != now.Unix() {
+		t.Fatalf("expected error overlay, got %+v ok=%v", ovErr, ok)
+	}
+
+	evMu.Lock()
+	beforeClear := len(liveEvents)
+	evMu.Unlock()
+
+	prevErrAt, cleared := mgr.ClearSessionError(ctx, "agy", "s-err")
+	if !cleared || prevErrAt != now.Unix() {
+		t.Fatalf("expected cleared=true prevErrAt=%d, got cleared=%v prevErrAt=%d", now.Unix(), cleared, prevErrAt)
+	}
+
+	ovIdle, ok := mgr.OverlaySummary("agy", "s-err")
+	if !ok || ovIdle.Status != "idle" || ovIdle.LastError != "" || ovIdle.LastErrorAt != 0 {
+		t.Fatalf("expected clean idle overlay after ClearSessionError, got %+v", ovIdle)
+	}
+	liveIdle, _ := mgr.GetSessionLiveState(ctx, "agy", "s-err", "/proj", false)
+	if liveIdle.Status != "idle" || liveIdle.LastError != "" || liveIdle.LastErrorAt != 0 || liveIdle.Activity != nil {
+		t.Fatalf("expected clean live state after ClearSessionError, got %+v", liveIdle)
+	}
+	evMu.Lock()
+	clearEvents := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents[beforeClear:]...)
+	evMu.Unlock()
+	if len(clearEvents) != 1 || clearEvents[0].Activity == nil || clearEvents[0].Activity.Phase != "idle" {
+		t.Fatalf("expected idle live_update after clearing error activity, got %+v", clearEvents)
+	}
+
+	// 2. Active running session must NEVER be interrupted by ClearSessionError.
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-run", "/proj", PromptInput{Text: "run"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt running: %+v", rpcErr)
+	}
+	if _, clearedRun := mgr.ClearSessionError(ctx, "agy", "s-run"); clearedRun {
+		t.Fatalf("ClearSessionError must not modify running session")
+	}
+	ovRun, _ := mgr.OverlaySummary("agy", "s-run")
+	if ovRun.Status != "running" {
+		t.Fatalf("expected running status preserved, got %+v", ovRun)
+	}
+
+	// 3. Active waiting_input session must NEVER be interrupted by ClearSessionError.
+	drv.cb.OnInteractionRequested(SessionKey{AgentType: "agy", SessionID: "s-run"}, protocol.PendingInteraction{
+		InteractionID: "int-1",
+		Kind:          "approval",
+		Title:         "Approve?",
+	})
+	if _, clearedWait := mgr.ClearSessionError(ctx, "agy", "s-run"); clearedWait {
+		t.Fatalf("ClearSessionError must not modify waiting_input session")
+	}
+	ovWait, _ := mgr.OverlaySummary("agy", "s-run")
+	if ovWait.Status != "waiting_input" || ovWait.PendingInteractionCount != 1 {
+		t.Fatalf("expected waiting_input status and pending interaction preserved, got %+v", ovWait)
 	}
 }

@@ -1223,6 +1223,58 @@ func (m *Manager) CancelTurn(ctx context.Context, agentType, sessionID string) *
 	return nil
 }
 
+// ClearSessionError clears terminal error state on an open runtime session,
+// transitioning status from "error" to "idle" and clearing lastError, lastErrorAt,
+// and any error LiveActivity. Active "running" or "waiting_input" sessions are
+// never interrupted or modified. Returns the previous lastErrorAt (if any) and
+// whether error state was cleared.
+func (m *Manager) ClearSessionError(ctx context.Context, agentType, sessionID string) (int64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	var prevErrAt int64
+	var cleared bool
+	var emitLive bool
+	nowUnix := m.now().Unix()
+
+	m.mu.Lock()
+	if ms, ok := m.sessions[key]; ok && ms != nil {
+		if ms.status != "running" && ms.status != "waiting_input" && len(ms.pending) == 0 {
+			hadErrActivity := ms.activity != nil && ms.activity.Phase == "error"
+			if ms.status == "error" || ms.lastError != "" || ms.lastErrorAt > 0 || hadErrActivity {
+				prevErrAt = ms.lastErrorAt
+				if ms.status == "error" {
+					ms.status = "idle"
+				}
+				ms.lastError = ""
+				ms.lastErrorAt = 0
+				if hadErrActivity {
+					ms.activity = nil
+					emitLive = true
+				}
+				cleared = true
+			}
+		}
+	}
+	stopping := m.stopping
+	m.mu.Unlock()
+
+	if emitLive && !stopping && m.callbacks.OnLiveUpdate != nil {
+		evCtx := ctx
+		if evCtx == nil {
+			evCtx = m.baseCtx
+		}
+		m.callbacks.OnLiveUpdate(evCtx, protocol.SessionLiveUpdateEvent{
+			MachineID: m.cfg.MachineID,
+			AgentType: agentType,
+			SessionID: sessionID,
+			Activity:  &protocol.LiveActivity{Phase: "idle", Label: "", UpdatedAt: nowUnix},
+		})
+	}
+	return prevErrAt, cleared
+}
+
 // OverlaySummary returns live runtime status, config, and pending interaction counts for a session.
 func (m *Manager) OverlaySummary(agentType, sessionID string) (SessionOverlay, bool) {
 	if m == nil {

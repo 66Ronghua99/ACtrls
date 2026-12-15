@@ -333,7 +333,7 @@ VALUES ('codex', 'legacy-remote', 4, 4, 1, 'remote', 100),
 		t.Fatalf("legacy remote row migration mismatch: %+v err=%v", rem, err)
 	}
 	loc, err := st.Get("codex", "legacy-local")
-	if err != nil || loc == nil || loc.EverRemote || loc.Pinned {
+	if err != nil || loc == nil || loc.EverRemote || loc.Pinned || loc.DismissedErrorAt != 0 {
 		t.Fatalf("legacy local row migration mismatch: %+v err=%v", loc, err)
 	}
 
@@ -563,5 +563,61 @@ func TestRewindLineageAndCheckpoints(t *testing.T) {
 	prunedOld, err := st.PruneOldCheckpoints("agy", "s1", 1)
 	if err != nil || len(prunedOld) != 1 || prunedOld[0] != "cp-1" {
 		t.Fatalf("PruneOldCheckpoints(1): %+v err=%v", prunedOld, err)
+	}
+}
+
+func TestDismissErrorMonotonicityAndPersistence(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Upsert on a brand-new row works cleanly.
+	if err := st.DismissError("codex", "s-dismiss", 1700000100); err != nil {
+		t.Fatalf("DismissError upsert: %v", err)
+	}
+	got, err := st.Get("codex", "s-dismiss")
+	if err != nil || got == nil || got.DismissedErrorAt != 1700000100 {
+		t.Fatalf("expected DismissedErrorAt=1700000100, got %+v err=%v", got, err)
+	}
+
+	// Monotonic: smaller timestamp must NOT regress watermark.
+	if err := st.DismissError("codex", "s-dismiss", 1700000050); err != nil {
+		t.Fatalf("DismissError older: %v", err)
+	}
+	got, _ = st.Get("codex", "s-dismiss")
+	if got.DismissedErrorAt != 1700000100 {
+		t.Fatalf("DismissError regressed: %+v", got)
+	}
+
+	// Advancing watermark preserves existing cursors and flags.
+	if _, _, err := st.SyncSessionBaselineOrUpdate("codex", "s-dismiss", 4, "hello", 3, false); err != nil {
+		t.Fatalf("SyncSessionBaselineOrUpdate: %v", err)
+	}
+	if err := st.SetPinned("codex", "s-dismiss", true); err != nil {
+		t.Fatalf("SetPinned: %v", err)
+	}
+	if err := st.DismissError("codex", "s-dismiss", 1700000200); err != nil {
+		t.Fatalf("DismissError advance: %v", err)
+	}
+	got, _ = st.Get("codex", "s-dismiss")
+	if got.DismissedErrorAt != 1700000200 || got.LastContentSeq != 4 || !got.Pinned {
+		t.Fatalf("DismissError clobbered row fields: %+v", got)
+	}
+
+	// Survives DB reopen (simulating agent-server restart).
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer st2.Close()
+
+	got2, err := st2.Get("codex", "s-dismiss")
+	if err != nil || got2 == nil || got2.DismissedErrorAt != 1700000200 || got2.LastContentSeq != 4 || !got2.Pinned {
+		t.Fatalf("DismissedErrorAt did not persist across reopen: %+v err=%v", got2, err)
 	}
 }
