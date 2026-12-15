@@ -3,6 +3,7 @@ import {
   Archive,
   ChevronDown,
   ChevronRight,
+  GitBranch,
   Layers,
   Pause,
   Play,
@@ -18,7 +19,7 @@ import {
   type TaskSummary,
 } from "@actrls/protocol";
 import { taskGroupStatusBadgeClass } from "../TaskDetailDrawer.js";
-import { formatContextChips, hasNonTerminalGroupTasks } from "./tasksUtils.js";
+import { formatTaskGroupContext, hasNonTerminalGroupTasks } from "./tasksUtils.js";
 
 export interface TaskGroupCardProps {
   group: TaskGroupSummary;
@@ -45,7 +46,7 @@ export function TaskGroupCard({
   onAddTask,
   renderTasks,
 }: TaskGroupCardProps) {
-  const chips = formatContextChips(group.context);
+  const { branchLabel, otherChips } = formatTaskGroupContext(group.context);
   const completed = group.counts.completed ?? 0;
   const total = group.counts.total ?? tasks.length;
   const running = (group.counts.running ?? 0) + (group.counts.gate_checking ?? 0);
@@ -57,26 +58,26 @@ export function TaskGroupCard({
   return (
     <div
       data-testid={`task-group-card-${group.id}`}
-      className="rounded-2xl border border-white/[0.09] bg-[#10131C] overflow-hidden"
+      className="rounded-xl border border-white/[0.09] bg-[#10131C] overflow-hidden"
     >
-      <div className="p-3 space-y-2 bg-[#121622]/70">
+      <div className="px-3 py-2 space-y-1.5 bg-[#121622]/70">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"
             aria-expanded={!collapsed}
+            title={`${group.title} (${group.id})`}
             onClick={onToggleCollapse}
-            className="min-w-0 flex-1 flex flex-wrap items-center gap-2 text-left"
+            className="min-w-0 flex-1 flex items-center gap-1.5 text-left"
           >
             {collapsed ? (
-              <ChevronRight className="h-4 w-4 text-zinc-400 shrink-0" />
+              <ChevronRight className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
             ) : (
-              <ChevronDown className="h-4 w-4 text-zinc-400 shrink-0" />
+              <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
             )}
-            <Layers className="h-4 w-4 text-indigo-400 shrink-0" />
+            <Layers className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
             <span className="text-xs font-semibold text-zinc-100 truncate">{group.title}</span>
-            <span className="font-mono text-[10.5px] text-zinc-500">{group.id}</span>
             <span
-              className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${taskGroupStatusBadgeClass(
+              className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${taskGroupStatusBadgeClass(
                 group.status
               )}`}
             >
@@ -84,7 +85,7 @@ export function TaskGroupCard({
             </span>
           </button>
 
-          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1 shrink-0">
             {onAddTask && group.status !== "archived" && (
               <button
                 type="button"
@@ -137,9 +138,9 @@ export function TaskGroupCard({
                     decision: "approve",
                   })
                 }
-                className="h-6 inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 text-[10.5px] font-medium text-white disabled:opacity-50"
+                className="h-6 inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2 text-[10.5px] font-medium text-white disabled:opacity-50"
               >
-                <span>Approve Group</span>
+                <span>Approve</span>
               </button>
             )}
             {group.status !== "archived" && (
@@ -186,7 +187,7 @@ export function TaskGroupCard({
                     className="h-6 inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2 text-[10.5px] text-rose-200 disabled:opacity-50"
                   >
                     <XCircle className="h-3 w-3" />
-                    <span>Cancel Group</span>
+                    <span>Cancel</span>
                   </button>
                 )}
                 <button
@@ -212,38 +213,54 @@ export function TaskGroupCard({
           </div>
         </div>
 
-        {group.description && <p className="text-[11px] text-zinc-400">{group.description}</p>}
+        {group.description && (
+          <p title={group.description} className="text-[11px] text-zinc-400 line-clamp-1">
+            {group.description}
+          </p>
+        )}
 
         {/* Context chips & rollup progress counts */}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
           <div className="flex flex-wrap items-center gap-1.5">
-            {chips.map((c) => (
+            {branchLabel && (
+              <span
+                title={branchLabel}
+                className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-sky-200"
+              >
+                <GitBranch className="h-2.5 w-2.5 shrink-0 text-sky-400" />
+                <span>{branchLabel}</span>
+              </span>
+            )}
+            {otherChips.map((c) => (
               <span
                 key={c.key}
-                className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] text-sky-200"
+                className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-sky-200"
               >
                 {c.key}: {c.value}
               </span>
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 text-[10.5px]">
-            <span className="font-mono text-zinc-300 tabular-nums">
-              {completed}/{total} completed
+          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+            <span
+              title={`${completed} of ${total} completed`}
+              className="font-mono text-zinc-300 tabular-nums"
+            >
+              {completed}/{total}
             </span>
             {running > 0 && (
               <span className="rounded bg-sky-500/15 border border-sky-500/25 px-1.5 py-0.5 text-sky-300 tabular-nums">
-                {running} running
+                {running} run
               </span>
             )}
             {needsYou > 0 && (
               <span className="rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 text-amber-300 tabular-nums">
-                {needsYou} needs you
+                {needsYou} ask
               </span>
             )}
             {failed > 0 && (
               <span className="rounded bg-rose-500/15 border border-rose-500/25 px-1.5 py-0.5 text-rose-300 tabular-nums">
-                {failed} failed
+                {failed} fail
               </span>
             )}
           </div>
@@ -260,9 +277,9 @@ export function TaskGroupCard({
       </div>
 
       {!collapsed && (
-        <div className="p-3 border-t border-white/[0.06]">
+        <div className="p-2 border-t border-white/[0.06]">
           {tasks.length === 0 ? (
-            <div className="text-xs text-zinc-500 text-center py-3">
+            <div className="text-xs text-zinc-500 text-center py-2.5">
               No matching tasks in this group.
             </div>
           ) : (
@@ -353,9 +370,9 @@ export function TaskGroupsAndStandaloneSection({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       {visibleGroups.length > 0 && (
-        <div className="space-y-3">
+        <div className="space-y-2">
           {visibleGroups.map(({ group, items }) => (
             <TaskGroupCard
               key={group.id}
