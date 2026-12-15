@@ -19,16 +19,21 @@ import (
 
 func signTestEnvelope(t *testing.T, priv ed25519.PrivateKey, machineID, action string, payload any) json.RawMessage {
 	t.Helper()
+	return signTestEnvelopeWithNonce(t, priv, machineID, action, "nonce-"+action, payload)
+}
+
+func signTestEnvelopeWithNonce(t *testing.T, priv ed25519.PrivateKey, machineID, action, nonce string, payload any) json.RawMessage {
+	t.Helper()
 	rawPayload, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
 	env := protocol.SignedWriteEnvelope{
-		ReqID:     "req-" + action,
+		ReqID:     "req-" + nonce,
 		MachineID: machineID,
 		Action:    action,
 		IssuedAt:  time.Now().Unix(),
-		Nonce:     "nonce-" + action,
+		Nonce:     nonce,
 		Payload:   rawPayload,
 	}
 	canon, err := protocol.CanonicalWriteBytes(env)
@@ -245,6 +250,15 @@ func TestTunnelDispatchTaskHubSignedAndReadRPCs(t *testing.T) {
 	if len(detailTG.Tasks) != 1 || detailTG.Tasks[0].WaitingReason != "waiting_group_paused" {
 		t.Fatalf("expected 1 task with waiting_group_paused in detail, got %+v", detailTG.Tasks)
 	}
+	groupedTaskID := detailTG.Tasks[0].ID
+
+	// Archiving while the paused group still has a non-terminal (ready) task must fail with ErrSessionBusy.
+	busyArchiveEnv := signTestEnvelopeWithNonce(t, ownerPriv, cfg.MachineID, protocol.ActionArchiveTaskGroup, "nonce-archive-busy", protocol.ArchiveTaskGroupRequest{
+		TaskGroupID: tgSummary.ID,
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionArchiveTaskGroup, busyArchiveEnv); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected ErrSessionBusy archiving group with ready task, got %v", rpcErr)
+	}
 
 	cancelTGEnv := signTestEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionCancelTaskGroup, protocol.CancelTaskGroupRequest{
 		TaskGroupID: tgSummary.ID,
@@ -267,5 +281,32 @@ func TestTunnelDispatchTaskHubSignedAndReadRPCs(t *testing.T) {
 	}
 	if archivedAny.(*protocol.TaskGroupSummary).Status != taskhub.TaskGroupStatusArchived {
 		t.Fatalf("expected archived after archive_task_group, got %+v", archivedAny)
+	}
+
+	// Default list_tasks must omit cascade-archived group members; include_archived=true must still return them.
+	listDefaultAny, rpcErr := tc.dispatch(ctx, protocol.ActionListTasks, json.RawMessage(`{"scope":"global"}`))
+	if rpcErr != nil {
+		t.Fatalf("list_tasks (default) failed: %v", rpcErr)
+	}
+	for _, tk := range listDefaultAny.(*protocol.ListTasksResponse).Tasks {
+		if tk.ID == groupedTaskID || tk.TaskGroupID == tgSummary.ID {
+			t.Fatalf("archived group task %s should not appear in default list_tasks", tk.ID)
+		}
+	}
+	listArchivedAny, rpcErr := tc.dispatch(ctx, protocol.ActionListTasks, json.RawMessage(`{"scope":"global","include_archived":true}`))
+	if rpcErr != nil {
+		t.Fatalf("list_tasks (include_archived=true) failed: %v", rpcErr)
+	}
+	foundArchived := false
+	for _, tk := range listArchivedAny.(*protocol.ListTasksResponse).Tasks {
+		if tk.ID == groupedTaskID {
+			if !tk.Archived {
+				t.Fatalf("expected archived group task %s to have archived=true", tk.ID)
+			}
+			foundArchived = true
+		}
+	}
+	if !foundArchived {
+		t.Fatalf("expected archived group task %s in list_tasks(include_archived=true)", groupedTaskID)
 	}
 }
