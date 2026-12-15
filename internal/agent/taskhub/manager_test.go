@@ -3800,3 +3800,203 @@ func TestBuildBotPreambleForbidsBuiltinQuestionTools(t *testing.T) {
 		}
 	}
 }
+
+func TestSubmitTaskGroupPendingApprovalNotifyOnceAndCountNeedsYou(t *testing.T) {
+	ctx := context.Background()
+	globalDir := t.TempDir()
+	repo := initTempGitRepo(t)
+	cfg, g := newTestGuard(t, []string{globalDir, repo})
+	cfg.MachineID = "m-notify-1"
+	cfg.MachineName = "BuildMac"
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	actrlDir := filepath.Join(repo, ".actrl")
+	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "dev-bot"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "ro-bot"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(actrlDir, "task-types.yaml"), []byte(`types:
+  dev.code:
+    description: "Write code"
+  ro.check:
+    description: "Read-only check"
+`), 0o600)
+	_ = os.WriteFile(filepath.Join(actrlDir, "bots", "dev-bot", "bot.yaml"), []byte(`id: dev-bot
+name: "Dev Bot"
+enabled: true
+accepts: ["dev.code"]
+emits: ["finish"]
+runtime: { cli: "agy", timeout_sec: 120 }
+workspace: { mode: "worktree" }
+permissions:
+  cli_permission: "workspace-write"
+  actions: { emit_tasks: true, network: false, notify_owner: true }
+budget: { max_concurrency: 1, max_retries: 0 }
+`), 0o600)
+	_ = os.WriteFile(filepath.Join(actrlDir, "bots", "ro-bot", "bot.yaml"), []byte(`id: ro-bot
+name: "RO Bot"
+enabled: true
+accepts: ["ro.check"]
+emits: ["finish"]
+runtime: { cli: "agy", timeout_sec: 120 }
+workspace: { mode: "readonly" }
+permissions:
+  cli_permission: "default"
+  actions: { emit_tasks: false, network: false, notify_owner: true }
+  approval: { on_start: false, on_complete: false }
+budget: { max_concurrency: 1, max_retries: 0 }
+`), 0o600)
+
+	var (
+		evMu        sync.Mutex
+		groupEvents []protocol.TaskGroupSummary
+	)
+	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir: globalDir,
+		OnEvent: func(action string, payload any) {
+			if action == protocol.EventTaskGroupUpdated {
+				if s, ok := payload.(protocol.TaskGroupSummary); ok {
+					evMu.Lock()
+					groupEvents = append(groupEvents, s)
+					evMu.Unlock()
+				}
+			}
+		},
+	})
+	mgr.RegisterProject(repo)
+	for _, bid := range []string{"dev-bot", "ro-bot"} {
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: bid}, "owner"); err != nil {
+			t.Fatalf("TrustBot(%s): %v", bid, err)
+		}
+	}
+
+	// 1. Read-only draft group -> SubmitTaskGroup auto-activates with Notify=false.
+	roGrp, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "RO Audit",
+		Draft:       true,
+	}, "local-cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "ro.check",
+		Title:       "Inspect",
+		ProjectRoot: repo,
+		TaskGroupID: roGrp.ID,
+	}, "local-cli"); err != nil {
+		t.Fatal(err)
+	}
+	evMu.Lock()
+	groupEvents = nil
+	evMu.Unlock()
+
+	roSubmitted, err := mgr.SubmitTaskGroup(ctx, roGrp.ID)
+	if err != nil {
+		t.Fatalf("SubmitTaskGroup(ro): %v", err)
+	}
+	if roSubmitted.Status != TaskGroupStatusActive || roSubmitted.Notify {
+		t.Fatalf("unexpected roSubmitted: %+v", roSubmitted)
+	}
+	evMu.Lock()
+	if len(groupEvents) != 1 || groupEvents[0].Notify || groupEvents[0].Status != TaskGroupStatusActive {
+		evMu.Unlock()
+		t.Fatalf("expected read-only submit event with Notify=false, got %+v", groupEvents)
+	}
+	groupEvents = nil
+	evMu.Unlock()
+
+	// 2. Write-capable draft group -> SubmitTaskGroup emits Notify=true with MachineID/MachineName,
+	//    while returning plain summary (Notify=false).
+	devGrp, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Needs Approval Rollout",
+		Draft:       true,
+	}, "local-cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Write feature",
+		ProjectRoot: repo,
+		TaskGroupID: devGrp.ID,
+	}, "local-cli"); err != nil {
+		t.Fatal(err)
+	}
+	evMu.Lock()
+	groupEvents = nil
+	evMu.Unlock()
+
+	submitted, err := mgr.SubmitTaskGroup(ctx, devGrp.ID)
+	if err != nil {
+		t.Fatalf("SubmitTaskGroup(dev): %v", err)
+	}
+	if submitted.Status != TaskGroupStatusPendingApproval {
+		t.Fatalf("expected pending_approval, got %s", submitted.Status)
+	}
+	if submitted.Notify || submitted.MachineID != "" || submitted.MachineName != "" {
+		t.Fatalf("expected RPC return summary without notify/machine metadata, got %+v", submitted)
+	}
+	evMu.Lock()
+	if len(groupEvents) != 1 {
+		evMu.Unlock()
+		t.Fatalf("expected 1 EventTaskGroupUpdated on submit, got %d", len(groupEvents))
+	}
+	subEv := groupEvents[0]
+	groupEvents = nil
+	evMu.Unlock()
+	if !subEv.Notify || subEv.Status != TaskGroupStatusPendingApproval || subEv.MachineID != "m-notify-1" || subEv.MachineName != "BuildMac" {
+		t.Fatalf("unexpected submit pending_approval event: %+v", subEv)
+	}
+
+	// CountNeedsYou reflects the 1 pending_approval task group.
+	cnt, err := mgr.CountNeedsYou(ctx)
+	if err != nil || cnt != 1 {
+		t.Fatalf("Manager.CountNeedsYou: got (%d, %v), want (1, nil)", cnt, err)
+	}
+
+	// 3. UpdateTaskGroup on a pending_approval group MUST leave Notify=false.
+	updated, err := mgr.UpdateTaskGroup(ctx, protocol.UpdateTaskGroupRequest{
+		TaskGroupID: devGrp.ID,
+		Title:       "Needs Approval Rollout (edited)",
+	})
+	if err != nil {
+		t.Fatalf("UpdateTaskGroup: %v", err)
+	}
+	if updated.Status != TaskGroupStatusPendingApproval || updated.Notify {
+		t.Fatalf("unexpected UpdateTaskGroup return: %+v", updated)
+	}
+	evMu.Lock()
+	if len(groupEvents) != 1 || groupEvents[0].Notify || groupEvents[0].Status != TaskGroupStatusPendingApproval {
+		evMu.Unlock()
+		t.Fatalf("expected UpdateTaskGroup event with Notify=false, got %+v", groupEvents)
+	}
+	groupEvents = nil
+	evMu.Unlock()
+
+	// 4. ApproveTaskGroup transitions to active with Notify=false and drops CountNeedsYou back to 0.
+	if _, err := mgr.ApproveTaskGroup(ctx, protocol.ApproveTaskGroupRequest{
+		TaskGroupID: devGrp.ID,
+		Decision:    "approve",
+	}, "owner"); err != nil {
+		t.Fatalf("ApproveTaskGroup: %v", err)
+	}
+	evMu.Lock()
+	if len(groupEvents) != 1 || groupEvents[0].Notify || groupEvents[0].Status != TaskGroupStatusActive {
+		evMu.Unlock()
+		t.Fatalf("expected ApproveTaskGroup event with Notify=false, got %+v", groupEvents)
+	}
+	evMu.Unlock()
+
+	cnt, err = mgr.CountNeedsYou(ctx)
+	if err != nil || cnt != 0 {
+		t.Fatalf("Manager.CountNeedsYou after approve: got (%d, %v), want (0, nil)", cnt, err)
+	}
+}

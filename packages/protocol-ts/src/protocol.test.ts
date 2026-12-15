@@ -20,6 +20,7 @@ import {
   ActionUpdateTaskGroup,
   ErrUpdateInProgress,
   EventFleetUpdateProgress,
+  EventTaskAskOpened,
   EventTaskGroupUpdated,
   type ApproveTaskGroupRequest,
   type BotSchemaResponse,
@@ -36,6 +37,7 @@ import {
   type SetMachineNetworkConfigPayload,
   type SystemUpdatesResponse,
   type SystemVersionResponse,
+  type TaskAskOpenedEvent,
   type TaskGroupDetailResponse,
   type TaskGroupSummary,
 } from "./index.js";
@@ -1742,5 +1744,93 @@ describe("Task Groups, Resource Locks, Branch Worktree & Bot Schema contracts", 
     expect(listReq.task_group_id).toBe("tg-123");
     expect(createReq.task_group_id).toBe("tg-123");
     expect(initPack.pack).toBe("feature-branch-flow");
+  });
+
+  it("exports EventTaskAskOpened, TaskAskOpenedEvent, and TaskGroupSummary notification fields", () => {
+    expect(EventTaskAskOpened).toBe("task.ask");
+
+    const askEvent: TaskAskOpenedEvent = {
+      machine_id: "m-01",
+      machine_name: "BuildMac",
+      project_name: "ACtrls",
+      task_title: "Run migration",
+      ask: {
+        id: "ask-1",
+        task_id: "tsk-1",
+        kind: "bot_question",
+        prompt: "Proceed with schema update?",
+        options: ["Approve", "Reject"],
+        status: "open",
+        created_at: 1796220400,
+      },
+      notify: true,
+    };
+    expect(JSON.parse(JSON.stringify(askEvent))).toEqual(askEvent);
+
+    const groupEvent: TaskGroupSummary = {
+      id: "tg-notify-1",
+      machine_id: "m-01",
+      machine_name: "BuildMac",
+      project_root: "/Users/dev/ACtrls",
+      project_name: "ACtrls",
+      title: "Global Tasks Sync",
+      status: "pending_approval",
+      counts: { total: 2, staged: 2 },
+      created_by: "local-cli",
+      created_at: 1796220400,
+      updated_at: 1796220401,
+      notify: true,
+    };
+    expect(JSON.parse(JSON.stringify(groupEvent))).toEqual(groupEvent);
+  });
+
+  it("parses caps.tasks_needs_you in streamSessions when numeric and omits when absent or invalid", async () => {
+    const ndjson = [
+      JSON.stringify({
+        machine_id: "m-1",
+        data: { mode: "control", sessions: [], tmux_available: true, tasks_needs_you: 3 },
+      }),
+      JSON.stringify({
+        machine_id: "m-2",
+        data: { mode: "readonly", sessions: [], tmux_available: false, tasks_needs_you: 0 },
+      }),
+      JSON.stringify({
+        machine_id: "m-3",
+        data: { mode: "control", sessions: [], tmux_available: false },
+      }),
+      JSON.stringify({
+        machine_id: "m-4",
+        data: { mode: "control", sessions: [], tmux_available: true, tasks_needs_you: "bad" },
+      }),
+    ].join("\n") + "\n";
+
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(ndjson));
+        controller.close();
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
+    );
+
+    const received: Array<{
+      machineId: string;
+      mode: string;
+      caps?: { tmux_available?: boolean; tasks_needs_you?: number };
+    }> = [];
+
+    const client = new ACtrlsClient("https://hub.example.com");
+    await client.streamSessions((machineId, mode, _sessions, caps) => {
+      received.push({ machineId, mode, caps });
+    });
+
+    expect(received).toEqual([
+      { machineId: "m-1", mode: "control", caps: { tmux_available: true, tasks_needs_you: 3 } },
+      { machineId: "m-2", mode: "readonly", caps: { tmux_available: false, tasks_needs_you: 0 } },
+      { machineId: "m-3", mode: "control", caps: { tmux_available: false } },
+      { machineId: "m-4", mode: "control", caps: { tmux_available: true } },
+    ]);
   });
 });

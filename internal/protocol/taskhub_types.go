@@ -410,6 +410,8 @@ type TaskGroupCounts struct {
 
 type TaskGroupSummary struct {
 	ID            string          `json:"id"`
+	MachineID     string          `json:"machine_id,omitempty"`
+	MachineName   string          `json:"machine_name,omitempty"`
 	ProjectRoot   string          `json:"project_root"`
 	ProjectName   string          `json:"project_name,omitempty"`
 	Title         string          `json:"title"`
@@ -422,6 +424,7 @@ type TaskGroupSummary struct {
 	CreatedBy     string          `json:"created_by"`
 	CreatedAt     int64           `json:"created_at"`
 	UpdatedAt     int64           `json:"updated_at"`
+	Notify        bool            `json:"notify,omitempty"`
 }
 
 type ListTaskGroupsRequest struct {

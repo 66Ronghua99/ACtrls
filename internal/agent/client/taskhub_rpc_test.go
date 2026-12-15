@@ -269,3 +269,110 @@ func TestTunnelDispatchTaskHubSignedAndReadRPCs(t *testing.T) {
 		t.Fatalf("expected archived after archive_task_group, got %+v", archivedAny)
 	}
 }
+
+func TestActionListSessionsIncludesTasksNeedsYouWhenTaskHubWired(t *testing.T) {
+	ctx := context.Background()
+	ownerPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, machinePriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	globalDir := t.TempDir()
+	cfg := &config.Config{
+		MachineID:    "m-list-ny",
+		MachineName:  "ny-box",
+		OwnerPubKey:  base64.StdEncoding.EncodeToString(ownerPub),
+		Mode:         config.ModeControl,
+		AllowedRoots: []string{globalDir},
+		EnabledCLIs:  []string{"agy"},
+	}
+	g, err := guard.New(cfg, filepath.Join(globalDir, "audit.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := taskhub.OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. Without TaskHub wired, tasks_needs_you is omitted (both sp==nil and sp!=nil).
+	tc := NewTunnelClient(cfg, machinePriv, g, nil, nil, files.NewService(g, nil), nil)
+	resNoTH, rpcErr := tc.dispatch(ctx, protocol.ActionListSessions, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("list_sessions without taskhub failed: %v", rpcErr)
+	}
+	mNoTH := resNoTH.(map[string]any)
+	if _, exists := mNoTH["tasks_needs_you"]; exists {
+		t.Fatalf("expected tasks_needs_you omitted when taskhub is nil, got %+v", mNoTH)
+	}
+
+	// 2. With TaskHub wired (sp==nil), tasks_needs_you is included (0 initially).
+	th := taskhub.NewManager(cfg, g, st, nil, taskhub.ManagerOptions{GlobalDir: globalDir})
+	tc.SetTaskHub(th)
+
+	resZero, rpcErr := tc.dispatch(ctx, protocol.ActionListSessions, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("list_sessions with empty taskhub failed: %v", rpcErr)
+	}
+	mZero := resZero.(map[string]any)
+	if got, ok := mZero["tasks_needs_you"].(int); !ok || got != 0 {
+		t.Fatalf("expected tasks_needs_you=0 when taskhub wired, got %#v", mZero["tasks_needs_you"])
+	}
+
+	// 3. Add 1 open ask on an active task + 1 pending_approval task group -> tasks_needs_you=2.
+	tsk, err := st.CreateTask(ctx, taskhub.Task{
+		Type:   "general.task",
+		Title:  "Needs human input",
+		Status: taskhub.TaskStatusNeedsYou,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateAsk(ctx, taskhub.TaskAsk{
+		TaskID: tsk.ID,
+		Kind:   taskhub.AskKindBotQuestion,
+		Prompt: "Approve?",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateTaskGroup(ctx, taskhub.TaskGroup{
+		Title:  "Pending group",
+		Status: taskhub.TaskGroupStatusPendingApproval,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Test sp==nil path
+	resTwoNoSP, rpcErr := tc.dispatch(ctx, protocol.ActionListSessions, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("list_sessions (sp==nil) failed: %v", rpcErr)
+	}
+	if got, ok := resTwoNoSP.(map[string]any)["tasks_needs_you"].(int); !ok || got != 2 {
+		t.Fatalf("expected tasks_needs_you=2 (sp==nil), got %#v", resTwoNoSP.(map[string]any)["tasks_needs_you"])
+	}
+
+	// Test sp!=nil path
+	tc.SetSessionProvider(&mockSessionProvider{})
+	resTwoWithSP, rpcErr := tc.dispatch(ctx, protocol.ActionListSessions, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("list_sessions (sp!=nil) failed: %v", rpcErr)
+	}
+	if got, ok := resTwoWithSP.(map[string]any)["tasks_needs_you"].(int); !ok || got != 2 {
+		t.Fatalf("expected tasks_needs_you=2 (sp!=nil), got %#v", resTwoWithSP.(map[string]any)["tasks_needs_you"])
+	}
+
+	// Verify tasks_needs_you is omitted again when taskhub is nil with sp!=nil
+	tc.SetTaskHub(nil)
+	resNoTHWithSP, rpcErr := tc.dispatch(ctx, protocol.ActionListSessions, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("list_sessions (sp!=nil, th==nil) failed: %v", rpcErr)
+	}
+	if _, exists := resNoTHWithSP.(map[string]any)["tasks_needs_you"]; exists {
+		t.Fatalf("expected tasks_needs_you omitted when taskhub is nil (sp!=nil), got %+v", resNoTHWithSP)
+	}
+}
