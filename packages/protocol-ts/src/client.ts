@@ -19,7 +19,8 @@ import {
   type WireFrame,
 } from "./types.js";
 
-const CACHE_IDB_NAME = "actrls_cache_v1";
+const CACHE_IDB_NAME = "hydra_cache_v1";
+const LEGACY_CACHE_IDB_NAME = "actrls_cache_v1";
 const CACHE_IDB_STORE = "snapshots";
 const CACHE_IDB_KEY = "latest";
 
@@ -80,9 +81,22 @@ async function extractErrorText(resp: Response): Promise<string> {
   return trimmed || `HTTP ${resp.status} ${resp.statusText}`.trim();
 }
 
-function openCacheDB(): Promise<IDBDatabase> {
+async function hasCacheDB(dbName: string): Promise<boolean> {
+  if (typeof indexedDB === "undefined") return false;
+  if (typeof indexedDB.databases === "function") {
+    try {
+      const dbs = await indexedDB.databases();
+      return dbs.some((db) => db.name === dbName);
+    } catch {
+      // Fall back to direct open when databases() is unsupported or blocked.
+    }
+  }
+  return true;
+}
+
+function openCacheDB(dbName = CACHE_IDB_NAME): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(CACHE_IDB_NAME, 1);
+    const req = indexedDB.open(dbName, 1);
     req.onupgradeneeded = () => {
       if (!req.result.objectStoreNames.contains(CACHE_IDB_STORE)) {
         req.result.createObjectStore(CACHE_IDB_STORE);
@@ -93,7 +107,57 @@ function openCacheDB(): Promise<IDBDatabase> {
   });
 }
 
-export class ACtrlsClient {
+async function loadSnapshotFromDB(dbName: string): Promise<CachedSnapshot | null> {
+  const db = await openCacheDB(dbName);
+  try {
+    if (!db.objectStoreNames.contains(CACHE_IDB_STORE)) {
+      return null;
+    }
+    return await new Promise<CachedSnapshot | null>((resolve, reject) => {
+      const tx = db.transaction(CACHE_IDB_STORE, "readonly");
+      const req = tx.objectStore(CACHE_IDB_STORE).get(CACHE_IDB_KEY);
+      req.onsuccess = () => resolve((req.result as CachedSnapshot | undefined) ?? null);
+      req.onerror = () => reject(req.error ?? new Error("Failed to load cached snapshot"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function saveSnapshotToDB(snapshot: CachedSnapshot, dbName: string): Promise<void> {
+  const db = await openCacheDB(dbName);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(CACHE_IDB_STORE, "readwrite");
+      tx.objectStore(CACHE_IDB_STORE).put(snapshot, CACHE_IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("Failed to save cached snapshot"));
+      tx.onabort = () => reject(tx.error ?? new Error("Snapshot cache transaction aborted"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function clearSnapshotFromDB(dbName: string): Promise<void> {
+  const db = await openCacheDB(dbName);
+  try {
+    if (!db.objectStoreNames.contains(CACHE_IDB_STORE)) {
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(CACHE_IDB_STORE, "readwrite");
+      tx.objectStore(CACHE_IDB_STORE).delete(CACHE_IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("Failed to clear cached snapshot"));
+      tx.onabort = () => reject(tx.error ?? new Error("Snapshot cache clear transaction aborted"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export class HydraClient {
   private readonly baseURL: string;
   private onUnauthorized?: () => void;
   private refreshInFlight: Promise<"ok" | "unauthorized" | "error"> | null = null;
@@ -560,48 +624,47 @@ export class ACtrlsClient {
 
   async loadCachedSnapshot(): Promise<CachedSnapshot | null> {
     if (typeof indexedDB === "undefined") return null;
-    const db = await openCacheDB();
-    try {
-      return await new Promise<CachedSnapshot | null>((resolve, reject) => {
-        const tx = db.transaction(CACHE_IDB_STORE, "readonly");
-        const req = tx.objectStore(CACHE_IDB_STORE).get(CACHE_IDB_KEY);
-        req.onsuccess = () => resolve((req.result as CachedSnapshot | undefined) ?? null);
-        req.onerror = () => reject(req.error ?? new Error("Failed to load cached snapshot"));
-      });
-    } finally {
-      db.close();
+    const current = await loadSnapshotFromDB(CACHE_IDB_NAME);
+    if (current) {
+      return current;
     }
+    if (!(await hasCacheDB(LEGACY_CACHE_IDB_NAME))) {
+      return null;
+    }
+    const legacy = await loadSnapshotFromDB(LEGACY_CACHE_IDB_NAME);
+    if (!legacy) {
+      return null;
+    }
+    try {
+      await saveSnapshotToDB(legacy, CACHE_IDB_NAME);
+      try {
+        await clearSnapshotFromDB(LEGACY_CACHE_IDB_NAME);
+      } catch {
+        // Ignore legacy cleanup error once migrated to hydra_cache_v1.
+      }
+    } catch {
+      // Keep legacy cache intact if migration write fails; still return cached snapshot.
+    }
+    return legacy;
   }
 
   async saveCachedSnapshot(snapshot: CachedSnapshot): Promise<void> {
     if (typeof indexedDB === "undefined") return;
-    const db = await openCacheDB();
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(CACHE_IDB_STORE, "readwrite");
-        tx.objectStore(CACHE_IDB_STORE).put(snapshot, CACHE_IDB_KEY);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error ?? new Error("Failed to save cached snapshot"));
-        tx.onabort = () => reject(tx.error ?? new Error("Snapshot cache transaction aborted"));
-      });
-    } finally {
-      db.close();
+    await saveSnapshotToDB(snapshot, CACHE_IDB_NAME);
+    if (await hasCacheDB(LEGACY_CACHE_IDB_NAME)) {
+      try {
+        await clearSnapshotFromDB(LEGACY_CACHE_IDB_NAME);
+      } catch {
+        // Ignore legacy cache cleanup error after saving to hydra_cache_v1.
+      }
     }
   }
 
   async clearCachedSnapshot(): Promise<void> {
     if (typeof indexedDB === "undefined") return;
-    const db = await openCacheDB();
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(CACHE_IDB_STORE, "readwrite");
-        tx.objectStore(CACHE_IDB_STORE).delete(CACHE_IDB_KEY);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error ?? new Error("Failed to clear cached snapshot"));
-        tx.onabort = () => reject(tx.error ?? new Error("Snapshot cache clear transaction aborted"));
-      });
-    } finally {
-      db.close();
+    await clearSnapshotFromDB(CACHE_IDB_NAME);
+    if (await hasCacheDB(LEGACY_CACHE_IDB_NAME)) {
+      await clearSnapshotFromDB(LEGACY_CACHE_IDB_NAME);
     }
   }
 }

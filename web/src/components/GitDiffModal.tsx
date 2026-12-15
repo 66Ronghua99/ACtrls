@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useState } from "react";
-import type { ACtrlsClient, GitDiffResponse } from "@actrls/protocol";
+import type { HydraClient, GitDiffResponse } from "@hydra/protocol";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   machineId: string;
   projectPath: string;
   onClose: () => void;

@@ -1,6 +1,6 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { FileCode2, FileText, Loader2 } from "lucide-react";
-import type { ACtrlsClient, FileSearchResponse, FileTreeEntry } from "@actrls/protocol";
+import type { HydraClient, FileSearchResponse, FileTreeEntry } from "@hydra/protocol";
 import { formatAttachmentBytes } from "../utils/imageAttachment.js";
 
 export interface FileMentionPopoverHandle {
@@ -8,7 +8,7 @@ export interface FileMentionPopoverHandle {
 }
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   machineId: string;
   projectPath: string;
   query: string;

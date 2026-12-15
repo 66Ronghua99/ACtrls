@@ -16,7 +16,7 @@ import {
   ActionUpdateTaskGroup,
   type TaskGroupSummary,
   type TaskSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { taskGroupStatusBadgeClass } from "../TaskDetailDrawer.js";
 import { formatContextChips, hasNonTerminalGroupTasks } from "./tasksUtils.js";
 

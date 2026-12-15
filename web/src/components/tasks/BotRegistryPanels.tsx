@@ -9,7 +9,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import type { BotGroupSummary, BotSummary } from "@actrls/protocol";
+import type { BotGroupSummary, BotSummary } from "@hydra/protocol";
 import { STARTER_PACKS } from "./tasksUtils.js";
 
 export interface ColdStartCardProps {

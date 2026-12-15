@@ -1,7 +1,7 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { parseProjectFileLink, type ParsedFileLink } from "@actrls/protocol";
+import { parseProjectFileLink, type ParsedFileLink } from "@hydra/protocol";
 
 const SAFE_EXTERNAL_HREF_RE = /^(https?:|mailto:)/i;
 const SAFE_IMAGE_SRC_RE = /^https?:/i;

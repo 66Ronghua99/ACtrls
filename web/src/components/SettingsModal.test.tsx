@@ -9,14 +9,14 @@ import {
   canonicalWriteBytes,
   EventFleetUpdateProgress,
   VaultKeyManager,
-  type ACtrlsClient,
+  type HydraClient,
   type AgentSkillsTargetStatus,
   type FleetUpdateSnapshot,
   type MachineInfo,
   type NetworkAccelConfigView,
   type SessionSummary,
   type SystemUpdatesResponse,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { defaultSelectedAgents } from "./MachineSkillsSection.js";
 import { SettingsModal } from "./SettingsModal.js";
 import {
@@ -58,19 +58,19 @@ const releaseResponse: SystemUpdatesResponse = {
     commit: "5026a8b91234567890abcdef1234567890abcdef",
     short_commit: "5026a8b",
     built_at: "2026-12-14T12:00:00Z",
-    release_url: "https://github.com/66Ronghua99/ACtrls/releases/tag/v0.2.0",
+    release_url: "https://github.com/66Ronghua99/Hydra/releases/tag/v0.2.0",
     notes:
-      "## What's New\n- One-click fleet updates\n- [Safe Link](https://github.com/66Ronghua99/ACtrls)\n- [Unsafe Link](javascript:alert(1))",
+      "## What's New\n- One-click fleet updates\n- [Safe Link](https://github.com/66Ronghua99/Hydra)\n- [Unsafe Link](javascript:alert(1))",
     artifacts: {
       "hub-linux-amd64": {
-        filename: "actrls-hub-linux-amd64.tar.gz",
-        url: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+        filename: "hydra-hub-linux-amd64.tar.gz",
+        url: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz",
         sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
         size: 18000000,
       },
       "agent-darwin-arm64": {
-        filename: "actrls-agent-darwin-arm64.tar.gz",
-        url: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-darwin-arm64.tar.gz",
+        filename: "hydra-agent-darwin-arm64.tar.gz",
+        url: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-darwin-arm64.tar.gz",
         sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         size: 21000000,
       },
@@ -88,8 +88,8 @@ const releaseResponse: SystemUpdatesResponse = {
     update_available: true,
     eligible: true,
     artifact: {
-      filename: "actrls-hub-linux-amd64.tar.gz",
-      url: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+      filename: "hydra-hub-linux-amd64.tar.gz",
+      url: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz",
       sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
       size: 18000000,
     },
@@ -108,8 +108,8 @@ const releaseResponse: SystemUpdatesResponse = {
       update_available: true,
       eligible: true,
       artifact: {
-        filename: "actrls-agent-darwin-arm64.tar.gz",
-        url: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-darwin-arm64.tar.gz",
+        filename: "hydra-agent-darwin-arm64.tar.gz",
+        url: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-darwin-arm64.tar.gz",
         sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         size: 21000000,
       },
@@ -154,7 +154,7 @@ const devResponse: SystemUpdatesResponse = {
     short_commit: "aaaa111",
     built_at: "2026-12-14T15:30:00Z",
     base_tag: "v0.1.0",
-    release_url: "https://github.com/66Ronghua99/ACtrls/releases/tag/dev-latest",
+    release_url: "https://github.com/66Ronghua99/Hydra/releases/tag/dev-latest",
     artifacts: {},
   },
   commits_since_current: [
@@ -200,7 +200,7 @@ function makeClient() {
     }),
     checkHealthz: vi.fn().mockResolvedValue(true),
     subscribeEvent: vi.fn(() => () => {}),
-  } as unknown as ACtrlsClient & {
+  } as unknown as HydraClient & {
     getSystemUpdates: ReturnType<typeof vi.fn>;
   };
 }
@@ -318,8 +318,8 @@ describe("SettingsModal — System Updates section", () => {
         machine_id: "m-mac",
         agent_type: "agy",
         project_id: "p1",
-        project_name: "ACtrls",
-        project_path: "/tmp/actrls",
+        project_name: "Hydra",
+        project_path: "/tmp/hydra",
         is_git_repo: true,
         session_id: "s1",
         title: "Running turn",
@@ -350,7 +350,7 @@ describe("SettingsModal — System Updates section", () => {
 
     expect(html).toContain("v0.2.0");
     expect(html).toContain("One-click fleet updates");
-    expect(html).toContain('href="https://github.com/66Ronghua99/ACtrls"');
+    expect(html).toContain('href="https://github.com/66Ronghua99/Hydra"');
     expect(html).not.toContain("javascript:alert(1)");
     expect(html).toContain("machine is in read-only mode");
     expect(html).toContain("machine is offline");

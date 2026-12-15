@@ -1,12 +1,12 @@
 import React, { useMemo, useState } from "react";
 import { Plus, X } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   ProjectScopeSummary,
   TaskGroupSummary,
   TaskTypeSummary,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 
 export function filterSelectableTaskGroups(
   taskGroups: ReadonlyArray<TaskGroupSummary> | undefined,
@@ -58,7 +58,7 @@ export function buildCreateTaskPayload(opts: {
 }
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machineId: string;
   scopes: ProjectScopeSummary[];

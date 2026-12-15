@@ -14,12 +14,12 @@ import {
   Plus,
 } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   MachineInfo,
   ParsedFileLink,
   SessionSummary,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { DesktopSidebar } from "./DesktopSidebar.js";
 import { GlobalMachineSelector } from "./GlobalMachineSelector.js";
 import { RightFileTreeSidebar } from "./RightFileTreeSidebar.js";
@@ -71,7 +71,7 @@ import {
 } from "../workbench/workbenchState.js";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machines: MachineInfo[];
   sessions: SessionSummary[];

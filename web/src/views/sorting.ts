@@ -1,4 +1,4 @@
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 
 export const ACTIVE_WINDOW_DAYS = 30;
 export const ACTIVE_WINDOW_SEC = ACTIVE_WINDOW_DAYS * 24 * 60 * 60;

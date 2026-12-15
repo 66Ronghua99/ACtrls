@@ -22,7 +22,7 @@ import {
   type UpdateNodeStatus,
   type VaultKeyManager,
   type WireFrame,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 
 export type UpdateTab = "release" | "dev";
 

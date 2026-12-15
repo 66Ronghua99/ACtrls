@@ -2,13 +2,13 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type {
-  ACtrlsClient,
+  HydraClient,
   FleetUpdateSnapshot,
   MachineInfo,
   SystemUpdatesResponse,
   UpdateNodeStatus,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { FleetRolloutProgressCard } from "./FleetRolloutProgressCard.js";
 import { FleetTargetsChecklist } from "./FleetTargetsChecklist.js";
 import { UpdateAccelerationPanel } from "./UpdateAccelerationPanel.js";
@@ -55,8 +55,8 @@ const hubNode: UpdateNodeStatus = {
   update_available: true,
   eligible: true,
   artifact: {
-    filename: "actrls-hub-linux-amd64.tar.gz",
-    url: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.3.0/actrls-hub-linux-amd64.tar.gz",
+    filename: "hydra-hub-linux-amd64.tar.gz",
+    url: "https://github.com/66Ronghua99/Hydra/releases/download/v0.3.0/hydra-hub-linux-amd64.tar.gz",
     sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     size: 18000000,
   },
@@ -155,8 +155,8 @@ describe("FleetRolloutProgressCard", () => {
 
 describe("UpdateChannelDetails", () => {
   it("sanitizes unsafe Markdown URLs and blocks non-HTTPS release_url links", () => {
-    expect(safeUrlTransform("https://github.com/66Ronghua99/ACtrls")).toBe(
-      "https://github.com/66Ronghua99/ACtrls"
+    expect(safeUrlTransform("https://github.com/66Ronghua99/Hydra")).toBe(
+      "https://github.com/66Ronghua99/Hydra"
     );
     expect(safeUrlTransform("javascript:alert(1)")).toBe("");
     expect(safeUrlTransform("http://example.com")).toBe("");
@@ -269,8 +269,8 @@ describe("FleetTargetsChecklist", () => {
         update_available: false,
         eligible: true,
         artifact: {
-          filename: "actrls-agent-linux-amd64.tar.gz",
-          url: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.3.0/actrls-agent-linux-amd64.tar.gz",
+          filename: "hydra-agent-linux-amd64.tar.gz",
+          url: "https://github.com/66Ronghua99/Hydra/releases/download/v0.3.0/hydra-agent-linux-amd64.tar.gz",
           sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           size: 20000000,
         },
@@ -319,7 +319,7 @@ describe("UpdateAccelerationPanel", () => {
   it("renders empty-machines notice when no machines are enrolled", () => {
     const client = {
       getHubNetworkConfig: vi.fn().mockResolvedValue({ mode: "direct", effective_source: "default" }),
-    } as unknown as ACtrlsClient;
+    } as unknown as HydraClient;
     const vault = { isUnlocked: () => true } as unknown as VaultKeyManager;
 
     const html = renderToStaticMarkup(

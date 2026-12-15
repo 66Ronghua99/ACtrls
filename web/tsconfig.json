@@ -9,7 +9,7 @@
     "skipLibCheck": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "paths": {
-      "@actrls/protocol": ["../packages/protocol-ts/src/index.ts"]
+      "@hydra/protocol": ["../packages/protocol-ts/src/index.ts"]
     }
   },
   "include": ["src"]

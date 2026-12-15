@@ -1,12 +1,12 @@
 import {
   EventTaskGroupUpdated,
-  type ACtrlsClient,
+  type HydraClient,
   type InitBotPackRequest,
   type TaskAskItem,
   type TaskGroupSummary,
   type TaskSummary,
   type VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 
 export const STARTER_PACKS: Array<{
   id: InitBotPackRequest["pack"];
@@ -94,7 +94,7 @@ export function formatContextChips(
 }
 
 export async function dispatchSignedTaskAction(opts: {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machineId: string;
   action: string;
