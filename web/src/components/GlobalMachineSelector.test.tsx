@@ -43,6 +43,60 @@ describe("GlobalMachineSelector & single-source machine selection", () => {
     expect(html).toContain("Control");
     expect(html).toContain("3 unread on other machine(s)");
     expect(html).toContain("sr-only");
+    expect(html).not.toContain('data-testid="other-machine-needs-you-dot"');
+  });
+
+  it("renders amber Needs You trigger indicator for other machines and dropdown badges alongside unread", () => {
+    const triggerHtml = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[m1, m2]}
+        activeMachine={m1}
+        unreadByMachine={{ "m-1": 1, "m-2": 3 }}
+        tasksNeedsYouByMachine={{ "m-1": 2, "m-2": 4 }}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+      />
+    );
+    expect(triggerHtml).toContain('data-testid="other-machine-needs-you-dot"');
+    expect(triggerHtml).toContain("bg-amber-400");
+    expect(triggerHtml).toContain("4 task approval(s) on other machine(s)");
+    expect(triggerHtml).toContain("3 unread on other machine(s)");
+
+    // Active-only Needs You should NOT show the other-machine trigger dot.
+    const activeOnlyHtml = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[m1, m2]}
+        activeMachine={m1}
+        unreadByMachine={{}}
+        tasksNeedsYouByMachine={{ "m-1": 2, "m-2": 0 }}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+      />
+    );
+    expect(activeOnlyHtml).not.toContain('data-testid="other-machine-needs-you-dot"');
+
+    // Open dropdown displays per-machine amber Needs You pill alongside emerald unread pill.
+    const openHtml = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[m1, m2]}
+        activeMachine={m1}
+        unreadByMachine={{ "m-1": 1, "m-2": 3 }}
+        tasksNeedsYouByMachine={{ "m-1": 2, "m-2": 4 }}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+        defaultOpen
+      />
+    );
+    expect(openHtml).toContain('data-testid="machine-needs-you-m-1"');
+    expect(openHtml).toContain('title="2 task(s) need you"');
+    expect(openHtml).toContain('data-testid="machine-needs-you-m-2"');
+    expect(openHtml).toContain('title="4 task(s) need you"');
+    expect(openHtml).toContain("bg-amber-500/15");
+    expect(openHtml).toContain("text-amber-300");
+    expect(openHtml).toContain("bg-emerald-500/15");
   });
 
   it("renders Add Machine CTA when no machines are enrolled", () => {
