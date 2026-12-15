@@ -1,6 +1,6 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   ACtrlsClient,
   QueuedPromptView,
@@ -91,51 +91,57 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
   });
 
   it("renders amber silence-stall warning at >=60s and escalates to rose critical at >=180s with Stop action", () => {
-    const now = Math.floor(Date.now() / 1000);
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:10:00.000Z"));
+    try {
+      const now = Math.floor(Date.now() / 1000);
 
-    const warnHtml = renderToStaticMarkup(
-      <SessionChatView
-        client={mockClient}
-        vault={mockVault}
-        session={makeSession({
-          status: "running",
-          running_since: now - 75,
-          last_activity_at: now - 75,
-        })}
-        pinnedSessions={[]}
-        onBack={() => {}}
-        onSelectSession={() => {}}
-        onTogglePin={() => {}}
-        onRequestUnlock={() => {}}
-        onSessionChanged={() => {}}
-      />
-    );
-    expect(warnHtml).toContain('data-testid="session-stall-banner"');
-    expect(warnHtml).toContain("No activity for 1m 15s");
-    expect(warnHtml).toContain("border-amber-500/35");
-    expect(warnHtml).toContain("Stop");
+      const warnHtml = renderToStaticMarkup(
+        <SessionChatView
+          client={mockClient}
+          vault={mockVault}
+          session={makeSession({
+            status: "running",
+            running_since: now - 75,
+            last_activity_at: now - 75,
+          })}
+          pinnedSessions={[]}
+          onBack={() => {}}
+          onSelectSession={() => {}}
+          onTogglePin={() => {}}
+          onRequestUnlock={() => {}}
+          onSessionChanged={() => {}}
+        />
+      );
+      expect(warnHtml).toContain('data-testid="session-stall-banner"');
+      expect(warnHtml).toContain("No activity for 1m 15s");
+      expect(warnHtml).toContain("border-amber-500/35");
+      expect(warnHtml).toContain("Stop");
 
-    const criticalHtml = renderToStaticMarkup(
-      <SessionChatView
-        client={mockClient}
-        vault={mockVault}
-        session={makeSession({
-          status: "running",
-          running_since: now - 200,
-          last_activity_at: now - 200,
-        })}
-        pinnedSessions={[]}
-        onBack={() => {}}
-        onSelectSession={() => {}}
-        onTogglePin={() => {}}
-        onRequestUnlock={() => {}}
-        onSessionChanged={() => {}}
-      />
-    );
-    expect(criticalHtml).toContain('data-testid="session-stall-banner"');
-    expect(criticalHtml).toContain("No activity for 3m 20s");
-    expect(criticalHtml).toContain("border-rose-500/40");
-    expect(criticalHtml).toContain("Stop");
+      const criticalHtml = renderToStaticMarkup(
+        <SessionChatView
+          client={mockClient}
+          vault={mockVault}
+          session={makeSession({
+            status: "running",
+            running_since: now - 200,
+            last_activity_at: now - 200,
+          })}
+          pinnedSessions={[]}
+          onBack={() => {}}
+          onSelectSession={() => {}}
+          onTogglePin={() => {}}
+          onRequestUnlock={() => {}}
+          onSessionChanged={() => {}}
+        />
+      );
+      expect(criticalHtml).toContain('data-testid="session-stall-banner"');
+      expect(criticalHtml).toContain("No activity for 3m 20s");
+      expect(criticalHtml).toContain("border-rose-500/40");
+      expect(criticalHtml).toContain("Stop");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders amber retrying warning bar with Stop button when liveActivity phase is retrying", () => {
