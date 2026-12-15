@@ -84,6 +84,15 @@ func (mc *machineConn) markClosed() {
 	})
 }
 
+func (mc *machineConn) isClosed() bool {
+	select {
+	case <-mc.closed:
+		return true
+	default:
+		return false
+	}
+}
+
 func (mc *machineConn) sendFrame(frame protocol.WireFrame) error {
 	b, err := marshalNoEscape(frame)
 	if err != nil {
@@ -99,6 +108,9 @@ func (mc *machineConn) sendFrame(frame protocol.WireFrame) error {
 	}
 	mc.writeMu.Lock()
 	defer mc.writeMu.Unlock()
+	if mc.isClosed() {
+		return errors.New("machine connection closed")
+	}
 	wctx, cancel := context.WithTimeout(baseCtx, wt)
 	defer cancel()
 	return mc.conn.Write(wctx, websocket.MessageText, b)
@@ -668,9 +680,6 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if err := conn.Write(hsCtx, websocket.MessageText, okBytes); err != nil {
-		return
-	}
 
 	connCtx, connCancel := context.WithCancel(r.Context())
 	defer connCancel()
@@ -695,19 +704,19 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		closed:       make(chan struct{}),
 	}
 
+	// Register mc and verify non-revoked status BEFORE sending FrameTypeAuthOK so that:
+	// 1) Any RPC/stream fired immediately after the agent receives auth_ok sees mc online.
+	// 2) Holding mc.writeMu across registration + auth_ok guarantees auth_ok is strictly the
+	//    first frame written on the wire even if a concurrent RPC arrives immediately.
+	// 3) Revoked machines never receive auth_ok while preserving revoke-vs-connect race safety.
 	var prev *machineConn
+	mc.writeMu.Lock()
 	rt.mu.Lock()
 	if existing, exists := rt.machines[rec.ID]; exists {
 		prev = existing
 	}
 	rt.machines[rec.ID] = mc
 	rt.mu.Unlock()
-	if prev != nil {
-		prev.markClosed()
-		go func(c *websocket.Conn) {
-			_ = c.Close(websocket.StatusNormalClosure, "replaced by new connection")
-		}(prev.conn)
-	}
 
 	if err := rt.store.TouchMachine(rec.ID, time.Now().Unix()); err != nil {
 		mc.markClosed()
@@ -716,8 +725,38 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 			delete(rt.machines, rec.ID)
 		}
 		rt.mu.Unlock()
+		mc.writeMu.Unlock()
+		if prev != nil {
+			prev.markClosed()
+			go func(c *websocket.Conn) {
+				_ = c.Close(websocket.StatusPolicyViolation, "machine revoked")
+			}(prev.conn)
+		}
 		_ = conn.Close(websocket.StatusPolicyViolation, "machine revoked")
 		return
+	}
+
+	writeErr := conn.Write(hsCtx, websocket.MessageText, okBytes)
+	if writeErr != nil {
+		mc.markClosed()
+		rt.mu.Lock()
+		if cur, ok := rt.machines[rec.ID]; ok && cur == mc {
+			if prev != nil && !prev.isClosed() {
+				rt.machines[rec.ID] = prev
+			} else {
+				delete(rt.machines, rec.ID)
+			}
+		}
+		rt.mu.Unlock()
+		mc.writeMu.Unlock()
+		return
+	}
+	mc.writeMu.Unlock()
+	if prev != nil {
+		prev.markClosed()
+		go func(c *websocket.Conn) {
+			_ = c.Close(websocket.StatusNormalClosure, "replaced by new connection")
+		}(prev.conn)
 	}
 	rt.broadcastMachineStatus(rec.ID, true)
 
