@@ -1,8 +1,10 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   ArrowRight,
   BookOpen,
   Bot,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Layers,
   Plus,
@@ -10,7 +12,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { BotGroupSummary, BotSummary } from "@actrls/protocol";
-import { botTrustBadgeClass, STARTER_PACKS } from "./tasksUtils.js";
+import { botTrustBadgeClass, STARTER_PACKS, summarizeBotsHealth } from "./tasksUtils.js";
 
 export interface ColdStartCardProps {
   targetScope: string;
@@ -90,36 +92,81 @@ export interface BotCardProps {
   onSignedAction: (action: string, payload: unknown) => void | Promise<void>;
 }
 
-export function BotCard({
+export interface BotCardViewProps extends BotCardProps {
+  expanded: boolean;
+  onToggleExpand: () => void;
+}
+
+function botStatusIndicator(bot: BotSummary): { dotClass: string; label: string } {
+  if (bot.validation_error) return { dotClass: "bg-danger-solid", label: "error" };
+  if (bot.trust_status !== "trusted") return { dotClass: "bg-warning-solid", label: bot.trust_status };
+  if (bot.active_runs > 0) return { dotClass: "bg-info-solid animate-pulse", label: "running" };
+  if (bot.enabled) return { dotClass: "bg-success-solid", label: "enabled" };
+  return { dotClass: "bg-fg-faint", label: "paused" };
+}
+
+export function BotCardView({
   bot: b,
   showScopeBadge,
   busyAction,
+  expanded,
+  onToggleExpand,
   onOpenMemory,
   onSignedAction,
-}: BotCardProps) {
-  return (
-    <div className="rounded-xl border border-line-subtle bg-surface p-3 flex flex-col gap-2">
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Bot className="h-3.5 w-3.5 text-accent-text shrink-0" />
-            <span className="text-xs font-semibold text-fg">{b.name}</span>
-            <span className="font-mono text-[10.5px] text-fg-muted">({b.id})</span>
-            {showScopeBadge && (
-              <span className="rounded border border-line-subtle bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
-                {b.scope_root ? b.project_name : "Global"}
-              </span>
-            )}
-          </div>
-          {b.description && <p className="text-[11px] text-fg-muted mt-0.5">{b.description}</p>}
-        </div>
+}: BotCardViewProps) {
+  const scopeLabel = b.scope_root
+    ? b.project_name || b.scope_root.split("/").pop() || b.scope_root
+    : "Global";
+  const headerTooltip = [b.id, b.description].filter(Boolean).join(" — ");
+  const status = botStatusIndicator(b);
 
-        <div className="flex items-center gap-1.5 shrink-0">
+  return (
+    <div
+      data-testid={`bot-card-${b.id}`}
+      className="rounded-lg border border-line-subtle bg-surface overflow-hidden"
+    >
+      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          title={headerTooltip}
+          onClick={onToggleExpand}
+          className="min-w-0 flex-1 flex items-center gap-1.5 text-left"
+        >
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 text-fg-muted shrink-0" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 text-fg-muted shrink-0" />
+          )}
+          <span
+            aria-hidden="true"
+            className={`h-2 w-2 rounded-full shrink-0 ${status.dotClass}`}
+          />
+          <span className="sr-only">({status.label})</span>
+          <span className="text-xs font-medium text-fg truncate">{b.name}</span>
+          {showScopeBadge && (
+            <span className="rounded border border-line-subtle bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary shrink-0">
+              {scopeLabel}
+            </span>
+          )}
+          {b.active_runs > 0 && (
+            <span className="rounded bg-info-subtle border border-info-line px-1.5 py-0.5 font-mono text-[10px] text-info tabular-nums shrink-0">
+              {b.active_runs}/{b.max_concurrency}
+            </span>
+          )}
+          {!expanded && b.validation_error && (
+            <span className="rounded bg-danger-subtle border border-danger-line px-1.5 py-0.5 text-[10px] font-medium text-danger shrink-0">
+              Error
+            </span>
+          )}
+        </button>
+
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => onOpenMemory({ scopeRoot: b.scope_root, botId: b.id })}
             title="View/Edit MEMORY.md"
-            className="h-6 inline-flex items-center gap-1 rounded border border-line bg-surface-subtle hover:bg-hover px-2 text-[10.5px] text-fg-secondary"
+            className="h-6 inline-flex items-center gap-1 rounded border border-line bg-surface-subtle hover:bg-hover px-1.5 text-[10.5px] text-fg-secondary"
           >
             <BookOpen className="h-3 w-3" />
             <span>Memory</span>
@@ -164,40 +211,171 @@ export function BotCard({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-fg-muted">
-        <span className="rounded bg-elevated px-1.5 py-0.5 font-mono text-fg-secondary">
-          {b.runtime.cli}
-          {b.runtime.model ? ` · ${b.runtime.model}` : ""}
-          {b.runtime.effort ? ` (${b.runtime.effort})` : ""}
-        </span>
-        <span className="rounded bg-elevated px-1.5 py-0.5 text-fg-secondary">ws: {b.workspace.mode}</span>
-        <span className="rounded bg-elevated px-1.5 py-0.5 text-fg-secondary">
-          runs: {b.active_runs}/{b.max_concurrency}
-        </span>
-        {b.accepts.length > 0 && (
-          <span className="rounded bg-accent-subtle border border-accent-line px-1.5 py-0.5 font-mono text-accent-text">
-            in: {b.accepts.join(", ")}
-          </span>
-        )}
-        {b.emits.length > 0 && (
-          <span className="rounded bg-info-subtle border border-info-line px-1.5 py-0.5 font-mono text-info">
-            out: {b.emits.join(", ")}
-          </span>
-        )}
-        {b.triggers && b.triggers.length > 0 && (
-          <span className="inline-flex items-center gap-1 rounded bg-info-subtle border border-info-line px-1.5 py-0.5 font-mono text-info">
-            <Clock className="h-2.5 w-2.5" />
-            {b.triggers.map((tr) => tr.schedule).join(", ")}
-          </span>
-        )}
-      </div>
+      {expanded && (
+        <div className="border-t border-line-subtle bg-surface-subtle px-2.5 py-2 space-y-1.5">
+          <div className="flex flex-wrap items-baseline gap-1.5 text-[11px]">
+            <span className="font-mono text-[10.5px] text-fg-muted">({b.id})</span>
+            {b.description && <span className="text-fg-muted">{b.description}</span>}
+          </div>
 
-      {b.validation_error && (
-        <div className="text-[11px] text-danger bg-danger-subtle border border-danger-line rounded px-2 py-1">
-          {b.validation_error}
+          <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-fg-muted">
+            <span className="rounded bg-elevated px-1.5 py-0.5 font-mono text-fg-secondary">
+              {b.runtime.cli}
+              {b.runtime.model ? ` · ${b.runtime.model}` : ""}
+              {b.runtime.effort ? ` (${b.runtime.effort})` : ""}
+            </span>
+            <span className="rounded bg-elevated px-1.5 py-0.5 text-fg-secondary">
+              ws: {b.workspace.mode}
+            </span>
+            <span className="rounded bg-elevated px-1.5 py-0.5 text-fg-secondary">
+              runs: {b.active_runs}/{b.max_concurrency}
+            </span>
+            {b.accepts.length > 0 && (
+              <span className="rounded bg-accent-subtle border border-accent-line px-1.5 py-0.5 font-mono text-accent-text">
+                in: {b.accepts.join(", ")}
+              </span>
+            )}
+            {b.emits.length > 0 && (
+              <span className="rounded bg-info-subtle border border-info-line px-1.5 py-0.5 font-mono text-info">
+                out: {b.emits.join(", ")}
+              </span>
+            )}
+            {b.triggers && b.triggers.length > 0 && (
+              <span className="inline-flex items-center gap-1 rounded bg-info-subtle border border-info-line px-1.5 py-0.5 font-mono text-info">
+                <Clock className="h-2.5 w-2.5" />
+                {b.triggers.map((tr) => tr.schedule).join(", ")}
+              </span>
+            )}
+          </div>
+
+          {b.validation_error && (
+            <div className="text-[11px] text-danger bg-danger-subtle border border-danger-line rounded px-2 py-1">
+              {b.validation_error}
+            </div>
+          )}
         </div>
       )}
     </div>
+  );
+}
+
+export function BotCard(props: BotCardProps) {
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  const expanded = userExpanded ?? Boolean(props.bot.validation_error);
+  return (
+    <BotCardView
+      {...props}
+      expanded={expanded}
+      onToggleExpand={() => setUserExpanded(!expanded)}
+    />
+  );
+}
+
+export interface GlobalBotsSectionProps {
+  bots: BotSummary[];
+  hasAnyTasksOrGroups: boolean;
+  expandedOverride: boolean | null;
+  onToggleExpanded: (next: boolean) => void;
+  copiedPrompt: boolean;
+  busyAction: boolean;
+  onCopyInitPrompt: () => void;
+  onOpenMemory: (target: { scopeRoot: string; botId: string }) => void;
+  onSignedAction: (action: string, payload: unknown) => void | Promise<void>;
+}
+
+export function GlobalBotsSection({
+  bots,
+  hasAnyTasksOrGroups,
+  expandedOverride,
+  onToggleExpanded,
+  copiedPrompt,
+  busyAction,
+  onCopyInitPrompt,
+  onOpenMemory,
+  onSignedAction,
+}: GlobalBotsSectionProps) {
+  const health = summarizeBotsHealth(bots);
+  const defaultExpanded = health.needsAttention || (bots.length === 0 && !hasAnyTasksOrGroups);
+  const expanded = expandedOverride ?? defaultExpanded;
+
+  const containerClass = health.errored > 0
+    ? "border-danger-line bg-danger-subtle"
+    : health.untrusted > 0
+    ? "border-warning-line bg-warning-subtle"
+    : "border-line-subtle bg-surface";
+
+  return (
+    <section
+      data-testid="global-bots-section"
+      className={`rounded-xl border overflow-hidden ${containerClass}`}
+    >
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => onToggleExpanded(!expanded)}
+        className="w-full flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-left hover:bg-hover transition"
+      >
+        <span className="flex items-center gap-2 min-w-0">
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 text-fg-muted shrink-0" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 text-fg-muted shrink-0" />
+          )}
+          <Bot className="h-3.5 w-3.5 text-accent-text shrink-0" />
+          <span className="text-xs font-semibold uppercase tracking-wider text-fg-secondary">
+            Bots
+          </span>
+          <span className="text-xs text-fg-muted tabular-nums">
+            {health.total > 0 ? `(${health.total} · ${health.enabled} enabled)` : "(0)"}
+          </span>
+        </span>
+
+        <span className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {health.running > 0 && (
+            <span className="rounded bg-info-subtle border border-info-line px-1.5 py-0.5 text-[10px] font-medium text-info tabular-nums">
+              {health.running} running
+            </span>
+          )}
+          {health.untrusted > 0 && (
+            <span className="rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] font-semibold text-warning tabular-nums">
+              {health.untrusted} needs trust
+            </span>
+          )}
+          {health.errored > 0 && (
+            <span className="rounded bg-danger-subtle border border-danger-line px-1.5 py-0.5 text-[10px] font-semibold text-danger tabular-nums">
+              {health.errored} {health.errored === 1 ? "error" : "errors"}
+            </span>
+          )}
+        </span>
+      </button>
+
+      {expanded && (
+        <div className="border-t border-line-subtle p-2.5">
+          {bots.length === 0 ? (
+            <ColdStartCard
+              targetScope=""
+              copiedPrompt={copiedPrompt}
+              busyAction={busyAction}
+              onCopyInitPrompt={onCopyInitPrompt}
+              onSignedAction={onSignedAction}
+            />
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-1.5 items-start">
+              {bots.map((b) => (
+                <BotCard
+                  key={`${b.scope_root}|${b.id}`}
+                  bot={b}
+                  showScopeBadge
+                  busyAction={busyAction}
+                  onOpenMemory={onOpenMemory}
+                  onSignedAction={onSignedAction}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -219,10 +397,10 @@ export function BotGroupCard({
   onSignedAction,
 }: BotGroupCardProps) {
   return (
-    <div className="rounded-2xl border border-line bg-surface p-3.5 space-y-3">
+    <div className="rounded-xl border border-line bg-surface p-3 space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Layers className="h-4 w-4 text-accent-text" />
+          <Layers className="h-3.5 w-3.5 text-accent-text" />
           <span className="text-xs font-semibold text-fg">{g.name}</span>
           {g.has_cycle && (
             <span className="rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] text-warning">
@@ -239,7 +417,7 @@ export function BotGroupCard({
                 taskType: g.entry_types[0],
               })
             }
-            className="h-6 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2.5 text-[11px] font-medium text-accent-fg"
+            className="h-6 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2 text-[11px] font-medium text-accent-fg"
           >
             <Plus className="h-3 w-3" />
             <span>Dispatch {g.entry_types[0]}</span>
@@ -249,28 +427,28 @@ export function BotGroupCard({
 
       {/* Phase 2 Visual I/O Flow Diagram */}
       {g.edges.length > 0 && (
-        <div className="rounded-xl border border-line-subtle bg-surface-subtle p-2.5 overflow-x-auto">
-          <div className="text-[10px] uppercase tracking-wider text-fg-muted mb-1.5">
+        <div className="rounded-lg border border-line-subtle bg-surface-subtle p-2 overflow-x-auto">
+          <div className="text-[10px] uppercase tracking-wider text-fg-muted mb-1">
             I/O Flow Graph (accepts → emits)
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
             {g.edges.map((edge, idx) => (
               <div
                 key={`${edge.from_bot_id}-${edge.task_type}-${edge.to_bot_id}-${idx}`}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-line-subtle bg-surface px-2 py-1"
+                className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface px-1.5 py-0.5"
               >
                 <span className="font-mono text-fg-secondary">
                   {edge.from_bot_id ? `[${edge.from_bot_id}]` : "Entry"}
                 </span>
-                <ArrowRight className="h-3 w-3 text-fg-faint" />
-                <span className="rounded bg-accent-subtle px-1.5 py-0.5 font-mono text-[10.5px] text-accent-text">
+                <ArrowRight className="h-2.5 w-2.5 text-fg-faint" />
+                <span className="rounded bg-accent-subtle px-1 py-0.5 font-mono text-[10px] text-accent-text">
                   {edge.task_type}
                 </span>
                 {edge.to_bot_id && (
                   <>
-                    <ArrowRight className="h-3 w-3 text-fg-faint" />
+                    <ArrowRight className="h-2.5 w-2.5 text-fg-faint" />
                     {edge.to_bot_id === "human" ? (
-                      <span className="rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 font-mono text-[10.5px] text-warning">
+                      <span className="rounded bg-warning-subtle border border-warning-line px-1 py-0.5 font-mono text-[10px] text-warning">
                         Human
                       </span>
                     ) : (
@@ -285,7 +463,7 @@ export function BotGroupCard({
       )}
 
       {/* Member Bots */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-1.5 items-start">
         {g.bot_ids.map((bid) => {
           const b = botById.get(`${g.scope_root}|${bid}`);
           return b ? (
