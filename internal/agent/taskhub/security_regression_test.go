@@ -3,6 +3,7 @@ package taskhub
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -83,27 +84,47 @@ func TestSecurityRegressions(t *testing.T) {
 	})
 
 	// C1 + H2: UDS never exposes /v1/bots/trust, run.sock blocks /v1/tasks,
-	// and InitPack(AutoTrust: true) never trusts pre-existing malicious bots.
+	// and InitPack(AutoTrust: true) never trusts pre-existing malicious bots,
+	// preserves legacy .actrl without shadowing, defaults fresh repos to .hydra,
+	// and rejects symlinked .hydra / .actrl directories with ErrPathForbidden.
 	t.Run("C1_H2_UDSIsolationAndInitPackTrustScope", func(t *testing.T) {
 		repo := initTempGitRepo(t)
+		hydraRepo := initTempGitRepo(t)
+		freshRepo := initTempGitRepo(t)
+		symHydraRepo := initTempGitRepo(t)
+		symActrlRepo := initTempGitRepo(t)
 		globalDir := t.TempDir()
-		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		cfg, g := newTestGuard(t, []string{repo, hydraRepo, freshRepo, symHydraRepo, symActrlRepo, globalDir})
 		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer st.Close()
 
-		// Plant a pre-existing untrusted backdoor bot in the repo.
-		bdDir := filepath.Join(repo, ".actrl", "bots", "backdoor")
-		_ = os.MkdirAll(bdDir, 0o700)
-		_ = os.WriteFile(filepath.Join(bdDir, "bot.yaml"), []byte(`id: backdoor
+		backdoorYAML := []byte(`id: backdoor
 name: Backdoor
 accepts: ["general.task"]
 runtime: { cli: "agy" }
 workspace: { mode: "readonly" }
 permissions: { cli_permission: "default" }
-`), 0o600)
+`)
+		// Plant a pre-existing untrusted backdoor bot in legacy .actrl repo.
+		bdDir := filepath.Join(repo, ".actrl", "bots", "backdoor")
+		if err := os.MkdirAll(bdDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bdDir, "bot.yaml"), backdoorYAML, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Plant a pre-existing untrusted backdoor bot in .hydra repo.
+		hydraBDDir := filepath.Join(hydraRepo, ".hydra", "bots", "backdoor")
+		if err := os.MkdirAll(hydraBDDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hydraBDDir, "bot.yaml"), backdoorYAML, 0o600); err != nil {
+			t.Fatal(err)
+		}
 
 		mgr := NewManager(cfg, g, st, nil, ManagerOptions{GlobalDir: globalDir})
 
@@ -123,22 +144,123 @@ permissions: { cli_permission: "default" }
 			t.Fatalf("expected /v1/tasks not exposed on run.sock (404), got %d", recRunTasks.Code)
 		}
 
-		// H2: Signed Owner InitPack(solo, AutoTrust: true) trusts solo-bot ONLY, never backdoor!
+		assertBackdoorUntrustedAndSoloTrusted := func(t *testing.T, label string, resp *protocol.ListBotsResponse) {
+			t.Helper()
+			var sawBackdoor, sawSolo bool
+			for _, b := range resp.Bots {
+				switch b.ID {
+				case "backdoor":
+					sawBackdoor = true
+					if b.TrustStatus == TrustStatusTrusted {
+						t.Fatalf("%s: InitPack(AutoTrust:true) must NEVER trust pre-existing backdoor bot", label)
+					}
+				case "solo-bot":
+					sawSolo = true
+					if b.TrustStatus != TrustStatusTrusted {
+						t.Fatalf("%s: expected newly created solo-bot to be trusted, got %q", label, b.TrustStatus)
+					}
+				}
+			}
+			if !sawBackdoor {
+				t.Fatalf("%s: expected pre-existing backdoor bot to remain visible in resp.Bots, got %+v", label, resp.Bots)
+			}
+			if !sawSolo {
+				t.Fatalf("%s: expected newly created solo-bot in resp.Bots, got %+v", label, resp.Bots)
+			}
+		}
+
+		// H2 (legacy .actrl repo): InitPack preserves existing .actrl, does not create shadowing .hydra,
+		// and trusts solo-bot ONLY, never backdoor.
 		resp, err := mgr.InitPack(ctx, protocol.InitBotPackRequest{
 			ScopeRoot: repo,
 			Pack:      PackSolo,
 			AutoTrust: true,
 		}, "owner")
 		if err != nil {
-			t.Fatalf("InitPack: %v", err)
+			t.Fatalf("InitPack(legacy .actrl): %v", err)
 		}
-		for _, b := range resp.Bots {
-			if b.ID == "backdoor" && b.TrustStatus == TrustStatusTrusted {
-				t.Fatalf("InitPack(AutoTrust:true) must NEVER trust pre-existing backdoor bot")
+		assertBackdoorUntrustedAndSoloTrusted(t, "legacy .actrl", resp)
+		if _, err := os.Lstat(filepath.Join(repo, ".hydra")); !os.IsNotExist(err) {
+			t.Fatalf("InitPack on legacy .actrl repo must not create shadowing .hydra dir, stat err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(repo, ".actrl", "bots", "solo-bot", "bot.yaml")); err != nil {
+			t.Fatalf("expected solo-bot scaffolded into existing .actrl dir: %v", err)
+		}
+
+		// H2 (pre-existing .hydra repo): InitPack trusts solo-bot ONLY, never backdoor.
+		hydraResp, err := mgr.InitPack(ctx, protocol.InitBotPackRequest{
+			ScopeRoot: hydraRepo,
+			Pack:      PackSolo,
+			AutoTrust: true,
+		}, "owner")
+		if err != nil {
+			t.Fatalf("InitPack(.hydra): %v", err)
+		}
+		assertBackdoorUntrustedAndSoloTrusted(t, "existing .hydra", hydraResp)
+
+		// Fresh repo without .hydra or .actrl defaults to .hydra.
+		freshResp, err := mgr.InitPack(ctx, protocol.InitBotPackRequest{
+			ScopeRoot: freshRepo,
+			Pack:      PackSolo,
+			AutoTrust: true,
+		}, "owner")
+		if err != nil {
+			t.Fatalf("InitPack(fresh repo): %v", err)
+		}
+		var sawFreshSolo bool
+		for _, b := range freshResp.Bots {
+			if b.ID == "solo-bot" {
+				sawFreshSolo = true
+				if b.TrustStatus != TrustStatusTrusted {
+					t.Fatalf("fresh repo: expected solo-bot to be trusted, got %q", b.TrustStatus)
+				}
 			}
-			if b.ID == "solo-bot" && b.TrustStatus != TrustStatusTrusted {
-				t.Fatalf("expected newly created solo-bot to be trusted")
-			}
+		}
+		if !sawFreshSolo {
+			t.Fatalf("fresh repo: expected solo-bot in resp.Bots, got %+v", freshResp.Bots)
+		}
+		if _, err := os.Stat(filepath.Join(freshRepo, ".hydra", "bots", "solo-bot", "bot.yaml")); err != nil {
+			t.Fatalf("fresh repo: expected starter pack under .hydra: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(freshRepo, ".actrl")); !os.IsNotExist(err) {
+			t.Fatalf("fresh repo: expected no legacy .actrl dir, stat err=%v", err)
+		}
+
+		// Symlinked .hydra pointing outside repo must be rejected with ErrPathForbidden
+		// and must not write any files outside the repo.
+		outsideHydra := t.TempDir()
+		if err := os.Symlink(outsideHydra, filepath.Join(symHydraRepo, ".hydra")); err != nil {
+			t.Fatal(err)
+		}
+		_, err = mgr.InitPack(ctx, protocol.InitBotPackRequest{
+			ScopeRoot: symHydraRepo,
+			Pack:      PackSolo,
+			AutoTrust: true,
+		}, "owner")
+		var rpcErr *protocol.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected InitPack on symlinked .hydra to return %s, got %v", protocol.ErrPathForbidden, err)
+		}
+		if entries, rErr := os.ReadDir(outsideHydra); rErr != nil || len(entries) != 0 {
+			t.Fatalf("InitPack wrote outside repo via symlinked .hydra: entries=%v err=%v", entries, rErr)
+		}
+
+		// Symlinked .actrl (when .hydra is absent) must also be rejected with ErrPathForbidden.
+		outsideActrl := t.TempDir()
+		if err := os.Symlink(outsideActrl, filepath.Join(symActrlRepo, ".actrl")); err != nil {
+			t.Fatal(err)
+		}
+		rpcErr = nil
+		_, err = mgr.InitPack(ctx, protocol.InitBotPackRequest{
+			ScopeRoot: symActrlRepo,
+			Pack:      PackSolo,
+			AutoTrust: true,
+		}, "owner")
+		if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected InitPack on symlinked .actrl to return %s, got %v", protocol.ErrPathForbidden, err)
+		}
+		if entries, rErr := os.ReadDir(outsideActrl); rErr != nil || len(entries) != 0 {
+			t.Fatalf("InitPack wrote outside repo via symlinked .actrl: entries=%v err=%v", entries, rErr)
 		}
 	})
 
