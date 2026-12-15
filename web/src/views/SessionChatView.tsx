@@ -102,6 +102,13 @@ import {
   shouldSuppressLiveUpdateWhileAborting,
   type AbortState,
 } from "../utils/abortControl.js";
+import {
+  appendOptimisticUserMessage,
+  countUserMessages,
+  formatOptimisticUserMarkdown,
+  reconcileOptimisticUserMessages,
+  type OptimisticUserMessage,
+} from "../utils/optimisticMessages.js";
 import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
 
 const TMUX_QUICK_KEYS = ["y", "n", "Enter", "C-c"] as const;
@@ -149,6 +156,79 @@ function initialConfigFromSummary(s: SessionSummary): SessionConfigState {
   };
 }
 
+export interface OptimisticUserMessageBubbleProps {
+  message: OptimisticUserMessage;
+  projectPath: string;
+  isNativeControl: boolean;
+  isCopied: boolean;
+  onCopy: (id: string, markdown: string) => void;
+  onOpenFileLink: (link: ParsedFileLink) => void;
+}
+
+export function OptimisticUserMessageBubble({
+  message,
+  projectPath,
+  isNativeControl,
+  isCopied,
+  onCopy,
+  onOpenFileLink,
+}: OptimisticUserMessageBubbleProps) {
+  const rel = formatRelativeTime(message.timestamp);
+  return (
+    <div data-testid="optimistic-user-message" className="group flex justify-end">
+      <div className="max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md border border-white/[0.07] bg-[#171A21] px-3.5 py-2.5 space-y-1 transition">
+        <MarkdownContent
+          markdown={message.markdown}
+          projectPath={projectPath}
+          onOpenFileLink={onOpenFileLink}
+        />
+        <div className="flex items-center justify-between gap-3 pt-1">
+          <div className="flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
+            <button
+              type="button"
+              onClick={() => onCopy(message.id, message.markdown)}
+              title={isCopied ? "Copied" : "Copy message"}
+              aria-label={isCopied ? "Copied message" : "Copy message"}
+              className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.09] px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:text-zinc-100 transition"
+            >
+              {isCopied ? (
+                <Check className="h-2.5 w-2.5 text-emerald-400" />
+              ) : (
+                <Copy className="h-2.5 w-2.5" />
+              )}
+              <span>{isCopied ? "Copied" : "Copy"}</span>
+            </button>
+            <button
+              type="button"
+              disabled
+              title="Wait for message to be recorded"
+              className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-zinc-300 transition"
+            >
+              <RotateCcw className="h-2.5 w-2.5" />
+              <span>Back</span>
+            </button>
+            {isNativeControl && (
+              <button
+                type="button"
+                disabled
+                title="Wait for message to be recorded"
+                className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-zinc-300 transition"
+              >
+                <GitBranch className="h-2.5 w-2.5" />
+                <span>Fork</span>
+              </button>
+            )}
+          </div>
+          <div className="flex items-center justify-end gap-1.5 text-[10px] text-zinc-500 tabular-nums">
+            <span className="text-zinc-400">remote</span>
+            {rel && <span>{rel}</span>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function SessionChatView({
   client,
   vault,
@@ -175,6 +255,14 @@ export function SessionChatView({
     list: [],
   });
   const messages = messageState.key === sessionKey ? messageState.list : [];
+  const messagesRef = useRef<ContentMessage[]>(messages);
+  messagesRef.current = messages;
+  const [optimisticUserMsgs, setOptimisticUserMsgs] = useState<OptimisticUserMessage[]>([]);
+  const optimisticSeqRef = useRef(0);
+  const visibleOptimisticUserMsgs = useMemo(
+    () => reconcileOptimisticUserMessages(optimisticUserMsgs, sessionKey, messages),
+    [optimisticUserMsgs, sessionKey, messages]
+  );
   const [loadingMessages, setLoadingMessages] = useState(true);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
@@ -200,7 +288,7 @@ export function SessionChatView({
     null
   );
   const [undoRestoreCheckpointId, setUndoRestoreCheckpointId] = useState<string | null>(null);
-  const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [activeTurnSeq, setActiveTurnSeq] = useState<number | null>(null);
   const [highlightedTurnSeq, setHighlightedTurnSeq] = useState<number | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -239,6 +327,10 @@ export function SessionChatView({
   });
   const effectiveStatus: SessionSummary["status"] =
     liveStatusOverride?.key === sessionKey ? liveStatusOverride.status : session.status;
+  const prevEffectiveStatusRef = useRef<{ key: string; status: SessionSummary["status"] }>({
+    key: sessionKey,
+    status: effectiveStatus,
+  });
   const effectiveSession = useMemo(
     () => (effectiveStatus === session.status ? session : { ...session, status: effectiveStatus }),
     [session, effectiveStatus]
@@ -400,7 +492,7 @@ export function SessionChatView({
     container.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
 
-  const copyMessageText = useCallback(async (seq: number, markdown: string) => {
+  const copyMessageText = useCallback(async (key: string, markdown: string) => {
     let ok = false;
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
       try {
@@ -431,14 +523,14 @@ export function SessionChatView({
       }
     }
     if (!ok || unmountedRef.current) return;
-    setCopiedSeq(seq);
+    setCopiedKey(key);
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);
     }
     copyTimerRef.current = setTimeout(() => {
       copyTimerRef.current = null;
       if (!unmountedRef.current) {
-        setCopiedSeq((prev) => (prev === seq ? null : prev));
+        setCopiedKey((prev) => (prev === key ? null : prev));
       }
     }, 1500);
   }, []);
@@ -515,8 +607,12 @@ export function SessionChatView({
           }
           return;
         }
+        const nextList = resp.payload?.messages ?? [];
         setErr("");
-        setMessageState({ key: sessionKey, list: resp.payload?.messages ?? [] });
+        setMessageState({ key: sessionKey, list: nextList });
+        setOptimisticUserMsgs((prev) =>
+          reconcileOptimisticUserMessages(prev, sessionKey, nextList, reqId)
+        );
       } catch (e) {
         if (unmountedRef.current || reqId !== reqSeqRef.current) return;
         setErr(e instanceof Error ? e.message : "Failed to load messages");
@@ -608,6 +704,7 @@ export function SessionChatView({
     clearRetryTimer();
     clearAbortState();
     setMessageState({ key: sessionKey, list: [] });
+    setOptimisticUserMsgs([]);
     setLoadingMessages(true);
     setErr("");
     setShowJumpLatest(false);
@@ -619,7 +716,7 @@ export function SessionChatView({
     setSending(false);
     setPendingRewind(null);
     setUndoRestoreCheckpointId(null);
-    setCopiedSeq(null);
+    setCopiedKey(null);
     setActiveTurnSeq(null);
     setHighlightedTurnSeq(null);
     if (copyTimerRef.current !== null) {
@@ -636,6 +733,7 @@ export function SessionChatView({
     setLiveConfig(initialConfigFromSummary(session));
     setLiveStatusOverride(null);
     prevPropStatusRef.current = { key: sessionKey, status: session.status };
+    prevEffectiveStatusRef.current = { key: sessionKey, status: session.status };
     setPendingInteractions([]);
     setLiveActivity(null);
     setLiveError(null);
@@ -684,6 +782,19 @@ export function SessionChatView({
       setLiveStatusOverride(null);
     }
   }, [sessionKey, session.status]);
+
+  // Clear stale optimistic user bubbles when an active turn transitions to idle/error
+  // (e.g., commands like /compact that complete without persisting a user message on disk).
+  useEffect(() => {
+    const prev = prevEffectiveStatusRef.current;
+    const wasActive =
+      prev.key === sessionKey && (prev.status === "running" || prev.status === "waiting_input");
+    const isTerminal = effectiveStatus === "idle" || effectiveStatus === "error";
+    if (wasActive && isTerminal) {
+      setOptimisticUserMsgs([]);
+    }
+    prevEffectiveStatusRef.current = { key: sessionKey, status: effectiveStatus };
+  }, [effectiveStatus, sessionKey]);
 
   // Keep liveConfig synchronized with cross-device session.updated broadcasts and clear stale stream on idle/error.
   useEffect(() => {
@@ -857,7 +968,13 @@ export function SessionChatView({
   // Auto-scroll to bottom on initial load (instant) and on new messages / streaming updates (if near bottom).
   useLayoutEffect(() => {
     if (messageState.key !== sessionKey) return;
-    if (messageState.list.length === 0 && !streamingMarkdown) return;
+    if (
+      messageState.list.length === 0 &&
+      visibleOptimisticUserMsgs.length === 0 &&
+      !streamingMarkdown
+    ) {
+      return;
+    }
     if (initialScrolledKeyRef.current !== sessionKey) {
       initialScrolledKeyRef.current = sessionKey;
       scrollToBottom("instant");
@@ -868,7 +985,7 @@ export function SessionChatView({
     } else {
       setShowJumpLatest(true);
     }
-  }, [messageState, streamingMarkdown, sessionKey, scrollToBottom]);
+  }, [messageState, visibleOptimisticUserMsgs, streamingMarkdown, sessionKey, scrollToBottom]);
 
   // Auto-grow textarea up to 4 lines.
   useEffect(() => {
@@ -880,7 +997,13 @@ export function SessionChatView({
 
   useEffect(() => {
     if (!session.has_unread || messageState.key !== sessionKey) return;
-    const last = messageState.list[messageState.list.length - 1];
+    let last: ContentMessage | undefined;
+    for (let i = messageState.list.length - 1; i >= 0; i -= 1) {
+      if (!messageState.list[i].pending) {
+        last = messageState.list[i];
+        break;
+      }
+    }
     if (!last) return;
     const targetSeq = Math.min(last.seq, session.last_content_seq);
     if (targetSeq <= 0) return;
@@ -1401,6 +1524,8 @@ export function SessionChatView({
       return;
     }
     const sentSessionKey = sessionKey;
+    const baseUserCount = countUserMessages(messagesRef.current);
+    const optimisticMarkdown = formatOptimisticUserMarkdown(trimmed, sentImages.length, sentFiles);
     const sentImageIds = new Set(sentImages.map((img) => img.id));
     const sentFileIds = new Set(sentFiles.map((f) => f.id));
 
@@ -1458,8 +1583,28 @@ export function SessionChatView({
         setLastSignalAtSec(Math.floor(Date.now() / 1000));
         isNearBottomRef.current = true;
         if (resp.payload?.rebound_session_id && resp.payload.summary) {
+          setOptimisticUserMsgs([]);
           onSessionRebound?.(sentSessionKey, resp.payload.summary);
         } else {
+          if (optimisticMarkdown) {
+            const optId = `opt-${++optimisticSeqRef.current}`;
+            const nowUnix = Math.floor(Date.now() / 1000);
+            const afterReqSeq = reqSeqRef.current;
+            setOptimisticUserMsgs((prev) =>
+              reconcileOptimisticUserMessages(
+                appendOptimisticUserMessage(prev, {
+                  id: optId,
+                  sessionKey: sentSessionKey,
+                  markdown: optimisticMarkdown,
+                  timestamp: nowUnix,
+                  baseUserCount,
+                  afterReqSeq,
+                }),
+                sentSessionKey,
+                messagesRef.current
+              )
+            );
+          }
           onSessionChanged();
           void loadMessages();
         }
@@ -1505,6 +1650,7 @@ export function SessionChatView({
       const data = resp.payload;
       setRewindErr("");
       setRewindTarget(null);
+      setOptimisticUserMsgs([]);
       if (data?.workspace_restored && data.pre_restore_checkpoint_id) {
         setUndoRestoreCheckpointId(data.pre_restore_checkpoint_id);
       }
@@ -1690,6 +1836,7 @@ export function SessionChatView({
         setPendingInteractions([]);
         setLiveActivity(null);
         setStreamingMarkdown("");
+        setOptimisticUserMsgs([]);
       }
     } catch (e) {
       if (
@@ -2160,19 +2307,28 @@ export function SessionChatView({
           }`}
         >
           <div className="max-w-3xl mx-auto space-y-5">
-            {loadingMessages && messages.length === 0 && !streamingMarkdown && (
-              <p className="text-xs text-zinc-500 text-center py-8">Loading conversation...</p>
-            )}
-            {!loadingMessages && messages.length === 0 && !streamingMarkdown && (
-              <p className="text-xs text-zinc-500 text-center py-8">
-                No conversation messages recorded yet.
-              </p>
-            )}
+            {loadingMessages &&
+              messages.length === 0 &&
+              visibleOptimisticUserMsgs.length === 0 &&
+              !streamingMarkdown && (
+                <p className="text-xs text-zinc-500 text-center py-8">Loading conversation...</p>
+              )}
+            {!loadingMessages &&
+              messages.length === 0 &&
+              visibleOptimisticUserMsgs.length === 0 &&
+              !streamingMarkdown && (
+                <p className="text-xs text-zinc-500 text-center py-8">
+                  No conversation messages recorded yet.
+                </p>
+              )}
             {messages.map((m, idx) => {
               const rel = formatRelativeTime(m.timestamp);
               const subsequentCount = messages.length - 1 - idx;
-              const actionDisabled = isActiveTurn || rewindBusy || forkBusySeq !== null;
-              const isCopied = copiedSeq === m.seq;
+              const isPendingMsg = Boolean(m.pending);
+              const actionDisabled =
+                isActiveTurn || rewindBusy || forkBusySeq !== null || isPendingMsg;
+              const msgCopyKey = String(m.seq);
+              const isCopied = copiedKey === msgCopyKey;
               if (m.role === "user") {
                 return (
                   <div
@@ -2203,7 +2359,7 @@ export function SessionChatView({
                         <div className="flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
                           <button
                             type="button"
-                            onClick={() => void copyMessageText(m.seq, m.markdown)}
+                            onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
                             title={isCopied ? "Copied" : "Copy message"}
                             aria-label={isCopied ? "Copied message" : "Copy message"}
                             className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.09] px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:text-zinc-100 transition"
@@ -2223,9 +2379,11 @@ export function SessionChatView({
                               setRewindTarget(m);
                             }}
                             title={
-                              isActiveTurn
-                                ? "Wait for current turn to finish"
-                                : "Back to this message (rewind conversation and/or workspace)"
+                              isPendingMsg
+                                ? "Wait for message to be recorded"
+                                : isActiveTurn
+                                  ? "Wait for current turn to finish"
+                                  : "Back to this message (rewind conversation and/or workspace)"
                             }
                             className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.09] disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:text-zinc-100 transition"
                           >
@@ -2237,7 +2395,11 @@ export function SessionChatView({
                               type="button"
                               disabled={actionDisabled}
                               onClick={() => void forkFrom(m.seq)}
-                              title="Fork a new session from this turn"
+                              title={
+                                isPendingMsg
+                                  ? "Wait for message to be recorded"
+                                  : "Fork a new session from this turn"
+                              }
                               className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.09] disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:text-zinc-100 transition"
                             >
                               {forkBusySeq === m.seq ? (
@@ -2277,7 +2439,7 @@ export function SessionChatView({
                     {rel && <span>{rel}</span>}
                     <button
                       type="button"
-                      onClick={() => void copyMessageText(m.seq, m.markdown)}
+                      onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
                       title={isCopied ? "Copied" : "Copy reply"}
                       aria-label={isCopied ? "Copied reply" : "Copy reply"}
                       className="inline-flex items-center gap-1 rounded-md border border-white/[0.07] bg-white/[0.02] hover:bg-white/[0.08] px-1.5 py-0.5 text-[10.5px] text-zinc-400 hover:text-zinc-100 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
@@ -2313,6 +2475,19 @@ export function SessionChatView({
                 </div>
               );
             })}
+
+            {/* Session-scoped optimistic user bubbles shown immediately while waiting for read_messages */}
+            {visibleOptimisticUserMsgs.map((opt) => (
+              <OptimisticUserMessageBubble
+                key={opt.id}
+                message={opt}
+                projectPath={session.project_path}
+                isNativeControl={isNativeControl}
+                isCopied={copiedKey === opt.id}
+                onCopy={(id, markdown) => void copyMessageText(id, markdown)}
+                onOpenFileLink={handleOpenFileLink}
+              />
+            ))}
 
             {/* Transient in-flight streaming prose bubble (memory-only, gated on active turn) */}
             {streamingMarkdown && isActiveTurn && (

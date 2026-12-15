@@ -359,6 +359,7 @@ type ContentMessage struct {
 	Origin        string `json:"origin"`
 	TurnID        string `json:"turn_id,omitempty"`
 	HasCheckpoint bool   `json:"has_checkpoint,omitempty"`
+	Pending       bool   `json:"pending,omitempty"`
 }
 
 type CheckpointFileChange struct {

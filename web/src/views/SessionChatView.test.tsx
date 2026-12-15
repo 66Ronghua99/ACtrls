@@ -2,7 +2,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ACtrlsClient, SessionSummary, VaultKeyManager } from "@actrls/protocol";
-import { SessionChatView } from "./SessionChatView.js";
+import { OptimisticUserMessageBubble, SessionChatView } from "./SessionChatView.js";
 import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
 
 const mockClient = {
@@ -246,5 +246,57 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
     expect(bannerBusyHtml).toContain("min-w-[58px]");
     expect(bannerBusyHtml).toContain("disabled");
     expect(bannerBusyHtml).toContain(">...<");
+  });
+
+  it("renders optimistic user bubble with disabled Back/Fork, remote origin, and no checkpoint badge", () => {
+    const nativeHtml = renderToStaticMarkup(
+      <OptimisticUserMessageBubble
+        message={{
+          id: "opt-1",
+          sessionKey: "m-1:agy:sess-1",
+          markdown: "fix issue #7\n\n[Image]",
+          timestamp: Math.floor(Date.now() / 1000),
+          baseUserCount: 1,
+        }}
+        projectPath="/tmp/ACtrls"
+        isNativeControl={true}
+        isCopied={false}
+        onCopy={() => {}}
+        onOpenFileLink={() => {}}
+      />
+    );
+    expect(nativeHtml).toContain('data-testid="optimistic-user-message"');
+    expect(nativeHtml).toContain("fix issue #7");
+    expect(nativeHtml).toContain("[Image]");
+    expect(nativeHtml).toContain(">remote<");
+    expect(nativeHtml).toContain("Wait for message to be recorded");
+    expect(nativeHtml).toContain(">Back<");
+    expect(nativeHtml).toContain(">Fork<");
+    expect(nativeHtml).not.toContain("Workspace checkpoint recorded before this turn");
+    // Both Back and Fork buttons must be disabled on optimistic bubbles.
+    const disabledCount = (nativeHtml.match(/disabled=""/g) ?? []).length;
+    expect(disabledCount).toBe(2);
+
+    const nonNativeHtml = renderToStaticMarkup(
+      <OptimisticUserMessageBubble
+        message={{
+          id: "opt-2",
+          sessionKey: "m-1:codex:sess-2",
+          markdown: "@src/app.ts#L10-L20",
+          timestamp: Math.floor(Date.now() / 1000),
+          baseUserCount: 0,
+        }}
+        projectPath="/tmp/ACtrls"
+        isNativeControl={false}
+        isCopied={true}
+        onCopy={() => {}}
+        onOpenFileLink={() => {}}
+      />
+    );
+    expect(nonNativeHtml).toContain("@src/app.ts#L10-L20");
+    expect(nonNativeHtml).toContain(">Copied<");
+    expect(nonNativeHtml).toContain(">Back<");
+    expect(nonNativeHtml).not.toContain(">Fork<");
+    expect((nonNativeHtml.match(/disabled=""/g) ?? []).length).toBe(1);
   });
 });
