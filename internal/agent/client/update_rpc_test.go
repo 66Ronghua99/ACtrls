@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/files"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/protocol"
-	"github.com/cory/actrls/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/files"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/updater"
 )
 
 type stubSelfUpdater struct {
@@ -111,7 +111,7 @@ func TestSelfUpdateRPCSecurityAndErrorMapping(t *testing.T) {
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "abcdef1234567890",
-		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-darwin-arm64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-darwin-arm64.tar.gz",
 		SHA256:   strings.Repeat("a", 64),
 	}
 

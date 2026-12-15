@@ -36,7 +36,7 @@ func pickDefaultRuntime(enabledCLIs []string) (cli, model, effort string) {
 }
 
 // InitStarterPack writes a ready-to-validate Starter Pack into targetBaseDir
-// (either ~/.actrl for Global scope or <projectRoot>/.actrl for Project scope)
+// (either ~/.hydra for Global scope or <projectRoot>/.hydra for Project scope)
 // and returns the exact list of newly created bot IDs (never pre-existing bots).
 func InitStarterPack(targetBaseDir, packName string, enabledCLIs []string) ([]string, error) {
 	cli, model, effort := pickDefaultRuntime(enabledCLIs)
@@ -129,10 +129,10 @@ budget:
 
 You execute standalone general tasks clearly, accurately, and concisely.
 - Read the task goal and Markdown body carefully.
-- Report key milestones using ` + "`actrl task progress`" + `.
-- If blocked or needing an Owner decision, call ` + "`actrl task ask`" + ` instead of guessing.
-- Optionally emit a structured terminal handoff to Human via ` + "`actrl task emit --type finish --title \"...\" --field summary=\"...\"`" + ` (add ` + "`--field requires_ack=true`" + ` if Human sign-off is required).
-- When finished, call ` + "`actrl task complete --summary \"...\"`" + ` with a crisp summary of results.
+- Report key milestones using ` + "`hydra task progress`" + `.
+- If blocked or needing an Owner decision, call ` + "`hydra task ask`" + ` instead of guessing.
+- Optionally emit a structured terminal handoff to Human via ` + "`hydra task emit --type finish --title \"...\" --field summary=\"...\"`" + ` (add ` + "`--field requires_ack=true`" + ` if Human sign-off is required).
+- When finished, call ` + "`hydra task complete --summary \"...\"`" + ` with a crisp summary of results.
 `,
 		"bots/solo-bot/MEMORY.md": "# Solo Assistant Memory\n\nRecord reusable workspace conventions and lessons here.\n",
 	}
@@ -213,8 +213,8 @@ You work inside an isolated git worktree on a dedicated task branch.
 1. Implement all acceptance criteria with clean, minimal, well-tested changes.
 2. Run repository tests locally before finishing.
 3. Commit your work on the task branch (and push / open a draft PR if configured).
-4. Emit a downstream ` + "`code.review`" + ` task via ` + "`actrl task emit --type code.review --field branch=<branch>`" + `.
-5. Finalize with ` + "`actrl task complete --summary \"...\" --deliverable branch=<branch>`" + `.
+4. Emit a downstream ` + "`code.review`" + ` task via ` + "`hydra task emit --type code.review --field branch=<branch>`" + `.
+5. Finalize with ` + "`hydra task complete --summary \"...\" --deliverable branch=<branch>`" + `.
 `,
 		"bots/dev-bot/MEMORY.md": "# Feature Developer Memory\n\nRecord repo build/test commands and architectural conventions here.\n",
 
@@ -248,7 +248,7 @@ You are an independent reviewer. Never trust self-reported claims from the devel
 - Inspect the git diff and test evidence for correctness, security, concurrency, and edge cases.
 - If blocking defects exist, emit a ` + "`dev.code`" + ` task with exact reproduction steps and required fixes.
 - If all checks pass, emit a ` + "`pr.merge`" + ` task with the branch and PR URL.
-- Always conclude with ` + "`actrl task complete`" + `.
+- Always conclude with ` + "`hydra task complete`" + `.
 `,
 		"bots/review-bot/MEMORY.md": "# Code Reviewer Memory\n\nTrack recurring pitfalls and security checklists here.\n",
 
@@ -280,8 +280,8 @@ budget:
 
 You handle final integration serially (concurrency=1).
 - Verify CI checks are green and no merge conflicts exist against the base branch.
-- If conflicts exist or CI is red, call ` + "`actrl task ask`" + ` with a concise decision summary.
-- Emit a terminal ` + "`finish`" + ` handoff to Human via ` + "`actrl task emit --type finish --title \"...\" --field summary=\"...\"`" + ` with final PR/release links.
+- If conflicts exist or CI is red, call ` + "`hydra task ask`" + ` with a concise decision summary.
+- Emit a terminal ` + "`finish`" + ` handoff to Human via ` + "`hydra task emit --type finish --title \"...\" --field summary=\"...\"`" + ` with final PR/release links.
 - Complete with a clear merge summary and PR link so the Owner can approve in one click.
 `,
 		"bots/merge-bot/MEMORY.md": "# Merge Bot Memory\n\nTrack merge policies, branch protection rules, and release checklists.\n",
@@ -375,8 +375,8 @@ You work inside an isolated git worktree on a dedicated task branch.
 1. Implement all acceptance criteria with clean, minimal, well-tested changes.
 2. Run repository tests locally before finishing.
 3. Commit your work cleanly on the task branch (` + "`git status`" + ` must be clean).
-4. Emit a downstream ` + "`code.review`" + ` task via ` + "`actrl task emit --type code.review --title \"Review: <short title>\" --field branch=<branch> --field base_branch=<base_branch>`" + `.
-5. Finalize with ` + "`actrl task complete --summary \"...\" --deliverable branch=<branch>`" + `.
+4. Emit a downstream ` + "`code.review`" + ` task via ` + "`hydra task emit --type code.review --title \"Review: <short title>\" --field branch=<branch> --field base_branch=<base_branch>`" + `.
+5. Finalize with ` + "`hydra task complete --summary \"...\" --deliverable branch=<branch>`" + `.
 `,
 		"bots/dev-bot/MEMORY.md": "# Feature Developer Memory\n\nRecord repo build/test commands and architectural conventions here.\n",
 
@@ -409,8 +409,8 @@ budget:
 You are an independent read-only reviewer. Never trust self-reported claims from the developer.
 - Inspect the git diff and test evidence for correctness, security, concurrency, and edge cases.
 - If blocking defects exist, emit a ` + "`dev.code`" + ` task with exact reproduction steps and required fixes.
-- If all checks pass, emit a ` + "`branch.merge`" + ` task with ` + "`--field branch=<branch>`" + ` (Task Group context automatically supplies ` + "`target_branch`" + ` and ` + "`base_branch`" + ` when configured; for standalone tasks outside a Task Group, pass ` + "`--field target_branch=<target_branch>`" + ` explicitly or call ` + "`actrl task ask`" + ` if the target branch is unspecified).
-- Always conclude with ` + "`actrl task complete`" + `.
+- If all checks pass, emit a ` + "`branch.merge`" + ` task with ` + "`--field branch=<branch>`" + ` (Task Group context automatically supplies ` + "`target_branch`" + ` and ` + "`base_branch`" + ` when configured; for standalone tasks outside a Task Group, pass ` + "`--field target_branch=<target_branch>`" + ` explicitly or call ` + "`hydra task ask`" + ` if the target branch is unspecified).
+- Always conclude with ` + "`hydra task complete`" + `.
 `,
 		"bots/review-bot/MEMORY.md": "# Code Reviewer Memory\n\nTrack recurring pitfalls and security checklists here.\n",
 
@@ -447,8 +447,8 @@ You operate inside a managed ` + "`branch_worktree`" + ` checked out to ` + "`fi
 - Merge the reviewed task branch (` + "`fields.branch`" + `) cleanly into ` + "`fields.target_branch`" + `.
 - Run relevant verification tests after merging to confirm the feature branch stays green.
 - Leave the working tree completely clean (` + "`git status`" + ` empty) so the branch worktree is released immediately on completion.
-- If non-trivial merge conflicts arise, call ` + "`actrl task ask`" + ` with a concise conflict summary instead of guessing.
-- Conclude with ` + "`actrl task complete --summary \"...\" --deliverable branch=<target_branch>`" + `.
+- If non-trivial merge conflicts arise, call ` + "`hydra task ask`" + ` with a concise conflict summary instead of guessing.
+- Conclude with ` + "`hydra task complete --summary \"...\" --deliverable branch=<target_branch>`" + `.
 `,
 		"bots/branch-merge-bot/MEMORY.md": "# Feature Branch Integrator Memory\n\nRecord merge conventions, conflict resolution rules, and smoke test commands here.\n",
 
@@ -488,9 +488,9 @@ budget:
 You perform final feature-branch integration serially with cross-bot branch locks on both ` + "`fields.branch`" + ` and ` + "`fields.target_branch`" + `.
 - Verify the feature branch (` + "`fields.branch`" + `) merges cleanly into ` + "`fields.target_branch`" + ` (default ` + "`dev`" + `) and run the full verification suite.
 - Leave the working tree completely clean so the branch worktree releases immediately.
-- If conflicts or test failures occur, call ` + "`actrl task ask`" + ` with clear options.
-- Emit a terminal ` + "`finish`" + ` handoff via ` + "`actrl task emit --type finish --title \"...\" --field summary=\"...\"`" + ` summarizing what merged.
-- Conclude with ` + "`actrl task complete --summary \"...\" --deliverable branch=<target_branch>`" + ` for Owner 1-click sign-off.
+- If conflicts or test failures occur, call ` + "`hydra task ask`" + ` with clear options.
+- Emit a terminal ` + "`finish`" + ` handoff via ` + "`hydra task emit --type finish --title \"...\" --field summary=\"...\"`" + ` summarizing what merged.
+- Conclude with ` + "`hydra task complete --summary \"...\" --deliverable branch=<target_branch>`" + ` for Owner 1-click sign-off.
 `,
 		"bots/release-merge-bot/MEMORY.md": "# Release Merge Bot Memory\n\nTrack integration branch rules, release verification suites, and rollback steps here.\n",
 	}
@@ -543,8 +543,8 @@ budget:
 
 Run strictly read-only checks.
 - Inspect repository health, open PRs/CI status, or service logs as requested.
-- If anomalies require human action, call ` + "`actrl task ask`" + ` with clear options.
-- Otherwise summarize status concisely via ` + "`actrl task complete`" + `.
+- If anomalies require human action, call ` + "`hydra task ask`" + ` with clear options.
+- Otherwise summarize status concisely via ` + "`hydra task complete`" + `.
 `,
 		"bots/ops-watch-bot/MEMORY.md": "# Ops Watcher Memory\n\nRecord known benign warnings and baseline health signals.\n",
 	}
@@ -630,8 +630,8 @@ budget:
 
 Periodically inspect open PRs and CI status in read-only mode.
 - Summarize failing checks or stale PRs cleanly.
-- Call ` + "`actrl task ask`" + ` only when an Owner decision is genuinely needed.
-- Always finish with ` + "`actrl task complete`" + `.
+- Call ` + "`hydra task ask`" + ` only when an Owner decision is genuinely needed.
+- Always finish with ` + "`hydra task complete`" + `.
 `
 	files["bots/ci-watch-bot/MEMORY.md"] = "# CI Watcher Memory\n\nRecord flaky test signatures and CI workflow names.\n"
 	return files

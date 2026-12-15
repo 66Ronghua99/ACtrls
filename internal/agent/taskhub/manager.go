@@ -15,10 +15,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 const (
@@ -44,7 +44,7 @@ type RuntimeExecutor interface {
 	AddTurnFinishedListener(fn func(key runtime.SessionKey, err error))
 }
 
-// RunTokenContext binds an in-memory short-lived ACTRL_RUN_TOKEN to a live Bot execution.
+// RunTokenContext binds an in-memory short-lived HYDRA_RUN_TOKEN to a live Bot execution.
 // Mutable fields (State, SessionID, MaxHops, ReminderSent, LastActivityKey, GateCancel)
 // are strictly guarded by Manager.mu.
 type RunTokenContext struct {
@@ -83,17 +83,19 @@ type RunTokenContext struct {
 }
 
 type ManagerOptions struct {
-	GlobalDir           string // e.g. ~/.actrl
-	WorktreeDir         string // e.g. ~/.actrl/worktrees
-	SockPath            string // e.g. ~/.actrl/run/control.sock
-	RunSockPath         string // e.g. ~/.actrl/run/run.sock (bot-only restricted socket)
-	TokenDir            string // e.g. ~/.actrl/run/tokens (0700 dir for per-run 0600 token files)
+	GlobalDir           string // e.g. ~/.hydra
+	WorktreeDir         string // e.g. ~/.hydra/worktrees
+	SockPath            string // e.g. ~/.hydra/run/control.sock
+	RunSockPath         string // e.g. ~/.hydra/run/run.sock (bot-only restricted socket)
+	TokenDir            string // e.g. ~/.hydra/run/tokens (0700 dir for per-run 0600 token files)
 	SchedTick           time.Duration
 	CronTick            time.Duration
 	JanitorTick         time.Duration
 	SessionDrainTimeout time.Duration // graceful drain window after task completion; 0 uses default, <0 closes immediately
 	OnEvent             func(action string, payload any)
 	NowFunc             func() time.Time
+	LookPath            func(file string) (string, error)
+	CLISearchDirs       []string // optional non-PATH fallback dirs (defaults to ~/.local/bin and executable dir)
 }
 
 type drainingSession struct {
@@ -274,7 +276,7 @@ func (m *Manager) lockTaskGroup(groupID string) func() {
 	}
 }
 
-// RegisterProject remembers an allowed project root so ListBots and Cron discover its `.actrl/bots/`.
+// RegisterProject remembers an allowed project root so ListBots and Cron discover its `.hydra/bots/` (or legacy `.actrl/bots/`).
 func (m *Manager) RegisterProject(projectPath string) {
 	canon, _, err := CanonicalProjectRoot(projectPath)
 	if err != nil || canon == "" || !m.isPathAllowed(canon) {
@@ -591,12 +593,21 @@ func (m *Manager) InitPack(ctx context.Context, req protocol.InitBotPackRequest,
 		if !m.isPathAllowed(canon) {
 			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project_root outside allowed_roots"}
 		}
-		targetDir = filepath.Join(canon, ".actrl")
-		m.RegisterProject(canon)
+		projRel, err := resolveProjectBotConfigRelDir(canon)
+		if err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: err.Error()}
+		}
+		if projRel == "" {
+			projRel = ".hydra"
+		}
+		targetDir = filepath.Join(canon, projRel)
 	}
 	createdBotIDs, err := InitStarterPack(targetDir, req.Pack, m.cfg.EnabledCLIs)
 	if err != nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+	}
+	if canon != "" {
+		m.RegisterProject(canon)
 	}
 	if req.AutoTrust && len(createdBotIDs) > 0 {
 		reg, err := m.loadRegistryForScope(canon)
@@ -1740,7 +1751,93 @@ func (m *Manager) notifyModifiedBot(ctx context.Context, bot BotSpec) {
 	})
 }
 
+func shellQuoteArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '/' || c == '.' || c == '_' || c == '-' || c == '+' || c == ':' || c == '@' {
+			continue
+		}
+		safe = false
+		break
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func (m *Manager) cliFallbackSearchDirs() []string {
+	if m.opts.CLISearchDirs != nil {
+		return m.opts.CLISearchDirs
+	}
+	if m.opts.LookPath != nil {
+		return nil
+	}
+	var dirs []string
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		dirs = append(dirs, filepath.Join(home, ".local", "bin"))
+	}
+	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		exeDir := filepath.Dir(exe)
+		if len(dirs) == 0 || dirs[0] != exeDir {
+			dirs = append(dirs, exeDir)
+		}
+	}
+	return dirs
+}
+
+func (m *Manager) lookupCLIBinary(name string) (string, bool) {
+	lookFn := m.opts.LookPath
+	if lookFn == nil {
+		lookFn = exec.LookPath
+	}
+	if p, err := lookFn(name); err == nil && strings.TrimSpace(p) != "" {
+		return name, true
+	}
+	for _, dir := range m.cliFallbackSearchDirs() {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		candidate := filepath.Join(dir, name)
+		if abs, err := filepath.Abs(candidate); err == nil {
+			candidate = abs
+		} else {
+			candidate = filepath.Clean(candidate)
+		}
+		if strings.ContainsAny(candidate, "\n\r\x00") {
+			continue
+		}
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+			return shellQuoteArg(candidate), true
+		}
+	}
+	return "", false
+}
+
+// resolveCLIBinary returns both the runnable CLI command (bare name when found in PATH,
+// or a shell-quoted absolute path when found in ~/.local/bin or alongside agent-server)
+// and the short display name ("hydra" or legacy "actrl") for prose/error messages.
+func (m *Manager) resolveCLIBinary() (runnable string, display string) {
+	if cmd, ok := m.lookupCLIBinary("hydra"); ok {
+		return cmd, "hydra"
+	}
+	if cmd, ok := m.lookupCLIBinary("actrl"); ok {
+		return cmd, "actrl"
+	}
+	return "hydra", "hydra"
+}
+
 func (m *Manager) runCLIPrefix(tokenFile string) string {
+	cmd, _ := m.resolveCLIBinary()
+	return m.runCLIPrefixFor(cmd, tokenFile)
+}
+
+func (m *Manager) runCLIPrefixFor(cmd, tokenFile string) string {
 	sock := m.opts.RunSockPath
 	if sock == "" {
 		sock = m.opts.SockPath
@@ -1749,13 +1846,13 @@ func (m *Manager) runCLIPrefix(tokenFile string) string {
 	if sock != "" {
 		sockFlag = fmt.Sprintf(" --sock %q", sock)
 	}
-	return fmt.Sprintf("actrl%s --token-file %q", sockFlag, tokenFile)
+	return fmt.Sprintf("%s%s --token-file %q", cmd, sockFlag, tokenFile)
 }
 
 func (m *Manager) writeRunTokenFile(runID, token string) (string, error) {
 	dir := m.opts.TokenDir
 	if dir == "" {
-		tmpDir, err := os.MkdirTemp("", "actrl-tokens-*")
+		tmpDir, err := os.MkdirTemp("", "hydra-tokens-*")
 		if err != nil {
 			return "", err
 		}
@@ -1967,8 +2064,8 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 			})
 		}
 	case WorkspaceNone:
-		// Never expose ~/.actrl as workspace; use an isolated empty ephemeral sandbox directory.
-		ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
+		// Never expose ~/.hydra (or ~/.actrl) as workspace; use an isolated empty ephemeral sandbox directory.
+		ephemeralDir, err = os.MkdirTemp("", "hydra-ws-*")
 		if err != nil {
 			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("create ephemeral workspace: %v", err))
 			return
@@ -1983,7 +2080,7 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 			}
 			workDir = task.ProjectRoot
 		} else {
-			ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
+			ephemeralDir, err = os.MkdirTemp("", "hydra-ws-*")
 			if err != nil {
 				m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("create ephemeral workspace: %v", err))
 				return
@@ -2379,7 +2476,7 @@ func (m *Manager) tryLaunchResumeInPlace(
 		workDir = wtPath
 		worktreeValid = true
 	case WorkspaceNone:
-		ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
+		ephemeralDir, err = os.MkdirTemp("", "hydra-ws-*")
 		if err != nil {
 			return false
 		}
@@ -2392,7 +2489,7 @@ func (m *Manager) tryLaunchResumeInPlace(
 			}
 			workDir = task.ProjectRoot
 		} else {
-			ephemeralDir, err = os.MkdirTemp("", "actrl-ws-*")
+			ephemeralDir, err = os.MkdirTemp("", "hydra-ws-*")
 			if err != nil {
 				return false
 			}
@@ -2559,7 +2656,7 @@ func (m *Manager) tryLaunchResumeInPlace(
 
 func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *ScopeRegistry, rc *RunTokenContext) string {
 	var b strings.Builder
-	b.WriteString("You are operating as an autonomous ACtrls Bot.\n\n")
+	b.WriteString("You are operating as an autonomous Hydra Bot.\n\n")
 	if strings.TrimSpace(bot.SoulMD) != "" {
 		b.WriteString("## Bot Role & Instructions (SOUL.md)\n")
 		b.WriteString(strings.TrimSpace(bot.SoulMD))
@@ -2636,8 +2733,9 @@ func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *Sco
 		}
 	}
 
-	b.WriteString("\n## ACtrls Task Control CLI (Mandatory Protocol)\n")
-	prefix := m.runCLIPrefix(rc.TokenFile)
+	b.WriteString("\n## Hydra Task Control CLI (Mandatory Protocol)\n")
+	cliCmd, cliDisplay := m.resolveCLIBinary()
+	prefix := m.runCLIPrefixFor(cliCmd, rc.TokenFile)
 	fmt.Fprintf(&b, "- Report milestone: `%s task progress --message \"...\"`\n", prefix)
 	if rc.CanEmit && len(bot.Emits) > 0 {
 		fmt.Fprintf(&b, "- Stage downstream task (allowed types: %s): `%s task emit --type <type> --title \"...\" [--field k=v] [--body \"...\"]`\n",
@@ -2660,7 +2758,7 @@ func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *Sco
 		}
 	}
 	fmt.Fprintf(&b, "- Ask Owner / escalate blocker: `%s task ask --prompt \"...\" --option \"Approve\" --option \"Reject\"`\n", prefix)
-	b.WriteString("- Never call built-in interactive question tools (`ask_question`, `ask_user_question`, `requestUserInput`); always use `actrl task ask` and stop the turn when Owner input is needed.\n")
+	fmt.Fprintf(&b, "- Never call built-in interactive question tools (`ask_question`, `ask_user_question`, `requestUserInput`); always use `%s task ask` and stop the turn when Owner input is needed.\n", cliDisplay)
 	fmt.Fprintf(&b, "- Complete task (REQUIRED when done): `%s task complete --summary \"...\" [--deliverable key=val]`\n", prefix)
 	return b.String()
 }
@@ -3719,7 +3817,8 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 	if bot != nil {
 		bSpec = *bot
 	}
-	m.failRunAndMaybeRetry(m.baseCtx, *task, TaskRun{ID: runID, TaskID: taskID, BotID: botID, Attempt: attempt}, bSpec, "bot exited without calling actrl task complete")
+	_, cliDisplay := m.resolveCLIBinary()
+	m.failRunAndMaybeRetry(m.baseCtx, *task, TaskRun{ID: runID, TaskID: taskID, BotID: botID, Attempt: attempt}, bSpec, fmt.Sprintf("bot exited without calling %s task complete", cliDisplay))
 }
 
 // --- Cron Triggers & Worktree Janitor (Phase 2) ---

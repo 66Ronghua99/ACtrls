@@ -61,7 +61,7 @@ func (st SessionState) HasUnread() bool {
 	return st.LastContentSeq > st.LastReadSeq
 }
 
-// StateStore persists local session cursors and metadata in SQLite (~/.actrl/state.db).
+// StateStore persists local session cursors and metadata in SQLite (~/.hydra/state.db).
 type StateStore struct {
 	db *sql.DB
 }
@@ -498,7 +498,7 @@ func (s *StateStore) DismissError(agentType, sessionID string, dismissedAt int64
 }
 
 // MarkRemoteOrigin sets last_origin to "remote" or "local", upserting the session row if needed.
-// Setting remote=true also latches ever_remote=1 monotonically so ACtrls-initiated sessions stay classified as human.
+// Setting remote=true also latches ever_remote=1 monotonically so Hydra-initiated sessions stay classified as human.
 func (s *StateStore) MarkRemoteOrigin(agentType, sessionID string, remote bool) error {
 	origin := "local"
 	everRemote := 0

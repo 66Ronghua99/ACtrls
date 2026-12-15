@@ -22,8 +22,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	_ "modernc.org/sqlite"
 )
 
