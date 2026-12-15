@@ -106,6 +106,7 @@ import {
   appendOptimisticUserMessage,
   countUserMessages,
   formatOptimisticUserMarkdown,
+  maxMessageSeq,
   reconcileOptimisticUserMessages,
   type OptimisticUserMessage,
 } from "../utils/optimisticMessages.js";
@@ -609,6 +610,9 @@ export function SessionChatView({
         }
         const nextList = resp.payload?.messages ?? [];
         setErr("");
+        if (activeSessionKeyRef.current === sessionKey) {
+          messagesRef.current = nextList;
+        }
         setMessageState({ key: sessionKey, list: nextList });
         setOptimisticUserMsgs((prev) =>
           reconcileOptimisticUserMessages(prev, sessionKey, nextList, reqId)
@@ -1525,6 +1529,7 @@ export function SessionChatView({
     }
     const sentSessionKey = sessionKey;
     const baseUserCount = countUserMessages(messagesRef.current);
+    const baseLastSeq = maxMessageSeq(messagesRef.current);
     const optimisticMarkdown = formatOptimisticUserMarkdown(trimmed, sentImages.length, sentFiles);
     const sentImageIds = new Set(sentImages.map((img) => img.id));
     const sentFileIds = new Set(sentFiles.map((f) => f.id));
@@ -1598,6 +1603,7 @@ export function SessionChatView({
                   markdown: optimisticMarkdown,
                   timestamp: nowUnix,
                   baseUserCount,
+                  baseLastSeq,
                   afterReqSeq,
                 }),
                 sentSessionKey,

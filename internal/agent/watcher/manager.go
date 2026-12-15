@@ -3092,12 +3092,10 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 			})
 		}
 		m.mu.Unlock()
-		// Re-check runtime status after registration so a turn that terminated concurrently
-		// with registration cannot leave an orphaned native pending entry.
-		if pendingID != "" {
-			if ov, hasOv := rt.OverlaySummary(agentType, sessionID); hasOv && (ov.Status == "idle" || ov.Status == "error") {
-				m.removePendingUserMessage(key, pendingID)
-			}
+		// Re-check runtime status after registration so a turn that terminated or
+		// crashed concurrently with registration cannot leave an orphaned native pending entry.
+		if pendingID != "" && !rt.IsSessionBusy(agentType, sessionID) {
+			m.removePendingUserMessage(key, pendingID)
 		}
 
 		summary := m.buildSummary(cs, nil)

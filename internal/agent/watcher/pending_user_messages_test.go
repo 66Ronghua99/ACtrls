@@ -32,6 +32,7 @@ type pendingTestDriver struct {
 	sendErr      error
 	openErr      error
 	failNextSend bool
+	afterSend    func(sessionID string)
 }
 
 func newPendingTestDriver(agent string) *pendingTestDriver {
@@ -70,7 +71,17 @@ func (d *pendingTestDriver) SendPrompt(ctx context.Context, sessionID string, in
 	if err != nil {
 		return err
 	}
-	return d.stubNativeDriver.SendPrompt(ctx, sessionID, input, patch, policy)
+	if err := d.stubNativeDriver.SendPrompt(ctx, sessionID, input, patch, policy); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	hook := d.afterSend
+	d.afterSend = nil
+	d.mu.Unlock()
+	if hook != nil {
+		hook(sessionID)
+	}
+	return nil
 }
 
 type legacyPendingAdapter struct {
@@ -787,6 +798,133 @@ func TestPendingUserMessagesCleanupOnErrorAbortTurnFinishedAndPrune(t *testing.T
 	if mgr.hasPendingUserMessages(key) {
 		t.Fatalf("expected session prune to remove pendingUserMsgs[key]")
 	}
+}
+
+func TestPendingUserMessagesCreateSessionConcurrentProcessExitAndIdle(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexDir := filepath.Join(t.TempDir(), "codex-sessions")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m-crash",
+		MachineName:  "crash-box",
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"codex"},
+	}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(codexDir, "codex")}, nil)
+	drv := newPendingTestDriver("codex")
+	var rtMgr *runtime.Manager
+	rtMgr = runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{
+		OnSessionUpdated: func(ctx context.Context, agentType, sessionID string) {
+			mgr.NotifySessionStateChanged(ctx, agentType, sessionID)
+		},
+		OnTurnFinished: func(ctx context.Context, agentType, sessionID string, turnErr error) {
+			if turnErr != nil {
+				mgr.MarkNativeTurnFailed(ctx, agentType, sessionID, turnErr.Error())
+			} else {
+				mgr.ClearNativeTurnError(agentType, sessionID)
+			}
+			mgr.TriggerScan(ctx)
+			if rtMgr == nil || !rtMgr.IsSessionBusy(agentType, sessionID) {
+				mgr.ClearPendingUserMessages(agentType, sessionID)
+			}
+		},
+	})
+	defer rtMgr.Shutdown(context.Background())
+	mgr.SetRuntime(rtMgr)
+
+	ctx := context.Background()
+	mgr.InitBaseline(ctx)
+
+	t.Run("process exit removes runtime overlay before watcher registers pending entry", func(t *testing.T) {
+		drv.mu.Lock()
+		drv.afterSend = func(sessionID string) {
+			// Simulate CLI subprocess crashing between rt.CreateSession sending the prompt
+			// and watcher.Manager.CreateSession locking m.mu to register pendingUserMsgs[key].
+			// handleProcessExited deletes rt.sessions[key] (so OverlaySummary returns hasOv == false)
+			// and invokes OnTurnFinished -> ClearPendingUserMessages before pendingID is inserted.
+			drv.cb.OnProcessExited("codex", []string{sessionID}, errors.New("simulated subprocess crash"))
+		}
+		drv.mu.Unlock()
+
+		created, rpcErr := mgr.CreateSession(ctx, "codex", projDir, "first prompt before crash", nil, runtime.ConfigPatch{})
+		if rpcErr != nil {
+			t.Fatalf("CreateSession failed: %+v", rpcErr)
+		}
+		key := mgr.runs.Key("codex", created.SessionID)
+
+		if _, hasOv := rtMgr.OverlaySummary("codex", created.SessionID); hasOv {
+			t.Fatalf("expected runtime overlay to be absent after process exit")
+		}
+		if mgr.hasPendingUserMessages(key) {
+			t.Fatalf("expected CreateSession post-registration IsSessionBusy check to evict orphaned pending user message")
+		}
+		if created.LastUserSeq != 0 {
+			t.Fatalf("expected created summary LastUserSeq=0 after concurrent exit, got %d", created.LastUserSeq)
+		}
+		msgs, err := mgr.ReadMessages(ctx, "codex", created.SessionID, 0, 50)
+		if err != nil {
+			t.Fatalf("ReadMessages failed: %v", err)
+		}
+		if len(msgs) != 0 {
+			t.Fatalf("expected 0 messages after concurrent process exit, got %+v", msgs)
+		}
+
+		// Even if a stub session file with 0 user messages exists on disk, scanning must not
+		// surface an orphaned pending entry.
+		stubFile := filepath.Join(codexDir, "rollout-"+created.SessionID+".jsonl")
+		stubContent := `{"type":"session_meta","payload":{"session_id":"` + created.SessionID + `","cwd":"` + projDir + `"}}` + "\n"
+		if err := os.WriteFile(stubFile, []byte(stubContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mgr.scanAll(ctx, false)
+		if mgr.hasPendingUserMessages(key) {
+			t.Fatalf("expected no leaked pending user message after stub transcript scan")
+		}
+		msgsAfterScan, err := mgr.ReadMessages(ctx, "codex", created.SessionID, 0, 50)
+		if err != nil {
+			t.Fatalf("ReadMessages after scan failed: %v", err)
+		}
+		if len(msgsAfterScan) != 0 {
+			t.Fatalf("expected 0 messages after stub transcript scan, got %+v", msgsAfterScan)
+		}
+	})
+
+	t.Run("turn finishing idle before watcher registers pending entry", func(t *testing.T) {
+		drv.mu.Lock()
+		drv.afterSend = func(sessionID string) {
+			drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: sessionID}, "t-fast", nil)
+		}
+		drv.mu.Unlock()
+
+		created, rpcErr := mgr.CreateSession(ctx, "codex", projDir, "/compact", nil, runtime.ConfigPatch{})
+		if rpcErr != nil {
+			t.Fatalf("CreateSession failed: %+v", rpcErr)
+		}
+		key := mgr.runs.Key("codex", created.SessionID)
+		if mgr.hasPendingUserMessages(key) {
+			t.Fatalf("expected fast idle turn during CreateSession to clear pending user message")
+		}
+		msgs, err := mgr.ReadMessages(ctx, "codex", created.SessionID, 0, 50)
+		if err != nil {
+			t.Fatalf("ReadMessages failed: %v", err)
+		}
+		if len(msgs) != 0 {
+			t.Fatalf("expected 0 messages after fast idle CreateSession, got %+v", msgs)
+		}
+	})
 }
 
 func TestPendingUserMessagesLegacyFallbackAndConcurrentRace(t *testing.T) {

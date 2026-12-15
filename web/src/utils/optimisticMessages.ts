@@ -7,6 +7,8 @@ export interface OptimisticUserMessage {
   markdown: string;
   timestamp: number;
   baseUserCount: number;
+  /** Max message seq in the local message window at send time for monotonic reconciliation. */
+  baseLastSeq?: number;
   /** Value of read_messages request sequence when this optimistic entry was queued. */
   afterReqSeq?: number;
 }
@@ -19,6 +21,35 @@ export function countUserMessages(messages: readonly Pick<ContentMessage, "role"
     }
   }
   return count;
+}
+
+export function maxMessageSeq(
+  messages: readonly Partial<Pick<ContentMessage, "seq">>[]
+): number {
+  let maxSeq = 0;
+  for (const msg of messages) {
+    if (typeof msg.seq === "number" && Number.isFinite(msg.seq) && msg.seq > maxSeq) {
+      maxSeq = msg.seq;
+    }
+  }
+  return maxSeq;
+}
+
+export function maxUserMessageSeq(
+  messages: readonly (Pick<ContentMessage, "role"> & Partial<Pick<ContentMessage, "seq">>)[]
+): number {
+  let maxSeq = 0;
+  for (const msg of messages) {
+    if (
+      msg.role === "user" &&
+      typeof msg.seq === "number" &&
+      Number.isFinite(msg.seq) &&
+      msg.seq > maxSeq
+    ) {
+      maxSeq = msg.seq;
+    }
+  }
+  return maxSeq;
 }
 
 /**
@@ -61,6 +92,7 @@ export function appendOptimisticUserMessage(
     markdown: string;
     timestamp: number;
     baseUserCount: number;
+    baseLastSeq?: number;
     afterReqSeq?: number;
   }
 ): OptimisticUserMessage[] {
@@ -69,10 +101,17 @@ export function appendOptimisticUserMessage(
     return sameSession;
   }
   let baseUserCount = params.baseUserCount;
+  let baseLastSeq = params.baseLastSeq;
   if (sameSession.length > 0) {
     const prev = sameSession[sameSession.length - 1];
     if (prev.baseUserCount + 1 > baseUserCount) {
       baseUserCount = prev.baseUserCount + 1;
+    }
+    if (typeof prev.baseLastSeq === "number") {
+      const nextBaseLastSeq = prev.baseLastSeq + 1;
+      if (typeof baseLastSeq !== "number" || nextBaseLastSeq > baseLastSeq) {
+        baseLastSeq = nextBaseLastSeq;
+      }
     }
   }
   return [
@@ -83,6 +122,7 @@ export function appendOptimisticUserMessage(
       markdown: params.markdown,
       timestamp: params.timestamp,
       baseUserCount,
+      ...(typeof baseLastSeq === "number" ? { baseLastSeq } : {}),
       ...(typeof params.afterReqSeq === "number" ? { afterReqSeq: params.afterReqSeq } : {}),
     },
   ];
@@ -90,9 +130,13 @@ export function appendOptimisticUserMessage(
 
 /**
  * Reconciles session-scoped optimistic user bubbles against authoritative server
- * messages by user-message count (`serverUserCount > opt.baseUserCount`), so stale
- * pre-send `read_messages` responses never drop newly queued bubbles and consecutive
- * identical prompts reconcile one-by-one without duplicates.
+ * messages by both user-message count (`serverUserCount > opt.baseUserCount`) and
+ * monotonic user sequence (`serverMaxUserSeq > opt.baseLastSeq`), so:
+ * - stale pre-send `read_messages` responses never drop newly queued bubbles,
+ * - consecutive identical prompts reconcile one-by-one without duplicates, and
+ * - `>= 80`-message sessions where the `limit: 80` sliding window keeps
+ *   `countUserMessages` constant still evict immediately as soon as a newer user
+ *   message (`seq > baseLastSeq`) appears on the server.
  *
  * When `readReqSeq` is provided from a `read_messages` response started strictly after
  * `opt.afterReqSeq` (`readReqSeq > opt.afterReqSeq`), that post-send server response is
@@ -103,18 +147,22 @@ export function appendOptimisticUserMessage(
 export function reconcileOptimisticUserMessages(
   optimistic: readonly OptimisticUserMessage[],
   sessionKey: string,
-  serverMessages: readonly Pick<ContentMessage, "role">[],
+  serverMessages: readonly (Pick<ContentMessage, "role"> & Partial<Pick<ContentMessage, "seq">>)[],
   readReqSeq?: number
 ): OptimisticUserMessage[] {
   if (optimistic.length === 0) {
     return [];
   }
   const serverUserCount = countUserMessages(serverMessages);
+  const serverMaxUserSeq = maxUserMessageSeq(serverMessages);
   const next = optimistic.filter((opt) => {
     if (opt.sessionKey !== sessionKey) {
       return false;
     }
     if (serverUserCount > opt.baseUserCount) {
+      return false;
+    }
+    if (typeof opt.baseLastSeq === "number" && serverMaxUserSeq > opt.baseLastSeq) {
       return false;
     }
     if (
