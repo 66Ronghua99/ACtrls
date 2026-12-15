@@ -101,6 +101,11 @@ const (
 	ActionSelfUpdate         = "self_update"
 	ActionHubSelfUpdate      = "hub_self_update"
 	EventFleetUpdateProgress = "system.fleet_update"
+
+	// Network acceleration config actions
+	ActionGetMachineNetworkConfig = "get_machine_network_config"
+	ActionSetMachineNetworkConfig = "set_machine_network_config"
+	ActionSetHubNetworkConfig     = "set_hub_network_config"
 )
 
 type RPCError struct {
@@ -486,7 +491,8 @@ func IsControlWriteAction(action string) bool {
 		ActionArchiveTasks,
 		ActionSyncMachineSkills,
 		ActionUninstallMachineSkills,
-		ActionSelfUpdate:
+		ActionSelfUpdate,
+		ActionSetMachineNetworkConfig:
 		return true
 	default:
 		return false

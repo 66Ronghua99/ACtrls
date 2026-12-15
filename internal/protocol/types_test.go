@@ -747,3 +747,138 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 		t.Fatalf("unexpected SystemUpdatesResponse round-trip: %+v", sysDecoded)
 	}
 }
+
+func TestNetworkAccelProtocolClassificationAndCanonicalization(t *testing.T) {
+	if !IsControlWriteAction(ActionSetMachineNetworkConfig) {
+		t.Fatalf("expected %s to require signed write", ActionSetMachineNetworkConfig)
+	}
+	if IsControlWriteAction(ActionGetMachineNetworkConfig) {
+		t.Fatalf("expected %s to be read-only", ActionGetMachineNetworkConfig)
+	}
+	if IsControlWriteAction(ActionSetHubNetworkConfig) {
+		t.Fatalf("expected %s to be hub-verified rather than an agent machine RPC write", ActionSetHubNetworkConfig)
+	}
+
+	view := NetworkAccelConfigView{
+		Mode:                "proxy",
+		ProxyURL:            "http://proxy.example.com:8080",
+		HasProxyCredentials: true,
+		MirrorURL:           "https://mirror.example.com/github",
+		NoProxy:             "localhost,127.0.0.1,.internal",
+		ApplyToRuntimes:     true,
+		EffectiveSource:     "config",
+		UpdatedAt:           1796220200,
+	}
+	viewBytes, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("marshal NetworkAccelConfigView: %v", err)
+	}
+	var viewDecoded NetworkAccelConfigView
+	if err := json.Unmarshal(viewBytes, &viewDecoded); err != nil {
+		t.Fatalf("unmarshal NetworkAccelConfigView: %v", err)
+	}
+	if viewDecoded != view {
+		t.Fatalf("NetworkAccelConfigView round-trip mismatch: got %+v, want %+v", viewDecoded, view)
+	}
+
+	// Machine signed write payload (full fields).
+	machinePayload := SetMachineNetworkConfigPayload{
+		Mode:                     "proxy",
+		ProxyURL:                 "http://proxy.example.com:8080",
+		PreserveProxyCredentials: true,
+		MirrorURL:                "https://mirror.example.com/github",
+		NoProxy:                  "localhost,127.0.0.1,.internal",
+		ApplyToRuntimes:          true,
+	}
+	rawMachine, err := json.Marshal(machinePayload)
+	if err != nil {
+		t.Fatalf("marshal SetMachineNetworkConfigPayload: %v", err)
+	}
+	var machineDecoded SetMachineNetworkConfigPayload
+	if err := json.Unmarshal(rawMachine, &machineDecoded); err != nil {
+		t.Fatalf("unmarshal SetMachineNetworkConfigPayload: %v", err)
+	}
+	if machineDecoded != machinePayload {
+		t.Fatalf("SetMachineNetworkConfigPayload round-trip mismatch: got %+v, want %+v", machineDecoded, machinePayload)
+	}
+
+	machineEnv := SignedWriteEnvelope{
+		ReqID:     "req-net-m1",
+		MachineID: "m-01",
+		Action:    ActionSetMachineNetworkConfig,
+		IssuedAt:  1796220200,
+		Nonce:     "nonce-net-m1",
+		Payload:   rawMachine,
+		OwnerSig:  "sig-machine-net",
+	}
+	canonMachine, err := CanonicalWriteBytes(machineEnv)
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(set_machine_network_config): %v", err)
+	}
+	wantMachine := `{"action":"set_machine_network_config","issued_at":1796220200,"machine_id":"m-01","nonce":"nonce-net-m1","payload":{"apply_to_runtimes":true,"mirror_url":"https://mirror.example.com/github","mode":"proxy","no_proxy":"localhost,127.0.0.1,.internal","preserve_proxy_credentials":true,"proxy_url":"http://proxy.example.com:8080"},"req_id":"req-net-m1"}`
+	if string(canonMachine) != wantMachine {
+		t.Fatalf("canonical set_machine_network_config mismatch:\ngot:  %s\nwant: %s", string(canonMachine), wantMachine)
+	}
+
+	// Verify apply_to_runtimes=false is serialized explicitly (no omitempty).
+	directPayload := SetMachineNetworkConfigPayload{
+		Mode:            "direct",
+		ApplyToRuntimes: false,
+	}
+	rawDirect, err := json.Marshal(directPayload)
+	if err != nil {
+		t.Fatalf("marshal direct SetMachineNetworkConfigPayload: %v", err)
+	}
+	canonDirect, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-net-m2",
+		MachineID: "m-01",
+		Action:    ActionSetMachineNetworkConfig,
+		IssuedAt:  1796220201,
+		Nonce:     "nonce-net-m2",
+		Payload:   rawDirect,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(direct set_machine_network_config): %v", err)
+	}
+	wantDirect := `{"action":"set_machine_network_config","issued_at":1796220201,"machine_id":"m-01","nonce":"nonce-net-m2","payload":{"apply_to_runtimes":false,"mode":"direct"},"req_id":"req-net-m2"}`
+	if string(canonDirect) != wantDirect {
+		t.Fatalf("canonical direct set_machine_network_config mismatch:\ngot:  %s\nwant: %s", string(canonDirect), wantDirect)
+	}
+
+	// Hub signed write payload.
+	hubPayload := SetHubNetworkConfigPayload{
+		Mode:                     "mirror",
+		ProxyURL:                 "socks5://127.0.0.1:1080",
+		PreserveProxyCredentials: true,
+		MirrorURL:                "https://ghproxy.example.com/",
+	}
+	rawHub, err := json.Marshal(hubPayload)
+	if err != nil {
+		t.Fatalf("marshal SetHubNetworkConfigPayload: %v", err)
+	}
+	var hubDecoded SetHubNetworkConfigPayload
+	if err := json.Unmarshal(rawHub, &hubDecoded); err != nil {
+		t.Fatalf("unmarshal SetHubNetworkConfigPayload: %v", err)
+	}
+	if hubDecoded != hubPayload {
+		t.Fatalf("SetHubNetworkConfigPayload round-trip mismatch: got %+v, want %+v", hubDecoded, hubPayload)
+	}
+
+	hubEnv := SignedWriteEnvelope{
+		ReqID:     "req-net-hub-1",
+		MachineID: "hub",
+		Action:    ActionSetHubNetworkConfig,
+		IssuedAt:  1796220202,
+		Nonce:     "nonce-net-hub-1",
+		Payload:   rawHub,
+		OwnerSig:  "sig-hub-net",
+	}
+	canonHub, err := CanonicalWriteBytes(hubEnv)
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(set_hub_network_config): %v", err)
+	}
+	wantHub := `{"action":"set_hub_network_config","issued_at":1796220202,"machine_id":"hub","nonce":"nonce-net-hub-1","payload":{"mirror_url":"https://ghproxy.example.com/","mode":"mirror","preserve_proxy_credentials":true,"proxy_url":"socks5://127.0.0.1:1080"},"req_id":"req-net-hub-1"}`
+	if string(canonHub) != wantHub {
+		t.Fatalf("canonical set_hub_network_config mismatch:\ngot:  %s\nwant: %s", string(canonHub), wantHub)
+	}
+}
