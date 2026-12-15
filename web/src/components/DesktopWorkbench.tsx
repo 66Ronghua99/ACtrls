@@ -84,6 +84,7 @@ interface Props {
   onSelectMachine: (machineId: string) => void;
   onToggleExpandProject: (machineId: string, projectId: string) => void;
   onTogglePin: (s: SessionSummary) => void;
+  onDismissError?: (s: SessionSummary) => Promise<string | null> | void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
   onOpenSettings?: (section?: "machine_skills" | "system_updates") => void;
@@ -123,6 +124,7 @@ export function DesktopWorkbench({
   onSelectMachine,
   onToggleExpandProject,
   onTogglePin,
+  onDismissError,
   onToggleMode,
   onOpenAddMachine,
   onOpenSettings,
@@ -535,6 +537,7 @@ export function DesktopWorkbench({
               activeSessionKey={activeSessionKey}
               onSelectSession={(s) => openSession(s, pane.id)}
               onTogglePin={onTogglePin}
+              onDismissError={onDismissError}
             />
           </div>
         );
@@ -645,6 +648,7 @@ export function DesktopWorkbench({
             onBack={() => setWb((prev) => closeWorkbenchTab(prev, pane.id, tab.id))}
             onSelectSession={(s) => openSession(s, pane.id)}
             onTogglePin={onTogglePin}
+            onDismissError={onDismissError}
             onRequestUnlock={onRequestUnlock}
             onSessionChanged={onSessionChanged}
             onSessionRebound={onSessionRebound}

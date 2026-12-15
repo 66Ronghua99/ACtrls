@@ -1183,6 +1183,9 @@ func TestIsKnownActionIncludesFileSearch(t *testing.T) {
 	if !isKnownAction(protocol.ActionFileSearch) {
 		t.Fatalf("expected Hub router allowlist to accept %q", protocol.ActionFileSearch)
 	}
+	if !isKnownAction(protocol.ActionDismissError) {
+		t.Fatalf("expected Hub router allowlist to accept %q", protocol.ActionDismissError)
+	}
 	if isKnownAction("unknown_rpc_action") {
 		t.Fatalf("expected Hub router allowlist to reject unknown actions")
 	}

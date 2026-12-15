@@ -21,24 +21,25 @@ import {
   Square,
   Terminal,
 } from "lucide-react";
-import type {
-  ACtrlsClient,
-  ContentMessage,
-  FileTreeEntry,
-  ForkSessionResponse,
-  InteractionRequestedEvent,
-  InteractionResolvedEvent,
-  LiveActivity,
-  ParsedFileLink,
-  PendingInteraction,
-  RewindSessionResponse,
-  SendPromptResponse,
-  SessionConfigState,
-  SessionLiveState,
-  SessionLiveUpdateEvent,
-  SessionSummary,
-  SlashCommand,
-  VaultKeyManager,
+import {
+  ActionDismissError,
+  type ACtrlsClient,
+  type ContentMessage,
+  type FileTreeEntry,
+  type ForkSessionResponse,
+  type InteractionRequestedEvent,
+  type InteractionResolvedEvent,
+  type LiveActivity,
+  type ParsedFileLink,
+  type PendingInteraction,
+  type RewindSessionResponse,
+  type SendPromptResponse,
+  type SessionConfigState,
+  type SessionLiveState,
+  type SessionLiveUpdateEvent,
+  type SessionSummary,
+  type SlashCommand,
+  type VaultKeyManager,
 } from "@actrls/protocol";
 import { MarkdownContent } from "../components/MarkdownContent.js";
 import { FileViewerModal } from "../components/FileViewerModal.js";
@@ -122,6 +123,7 @@ interface Props {
   onBack: () => void;
   onSelectSession: (s: SessionSummary) => void;
   onTogglePin: (s: SessionSummary) => void;
+  onDismissError?: (s: SessionSummary) => Promise<string | null> | void;
   onRequestUnlock: () => void;
   onSessionChanged: () => void;
   onSessionRebound?: (oldSessionKey: string, nextSummary: SessionSummary) => void;
@@ -156,6 +158,7 @@ export function SessionChatView({
   onBack,
   onSelectSession,
   onTogglePin,
+  onDismissError,
   onRequestUnlock,
   onSessionChanged,
   onSessionRebound,
@@ -244,6 +247,7 @@ export function SessionChatView({
   const [liveActivity, setLiveActivity] = useState<LiveActivity | null>(null);
   const [liveError, setLiveError] = useState<{ message: string; at?: number } | null>(null);
   const [dismissedErrorKey, setDismissedErrorKey] = useState("");
+  const [dismissBusy, setDismissBusy] = useState(false);
   const [lastSignalAtSec, setLastSignalAtSec] = useState<number>(() =>
     session.status === "running"
       ? session.last_activity_at || session.running_since || Math.floor(Date.now() / 1000)
@@ -636,6 +640,7 @@ export function SessionChatView({
     setLiveActivity(null);
     setLiveError(null);
     setDismissedErrorKey("");
+    setDismissBusy(false);
     setLastSignalAtSec(
       session.status === "running"
         ? session.last_activity_at || session.running_since || Math.floor(Date.now() / 1000)
@@ -774,6 +779,7 @@ export function SessionChatView({
         if (ev.activity) {
           if (ev.activity.phase === "error") {
             setLiveActivity(null);
+            setDismissedErrorKey("");
             setLiveStatusOverride({ key: sessionKey, status: "error" });
             setLiveError({
               message: ev.activity.label || "Agent turn failed",
@@ -1758,6 +1764,74 @@ export function SessionChatView({
     });
   }, [input]);
 
+  const handleDismissError = useCallback(async () => {
+    if (dismissBusy) return;
+    const capturedKey = sessionKey;
+    const prevDismissed = dismissedErrorKey;
+    const prevLiveError = liveError;
+    const prevStatusOverride = liveStatusOverride;
+
+    liveReqSeqRef.current += 1;
+    setDismissBusy(true);
+    setErr("");
+    setDismissedErrorKey(errorInstanceKey);
+    setLiveError(null);
+    if (effectiveStatus === "error") {
+      setLiveStatusOverride({ key: capturedKey, status: "idle" });
+    }
+
+    const restoreOnFailure = (msg: string) => {
+      if (unmountedRef.current || activeSessionKeyRef.current !== capturedKey) return;
+      setDismissedErrorKey(prevDismissed);
+      setLiveError(prevLiveError);
+      setLiveStatusOverride(prevStatusOverride);
+      setErr(msg);
+    };
+
+    try {
+      if (onDismissError) {
+        const errMsg = await onDismissError(session);
+        if (typeof errMsg === "string" && errMsg) {
+          restoreOnFailure(errMsg);
+          return;
+        }
+      } else {
+        const resp =
+          typeof client.dismissError === "function"
+            ? await client.dismissError(session.machine_id, session.agent_type, session.session_id)
+            : await client.rpc<{ ok: boolean }>(session.machine_id, ActionDismissError, {
+                agent: session.agent_type,
+                session_id: session.session_id,
+              });
+        if (resp.error) {
+          restoreOnFailure(`${resp.error.code}: ${resp.error.message}`);
+          return;
+        }
+        onSessionChangedRef.current();
+      }
+      if (!unmountedRef.current && activeSessionKeyRef.current === capturedKey) {
+        setDismissedErrorKey("");
+      }
+    } catch (e) {
+      restoreOnFailure(e instanceof Error ? e.message : "Failed to dismiss error");
+    } finally {
+      if (!unmountedRef.current && activeSessionKeyRef.current === capturedKey) {
+        setDismissBusy(false);
+      }
+    }
+  }, [
+    client,
+    dismissBusy,
+    dismissedErrorKey,
+    effectiveStatus,
+    errorInstanceKey,
+    liveError,
+    liveStatusOverride,
+    onDismissError,
+    session,
+    sessionKey,
+  ]);
+
   return (
     <div className="flex flex-col h-dvh md:h-full bg-[#090A0D]">
       {/* Single-row compact Header */}
@@ -2377,7 +2451,8 @@ export function SessionChatView({
             errorMessage={effectiveErrorMsg}
             errorAt={effectiveErrorAt}
             onContinue={handleRecoverContinue}
-            onDismissError={() => setDismissedErrorKey(errorInstanceKey)}
+            onDismissError={() => void handleDismissError()}
+            dismissBusy={dismissBusy}
             hasPendingInteractions={pendingInteractions.length > 0}
             liveActivity={liveActivity}
             stallState={stallState}

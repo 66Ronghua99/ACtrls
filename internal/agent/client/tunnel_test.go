@@ -616,8 +616,12 @@ func TestHubToAgentServerEndToEnd(t *testing.T) {
 	if wfWatch.Error != nil {
 		t.Fatalf("set_watch failed: %+v", wfWatch.Error)
 	}
+	wfDismiss := callRPC(protocol.ActionDismissError, map[string]any{"agent": "codex", "session_id": "sess-1"})
+	if wfDismiss.Error != nil {
+		t.Fatalf("dismiss_error failed: %+v", wfDismiss.Error)
+	}
 	stRow, err := ast.Get("codex", "sess-1")
-	if err != nil || stRow == nil || stRow.LastReadSeq != 1 || !stRow.Watched {
+	if err != nil || stRow == nil || stRow.LastReadSeq != 1 || !stRow.Watched || stRow.DismissedErrorAt <= 0 {
 		t.Fatalf("unexpected persisted session state: %+v (err=%v)", stRow, err)
 	}
 
@@ -918,6 +922,8 @@ func TestDispatchValidationAndActionMismatch(t *testing.T) {
 		{protocol.ActionReadMessages, `{"agent":"codex","session_id":""}`},
 		{protocol.ActionMarkRead, `{"agent":"","session_id":"s1","seq":1}`},
 		{protocol.ActionSetWatch, `{"agent":"codex","session_id":"   ","watched":true}`},
+		{protocol.ActionDismissError, `{"agent":"","session_id":"s1"}`},
+		{protocol.ActionDismissError, `{"agent":"codex","session_id":"   "}`},
 		{protocol.ActionFileTree, `{"project_path":""}`},
 		{protocol.ActionFileRead, `{"project_path":"` + projRoot + `","path":""}`},
 		{protocol.ActionGitDiff, `{"project_path":""}`},

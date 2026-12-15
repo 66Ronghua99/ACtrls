@@ -422,3 +422,248 @@ func TestWatcherLazyRuntimeOpenAndRescanPreservesOpenDiskTurnError(t *testing.T)
 		t.Fatalf("expected clean idle after retry completion, got %+v", list3)
 	}
 }
+
+func TestWatcherDismissErrorPersistsAcrossScansRestartsAndAlertsOnNewError(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	brainRoot := filepath.Join(t.TempDir(), "brain")
+	logsDir := filepath.Join(brainRoot, "conv-dismiss-1", ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcriptPath := filepath.Join(logsDir, "transcript.jsonl")
+	transcript1 := strings.Join([]string{
+		`{"type":"USER_INPUT","content":"fix bug","project_path":"` + projDir + `","created_at":"2026-12-14T10:00:00Z"}`,
+		`{"type":"ERROR_MESSAGE","content":"API error (attempt 8/8): unexpected EOF","created_at":"2026-12-14T10:02:00Z"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(transcript1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		MachineID:    "m-dismiss",
+		MachineName:  "dismiss-box",
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"agy"},
+	}
+	rec := &eventRecorder{}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{agy.New(brainRoot, "agy")}, rec.emit)
+	now := time.Date(2026, 12, 14, 10, 3, 0, 0, time.UTC)
+	mgr.nowFunc = func() time.Time { return now }
+	drv := &stubNativeDriver{agent: "agy"}
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{
+		OnSessionUpdated: func(ctx context.Context, agentType, sessionID string) {
+			mgr.NotifySessionStateChanged(ctx, agentType, sessionID)
+		},
+	})
+	mgr.SetRuntime(rtMgr)
+
+	ctx := context.Background()
+	mgr.InitBaseline(ctx)
+
+	// Confirm disk error is initially surfaced.
+	list0, _ := mgr.ListSessions(ctx)
+	if len(list0) != 1 || list0[0].Status != "error" || !strings.Contains(list0[0].LastError, "unexpected EOF") {
+		t.Fatalf("expected initial disk error, got %+v", list0)
+	}
+
+	// Dismiss the error: persists watermark, clears cache, emits session.updated immediately.
+	rec.mu.Lock()
+	evStart := len(rec.events)
+	rec.mu.Unlock()
+
+	if err := mgr.DismissSessionError(ctx, "agy", "conv-dismiss-1"); err != nil {
+		t.Fatalf("DismissSessionError failed: %v", err)
+	}
+
+	list1, _ := mgr.ListSessions(ctx)
+	if len(list1) != 1 || list1[0].Status != "idle" || list1[0].LastError != "" || list1[0].LastErrorAt != 0 {
+		t.Fatalf("expected idle after DismissSessionError, got %+v", list1)
+	}
+
+	rec.mu.Lock()
+	dismissEvents := append([]recordedEvent(nil), rec.events[evStart:]...)
+	rec.mu.Unlock()
+	foundIdleUpdate := false
+	for _, ev := range dismissEvents {
+		if ev.action == "session.updated" {
+			if summary, ok := ev.payload.(protocol.SessionSummary); ok &&
+				summary.SessionID == "conv-dismiss-1" &&
+				summary.Status == "idle" &&
+				summary.LastError == "" &&
+				summary.LastErrorAt == 0 {
+				foundIdleUpdate = true
+			}
+		}
+	}
+	if !foundIdleUpdate {
+		t.Fatalf("expected immediate session.updated with idle status on dismiss, got %+v", dismissEvents)
+	}
+
+	// Subsequent scans and GetSessionLiveState must NOT re-surface the older disk error.
+	mgr.TriggerScan(ctx)
+	list2, _ := mgr.ListSessions(ctx)
+	if len(list2) != 1 || list2[0].Status != "idle" || list2[0].LastError != "" {
+		t.Fatalf("expected dismissed error to stay suppressed across scans, got %+v", list2)
+	}
+	live, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "conv-dismiss-1")
+	if rpcErr != nil || live.Status != "idle" || live.LastError != "" {
+		t.Fatalf("expected GetSessionLiveState idle after dismiss, got %+v err=%+v", live, rpcErr)
+	}
+
+	// Simulate full agent-server restart (new StateStore + new watcher.Manager + InitBaseline).
+	rtMgr.Shutdown(context.Background())
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	rec2 := &eventRecorder{}
+	mgr2 := NewManager(cfg, st2, &mockTmux{}, []adapters.AgentAdapter{agy.New(brainRoot, "agy")}, rec2.emit)
+	mgr2.nowFunc = func() time.Time { return now.Add(time.Minute) }
+	mgr2.InitBaseline(ctx)
+
+	listAfterRestart, _ := mgr2.ListSessions(ctx)
+	if len(listAfterRestart) != 1 || listAfterRestart[0].Status != "idle" || listAfterRestart[0].LastError != "" {
+		t.Fatalf("expected dismissed error suppressed across restart, got %+v", listAfterRestart)
+	}
+
+	// A genuinely NEW error written later on disk must still alert!
+	transcript2 := transcript1 +
+		`{"type":"USER_INPUT","content":"try again","created_at":"2026-12-14T10:05:00Z"}` + "\n" +
+		`{"type":"ERROR_MESSAGE","content":"API error 503 Service Unavailable","created_at":"2026-12-14T10:06:00Z"}` + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(transcript2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr2.TriggerScan(ctx)
+
+	listNewErr, _ := mgr2.ListSessions(ctx)
+	if len(listNewErr) != 1 || listNewErr[0].Status != "error" || !strings.Contains(listNewErr[0].LastError, "503 Service Unavailable") {
+		t.Fatalf("expected new post-dismissal error to alert, got %+v", listNewErr)
+	}
+}
+
+func TestWatcherDismissNativeCrashErrorAndProtectRunningSession(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexDir := filepath.Join(t.TempDir(), "codex-sessions")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sf := filepath.Join(codexDir, "rollout-dismiss-native.jsonl")
+	baseFixture := strings.Join([]string{
+		`{"type":"session_meta","payload":{"session_id":"dismiss-native","cwd":"` + projDir + `"}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}}`,
+		`{"type":"event_msg","payload":{"type":"task_complete"}}`,
+	}, "\n") + "\n"
+	now := time.Now().Truncate(time.Second)
+	if err := os.WriteFile(sf, []byte(baseFixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(sf, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m-dismiss-native",
+		MachineName:  "native-box",
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"codex"},
+	}
+	rec := &eventRecorder{}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(codexDir, "codex")}, rec.emit)
+	mgr.nowFunc = func() time.Time { return now }
+	drv := &stubNativeDriver{agent: "codex"}
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{
+		OnSessionUpdated: func(ctx context.Context, agentType, sessionID string) {
+			mgr.NotifySessionStateChanged(ctx, agentType, sessionID)
+		},
+		OnTurnFinished: func(ctx context.Context, agentType, sessionID string, turnErr error) {
+			if turnErr != nil {
+				mgr.MarkNativeTurnFailed(ctx, agentType, sessionID, turnErr.Error())
+			} else {
+				mgr.ClearNativeTurnError(agentType, sessionID)
+			}
+			mgr.TriggerScan(ctx)
+		},
+	})
+	defer rtMgr.Shutdown(context.Background())
+	mgr.SetRuntime(rtMgr)
+
+	ctx := context.Background()
+	mgr.InitBaseline(ctx)
+
+	// Start a turn -> session is actively running.
+	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "dismiss-native", "long task", nil, runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt failed: %+v", rpcErr)
+	}
+
+	// Calling DismissSessionError while actively running must NOT interrupt or flip to idle.
+	if err := mgr.DismissSessionError(ctx, "codex", "dismiss-native"); err != nil {
+		t.Fatalf("DismissSessionError while running returned error: %v", err)
+	}
+	listRunning, _ := mgr.ListSessions(ctx)
+	if len(listRunning) != 1 || listRunning[0].Status != "running" {
+		t.Fatalf("expected running session untouched by dismiss_error, got %+v", listRunning)
+	}
+
+	// Simulate open-turn crash (populates nativeErrors + staleRunning with status="error").
+	openTurn := baseFixture +
+		`{"type":"event_msg","payload":{"type":"task_started"}}` + "\n" +
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"long task"}]}}` + "\n"
+	if err := os.WriteFile(sf, []byte(openTurn), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(sf, now, now); err != nil {
+		t.Fatal(err)
+	}
+	drv.cb.OnProcessExited("codex", []string{"dismiss-native"}, errors.New("upstream 502 Bad Gateway"))
+
+	listErr, _ := mgr.ListSessions(ctx)
+	if len(listErr) != 1 || listErr[0].Status != "error" {
+		t.Fatalf("expected error after mid-turn crash, got %+v", listErr)
+	}
+
+	// Dismissing the crash error clears nativeErrors AND downgrades staleRunning to idle.
+	if err := mgr.DismissSessionError(ctx, "codex", "dismiss-native"); err != nil {
+		t.Fatalf("DismissSessionError after crash failed: %v", err)
+	}
+	mgr.TriggerScan(ctx)
+	listCleared, _ := mgr.ListSessions(ctx)
+	if len(listCleared) != 1 || listCleared[0].Status != "idle" || listCleared[0].LastError != "" || listCleared[0].LastErrorAt != 0 {
+		t.Fatalf("expected clean idle after dismissing crash error + rescan, got %+v", listCleared)
+	}
+
+	// A subsequent failure on a new turn (even within the same Unix second) must still alert!
+	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "dismiss-native", "retry task", nil, runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("retry SendPrompt failed: %+v", rpcErr)
+	}
+	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "dismiss-native"}, "t2", errors.New("rate limit 429"))
+	listSecondErr, _ := mgr.ListSessions(ctx)
+	if len(listSecondErr) != 1 || listSecondErr[0].Status != "error" || !strings.Contains(listSecondErr[0].LastError, "429") {
+		t.Fatalf("expected new turn failure to alert after earlier dismissal, got %+v", listSecondErr)
+	}
+}

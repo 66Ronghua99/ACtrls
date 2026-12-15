@@ -62,7 +62,26 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
     expect(html).toContain("Agent interrupted");
     expect(html).toContain("API error (attempt 8/8): Post https://api.example.com: EOF");
     expect(html).toContain("Continue");
+    expect(html).toContain('data-testid="session-dismiss-error-button"');
     expect(html).toContain("Dismiss");
+
+    const busyBannerHtml = renderToStaticMarkup(
+      <SessionAlertBanners
+        showTerminalError={true}
+        errorMessage="API error"
+        onContinue={() => {}}
+        onDismissError={() => {}}
+        dismissBusy={true}
+        hasPendingInteractions={false}
+        liveActivity={null}
+        stallState={{ level: "none", silentSec: 0 }}
+        abortBusy={false}
+        onAbort={() => {}}
+      />
+    );
+    expect(busyBannerHtml).toContain('data-testid="session-dismiss-error-button"');
+    expect(busyBannerHtml).toContain("disabled");
+    expect(busyBannerHtml).toContain("Dismissing...");
   });
 
   it("renders amber silence-stall warning at >=60s and escalates to rose critical at >=180s with Stop action", () => {

@@ -286,6 +286,10 @@ type stateChangeNotifier interface {
 	NotifySessionStateChanged(ctx context.Context, agentType, sessionID string) bool
 }
 
+type errorDismisser interface {
+	DismissSessionError(ctx context.Context, agentType, sessionID string) error
+}
+
 type activeConn struct {
 	conn    *websocket.Conn
 	ctx     context.Context
@@ -1057,6 +1061,37 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 				"session_id": p.SessionID,
 				"pinned":     p.Pinned,
 			})
+		}
+		return map[string]any{"ok": true}, nil
+
+	case protocol.ActionDismissError:
+		var p struct {
+			Agent     string `json:"agent"`
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(rawPayload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid dismiss_error"}
+		}
+		p.Agent = strings.TrimSpace(p.Agent)
+		p.SessionID = strings.TrimSpace(p.SessionID)
+		if p.Agent == "" || p.SessionID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
+		}
+		if tc.state == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}
+		}
+		sp := tc.sessionProvider()
+		if dismisser, ok := sp.(errorDismisser); ok {
+			if err := dismisser.DismissSessionError(ctx, p.Agent, p.SessionID); err != nil {
+				return nil, toRPCError(err)
+			}
+			return map[string]any{"ok": true}, nil
+		}
+		if err := tc.state.DismissError(p.Agent, p.SessionID, time.Now().Unix()); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		}
+		if notifier, ok := sp.(stateChangeNotifier); ok {
+			notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
 		}
 		return map[string]any{"ok": true}, nil
 

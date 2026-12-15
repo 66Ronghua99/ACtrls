@@ -4,6 +4,7 @@ import { ACtrlsClient } from "./client.js";
 import { parseProjectFileLink } from "./markdownLinks.js";
 import { VaultKeyManager } from "./signer.js";
 import {
+  ActionDismissError,
   ActionGetMachineNetworkConfig,
   ActionHubSelfUpdate,
   ActionSelfUpdate,
@@ -1476,5 +1477,37 @@ describe("network acceleration config protocol & client methods", () => {
       code: "ERR_MACHINE_READONLY",
       message: "machine is in readonly mode",
     });
+  });
+
+  it("calls dismiss_error RPC via ACtrlsClient.dismissError", async () => {
+    const client = new ACtrlsClient("https://hub.example.com");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          type: "rpc_response",
+          machine_id: "m-01",
+          action: ActionDismissError,
+          payload: { ok: true },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const res = await client.dismissError("m-01", "codex", "sess-err-1");
+    expect(ActionDismissError).toBe("dismiss_error");
+    expect(res).toEqual({
+      type: "rpc_response",
+      machine_id: "m-01",
+      action: ActionDismissError,
+      payload: { ok: true },
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://hub.example.com/api/machines/m-01/rpc");
+    expect(fetchSpy.mock.calls[0]?.[1]?.body).toBe(
+      JSON.stringify({
+        action: ActionDismissError,
+        payload: { agent: "codex", session_id: "sess-err-1" },
+      })
+    );
   });
 });

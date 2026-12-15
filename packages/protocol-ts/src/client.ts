@@ -1,7 +1,10 @@
 import {
+  ActionDismissError,
   ActionGetMachineNetworkConfig,
   ActionSetMachineNetworkConfig,
   type CachedSnapshot,
+  type DismissErrorPayload,
+  type DismissErrorResponse,
   type ErrorCode,
   type FleetUpdateRequest,
   type FleetUpdateSnapshot,
@@ -308,6 +311,18 @@ export class ACtrlsClient {
     envelope: SignedWriteEnvelope<SetMachineNetworkConfigPayload>
   ): Promise<WireFrame<NetworkAccelConfigView>> {
     return this.rpc<NetworkAccelConfigView>(machineId, ActionSetMachineNetworkConfig, envelope);
+  }
+
+  async dismissError(
+    machineId: string,
+    agent: string,
+    sessionId: string
+  ): Promise<WireFrame<DismissErrorResponse>> {
+    const payload: DismissErrorPayload = {
+      agent,
+      session_id: sessionId,
+    };
+    return this.rpc<DismissErrorResponse>(machineId, ActionDismissError, payload);
   }
 
   async checkHealthz(signal?: AbortSignal): Promise<boolean> {

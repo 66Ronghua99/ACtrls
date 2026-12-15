@@ -292,6 +292,17 @@ export interface ForkSessionResponse {
   summary: SessionSummary;
 }
 
+export const ActionDismissError = "dismiss_error" as const;
+
+export interface DismissErrorPayload {
+  agent: string;
+  session_id: string;
+}
+
+export interface DismissErrorResponse {
+  ok: boolean;
+}
+
 export interface SendPromptResponse {
   ok: boolean;
   rebound_session_id?: string;

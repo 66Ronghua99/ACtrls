@@ -360,6 +360,8 @@ func TestIsControlWriteAction(t *testing.T) {
 		ActionReadMessages,
 		ActionMarkRead,
 		ActionSetWatch,
+		ActionSetPin,
+		ActionDismissError,
 		ActionGitDiff,
 		ActionCheckpointDiff,
 		ActionFileTree,

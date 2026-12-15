@@ -1,5 +1,5 @@
-import React from "react";
-import { Inbox as InboxIcon, Pin } from "lucide-react";
+import React, { useState } from "react";
+import { Inbox as InboxIcon, Pin, X } from "lucide-react";
 import type { MachineInfo, SessionSummary } from "@actrls/protocol";
 import {
   filterActionableInbox,
@@ -15,6 +15,7 @@ interface Props {
   activeSessionKey: string | null;
   onSelectSession: (s: SessionSummary) => void;
   onTogglePin: (s: SessionSummary) => void;
+  onDismissError?: (s: SessionSummary) => Promise<string | null> | void;
 }
 
 export function InboxView({
@@ -23,9 +24,28 @@ export function InboxView({
   activeSessionKey,
   onSelectSession,
   onTogglePin,
+  onDismissError,
 }: Props) {
+  const [dismissingKeys, setDismissingKeys] = useState<Record<string, boolean>>({});
   const machineNames = Object.fromEntries(machines.map((m) => [m.machine_id, m.name]));
   const items = filterActionableInbox(sessions);
+
+  const handleDismiss = async (s: SessionSummary) => {
+    if (!onDismissError) return;
+    const key = sessionCompositeKey(s);
+    if (dismissingKeys[key]) return;
+    setDismissingKeys((prev) => ({ ...prev, [key]: true }));
+    try {
+      await onDismissError(s);
+    } finally {
+      setDismissingKeys((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
 
   return (
     <div className="px-3 py-4 md:px-6 md:py-5 max-w-3xl mx-auto space-y-3">
@@ -104,7 +124,21 @@ export function InboxView({
                     )
                   )}
                 </button>
-                <div className="flex items-start pt-2.5 pr-2">
+                <div className="flex items-start gap-1 pt-2.5 pr-2 shrink-0">
+                  {s.status === "error" && onDismissError && (
+                    <button
+                      type="button"
+                      disabled={Boolean(dismissingKeys[key])}
+                      onClick={() => void handleDismiss(s)}
+                      title="Dismiss error"
+                      aria-label="Dismiss error"
+                      data-testid="inbox-dismiss-error-button"
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/25 bg-rose-950/30 hover:bg-rose-950/60 hover:border-rose-400/40 disabled:opacity-50 px-2 py-1.5 text-[11px] font-medium text-rose-200 transition mt-0.5"
+                    >
+                      <X className="h-3 w-3 shrink-0" />
+                      <span>Dismiss</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onTogglePin(s)}
