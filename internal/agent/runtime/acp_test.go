@@ -1011,3 +1011,352 @@ func TestACPDriverDynamicEnvProvider(t *testing.T) {
 		t.Fatalf("unexpected second NO_PROXY: %+v", second)
 	}
 }
+
+func TestIsACPQuestionRequestClassification(t *testing.T) {
+	tests := []struct {
+		name     string
+		title    string
+		kind     string
+		rawInput string
+		want     bool
+	}{
+		{
+			name:     "execute git commit mentioning interactive question",
+			title:    `git commit -m "fix: surface interactive question replies"`,
+			kind:     "execute",
+			rawInput: `{"command":"git commit -m \"fix: surface interactive question replies\""}`,
+			want:     false,
+		},
+		{
+			name:     "execute actrl emit mentioning AskKindBotQuestion",
+			title:    `actrl task emit --body "... AskKindBotQuestion ..."`,
+			kind:     "execute",
+			rawInput: `{"command":"actrl task emit --body \"... AskKindBotQuestion ...\""}`,
+			want:     false,
+		},
+		{
+			name:     "execute git grep ask_question",
+			title:    "git grep ask_question",
+			kind:     "execute",
+			rawInput: `{"command":"git grep ask_question"}`,
+			want:     false,
+		},
+		{
+			name:     "execute even with ask_user_question title",
+			title:    "AskUserQuestion",
+			kind:     "execute",
+			rawInput: `{"command":"go test -run TestAgyAskQuestion ./..."}`,
+			want:     false,
+		},
+		{
+			name:     "edit file named question_handler.go",
+			title:    "Edit question_handler.go",
+			kind:     "edit",
+			rawInput: `{"path":"internal/question_handler.go"}`,
+			want:     false,
+		},
+		{
+			name:     "read file named ask_question_test.go",
+			title:    "Read ask_question_test.go",
+			kind:     "read",
+			rawInput: `{"file_path":"internal/ask_question_test.go"}`,
+			want:     false,
+		},
+		{
+			name:     "search delete move think fetch never misclassified",
+			title:    "search for request_user_input",
+			kind:     "search",
+			rawInput: `{"query":"request_user_input"}`,
+			want:     false,
+		},
+		{
+			name:     "delete kind mentioning question",
+			title:    "delete question.tmp",
+			kind:     "delete",
+			rawInput: `{"path":"question.tmp"}`,
+			want:     false,
+		},
+		{
+			name:     "move kind mentioning question",
+			title:    "move question.go",
+			kind:     "move",
+			rawInput: `{"path":"question.go"}`,
+			want:     false,
+		},
+		{
+			name:     "think kind mentioning question",
+			title:    "thinking about question",
+			kind:     "think",
+			rawInput: `{}`,
+			want:     false,
+		},
+		{
+			name:     "fetch kind mentioning question",
+			title:    "fetch https://example.com/questions",
+			kind:     "fetch",
+			rawInput: `{"url":"https://example.com/questions"}`,
+			want:     false,
+		},
+		{
+			name:     "other kind with shell command rawInput",
+			title:    "ask_question",
+			kind:     "other",
+			rawInput: `{"CommandLine":"git grep ask_question"}`,
+			want:     false,
+		},
+		{
+			name:     "empty kind with TargetFile rawInput",
+			title:    "ask_question",
+			kind:     "",
+			rawInput: `{"TargetFile":"/repo/question_handler.go"}`,
+			want:     false,
+		},
+		{
+			name:     "empty kind with AbsolutePath rawInput and question field",
+			title:    "Read file",
+			kind:     "",
+			rawInput: `{"AbsolutePath":"/repo/question_handler.go","question":"ignored"}`,
+			want:     false,
+		},
+		{
+			name:     "other kind with arbitrary description containing question",
+			title:    "Run command about interactive question handling",
+			kind:     "other",
+			rawInput: `{}`,
+			want:     false,
+		},
+		{
+			name:     "other kind with empty questions array",
+			title:    "metadata tool",
+			kind:     "other",
+			rawInput: `{"questions":[]}`,
+			want:     false,
+		},
+		{
+			name:     "genuine ask_user_question kind with question payload",
+			title:    "Ask User Question",
+			kind:     "ask_user_question",
+			rawInput: `{"question":"Pick option?"}`,
+			want:     true,
+		},
+		{
+			name:     "genuine questions array with other kind",
+			title:    "Clarification",
+			kind:     "other",
+			rawInput: `{"questions":[{"question":"Proceed with migration?"}]}`,
+			want:     true,
+		},
+		{
+			name:     "genuine exact title ask_question with empty kind",
+			title:    "ask_question",
+			kind:     "",
+			rawInput: `{}`,
+			want:     true,
+		},
+		{
+			name:     "genuine exact title requestUserInput with other kind",
+			title:    "requestUserInput",
+			kind:     "other",
+			rawInput: ``,
+			want:     true,
+		},
+		{
+			name:     "genuine kind question without rawInput",
+			title:    "Clarify requirement",
+			kind:     "question",
+			rawInput: ``,
+			want:     true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := isACPQuestionRequest(tc.title, tc.kind, json.RawMessage(tc.rawInput))
+			if got != tc.want {
+				t.Fatalf("isACPQuestionRequest(%q, %q, %s) = %v, want %v", tc.title, tc.kind, tc.rawInput, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestACPDriverQuestionFalsePositiveAndRealQuestionHandling(t *testing.T) {
+	drv := NewACPDriver(ACPDriverOptions{AgentType: "agy"})
+	var (
+		cbMu        sync.Mutex
+		approved    []string
+		requested   []protocol.PendingInteraction
+		requestedCh = make(chan protocol.PendingInteraction, 8)
+	)
+	drv.SetCallbacks(DriverCallbacks{
+		OnAutoApproved: func(_ SessionKey, title, _ string) {
+			cbMu.Lock()
+			approved = append(approved, title)
+			cbMu.Unlock()
+		},
+		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
+			cbMu.Lock()
+			requested = append(requested, item)
+			cbMu.Unlock()
+			requestedCh <- item
+		},
+	})
+	drv.mu.Lock()
+	drv.sessions["s-ww"] = &acpSessionMeta{
+		sessionID:        "s-ww",
+		permissionMode:   "default",
+		autoApproveTools: true,
+	}
+	drv.sessions["s-ro"] = &acpSessionMeta{
+		sessionID:        "s-ro",
+		permissionMode:   "default",
+		toolApprovalMode: ToolApprovalReadOnly,
+	}
+	drv.mu.Unlock()
+
+	makeParams := func(sessionID, title, kind string, rawInput map[string]any) json.RawMessage {
+		rawIn, _ := json.Marshal(rawInput)
+		p, _ := json.Marshal(map[string]any{
+			"sessionId": sessionID,
+			"toolCall": map[string]any{
+				"toolCallId": "tc-1",
+				"title":      title,
+				"kind":       kind,
+				"rawInput":   json.RawMessage(rawIn),
+			},
+			"options": []map[string]any{
+				{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+				{"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"},
+			},
+		})
+		return p
+	}
+
+	// 1. workspace-write auto-approves shell & file tools mentioning question / ask_question / AskKindBotQuestion.
+	wwCases := []struct {
+		title    string
+		kind     string
+		rawInput map[string]any
+	}{
+		{
+			title:    `git commit -m "fix: handle interactive question and AskKindBotQuestion"`,
+			kind:     "execute",
+			rawInput: map[string]any{"command": `git commit -m "fix: handle interactive question and AskKindBotQuestion"`},
+		},
+		{
+			title:    `actrl task emit --type code.review --body "Verify AskUserQuestion and request_user_input"`,
+			kind:     "execute",
+			rawInput: map[string]any{"command": `actrl task emit --type code.review --body "Verify AskUserQuestion and request_user_input"`},
+		},
+		{
+			title:    "git grep ask_question",
+			kind:     "execute",
+			rawInput: map[string]any{"command": "git grep ask_question"},
+		},
+		{
+			title:    "edit question_handler.go",
+			kind:     "edit",
+			rawInput: map[string]any{"path": "internal/question_handler.go"},
+		},
+	}
+	for _, tc := range wwCases {
+		res, err := drv.handleServerRequest(context.Background(), "session/request_permission", makeParams("s-ww", tc.title, tc.kind, tc.rawInput))
+		if err != nil {
+			t.Fatalf("workspace-write handleServerRequest(%q) err: %v", tc.title, err)
+		}
+		out := res.(map[string]any)["outcome"].(map[string]any)
+		if out["optionId"] != "allow_once" {
+			t.Fatalf("expected workspace-write auto-approve for %q, got %+v", tc.title, out)
+		}
+	}
+
+	// 2. readonly-auto auto-approves read-only shell/file tools mentioning question,
+	//    and auto-rejects mutating shell commands mentioning question (never stalling as a question).
+	res, err := drv.handleServerRequest(context.Background(), "session/request_permission", makeParams(
+		"s-ro",
+		"git grep ask_question",
+		"execute",
+		map[string]any{"command": "git grep ask_question"},
+	))
+	if err != nil || res.(map[string]any)["outcome"].(map[string]any)["optionId"] != "allow_once" {
+		t.Fatalf("expected readonly-auto to allow git grep ask_question, got res=%+v err=%v", res, err)
+	}
+
+	res, err = drv.handleServerRequest(context.Background(), "session/request_permission", makeParams(
+		"s-ro",
+		"read question_handler.go",
+		"read",
+		map[string]any{"path": "internal/question_handler.go"},
+	))
+	if err != nil || res.(map[string]any)["outcome"].(map[string]any)["optionId"] != "allow_once" {
+		t.Fatalf("expected readonly-auto to allow read on question_handler.go, got res=%+v err=%v", res, err)
+	}
+
+	res, err = drv.handleServerRequest(context.Background(), "session/request_permission", makeParams(
+		"s-ro",
+		`git commit -m "fix interactive question"`,
+		"execute",
+		map[string]any{"command": `git commit -m "fix interactive question"`},
+	))
+	if err != nil || res.(map[string]any)["outcome"].(map[string]any)["optionId"] != "reject_once" {
+		t.Fatalf("expected readonly-auto to reject mutating git commit mentioning question without blocking, got res=%+v err=%v", res, err)
+	}
+
+	cbMu.Lock()
+	if len(requested) != 0 {
+		t.Fatalf("expected zero blocking interactions for non-question tool calls, got %+v", requested)
+	}
+	cbMu.Unlock()
+
+	// 3. Genuine interactive questions MUST still block for user input even with autoApproveTools=true or readonly-auto.
+	realQuestions := []struct {
+		name      string
+		sessionID string
+		title     string
+		kind      string
+		rawInput  map[string]any
+	}{
+		{
+			name:      "questions array in workspace-write",
+			sessionID: "s-ww",
+			title:     "Clarification",
+			kind:      "other",
+			rawInput:  map[string]any{"questions": []map[string]any{{"question": "Which branch?"}}},
+		},
+		{
+			name:      "exact title ask_question with empty kind in workspace-write",
+			sessionID: "s-ww",
+			title:     "ask_question",
+			kind:      "",
+			rawInput:  map[string]any{},
+		},
+		{
+			name:      "ask_user_question kind in readonly-auto",
+			sessionID: "s-ro",
+			title:     "Ask User Question",
+			kind:      "ask_user_question",
+			rawInput:  map[string]any{"question": "Confirm scope?"},
+		},
+	}
+	for _, tc := range realQuestions {
+		t.Run(tc.name, func(t *testing.T) {
+			qCtx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = drv.handleServerRequest(qCtx, "session/request_permission", makeParams(tc.sessionID, tc.title, tc.kind, tc.rawInput))
+			}()
+			select {
+			case item := <-requestedCh:
+				cancel()
+				<-done
+				if item.Kind != "question" {
+					t.Fatalf("expected PendingInteraction kind=question, got %+v", item)
+				}
+			case <-time.After(2 * time.Second):
+				cancel()
+				<-done
+				t.Fatalf("timed out waiting for genuine interactive question %q to block", tc.name)
+			}
+		})
+	}
+}
