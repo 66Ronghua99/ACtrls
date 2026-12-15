@@ -2,9 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Bot, FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut } from "lucide-react";
 import {
   ACtrlsClient,
+  EventSessionQueueUpdated,
   VaultKeyManager,
   type MachineInfo,
   type MachineSkillsStatusResponse,
+  type SessionQueueUpdatedEvent,
   type SessionReboundEvent,
   type SessionSummary,
 } from "@actrls/protocol";
@@ -15,6 +17,7 @@ import { SettingsModal, type SettingsSection } from "./components/SettingsModal.
 import { DesktopWorkbench } from "./components/DesktopWorkbench.js";
 import { GlobalMachineSelector } from "./components/GlobalMachineSelector.js";
 import { hasFleetUpdateAvailable } from "./utils/systemUpdates.js";
+import { patchSessionsQueueCount } from "./utils/promptQueue.js";
 import { InboxView } from "./views/InboxView.js";
 import { WorkspaceView } from "./views/WorkspaceView.js";
 import { ProjectDetailView } from "./views/ProjectDetailView.js";
@@ -364,6 +367,36 @@ export function App() {
     []
   );
 
+  const applySessionQueueUpdatedEvent = useCallback(
+    (frameMachineId: string | undefined, payload: unknown) => {
+      if (!payload || typeof payload !== "object") return;
+      const ev = payload as Partial<SessionQueueUpdatedEvent>;
+      const targetMachineId =
+        typeof ev.machine_id === "string" && ev.machine_id ? ev.machine_id : frameMachineId;
+      if (
+        !targetMachineId ||
+        typeof ev.agent_type !== "string" ||
+        !ev.agent_type ||
+        typeof ev.session_id !== "string" ||
+        !ev.session_id
+      ) {
+        return;
+      }
+      const nextCount = Array.isArray(ev.queued_prompts) ? ev.queued_prompts.length : 0;
+      setSessionsByMachine((prev) => patchSessionsQueueCount(prev, frameMachineId, payload));
+      setFallbackActiveSession((prev) =>
+        prev &&
+        prev.machine_id === targetMachineId &&
+        prev.agent_type === ev.agent_type &&
+        prev.session_id === ev.session_id &&
+        (prev.queued_prompt_count ?? 0) !== nextCount
+          ? { ...prev, queued_prompt_count: nextCount }
+          : prev
+      );
+    },
+    []
+  );
+
   const handleSessionChanged = useCallback(() => {
     void refreshAll();
   }, [refreshAll]);
@@ -499,6 +532,9 @@ export function App() {
           if (!cameOnline) {
             return;
           }
+        } else if (frame.action === EventSessionQueueUpdated) {
+          applySessionQueueUpdatedEvent(frame.machine_id, frame.payload);
+          return;
         } else if (
           frame.action === "session.live_update" ||
           frame.action === "session.interaction_requested" ||
@@ -574,6 +610,7 @@ export function App() {
     refreshAll,
     scheduleRefresh,
     applySessionUpdatedEvent,
+    applySessionQueueUpdatedEvent,
     applyMachineStatusEvent,
     handleSessionRebound,
   ]);
@@ -1095,6 +1132,9 @@ export function App() {
                 client={client}
                 vault={vault}
                 session={syncedActiveSession}
+                machine={
+                  machines.find((m) => m.machine_id === syncedActiveSession.machine_id) ?? null
+                }
                 pinnedSessions={pinnedSessions}
                 onBack={handleBackFromSession}
                 onSelectSession={(s) => handleSelectSession(s, nav.returnTo)}
