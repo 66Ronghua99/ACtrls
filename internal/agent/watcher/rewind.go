@@ -437,6 +437,9 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 	if busyErr := m.checkSessionIdle(agentType, sessionID, cs); busyErr != nil {
 		return nil, busyErr
 	}
+	if m.isPromptQueueDraining(key) {
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is dispatching a queued prompt"}
+	}
 
 	// 1. Cancel pending ACP rewind (zero-cost undo before sending).
 	if req.CancelPendingRewind {
@@ -446,6 +449,7 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 			}
 		}
 		m.ClearPendingUserMessages(agentType, sessionID)
+		m.clearPromptQueue(ctx, agentType, sessionID)
 		m.recordAudit("rewind_session_cancel", "ok", fmt.Sprintf("agent=%s session=%s", agentType, sessionID))
 		m.NotifySessionStateChanged(ctx, agentType, sessionID)
 		summary := m.buildSummary(cs, nil)
@@ -483,6 +487,7 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 			Kind:        "pre_restore",
 			CreatedAt:   m.now().Unix(),
 		})
+		m.clearPromptQueue(ctx, agentType, sessionID)
 		m.recordAudit("rewind_workspace_undo", "ok", fmt.Sprintf("agent=%s session=%s checkpoint=%s", agentType, sessionID, cpID))
 		summary := m.buildSummary(cs, nil)
 		return &protocol.RewindSessionResponse{
@@ -608,6 +613,7 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 		}
 	}
 
+	m.clearPromptQueue(ctx, agentType, sessionID)
 	m.recordAudit("rewind_session", "ok", fmt.Sprintf("agent=%s session=%s target_seq=%d conv=%v ws=%v pending_rebind=%v",
 		agentType, sessionID, req.TargetSeq, resp.ConversationRewound, resp.WorkspaceRestored, resp.PendingRebind))
 	m.NotifySessionStateChanged(ctx, agentType, sessionID)
@@ -780,6 +786,7 @@ func (m *Manager) executeACPRebindSend(
 		}
 	}
 	m.ClearPendingUserMessages(agentType, oldSessionID)
+	m.clearPromptQueue(ctx, agentType, oldSessionID)
 	rt.CloseSession(ctx, agentType, oldSessionID)
 
 	newCS := m.syntheticCachedSession(newState)
@@ -825,6 +832,9 @@ func (m *Manager) ForkSession(ctx context.Context, req protocol.ForkSessionPaylo
 	}
 	if busyErr := m.checkSessionIdle(agentType, sessionID, cs); busyErr != nil {
 		return nil, busyErr
+	}
+	if m.isPromptQueueDraining(key) {
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is dispatching a queued prompt"}
 	}
 	rt := m.runtimeMgr()
 	if rt == nil || !rt.HasNativeDriver(agentType) {
