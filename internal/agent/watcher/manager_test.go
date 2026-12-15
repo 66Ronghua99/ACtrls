@@ -581,6 +581,7 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 	}
 	rec := &eventRecorder{}
 	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(sessDir, binPath)}, rec.emit)
+	defer mgr.Stop()
 	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
 
 	mgr.scanAll(context.Background(), true)
@@ -612,6 +613,9 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 	waitForCondition(t, 5*time.Second, func() bool {
 		return !mgr.runs.IsRunning(key)
 	}, "managed run to stop after AbortSession")
+	// Drain the managed run's onExit callback (which invokes scanAll) before
+	// mutating cfg.AllowedRoots so it cannot race on cfg or evict the cached session.
+	mgr.bgWG.Wait()
 
 	// Disallowed project root must be rejected even if cached.
 	cfg.AllowedRoots = []string{t.TempDir()}
