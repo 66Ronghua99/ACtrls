@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { AlertTriangle, Check, HelpCircle, Send } from "lucide-react";
-import type { PendingInteraction } from "@actrls/protocol";
+import type { PendingInteraction } from "@hydra/protocol";
 
 export interface InteractionAnswerPayload {
   interaction_id: string;

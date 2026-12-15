@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpCircle, Loader2, RefreshCw, Server } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   FleetUpdateSnapshot,
   MachineInfo,
   NetworkAccelConfigView,
@@ -9,7 +9,7 @@ import type {
   SystemUpdatesResponse,
   UpdateNodeStatus,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import {
   buildSignedFleetUpdateRequest,
   countActiveSessions,
@@ -38,7 +38,7 @@ import {
 export type { ReconnectState, UpdateTab };
 
 export interface SystemUpdatesSectionProps {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machines: MachineInfo[];
   sessions: SessionSummary[];

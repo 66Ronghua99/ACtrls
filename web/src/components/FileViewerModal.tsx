@@ -1,14 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   FileContentResponse,
   FileTreeEntry,
   ParsedFileLink,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { MarkdownContent } from "./MarkdownContent.js";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   machineId: string;
   projectPath: string;
   initialPath?: string;

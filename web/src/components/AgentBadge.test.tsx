@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { MachineInfo, SessionSummary } from "@actrls/protocol";
+import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import { AgentBadge, AgentIcon, StatusDot, StatusIndicator } from "./AgentBadge.js";
 import { DesktopSidebar } from "./DesktopSidebar.js";
 import { PinnedStrip } from "./PinnedStrip.js";
@@ -30,8 +30,8 @@ function makeSession(overrides: Partial<SessionSummary>): SessionSummary {
     machine_id: "m-1",
     agent_type: "codex",
     project_id: "proj-1",
-    project_name: "ACtrls",
-    project_path: "/Users/dev/ACtrls",
+    project_name: "Hydra",
+    project_path: "/Users/dev/Hydra",
     is_git_repo: true,
     session_id: "sess-1",
     title: "Refactor badges",

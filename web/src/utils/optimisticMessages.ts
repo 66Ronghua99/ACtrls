@@ -1,4 +1,4 @@
-import type { ContentMessage } from "@actrls/protocol";
+import type { ContentMessage } from "@hydra/protocol";
 import { fileDraftKey, type ComposerFileDraft } from "./imageAttachment.js";
 
 export interface OptimisticUserMessage {

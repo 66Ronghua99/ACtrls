@@ -10,10 +10,10 @@ import {
   PanelRightOpen,
   X,
 } from "lucide-react";
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 import type { PaneId, WorkbenchPaneState, WorkbenchTab } from "../workbench/types.js";
 
-export const TAB_DRAG_MIME = "application/x-actrls-tab";
+export const TAB_DRAG_MIME = "application/x-hydra-tab";
 export const TAB_OVERFLOW_EPSILON = 1;
 
 export interface TabOverflowState {

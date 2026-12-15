@@ -1,6 +1,6 @@
 import React from "react";
 import { ArrowRight, Clock, GitBranch, Lock } from "lucide-react";
-import type { TaskSummary } from "@actrls/protocol";
+import type { TaskSummary } from "@hydra/protocol";
 import {
   formatWaitingReason,
   statusBadgeClass,

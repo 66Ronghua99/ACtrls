@@ -1,4 +1,4 @@
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 import type {
   ActiveProjectContext,
   PaneId,

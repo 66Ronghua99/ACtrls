@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Plus, Server, Settings, Shield, ShieldOff } from "lucide-react";
-import type { MachineInfo } from "@actrls/protocol";
+import type { MachineInfo } from "@hydra/protocol";
 
 interface Props {
   machines: MachineInfo[];
@@ -117,7 +117,7 @@ export function GlobalMachineSelector({
       : releaseUpdateAvailable
       ? "Settings (System Update available)"
       : showSkillsDot
-      ? "Settings (ACtrls Platform Skills install/update available)"
+      ? "Settings (Hydra Platform Skills install/update available)"
       : "Settings";
 
   const settingsButton = onOpenSettings ? (

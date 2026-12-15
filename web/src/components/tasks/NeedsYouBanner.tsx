@@ -5,7 +5,7 @@ import {
   type TaskAskItem,
   type TaskGroupSummary,
   type TaskSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { statusBadgeClass } from "../TaskDetailDrawer.js";
 import { formatContextChips } from "./tasksUtils.js";
 

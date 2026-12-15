@@ -8,7 +8,7 @@ import {
   ShieldAlert,
   XCircle,
 } from "lucide-react";
-import type { FleetNodeProgress, FleetUpdateSnapshot } from "@actrls/protocol";
+import type { FleetNodeProgress, FleetUpdateSnapshot } from "@hydra/protocol";
 import { isRolloutInProgress } from "../../utils/systemUpdates.js";
 import type { ReconnectState } from "./useHubReconnectMonitor.js";
 

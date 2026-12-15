@@ -1,6 +1,6 @@
 import React from "react";
 import { Pin } from "lucide-react";
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 import { sessionCompositeKey } from "../views/sorting.js";
 import { AgentIcon, shortAgentLabel, StatusDot } from "./AgentBadge.js";
 

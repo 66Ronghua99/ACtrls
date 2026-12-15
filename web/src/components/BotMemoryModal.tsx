@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { BookOpen, Save, X } from "lucide-react";
-import type { ACtrlsClient, BotMemoryResponse, VaultKeyManager } from "@actrls/protocol";
+import type { HydraClient, BotMemoryResponse, VaultKeyManager } from "@hydra/protocol";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machineId: string;
   scopeRoot: string;

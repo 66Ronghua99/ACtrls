@@ -13,17 +13,17 @@ import {
   Trash2,
 } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   AgentSkillsTargetStatus,
   MachineInfo,
   MachineSkillsStatusResponse,
   NetworkAccelConfigView,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { NetworkAccelCard } from "./NetworkAccelCard.js";
 
 export interface MachineSkillsSectionProps {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machine: MachineInfo | null;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
@@ -223,8 +223,8 @@ export function MachineSkillsSection({
         onStatusUpdatedRef.current?.(machine.machine_id, resp.payload);
         setNotice(
           kind === "sync"
-            ? `Synced ${resp.payload.skills.length} ACtrls skills to ${selectedAgents.join(", ")}.`
-            : `Removed ACtrls-managed skill links from ${selectedAgents.join(", ")}.`
+            ? `Synced ${resp.payload.skills.length} Hydra skills to ${selectedAgents.join(", ")}.`
+            : `Removed Hydra-managed skill links from ${selectedAgents.join(", ")}.`
         );
       }
     } catch (e) {
@@ -243,7 +243,7 @@ export function MachineSkillsSection({
             <div className="text-xs font-semibold text-zinc-200">No Machine Selected</div>
             <p className="text-[11.5px] text-zinc-400 leading-relaxed">
               Enroll or select a machine from the top bar to manage its control mode and install
-              ACtrls Platform Skills.
+              Hydra Platform Skills.
             </p>
           </div>
         </div>
@@ -379,7 +379,7 @@ export function MachineSkillsSection({
 
         {!machine.online ? (
           <div className="rounded-xl border border-dashed border-white/[0.08] p-6 text-center text-xs text-zinc-500">
-            Bring <strong>{machine.name}</strong> online to inspect or install ACtrls Platform
+            Bring <strong>{machine.name}</strong> online to inspect or install Hydra Platform
             Skills.
           </div>
         ) : !status ? (
@@ -395,7 +395,7 @@ export function MachineSkillsSection({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
                   <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-                  <span>ACtrls Platform Skills</span>
+                  <span>Hydra Platform Skills</span>
                 </div>
                 <span className="text-[10.5px] font-mono text-zinc-500 truncate">
                   {status.managed_dir} · #{status.bundle_hash.slice(0, 8)}
