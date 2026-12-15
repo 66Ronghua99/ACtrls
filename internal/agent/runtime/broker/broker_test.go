@@ -1854,3 +1854,130 @@ func TestQueryStatusDoesNotDisplaceActiveController(t *testing.T) {
 		t.Fatalf("expected tombstone preserved across QueryStatus, got %d", tombCount)
 	}
 }
+
+type waitAfterWriteClearConn struct {
+	net.Conn
+	waitCh <-chan struct{}
+}
+
+func (c *waitAfterWriteClearConn) SetWriteDeadline(t time.Time) error {
+	err := c.Conn.SetWriteDeadline(t)
+	if t.IsZero() && c.waitCh != nil {
+		select {
+		case <-c.waitCh:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return err
+}
+
+func TestKillAllResponseBeforeDisconnectRace(t *testing.T) {
+	t.Run("response_delivered_before_eof_must_succeed", func(t *testing.T) {
+		for i := 0; i < 32; i++ {
+			c1, c2 := net.Pipe()
+			doneCh := make(chan struct{})
+			wrapped := &waitAfterWriteClearConn{
+				Conn:   c1,
+				waitCh: doneCh,
+			}
+			cli := &Client{
+				conn:        wrapped,
+				pending:     make(map[uint64]chan wireMessage),
+				pendingAcks: make(map[string]uint64),
+				ackWakeCh:   make(chan struct{}, 1),
+				ackStopCh:   make(chan struct{}),
+				ackDoneCh:   make(chan struct{}),
+				done:        doneCh,
+			}
+			cli.nextReq.Store(1)
+			go cli.ackLoop()
+			go cli.readLoop()
+
+			srvErrCh := make(chan error, 1)
+			go func() {
+				defer c2.Close()
+				req, err := readWireFrame(c2)
+				if err != nil {
+					srvErrCh <- err
+					return
+				}
+				if err := writeWireFrame(c2, wireMessage{
+					Type:    msgTypeResp,
+					ReqID:   req.ReqID,
+					Payload: json.RawMessage(`{"ok":true}`),
+				}); err != nil {
+					srvErrCh <- err
+					return
+				}
+				// Immediately close the peer connection right after sending the response
+				// (mirroring broker.kill_all with stop_broker=true).
+				srvErrCh <- nil
+			}()
+
+			if err := cli.KillAll(context.Background(), true); err != nil {
+				_ = cli.Close()
+				t.Fatalf("iter %d: KillAll failed despite valid response before EOF: %v", i, err)
+			}
+			if err := <-srvErrCh; err != nil {
+				_ = cli.Close()
+				t.Fatalf("iter %d: mock server error: %v", i, err)
+			}
+			_ = cli.Close()
+		}
+	})
+
+	t.Run("disconnect_without_response_still_errors", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		cli := &Client{
+			conn:        c1,
+			pending:     make(map[uint64]chan wireMessage),
+			pendingAcks: make(map[string]uint64),
+			ackWakeCh:   make(chan struct{}, 1),
+			ackStopCh:   make(chan struct{}),
+			ackDoneCh:   make(chan struct{}),
+			done:        make(chan struct{}),
+		}
+		cli.nextReq.Store(1)
+		go cli.ackLoop()
+		go cli.readLoop()
+
+		go func() {
+			_, _ = readWireFrame(c2)
+			_ = c2.Close()
+		}()
+
+		err := cli.KillAll(context.Background(), true)
+		_ = cli.Close()
+		if err == nil || !strings.Contains(err.Error(), "broker connection closed during broker.kill_all") {
+			t.Fatalf("expected connection-closed error when server drops before replying, got %v", err)
+		}
+	})
+
+	t.Run("uds_server_kill_all_stop_broker_repeated", func(t *testing.T) {
+		for i := 0; i < 16; i++ {
+			root := makeShortTempDir(t)
+			cfgDir := filepath.Join(root, "cfg")
+			_, sockPath, doneCh, getErr := startTestServer(t, Options{ConfigDir: cfgDir})
+
+			c, _, err := Dial(context.Background(), sockPath, ClientHandlers{})
+			if err != nil {
+				t.Fatalf("iter %d: Dial: %v", i, err)
+			}
+			if err := c.KillAll(context.Background(), true); err != nil {
+				_ = c.Close()
+				t.Fatalf("iter %d: KillAll(stopBroker=true): %v", i, err)
+			}
+			select {
+			case <-doneCh:
+				if err := getErr(); err != nil {
+					_ = c.Close()
+					t.Fatalf("iter %d: broker Serve error: %v", i, err)
+				}
+			case <-time.After(5 * time.Second):
+				_ = c.Close()
+				t.Fatalf("iter %d: timed out waiting for broker shutdown", i)
+			}
+			_ = c.Close()
+		}
+	})
+}

@@ -520,6 +520,10 @@ func (c *Client) call(ctx context.Context, msgType string, payload any, out any)
 		return err
 	}
 
+	// Wait on ch directly instead of racing against c.done: readLoop always
+	// calls failAllPending() (closing every unanswered pending channel) before
+	// closing c.done, so a response delivered right before EOF (e.g.
+	// broker.kill_all with stop_broker=true) must never be shadowed by c.done.
 	select {
 	case resp, ok := <-ch:
 		if !ok {
@@ -537,9 +541,6 @@ func (c *Client) call(ctx context.Context, msgType string, payload any, out any)
 	case <-ctx.Done():
 		cleanup()
 		return ctx.Err()
-	case <-c.done:
-		cleanup()
-		return fmt.Errorf("broker connection closed during %s", msgType)
 	}
 }
 

@@ -259,6 +259,7 @@ func (s *Server) reapOnce(now time.Time) {
 	s.mu.Lock()
 	if len(s.procs) == 0 {
 		if s.activeConn == nil && !s.zeroProcsSince.IsZero() && now.Sub(s.zeroProcsSince) >= s.opts.IdleExitTTL {
+			s.stopped = true
 			shouldIdleExit = true
 		}
 	} else if s.activeConn == nil && !s.disconnectedAt.IsZero() && now.Sub(s.disconnectedAt) >= s.opts.OrphanEvictTTL {
@@ -394,6 +395,14 @@ drained:
 	for _, ev := range undelivered {
 		ev.onUndelivered()
 	}
+}
+
+func (sc *serverConn) closeWrite() {
+	sc.writeMu.Lock()
+	if cw, ok := sc.conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	sc.writeMu.Unlock()
 }
 
 func (sc *serverConn) writeSync(msg wireMessage) error {
@@ -785,6 +794,7 @@ func (s *Server) dispatchMessage(sc *serverConn, msg wireMessage) bool {
 			s.terminateAllProcs(context.Background())
 			_ = sc.writeResp(reqID, map[string]bool{"ok": true}, nil)
 			if stopBroker {
+				sc.closeWrite()
 				s.triggerStop()
 			}
 		}(msg.ReqID, req.StopBroker)
