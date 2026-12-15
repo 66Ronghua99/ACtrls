@@ -113,6 +113,16 @@ type nativeSessionError struct {
 	baselineUserSeq   int64
 }
 
+type pendingUserMessage struct {
+	id            string
+	markdown      string
+	timestamp     int64
+	createdAt     time.Time
+	baseUserCount int
+	expectedSeq   int64
+	nonNative     bool
+}
+
 // Manager discovers CLI agent sessions, watches transcript roots, correlates local tmux panes,
 // tracks server-aware unread/presence state, and coordinates native interactive & fallback runs.
 type Manager struct {
@@ -152,6 +162,7 @@ type Manager struct {
 	nativeErrors       map[string]nativeSessionError
 	childAutomated     map[string]bool      // key: agent:sessionID spawned under an active managed runtime turn
 	recentRuntimePaths map[string]time.Time // clean projectPath -> last time a native/managed session was running there
+	pendingUserMsgs    map[string][]pendingUserMessage
 
 	pendingMu      sync.Mutex
 	pendingCreates []*pendingCreate
@@ -217,6 +228,7 @@ func NewManager(
 		nativeErrors:       make(map[string]nativeSessionError),
 		childAutomated:     make(map[string]bool),
 		recentRuntimePaths: make(map[string]time.Time),
+		pendingUserMsgs:    make(map[string][]pendingUserMessage),
 		baseCtx:            baseCtx,
 		baseCancel:         baseCancel,
 		graces:             make(map[string]*activeGrace),
@@ -1577,7 +1589,36 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				m.cancelGraceTimer(key)
 			}
 
+			var pendingDiskUserCount int
+			var pendingHasDiskMsgs bool
+			var pendingMergedUserSeq int64
+			checkPending := m.hasPendingUserMessages(key)
+			if checkPending {
+				var prefixLen, prefixUserCount int
+				if st.HistoryPrefixJSON != "" {
+					prefix := parseHistoryPrefix(st.HistoryPrefixJSON)
+					prefixLen = len(prefix)
+					prefixUserCount = countUserMessages(prefix)
+				}
+				if len(rec.Messages) > 0 {
+					pendingHasDiskMsgs = true
+					pendingDiskUserCount = prefixUserCount + countUserMessages(rec.Messages)
+				} else if rec.LatestUserSeq > 0 {
+					pendingMergedUserSeq = int64(prefixLen) + rec.LatestUserSeq
+				}
+			}
+
 			m.mu.Lock()
+			pendingEvicted := false
+			if checkPending {
+				pendingEvicted = m.reconcilePendingUserMessagesLocked(
+					key,
+					pendingDiskUserCount,
+					pendingHasDiskMsgs,
+					pendingMergedUserSeq,
+					m.now(),
+				)
+			}
 			prev, hadPrev := m.sessions[key]
 			evaluatedSeq := prev.evaluatedSeq
 			evaluatedHash := prev.evaluatedHash
@@ -1622,7 +1663,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				modeChanged := hadPrev && (prev.mode != mode || prev.paneID != cs.paneID)
 				userChanged := hadPrev && prev.rec.LatestUserSeq != rec.LatestUserSeq
 				hashChanged := hadPrev && prev.contentHash != st.LastContentHash
-				if hasNewContent || statusChanged || errChanged || unreadChanged || modeChanged || userChanged || hashChanged {
+				if hasNewContent || statusChanged || errChanged || unreadChanged || modeChanged || userChanged || hashChanged || pendingEvicted {
 					m.emitSessionUpdated(ctx, cs, &st)
 				}
 				if shouldEvaluateTurn {
@@ -1653,6 +1694,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 		delete(m.staleRunning, key)
 		delete(m.nativeErrors, key)
 		delete(m.childAutomated, key)
+		delete(m.pendingUserMsgs, key)
 		prunedKeys = append(prunedKeys, key)
 	}
 	m.mu.Unlock()
@@ -2072,6 +2114,11 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		agentMode = st.AgentMode
 	}
 	key := m.runs.Key(cs.rec.AgentType, cs.rec.SessionID)
+	if st == nil || st.PendingRewindBeforeSeq <= 0 {
+		if pendingSeq := m.effectivePendingUserSeq(key); pendingSeq > lastUser {
+			lastUser = pendingSeq
+		}
+	}
 	isBot := m.isBotSession(cs.rec.AgentType, cs.rec.SessionID)
 	effectiveAutomated := (cs.rec.IsAutomated || m.isChildAutomated(key)) && !everRemote
 	status := cs.rec.Status
@@ -2388,6 +2435,9 @@ func (m *Manager) ReadMessages(ctx context.Context, agentType, sessionID string,
 	msgs, err := m.readFullDisplayMessages(agentType, sessionID, cs, st, true)
 	if err != nil {
 		return nil, err
+	}
+	if st == nil || st.PendingRewindBeforeSeq <= 0 {
+		msgs = m.overlayPendingUserMessages(m.runs.Key(agentType, sessionID), msgs)
 	}
 	if beforeSeq > 0 {
 		filtered := make([]protocol.ContentMessage, 0, len(msgs))
@@ -2779,10 +2829,28 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 		return m.executeACPRebindSend(ctx, agentType, sessionID, cs, st, text, attachments, patch)
 	}
 
-	// Compute next user message seq for pre-turn workspace checkpoint anchoring.
+	// Compute next user message seq for pre-turn workspace checkpoint anchoring
+	// and baseline user message count for transient pending overlay reconciliation.
 	var nextUserSeq int64 = 1
-	if curMsgs, err := m.readFullDisplayMessages(agentType, sessionID, cs, st, true); err == nil && len(curMsgs) > 0 {
-		nextUserSeq = curMsgs[len(curMsgs)-1].Seq + 1
+	var curUserCount int
+	var curLastSeq int64
+	if curMsgs, err := m.readFullDisplayMessages(agentType, sessionID, cs, st, true); err == nil {
+		curUserCount = countUserMessages(curMsgs)
+		if len(curMsgs) > 0 {
+			curLastSeq = curMsgs[len(curMsgs)-1].Seq
+			nextUserSeq = curLastSeq + 1
+		}
+	}
+	if curLastSeq == 0 {
+		if st != nil {
+			var prefixLen int64
+			if st.HistoryPrefixJSON != "" {
+				prefixLen = int64(len(parseHistoryPrefix(st.HistoryPrefixJSON)))
+			}
+			curLastSeq = prefixLen + max(st.LastUserSeq, st.LastContentSeq)
+		} else {
+			curLastSeq = max(cs.rec.LatestUserSeq, cs.rec.LatestAssistantSeq)
+		}
 	}
 
 	if cs.mode == "local_tmux" && cs.paneID != "" && m.tmux != nil {
@@ -2809,11 +2877,14 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 				}
 				m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
 				m.cancelGraceTimer(key)
+				pendingID := m.enqueuePendingUserMessage(key, formatPendingUserMarkdown(text, 0, nil), curUserCount, curLastSeq, true)
 				if err := m.tmux.SendPrompt(ctx, cs.paneID, text); err != nil {
+					m.removePendingUserMessage(key, pendingID)
 					return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 				}
 				m.clearStaleRunning(key)
 				m.ClearNativeTurnError(agentType, sessionID)
+				m.emitSessionUpdated(ctx, cs, nil)
 				return &protocol.SendPromptResponse{OK: true}, nil
 			}
 			m.clearStaleTmuxPane(key, cs.paneID)
@@ -2826,6 +2897,7 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
+		pendingMarkdown := formatPendingUserMarkdown(text, len(input.Images), input.Files)
 		// If this is the first prompt on a mid-history ACP fork, inject its seeded context once.
 		clearSeed := false
 		if st != nil && st.PendingContextSeed {
@@ -2840,7 +2912,12 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 		}
 		cpID := m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
 		m.cancelGraceTimer(key)
+		pendingID := m.enqueuePendingUserMessage(key, pendingMarkdown, curUserCount, curLastSeq, false)
 		if rpcErr := rt.SendPrompt(ctx, agentType, sessionID, cs.rec.ProjectPath, input, patch); rpcErr != nil {
+			m.removePendingUserMessage(key, pendingID)
+			if rpcErr.Code != protocol.ErrBadRequest {
+				m.NotifySessionStateChanged(ctx, agentType, sessionID)
+			}
 			if cpID != "" && m.state != nil {
 				if pruned, _ := m.state.PruneCheckpointsFromSeq(agentType, sessionID, nextUserSeq); len(pruned) > 0 {
 					if cpMgr := m.checkpointMgr(); cpMgr != nil {
@@ -2883,12 +2960,17 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 	}
 	m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
 	m.cancelGraceTimer(key)
+	pendingID := m.enqueuePendingUserMessage(key, formatPendingUserMarkdown(text, 0, nil), curUserCount, curLastSeq, true)
 	if rpcErr := m.startManagedRun(key, cmd, func(_ error) {
 		if m.isStopping() || runCtx.Err() != nil {
 			return
 		}
 		m.scanAll(runCtx, false)
+		if !m.isSessionRunning(agentType, sessionID) && m.ClearPendingUserMessages(agentType, sessionID) {
+			m.NotifySessionStateChanged(runCtx, agentType, sessionID)
+		}
 	}); rpcErr != nil {
+		m.removePendingUserMessage(key, pendingID)
 		return nil, rpcErr
 	}
 
@@ -2965,6 +3047,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
+		pendingMarkdown := formatPendingUserMarkdown(text, len(input.Images), input.Files)
 		sessionID, cfgState, rpcErr := rt.CreateSession(ctx, agentType, canonicalPath, input, patch)
 		if rpcErr != nil {
 			return nil, rpcErr
@@ -2975,7 +3058,8 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 		if m.state != nil {
 			_ = m.state.MarkCreatedRemotely(agentType, sessionID)
 		}
-		nowUnix := m.now().Unix()
+		now := m.now()
+		nowUnix := now.Unix()
 		rec := adapters.SessionRecord{
 			AgentType:   agentType,
 			SessionID:   sessionID,
@@ -2990,9 +3074,29 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 			createdRemotely: true,
 		}
 		key := m.runs.Key(agentType, sessionID)
+		var pendingID string
+		if strings.TrimSpace(pendingMarkdown) != "" {
+			pendingID = "pum-" + uuid.NewString()
+		}
 		m.mu.Lock()
 		m.sessions[key] = cs
+		if pendingID != "" {
+			m.pendingUserMsgs[key] = append(m.pendingUserMsgs[key], pendingUserMessage{
+				id:            pendingID,
+				markdown:      pendingMarkdown,
+				timestamp:     nowUnix,
+				createdAt:     now,
+				baseUserCount: 0,
+				expectedSeq:   1,
+				nonNative:     false,
+			})
+		}
 		m.mu.Unlock()
+		// Re-check runtime status after registration so a turn that terminated or
+		// crashed concurrently with registration cannot leave an orphaned native pending entry.
+		if pendingID != "" && !rt.IsSessionBusy(agentType, sessionID) {
+			m.removePendingUserMessage(key, pendingID)
+		}
 
 		summary := m.buildSummary(cs, nil)
 		if cfgState != nil {
@@ -3075,6 +3179,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 
 func (m *Manager) AbortSession(ctx context.Context, agentType, sessionID string) *protocol.RPCError {
 	m.ClearNativeTurnError(agentType, sessionID)
+	hadPending := m.ClearPendingUserMessages(agentType, sessionID)
 	if rt := m.runtimeMgr(); rt != nil && rt.IsSessionBusy(agentType, sessionID) {
 		return rt.CancelTurn(ctx, agentType, sessionID)
 	}
@@ -3094,6 +3199,9 @@ func (m *Manager) AbortSession(ctx context.Context, agentType, sessionID string)
 		if matched {
 			if err := m.tmux.SendQuickKey(ctx, cs.paneID, "C-c"); err != nil {
 				return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+			}
+			if hadPending {
+				m.NotifySessionStateChanged(ctx, agentType, sessionID)
 			}
 			return nil
 		}

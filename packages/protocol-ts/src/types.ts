@@ -244,6 +244,7 @@ export interface ContentMessage {
   origin: "local" | "remote";
   turn_id?: string;
   has_checkpoint?: boolean;
+  pending?: boolean;
 }
 
 export interface CheckpointFileChange {

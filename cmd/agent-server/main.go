@@ -332,7 +332,8 @@ func runServe(args []string) {
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
 	}
-	rtMgr := runtime.NewManager(cfg, st, rtDrivers, runtime.ManagerCallbacks{
+	var rtMgr *runtime.Manager
+	rtMgr = runtime.NewManager(cfg, st, rtDrivers, runtime.ManagerCallbacks{
 		OnSessionUpdated: func(evCtx context.Context, agentType, sessionID string) {
 			mgr.NotifySessionStateChanged(evCtx, agentType, sessionID)
 		},
@@ -352,6 +353,9 @@ func runServe(args []string) {
 				mgr.ClearNativeTurnError(agentType, sessionID)
 			}
 			mgr.TriggerScan(evCtx)
+			if rtMgr == nil || !rtMgr.IsSessionBusy(agentType, sessionID) {
+				mgr.ClearPendingUserMessages(agentType, sessionID)
+			}
 		},
 		Audit:                   g.RecordAudit,
 		LookupSessionMeta:       mgr.LookupSessionMeta,

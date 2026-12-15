@@ -440,6 +440,7 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 				return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 			}
 		}
+		m.ClearPendingUserMessages(agentType, sessionID)
 		m.recordAudit("rewind_session_cancel", "ok", fmt.Sprintf("agent=%s session=%s", agentType, sessionID))
 		m.NotifySessionStateChanged(ctx, agentType, sessionID)
 		summary := m.buildSummary(cs, nil)
@@ -581,6 +582,7 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 				}
 				_ = m.state.ResetCursorsAfterRewind(agentType, sessionID, lastContentSeq, lastAssistantMD, lastUserSeq)
 			}
+			m.ClearPendingUserMessages(agentType, sessionID)
 			m.scanAll(ctx, false)
 			resp.ConversationRewound = true
 			resp.PendingRebind = false
@@ -594,6 +596,7 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 				rollbackWorkspaceOnErr()
 				return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 			}
+			m.ClearPendingUserMessages(agentType, sessionID)
 			resp.ConversationRewound = true
 			resp.PendingRebind = true
 			resp.RestoredPromptText = targetMsg.Markdown
@@ -672,6 +675,7 @@ func (m *Manager) executeACPRebindSend(
 		rt.CloseSession(ctx, agentType, newSessionID)
 		return nil, rpcErr
 	}
+	pendingMarkdown := formatPendingUserMarkdown(text, len(input.Images), input.Files)
 
 	envelope := buildRebindContextEnvelope(prefixMsgs)
 	if envelope != "" {
@@ -740,10 +744,15 @@ func (m *Manager) executeACPRebindSend(
 	}
 
 	// Capture pre-turn workspace checkpoint for S2's new user turn.
-	nextUserSeq := int64(len(prefixMsgs)) + 1
+	baseLastSeq := int64(len(prefixMsgs))
+	nextUserSeq := baseLastSeq + 1
 	_ = m.capturePreTurnCheckpoint(ctx, agentType, newSessionID, cs.rec.ProjectPath, nextUserSeq)
 
+	newKey := m.runs.Key(agentType, newSessionID)
+	pendingID := m.enqueuePendingUserMessage(newKey, pendingMarkdown, countUserMessages(prefixMsgs), baseLastSeq, false)
+
 	if rpcErr := rt.SendPrompt(ctx, agentType, newSessionID, cs.rec.ProjectPath, input, effectivePatch); rpcErr != nil {
+		m.removePendingUserMessage(newKey, pendingID)
 		if m.state != nil {
 			if deletedIDs, _ := m.state.DeleteSessionCheckpoints(agentType, newSessionID); len(deletedIDs) > 0 {
 				if cpMgr := m.checkpointMgr(); cpMgr != nil {
@@ -765,13 +774,14 @@ func (m *Manager) executeACPRebindSend(
 			}
 		}
 	}
+	m.ClearPendingUserMessages(agentType, oldSessionID)
 	rt.CloseSession(ctx, agentType, oldSessionID)
 
 	newCS := m.syntheticCachedSession(newState)
 	newCS.rec.Status = "running"
 	newCS.rec.UpdatedAt = m.now().Unix()
 	m.mu.Lock()
-	m.sessions[m.runs.Key(agentType, newSessionID)] = newCS
+	m.sessions[newKey] = newCS
 	m.mu.Unlock()
 
 	summary := m.buildSummary(newCS, &newState)
