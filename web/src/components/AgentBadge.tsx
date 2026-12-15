@@ -4,29 +4,32 @@ import type { SessionSummary } from "@hydra/protocol";
 const AGENT_STYLES: Record<string, { label: string; icon: string; badge: string }> = {
   codex: {
     label: "codex",
-    icon: "text-zinc-200",
-    badge: "bg-zinc-500/12 text-zinc-300 border-zinc-400/20",
+    icon: "text-fg-secondary",
+    badge: "bg-elevated text-fg-secondary border-line",
   },
   agy: {
     label: "agy",
-    icon: "text-violet-400",
-    badge: "bg-violet-500/12 text-violet-300 border-violet-400/20",
+    icon: "text-violet-600 dark:text-violet-400",
+    badge:
+      "bg-violet-500/12 text-violet-700 dark:text-violet-300 border-violet-500/25 dark:border-violet-400/20",
   },
   "kimi-code": {
     label: "kimi",
-    icon: "text-indigo-400",
-    badge: "bg-indigo-500/12 text-indigo-300 border-indigo-400/20",
+    icon: "text-indigo-600 dark:text-indigo-400",
+    badge:
+      "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/25 dark:border-indigo-400/20",
   },
   omp: {
     label: "omp",
-    icon: "text-teal-400",
-    badge: "bg-teal-500/12 text-teal-300 border-teal-400/20",
+    icon: "text-teal-600 dark:text-teal-400",
+    badge:
+      "bg-teal-500/12 text-teal-700 dark:text-teal-300 border-teal-500/25 dark:border-teal-400/20",
   },
 };
 
 const FALLBACK_AGENT = {
-  icon: "text-slate-400",
-  badge: "bg-white/[0.06] text-zinc-300 border-white/[0.08]",
+  icon: "text-fg-muted",
+  badge: "bg-hover text-fg-secondary border-line",
 };
 
 const ICON_SIZE_CLASSES = {
@@ -204,16 +207,16 @@ export function StatusIndicator({
 }) {
   if (session.status === "waiting_input") {
     return (
-      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-300 shrink-0">
-        <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-warning shrink-0">
+        <span className="h-1.5 w-1.5 rounded-full bg-warning-solid animate-pulse" />
         <span>Input</span>
       </span>
     );
   }
   if (session.status === "running") {
     return (
-      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-sky-300 shrink-0">
-        <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-info shrink-0">
+        <span className="h-1.5 w-1.5 rounded-full bg-info-solid animate-pulse" />
         <span>Running</span>
       </span>
     );
@@ -222,25 +225,25 @@ export function StatusIndicator({
     return (
       <span
         title={session.last_error || "Session interrupted by error"}
-        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-rose-300 shrink-0"
+        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-danger shrink-0"
       >
-        <span className="h-1.5 w-1.5 rounded-full bg-rose-400" />
+        <span className="h-1.5 w-1.5 rounded-full bg-danger-solid" />
         <span>Error</span>
       </span>
     );
   }
   if (session.has_unread) {
     return (
-      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-300 shrink-0">
-        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-success shrink-0">
+        <span className="h-1.5 w-1.5 rounded-full bg-success-solid" />
         <span>Unread</span>
       </span>
     );
   }
   if (!showIdle) return null;
   return (
-    <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-500 shrink-0">
-      <span className="h-1.5 w-1.5 rounded-full bg-zinc-600" />
+    <span className="inline-flex items-center gap-1.5 text-[11px] text-fg-muted shrink-0">
+      <span className="h-1.5 w-1.5 rounded-full bg-fg-faint" />
       <span>Idle</span>
     </span>
   );
@@ -252,21 +255,21 @@ export function StatusDot({
   session: Pick<SessionSummary, "status" | "has_unread" | "last_error">;
 }) {
   if (session.status === "waiting_input") {
-    return <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />;
+    return <span className="h-1.5 w-1.5 rounded-full bg-warning-solid animate-pulse shrink-0" />;
   }
   if (session.status === "running") {
-    return <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse shrink-0" />;
+    return <span className="h-1.5 w-1.5 rounded-full bg-info-solid animate-pulse shrink-0" />;
   }
   if (session.status === "error") {
     return (
       <span
         title={session.last_error || "Session interrupted by error"}
-        className="h-1.5 w-1.5 rounded-full bg-rose-400 shrink-0"
+        className="h-1.5 w-1.5 rounded-full bg-danger-solid shrink-0"
       />
     );
   }
   if (session.has_unread) {
-    return <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0" />;
+    return <span className="h-1.5 w-1.5 rounded-full bg-success-solid shrink-0" />;
   }
-  return <span className="h-1.5 w-1.5 rounded-full bg-zinc-600 shrink-0" />;
+  return <span className="h-1.5 w-1.5 rounded-full bg-fg-faint shrink-0" />;
 }

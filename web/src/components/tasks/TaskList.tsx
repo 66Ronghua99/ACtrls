@@ -1,12 +1,12 @@
 import React, { useState } from "react";
 import { ArrowRight, ChevronDown, ChevronRight, Clock, GitBranch, Lock } from "lucide-react";
 import type { TaskSummary } from "@hydra/protocol";
+import { formatWaitingReason } from "../TaskDetailDrawer.js";
 import {
-  formatWaitingReason,
+  groupTasksByRoot,
   statusBadgeClass,
   waitingReasonBadgeClass,
-} from "../TaskDetailDrawer.js";
-import { groupTasksByRoot } from "./tasksUtils.js";
+} from "./tasksUtils.js";
 
 export function WaitingReasonPill({ task }: { task: TaskSummary }) {
   if (task.status !== "ready") return null;
@@ -43,27 +43,27 @@ export function TaskRow({ task: t, onSelectTask }: TaskRowProps) {
       type="button"
       onClick={() => onSelectTask(t.id)}
       title={rowTooltip}
-      className="w-full flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#13161F] hover:bg-white/[0.05] px-2.5 py-1.5 text-left transition"
+      className="w-full flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-surface hover:bg-hover px-2.5 py-1.5 text-left transition"
     >
       <div className="min-w-0 flex-1 flex items-center gap-2">
-        <span className="shrink-0 rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+        <span className="shrink-0 rounded bg-accent-subtle px-1.5 py-0.5 font-mono text-[10px] text-accent-text">
           {t.type}
         </span>
         <span
           title={rowTooltip}
-          className="text-xs font-medium text-zinc-100 truncate flex-1 min-w-0"
+          className="text-xs font-medium text-fg truncate flex-1 min-w-0"
         >
           {t.title}
         </span>
         {(botId || t.branch_name) && (
-          <span className="hidden sm:inline-flex items-center gap-2 shrink-0 text-[10.5px] text-zinc-400">
+          <span className="hidden sm:inline-flex items-center gap-2 shrink-0 text-[10.5px] text-fg-muted">
             {botId && (
-              <span className="font-mono text-zinc-400 truncate max-w-[110px]">@{botId}</span>
+              <span className="font-mono text-fg-muted truncate max-w-[110px]">@{botId}</span>
             )}
             {t.branch_name && (
               <span
                 title={t.branch_name}
-                className="inline-flex items-center gap-1 font-mono text-sky-300/90 max-w-[140px]"
+                className="inline-flex items-center gap-1 font-mono text-info max-w-[140px]"
               >
                 <GitBranch className="h-2.5 w-2.5 shrink-0" />
                 <span className="truncate">{t.branch_name}</span>
@@ -75,7 +75,7 @@ export function TaskRow({ task: t, onSelectTask }: TaskRowProps) {
       <div className="flex items-center justify-end gap-1.5 shrink-0">
         <WaitingReasonPill task={t} />
         {(t.open_ask_count ?? 0) > 0 && (
-          <span className="rounded-full bg-amber-500/20 border border-amber-500/35 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+          <span className="rounded-full bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] font-semibold text-warning">
             Needs You
           </span>
         )}
@@ -117,7 +117,7 @@ export function TaskChainRow({
   return (
     <div
       data-testid={`task-chain-${rootId}`}
-      className="rounded-lg border border-white/[0.08] bg-[#10131C]"
+      className="rounded-lg border border-line bg-surface-subtle"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
         <div className="min-w-0 flex-1 flex items-center gap-1.5">
@@ -126,7 +126,7 @@ export function TaskChainRow({
             aria-expanded={expanded}
             aria-label={expanded ? `Collapse chain ${head.title}` : `Expand chain ${head.title}`}
             onClick={onToggleExpand}
-            className="h-5 w-5 inline-flex items-center justify-center rounded text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200 shrink-0"
+            className="h-5 w-5 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg shrink-0"
           >
             {expanded ? (
               <ChevronDown className="h-3.5 w-3.5" />
@@ -140,7 +140,7 @@ export function TaskChainRow({
             title={`[${rootId}] ${head.title} (${items.length} steps)`}
             className="min-w-0 flex-1 text-left"
           >
-            <span className="block text-xs font-medium text-zinc-100 truncate hover:text-indigo-200 transition">
+            <span className="block text-xs font-medium text-fg truncate hover:text-accent-text transition">
               {head.title}
             </span>
           </button>
@@ -150,19 +150,19 @@ export function TaskChainRow({
         <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
           {waitingStep && <WaitingReasonPill task={waitingStep} />}
           {chainHasNeedsYou && (
-            <span className="rounded-full bg-amber-500/20 border border-amber-500/35 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+            <span className="rounded-full bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] font-semibold text-warning">
               Needs You
             </span>
           )}
           {items.map((step, idx) => (
             <React.Fragment key={step.id}>
-              {idx > 0 && <ArrowRight className="h-2.5 w-2.5 text-zinc-600 shrink-0" />}
+              {idx > 0 && <ArrowRight className="h-2.5 w-2.5 text-fg-faint shrink-0" />}
               <button
                 type="button"
                 aria-label={`${step.type}: ${step.title} (${step.status})`}
                 title={`[${step.id}] ${step.title} (${step.status})`}
                 onClick={() => onSelectTask(step.id)}
-                className={`rounded border px-1.5 py-0.5 text-[10px] font-mono transition hover:brightness-110 ${statusBadgeClass(
+                className={`rounded border px-1.5 py-0.5 text-[10px] font-mono transition hover:opacity-90 ${statusBadgeClass(
                   step.status
                 )}`}
               >
@@ -180,7 +180,7 @@ export function TaskChainRow({
 
       {expanded && (
         <div data-testid={`task-chain-steps-${rootId}`} className="px-2 pb-2 pt-0.5">
-          <div className="space-y-1 pl-2 ml-2 border-l border-white/[0.07]">
+          <div className="space-y-1 pl-2 ml-2 border-l border-line">
             {items.map((t) => (
               <TaskRow key={t.id} task={t} onSelectTask={onSelectTask} />
             ))}
@@ -202,9 +202,9 @@ export function TaskList({ tasks, causalMode, onSelectTask }: TaskListProps) {
 
   if (tasks.length === 0) {
     return (
-      <div className="rounded-xl border border-dashed border-white/[0.08] p-8 text-center text-xs text-zinc-500">
+      <div className="rounded-xl border border-dashed border-line p-8 text-center text-xs text-fg-muted">
         No tasks match this filter yet. Click <strong>New Task</strong> or dispatch from any
-        coding session via <code className="font-mono text-zinc-300">hydra task create</code>.
+        coding session via <code className="font-mono text-code-fg bg-code-inline px-1 rounded">hydra task create</code>.
       </div>
     );
   }

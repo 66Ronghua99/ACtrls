@@ -425,23 +425,23 @@ export function NewSessionModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-xs p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="New Session"
     >
       <form
         onSubmit={submit}
-        className="w-full sm:max-w-lg max-h-[92dvh] overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-white/[0.08] bg-[#111318] p-5 space-y-4 shadow-2xl safe-pb"
+        className="w-full sm:max-w-lg max-h-[92dvh] overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-line bg-surface p-5 space-y-4 shadow-2xl safe-pb"
       >
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold tracking-tight text-zinc-100">New Agent Session</h2>
+          <h2 className="text-sm font-semibold tracking-tight text-fg">New Agent Session</h2>
           <button
             type="button"
             disabled={busy}
             onClick={onClose}
             aria-label="Close"
-            className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition"
+            className="rounded-lg p-1.5 text-fg-muted hover:bg-hover hover:text-fg transition"
           >
             <X className="h-4 w-4" />
           </button>
@@ -450,27 +450,27 @@ export function NewSessionModal({
         {err && (
           <div
             role="alert"
-            className="rounded-lg border border-rose-500/30 bg-rose-950/40 px-3 py-2 text-xs text-rose-200"
+            className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger"
           >
             {err}
           </div>
         )}
 
         {!targetMachine ? (
-          <p className="text-xs text-amber-300">
+          <p className="text-xs text-warning">
             {selectedMachine
               ? `${selectedMachine.name} is currently offline. Close this modal and switch to an online machine in the header to start a new session.`
               : "No online machines available. Connect an agent-server before creating a session."}
           </p>
         ) : (
           <>
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#090A0D] px-3 py-2 text-xs">
-              <span className="text-zinc-500">Machine</span>
-              <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200 min-w-0">
-                <span className="h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-surface-subtle px-3 py-2 text-xs">
+              <span className="text-fg-muted">Machine</span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-fg min-w-0">
+                <span className="h-2 w-2 rounded-full bg-success-solid shrink-0" />
                 <span className="truncate">{targetMachine.name}</span>
                 {targetMachine.os && (
-                  <span className="text-[11px] font-normal text-zinc-500 shrink-0">
+                  <span className="text-[11px] font-normal text-fg-muted shrink-0">
                     ({targetMachine.os})
                   </span>
                 )}
@@ -479,11 +479,11 @@ export function NewSessionModal({
 
             <div className="grid grid-cols-2 gap-3">
               <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-zinc-400">CLI Agent</span>
+                <span className="text-[11px] font-medium text-fg-muted">CLI Agent</span>
                 <select
                   value={agent}
                   onChange={(e) => setAgent(e.target.value)}
-                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm font-mono text-zinc-100 focus:border-white/25 focus:outline-none"
+                  className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm font-mono text-fg focus:border-line-strong focus:outline-none"
                 >
                   {SUPPORTED_CLIS.map((cli) => (
                     <option key={cli} value={cli}>
@@ -494,11 +494,11 @@ export function NewSessionModal({
               </label>
 
               <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-zinc-400">Permission</span>
+                <span className="text-[11px] font-medium text-fg-muted">Permission</span>
                 <select
                   value={allowFullAccess ? permMode : "default"}
                   onChange={(e) => setPermMode(e.target.value as "default" | "full-access")}
-                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 focus:border-white/25 focus:outline-none"
+                  className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg focus:border-line-strong focus:outline-none"
                 >
                   <option value="default">Default (Ask to confirm)</option>
                   <option value="full-access" disabled={!allowFullAccess}>
@@ -510,7 +510,7 @@ export function NewSessionModal({
 
             <div className="grid grid-cols-2 gap-3">
               <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-zinc-400">
+                <span className="text-[11px] font-medium text-fg-muted">
                   Model {catalogLoading ? "(loading...)" : ""}
                 </span>
                 <select
@@ -529,7 +529,7 @@ export function NewSessionModal({
                       setEffort("");
                     }
                   }}
-                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-xs text-zinc-100 disabled:opacity-55 focus:border-white/25 focus:outline-none"
+                  className="w-full rounded-lg bg-input border border-line px-3 py-2 text-xs text-fg disabled:opacity-55 focus:border-line-strong focus:outline-none"
                 >
                   <option value="">CLI Default</option>
                   {(catalog?.models ?? []).map((m) => (
@@ -541,12 +541,12 @@ export function NewSessionModal({
               </label>
 
               <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-zinc-400">Reasoning Effort</span>
+                <span className="text-[11px] font-medium text-fg-muted">Reasoning Effort</span>
                 <select
                   value={effort}
                   disabled={catalogLoading || availableEfforts.length === 0}
                   onChange={(e) => setEffort(e.target.value)}
-                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-xs text-zinc-100 disabled:opacity-55 focus:border-white/25 focus:outline-none"
+                  className="w-full rounded-lg bg-input border border-line px-3 py-2 text-xs text-fg disabled:opacity-55 focus:border-line-strong focus:outline-none"
                 >
                   <option value="">Default</option>
                   {availableEfforts.map((eff) => (
@@ -562,7 +562,7 @@ export function NewSessionModal({
               <div className="flex items-center justify-between gap-2">
                 <label
                   htmlFor="hydra-project-path-input"
-                  className="text-[11px] font-medium text-zinc-400"
+                  className="text-[11px] font-medium text-fg-muted"
                 >
                   Project Folder
                 </label>
@@ -572,8 +572,8 @@ export function NewSessionModal({
                   aria-expanded={pickerOpen}
                   className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition ${
                     pickerOpen
-                      ? "border-white/20 bg-white/[0.09] text-zinc-100"
-                      : "border-white/[0.08] bg-white/[0.03] text-zinc-300 hover:bg-white/[0.07] hover:text-zinc-100"
+                      ? "border-line-strong bg-active text-fg"
+                      : "border-line bg-surface-subtle text-fg-secondary hover:bg-hover hover:text-fg"
                   }`}
                 >
                   <FolderOpen className="h-3 w-3" />
@@ -588,7 +588,7 @@ export function NewSessionModal({
                 value={projectPath}
                 onChange={(e) => setProjectPath(e.target.value)}
                 placeholder="/Users/you/path/to/project"
-                className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-xs font-mono text-zinc-100 focus:border-white/25 focus:outline-none"
+                className="w-full rounded-lg bg-input border border-line px-3 py-2 text-xs font-mono text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
               />
               <datalist id="hydra-known-project-paths">
                 {recentPaths.map((p) => (
@@ -609,7 +609,7 @@ export function NewSessionModal({
 
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-zinc-400">Initial Prompt</span>
+                <span className="text-[11px] font-medium text-fg-muted">Initial Prompt</span>
                 <div className="flex items-center gap-1">
                   <input
                     ref={imageInputRef}
@@ -655,7 +655,7 @@ export function NewSessionModal({
                           : "Insert slash command or skill (/)"
                         : "No slash commands reported for this CLI yet"
                     }
-                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] px-2 py-0.5 text-[11px] text-zinc-300 disabled:opacity-40 transition"
+                    className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle hover:bg-hover px-2 py-0.5 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
                   >
                     <Slash className="h-3 w-3" />
                     <span>Cmd</span>
@@ -670,7 +670,7 @@ export function NewSessionModal({
                     }
                     onClick={() => imageInputRef.current?.click()}
                     title={`Attach image (${attachedImages.length}/${MAX_PROMPT_IMAGES})`}
-                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] px-2 py-0.5 text-[11px] text-zinc-300 disabled:opacity-40 transition"
+                    className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle hover:bg-hover px-2 py-0.5 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
                   >
                     {processingImages ? (
                       <Loader2 className="h-3 w-3 animate-spin" />
@@ -703,7 +703,7 @@ export function NewSessionModal({
                         ? `Attach project file (${attachedFiles.length}/${MAX_PROMPT_FILES})`
                         : "Select a project folder first to attach files"
                     }
-                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] px-2 py-0.5 text-[11px] text-zinc-300 disabled:opacity-40 transition"
+                    className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle hover:bg-hover px-2 py-0.5 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
                   >
                     <AtSign className="h-3 w-3" />
                     <span>File</span>
@@ -846,7 +846,7 @@ export function NewSessionModal({
                       ? "Describe the task to start... (/ commands & skills, @ files, paste images)"
                       : "Describe the task to start... (@ for project files, paste images)"
                   }
-                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none"
+                  className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
                 />
               </div>
             </div>
@@ -856,14 +856,14 @@ export function NewSessionModal({
                 type="button"
                 disabled={busy}
                 onClick={onClose}
-                className="rounded-lg px-3 py-2 text-xs text-zinc-400 hover:text-zinc-100 transition"
+                className="rounded-lg px-3 py-2 text-xs text-fg-muted hover:text-fg transition"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={busy || processingImages || !projectPath.trim() || !hasPromptOrAttachments}
-                className="rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-40 px-4 py-2 text-xs font-semibold text-zinc-950 transition"
+                className="rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-4 py-2 text-xs font-semibold text-accent-fg transition"
               >
                 {busy ? "Creating..." : "Create Session"}
               </button>

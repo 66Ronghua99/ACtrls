@@ -104,15 +104,15 @@ export function FileViewerContent({
   const lines = file ? file.content.split("\n") : [];
 
   return (
-    <div className="flex flex-col h-full bg-[#090A0D]">
+    <div className="flex flex-col h-full bg-canvas">
       {/* Compact Read-Only File Sub-Header */}
-      <div className="h-9 shrink-0 flex items-center justify-between gap-2 border-b border-white/[0.06] bg-[#0D0F14]/70 px-3 text-[11px]">
+      <div className="h-9 shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle px-3 text-[11px]">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="font-mono text-zinc-300 truncate" title={filePath}>
+          <span className="font-mono text-fg truncate" title={filePath}>
             {filePath}
           </span>
           {file && (
-            <span className="text-zinc-500 tabular-nums shrink-0">
+            <span className="text-fg-muted tabular-nums shrink-0">
               {lines.length} lines · Read-only
             </span>
           )}
@@ -123,7 +123,7 @@ export function FileViewerContent({
               type="button"
               onClick={() => setMdPreview((p) => !p)}
               title={mdPreview ? "View raw Markdown source" : "Preview rendered Markdown"}
-              className="h-6 inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] px-2 text-[11px] text-zinc-300 hover:text-zinc-100 transition"
+              className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg transition"
             >
               {mdPreview ? <Code2 className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
               <span>{mdPreview ? "Raw" : "Preview"}</span>
@@ -148,9 +148,9 @@ export function FileViewerContent({
                   ? `Attach ${filePath}:L${highlightStart}${highlightEnd && highlightEnd > highlightStart ? `-L${highlightEnd}` : ""} to chat`
                   : `Attach ${filePath} to chat context`
               }
-              className="h-6 inline-flex items-center gap-1 rounded-md border border-sky-500/25 bg-sky-500/10 hover:bg-sky-500/20 px-2 text-[11px] text-sky-300 hover:text-sky-100 transition"
+              className="h-6 inline-flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle hover:bg-surface px-2 text-[11px] text-accent-text transition"
             >
-              {attached ? <Check className="h-3 w-3 text-emerald-400" /> : <Plus className="h-3 w-3" />}
+              {attached ? <Check className="h-3 w-3 text-success" /> : <Plus className="h-3 w-3" />}
               <span>{attached ? "Added" : "Attach"}</span>
             </button>
           )}
@@ -159,9 +159,9 @@ export function FileViewerContent({
               type="button"
               onClick={() => void copyContent()}
               title="Copy file content"
-              className="h-6 inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] px-2 text-[11px] text-zinc-300 hover:text-zinc-100 transition"
+              className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg transition"
             >
-              {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+              {copied ? <Check className="h-3 w-3 text-success" /> : <Copy className="h-3 w-3" />}
               <span>{copied ? "Copied" : "Copy"}</span>
             </button>
           )}
@@ -171,7 +171,7 @@ export function FileViewerContent({
             onClick={() => void loadFile()}
             title="Reload file"
             aria-label="Reload file"
-            className="h-6 w-6 inline-flex items-center justify-center rounded-md border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] text-zinc-400 hover:text-zinc-100 disabled:opacity-40 transition"
+            className="h-6 w-6 inline-flex items-center justify-center rounded-md border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
           >
             <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
           </button>
@@ -184,19 +184,19 @@ export function FileViewerContent({
           <div className="p-4">
             <div
               role="alert"
-              className="rounded-lg border border-amber-500/30 bg-amber-950/30 p-3 text-xs text-amber-200 font-mono"
+              className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning font-mono"
             >
               {err}
             </div>
           </div>
         )}
         {loading && !file && !err && (
-          <p className="p-5 text-xs text-zinc-500">Loading {filePath}...</p>
+          <p className="p-5 text-xs text-fg-muted">Loading {filePath}...</p>
         )}
         {file && (
           <>
             {file.truncated && (
-              <div className="mx-4 mt-3 rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-1.5 text-xs text-amber-200">
+              <div className="mx-4 mt-3 rounded-lg border border-warning-line bg-warning-subtle px-3 py-1.5 text-xs text-warning">
                 File exceeds 1 MiB read-only cap; displaying first 1 MiB.
               </div>
             )}
@@ -209,7 +209,7 @@ export function FileViewerContent({
                 />
               </div>
             ) : (
-              <div className="py-3 font-mono text-xs leading-5">
+              <div className="min-h-full bg-code py-3 font-mono text-xs leading-5">
                 {lines.map((line, i) => {
                   const num = i + 1;
                   const highlighted =
@@ -221,13 +221,13 @@ export function FileViewerContent({
                       key={num}
                       ref={num === highlightStart ? lineRef : undefined}
                       className={`flex gap-4 px-3 ${
-                        highlighted ? "bg-amber-500/15 border-l-2 border-amber-400" : ""
+                        highlighted ? "bg-accent-subtle border-l-2 border-accent" : ""
                       }`}
                     >
-                      <span className="w-10 shrink-0 select-none text-right tabular-nums text-zinc-600">
+                      <span className="w-10 shrink-0 select-none text-right tabular-nums text-fg-faint">
                         {num}
                       </span>
-                      <span className="whitespace-pre-wrap break-all text-zinc-200">
+                      <span className="whitespace-pre-wrap break-all text-code-fg">
                         {line || " "}
                       </span>
                     </div>

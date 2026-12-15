@@ -24,6 +24,14 @@ import type {
   TaskEventItem,
   VaultKeyManager,
 } from "@hydra/protocol";
+import {
+  statusBadgeClass,
+  taskGroupStatusBadgeClass,
+  waitingReasonBadgeClass,
+  type WaitingReasonKind,
+} from "./tasks/tasksUtils.js";
+
+export { statusBadgeClass, taskGroupStatusBadgeClass, waitingReasonBadgeClass };
 
 export function deriveBotSessionStatus(
   runStatus?: string,
@@ -73,48 +81,9 @@ export function canResumeTask(
   );
 }
 
-export function statusBadgeClass(status: string): string {
-  switch (status) {
-    case "completed":
-      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/25";
-    case "running":
-    case "gate_checking":
-      return "bg-sky-500/15 text-sky-300 border-sky-500/25";
-    case "ready":
-      return "bg-indigo-500/15 text-indigo-300 border-indigo-500/25";
-    case "staged":
-      return "bg-zinc-500/15 text-zinc-300 border-zinc-500/25";
-    case "needs_you":
-    case "pending_approval":
-      return "bg-amber-500/15 text-amber-300 border-amber-500/30";
-    case "failed":
-      return "bg-rose-500/15 text-rose-300 border-rose-500/25";
-    case "cancelled":
-      return "bg-zinc-500/15 text-zinc-400 border-zinc-500/25";
-    default:
-      return "bg-white/[0.06] text-zinc-300 border-white/[0.1]";
-  }
-}
-
-export function taskGroupStatusBadgeClass(status: string): string {
-  switch (status) {
-    case "active":
-      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/25";
-    case "paused":
-    case "pending_approval":
-      return "bg-amber-500/15 text-amber-300 border-amber-500/30";
-    case "draft":
-      return "bg-indigo-500/15 text-indigo-300 border-indigo-500/25";
-    case "archived":
-      return "bg-zinc-500/15 text-zinc-400 border-zinc-500/25";
-    default:
-      return "bg-white/[0.06] text-zinc-300 border-white/[0.1]";
-  }
-}
-
 export interface WaitingReasonMeta {
   label: string;
-  kind: "lock" | "deps" | "group" | "other";
+  kind: WaitingReasonKind;
 }
 
 export function formatWaitingReason(reason?: string): WaitingReasonMeta | null {
@@ -145,19 +114,6 @@ export function formatWaitingReason(reason?: string): WaitingReasonMeta | null {
     return { label: "Awaiting group approval", kind: "group" };
   }
   return { label: raw, kind: "other" };
-}
-
-export function waitingReasonBadgeClass(kind: WaitingReasonMeta["kind"]): string {
-  switch (kind) {
-    case "lock":
-      return "bg-amber-500/15 text-amber-300 border-amber-500/30";
-    case "deps":
-      return "bg-violet-500/15 text-violet-300 border-violet-500/30";
-    case "group":
-      return "bg-sky-500/15 text-sky-300 border-sky-500/30";
-    default:
-      return "bg-zinc-500/15 text-zinc-300 border-zinc-500/30";
-  }
 }
 
 export function TaskDetailWaitingCallout({
@@ -202,7 +158,7 @@ export function TaskGroupBadge({ taskGroupId }: { taskGroupId?: string }) {
   return (
     <span
       data-testid="task-group-badge"
-      className="inline-flex items-center gap-1 rounded border border-indigo-500/25 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-300"
+      className="inline-flex items-center gap-1 rounded border border-accent-line bg-accent-subtle px-1.5 py-0.5 font-mono text-[10.5px] text-accent-text"
     >
       <Layers className="h-3 w-3 shrink-0" />
       {taskGroupId}
@@ -213,19 +169,19 @@ export function TaskGroupBadge({ taskGroupId }: { taskGroupId?: string }) {
 function eventIcon(kind: string) {
   switch (kind) {
     case "command":
-      return <Terminal className="h-3.5 w-3.5 text-sky-400 shrink-0" />;
+      return <Terminal className="h-3.5 w-3.5 text-info shrink-0" />;
     case "file":
-      return <FileCode2 className="h-3.5 w-3.5 text-indigo-400 shrink-0" />;
+      return <FileCode2 className="h-3.5 w-3.5 text-accent-text shrink-0" />;
     case "gate":
-      return <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />;
+      return <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />;
     case "ask":
-      return <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0" />;
+      return <AlertTriangle className="h-3.5 w-3.5 text-warning shrink-0" />;
     case "error":
-      return <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0" />;
+      return <XCircle className="h-3.5 w-3.5 text-danger shrink-0" />;
     case "emit":
-      return <ArrowRight className="h-3.5 w-3.5 text-violet-400 shrink-0" />;
+      return <ArrowRight className="h-3.5 w-3.5 text-accent-text shrink-0" />;
     default:
-      return <Clock className="h-3.5 w-3.5 text-zinc-400 shrink-0" />;
+      return <Clock className="h-3.5 w-3.5 text-fg-muted shrink-0" />;
   }
 }
 
@@ -323,20 +279,20 @@ export function TaskDetailDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex justify-end bg-overlay backdrop-blur-xs"
       onClick={onClose}
     >
       <div
         role="dialog"
         aria-label="Task detail"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl h-full bg-[#0E1016] border-l border-white/[0.08] flex flex-col overflow-hidden shadow-2xl"
+        className="w-full max-w-2xl h-full bg-surface border-l border-line flex flex-col overflow-hidden shadow-2xl"
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between gap-2 shrink-0 bg-[#0B0D12]">
+        <div className="px-4 py-3 border-b border-line-subtle flex items-center justify-between gap-2 shrink-0 bg-surface-subtle">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-mono text-[11px] text-zinc-400">{taskId}</span>
+              <span className="font-mono text-[11px] text-fg-muted">{taskId}</span>
               {detail && (
                 <span
                   className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium ${statusBadgeClass(
@@ -347,13 +303,13 @@ export function TaskDetailDrawer({
                 </span>
               )}
               {detail && (
-                <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-300">
+                <span className="rounded border border-line-subtle bg-elevated px-1.5 py-0.5 font-mono text-[10.5px] text-fg-secondary">
                   {detail.task.type}
                 </span>
               )}
               {detail && <TaskGroupBadge taskGroupId={detail.task.task_group_id} />}
             </div>
-            <h2 className="text-sm font-semibold text-zinc-100 truncate mt-0.5">
+            <h2 className="text-sm font-semibold text-fg truncate mt-0.5">
               {detail?.task.title ?? "Loading task..."}
             </h2>
           </div>
@@ -372,7 +328,7 @@ export function TaskDetailDrawer({
                     status: deriveBotSessionStatus(latestSessionRun.status, detail?.task.status),
                   })
                 }
-                className="h-7 inline-flex items-center gap-1 rounded-md border border-indigo-400/30 bg-indigo-500/15 hover:bg-indigo-500/25 px-2.5 text-xs font-medium text-indigo-200 transition"
+                className="h-7 inline-flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-2.5 text-xs font-medium text-accent-text transition"
               >
                 <ExternalLink className="h-3 w-3" />
                 <span>Open Bot Session</span>
@@ -382,7 +338,7 @@ export function TaskDetailDrawer({
               type="button"
               onClick={onClose}
               aria-label="Close task detail"
-              className="h-7 w-7 inline-flex items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100"
+              className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
             >
               <X className="h-4 w-4" />
             </button>
@@ -392,13 +348,13 @@ export function TaskDetailDrawer({
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           {err && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+            <div className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger">
               {err}
             </div>
           )}
 
           {loading && !detail && (
-            <div className="text-xs text-zinc-500 py-8 text-center">Loading task details...</div>
+            <div className="text-xs text-fg-muted py-8 text-center">Loading task details...</div>
           )}
 
           {detail && (
@@ -409,13 +365,13 @@ export function TaskDetailDrawer({
                   {openAsks.map((ask) => (
                     <div
                       key={ask.id}
-                      className="rounded-xl border border-amber-500/35 bg-amber-950/20 p-3 space-y-2.5"
+                      className="rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2.5"
                     >
-                      <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
-                        <ShieldAlert className="h-4 w-4 text-amber-400 shrink-0" />
+                      <div className="flex items-center gap-2 text-xs font-semibold text-warning">
+                        <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
                         <span>Needs You ({ask.kind})</span>
                       </div>
-                      <p className="text-xs text-zinc-200 whitespace-pre-wrap">{ask.prompt}</p>
+                      <p className="text-xs text-fg whitespace-pre-wrap">{ask.prompt}</p>
                       <input
                         type="text"
                         placeholder="Optional feedback note..."
@@ -423,7 +379,7 @@ export function TaskDetailDrawer({
                         onChange={(e) =>
                           setNoteByAsk((prev) => ({ ...prev, [ask.id]: e.target.value }))
                         }
-                        className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+                        className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-warning-line"
                       />
                       <div className="flex flex-wrap gap-2">
                         {ask.kind === "gate_exhausted" ? (
@@ -437,7 +393,7 @@ export function TaskDetailDrawer({
                                 note: noteByAsk[ask.id] ?? "",
                               })
                             }
-                            className="h-7 rounded-md bg-emerald-600 hover:bg-emerald-500 px-3 text-xs font-medium text-white disabled:opacity-50"
+                            className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
                           >
                             Retry Task
                           </button>
@@ -452,7 +408,7 @@ export function TaskDetailDrawer({
                                 note: noteByAsk[ask.id] ?? "",
                               })
                             }
-                            className="h-7 rounded-md bg-emerald-600 hover:bg-emerald-500 px-3 text-xs font-medium text-white disabled:opacity-50"
+                            className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
                           >
                             {ask.kind === "human_finish" ? "Acknowledge" : "Approve"}
                           </button>
@@ -468,7 +424,7 @@ export function TaskDetailDrawer({
                                 note: noteByAsk[ask.id] ?? "",
                               })
                             }
-                            className="h-7 rounded-md border border-amber-500/35 bg-amber-500/15 hover:bg-amber-500/25 px-3 text-xs font-medium text-amber-200 disabled:opacity-50"
+                            className="h-7 rounded-md border border-warning-line bg-surface hover:bg-hover px-3 text-xs font-medium text-warning disabled:opacity-50"
                           >
                             {ask.kind === "approval_complete" ? "Reject & Retry" : "Reject"}
                           </button>
@@ -483,7 +439,7 @@ export function TaskDetailDrawer({
                               note: noteByAsk[ask.id] ?? "",
                             })
                           }
-                          className="h-7 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-3 text-xs font-medium text-rose-200 disabled:opacity-50"
+                          className="h-7 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-3 text-xs font-medium text-danger disabled:opacity-50"
                         >
                           Cancel Task
                         </button>
@@ -497,20 +453,20 @@ export function TaskDetailDrawer({
               <TaskDetailWaitingCallout task={detail.task} />
 
               {/* Decision Summary Card */}
-              <div className="rounded-xl border border-white/[0.07] bg-[#13161F] p-3.5 space-y-3">
+              <div className="rounded-xl border border-line-subtle bg-elevated p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-300">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
                     <span className="inline-flex items-center gap-1">
-                      <Bot className="h-3.5 w-3.5 text-zinc-400" />
+                      <Bot className="h-3.5 w-3.5 text-fg-muted" />
                       <strong>{detail.task.assigned_bot_id || detail.task.target_bot_id || "Unassigned"}</strong>
                     </span>
                     {detail.task.assigned_cli && (
-                      <span className="font-mono text-[11px] text-zinc-400">
+                      <span className="font-mono text-[11px] text-fg-muted">
                         ({detail.task.assigned_cli})
                       </span>
                     )}
                     {detail.task.branch_name && (
-                      <span className="inline-flex items-center gap-1 rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[11px] text-sky-300">
+                      <span className="inline-flex items-center gap-1 rounded border border-line-subtle bg-surface px-1.5 py-0.5 font-mono text-[11px] text-info">
                         <GitBranch className="h-3 w-3" />
                         {detail.task.branch_name}
                       </span>
@@ -523,7 +479,7 @@ export function TaskDetailDrawer({
                           formatWaitingReason(detail.task.waiting_reason)?.label ??
                           "Queued and waiting for an available bot concurrency slot"
                         }
-                        className="h-6 inline-flex items-center gap-1 rounded border border-indigo-500/25 bg-indigo-500/10 px-2 text-[11px] font-medium text-indigo-200"
+                        className="h-6 inline-flex items-center gap-1 rounded border border-accent-line bg-accent-subtle px-2 text-[11px] font-medium text-accent-text"
                       >
                         <Clock className="h-3 w-3" />
                         Queued
@@ -537,7 +493,7 @@ export function TaskDetailDrawer({
                         onClick={() =>
                           void sendSigned("resume_task", { task_id: detail.task.id })
                         }
-                        className="h-6 inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/15 hover:bg-emerald-500/25 px-2 text-[11px] font-medium text-emerald-200 disabled:opacity-50"
+                        className="h-6 inline-flex items-center gap-1 rounded border border-success-line bg-success-subtle hover:opacity-90 px-2 text-[11px] font-medium text-success disabled:opacity-50"
                       >
                         <Play className="h-3 w-3" />
                         Resume
@@ -553,7 +509,7 @@ export function TaskDetailDrawer({
                           onClick={() =>
                             void sendSigned("retry_task", { task_id: detail.task.id })
                           }
-                          className="h-6 inline-flex items-center gap-1 rounded border border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.08] px-2 text-[11px] text-zinc-200 disabled:opacity-50"
+                          className="h-6 inline-flex items-center gap-1 rounded border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary disabled:opacity-50"
                         >
                           <RotateCcw className="h-3 w-3" />
                           Retry
@@ -570,7 +526,7 @@ export function TaskDetailDrawer({
                               reason: "Cancelled by owner",
                             })
                           }
-                          className="h-6 inline-flex items-center gap-1 rounded border border-rose-500/25 bg-rose-500/10 hover:bg-rose-500/20 px-2 text-[11px] text-rose-200"
+                          className="h-6 inline-flex items-center gap-1 rounded border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[11px] text-danger"
                         >
                           <XCircle className="h-3 w-3" />
                           Cancel
@@ -580,7 +536,7 @@ export function TaskDetailDrawer({
                 </div>
 
                 {detail.task.result_summary && (
-                  <div className="rounded-lg bg-emerald-950/20 border border-emerald-500/20 px-3 py-2 text-xs text-emerald-100 whitespace-pre-wrap">
+                  <div className="rounded-lg bg-success-subtle border border-success-line px-3 py-2 text-xs text-success whitespace-pre-wrap">
                     {detail.task.result_summary}
                   </div>
                 )}
@@ -600,15 +556,15 @@ export function TaskDetailDrawer({
                       return (
                         <span
                           key={k}
-                          className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[11px] text-zinc-200"
+                          className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] text-fg"
                         >
-                          <span className="text-zinc-500">{k}:</span>
+                          <span className="text-fg-muted">{k}:</span>
                           {safeHref ? (
                             <a
                               href={safeHref}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="text-indigo-300 underline"
+                              className="text-accent-text underline"
                             >
                               {v}
                             </a>
@@ -622,7 +578,7 @@ export function TaskDetailDrawer({
                 )}
 
                 {gateEvents.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 pt-1 border-t border-white/[0.05]">
+                  <div className="flex flex-wrap gap-1.5 pt-1 border-t border-line-subtle">
                     {gateEvents.map((g) => {
                       const passed = g.summary.toLowerCase().includes("passed");
                       return (
@@ -630,8 +586,8 @@ export function TaskDetailDrawer({
                           key={g.id}
                           className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${
                             passed
-                              ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
-                              : "border-rose-500/25 bg-rose-500/10 text-rose-300"
+                              ? "border-success-line bg-success-subtle text-success"
+                              : "border-danger-line bg-danger-subtle text-danger"
                           }`}
                         >
                           {passed ? (
@@ -647,18 +603,18 @@ export function TaskDetailDrawer({
                 )}
 
                 {detail.fields && Object.keys(detail.fields).length > 0 && (
-                  <div className="text-[11px] text-zinc-400 space-y-1 pt-1 border-t border-white/[0.05]">
-                    <div className="font-medium text-zinc-500 uppercase tracking-wider text-[10px]">
+                  <div className="text-[11px] text-fg-muted space-y-1 pt-1 border-t border-line-subtle">
+                    <div className="font-medium text-fg-muted uppercase tracking-wider text-[10px]">
                       Structured Fields
                     </div>
-                    <pre className="font-mono text-[11px] text-zinc-300 bg-[#0B0D12] rounded-lg p-2 overflow-x-auto">
+                    <pre className="font-mono text-[11px] text-code-fg bg-code border border-line-subtle rounded-lg p-2 overflow-x-auto">
                       {JSON.stringify(detail.fields, null, 2)}
                     </pre>
                   </div>
                 )}
 
                 {detail.body_md && (
-                  <div className="text-xs text-zinc-300 whitespace-pre-wrap pt-1 border-t border-white/[0.05]">
+                  <div className="text-xs text-fg-secondary whitespace-pre-wrap pt-1 border-t border-line-subtle">
                     {detail.body_md}
                   </div>
                 )}
@@ -667,7 +623,7 @@ export function TaskDetailDrawer({
               {/* Downstream Children */}
               {detail.children && detail.children.length > 0 && (
                 <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-fg-muted">
                     Downstream Tasks ({detail.children.length})
                   </div>
                   <div className="space-y-1">
@@ -676,12 +632,12 @@ export function TaskDetailDrawer({
                         key={ch.id}
                         type="button"
                         onClick={() => onSelectTask(ch.id)}
-                        className="w-full flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#13161F] hover:bg-white/[0.05] px-3 py-2 text-left text-xs transition"
+                        className="w-full flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-elevated hover:bg-hover px-3 py-2 text-left text-xs transition"
                       >
                         <span className="flex items-center gap-2 min-w-0">
-                          <Play className="h-3 w-3 text-violet-400 shrink-0" />
-                          <span className="font-mono text-[11px] text-zinc-400">{ch.type}</span>
-                          <span className="text-zinc-200 truncate">{ch.title}</span>
+                          <Play className="h-3 w-3 text-accent-text shrink-0" />
+                          <span className="font-mono text-[11px] text-fg-muted">{ch.type}</span>
+                          <span className="text-fg truncate">{ch.title}</span>
                         </span>
                         <span
                           className={`rounded border px-1.5 py-0.5 text-[10px] ${statusBadgeClass(
@@ -698,11 +654,11 @@ export function TaskDetailDrawer({
 
               {/* Compact Behavior Audit Timeline */}
               <div className="space-y-2">
-                <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-fg-muted">
                   Behavior Audit Timeline ({detail.events.length})
                 </div>
                 {detail.events.length === 0 ? (
-                  <div className="text-xs text-zinc-500 py-3">No events recorded yet.</div>
+                  <div className="text-xs text-fg-muted py-3">No events recorded yet.</div>
                 ) : (
                   <div className="space-y-1.5">
                     {detail.events.map((ev: TaskEventItem) => {
@@ -711,19 +667,19 @@ export function TaskDetailDrawer({
                       return (
                         <div
                           key={ev.id}
-                          className="rounded-lg border border-white/[0.06] bg-[#12151E] px-3 py-2 text-xs"
+                          className="rounded-lg border border-line-subtle bg-elevated px-3 py-2 text-xs"
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="flex items-start gap-2 min-w-0">
                               <span className="mt-0.5">{eventIcon(ev.kind)}</span>
                               <div className="min-w-0">
-                                <span className="font-mono text-[10px] uppercase text-zinc-500 mr-1.5">
+                                <span className="font-mono text-[10px] uppercase text-fg-muted mr-1.5">
                                   {ev.kind}
                                 </span>
-                                <span className="text-zinc-200 break-words">{ev.summary}</span>
+                                <span className="text-fg break-words">{ev.summary}</span>
                               </div>
                             </div>
-                            <span className="text-[10.5px] text-zinc-500 tabular-nums shrink-0">
+                            <span className="text-[10.5px] text-fg-muted tabular-nums shrink-0">
                               {formatTime(ev.created_at)}
                             </span>
                           </div>
@@ -737,12 +693,12 @@ export function TaskDetailDrawer({
                                     [ev.id]: !prev[ev.id],
                                   }))
                                 }
-                                className="text-[10.5px] text-zinc-400 hover:text-zinc-200 underline"
+                                className="text-[10.5px] text-fg-muted hover:text-fg underline"
                               >
                                 {isExpanded ? "Hide detail" : "Show detail"}
                               </button>
                               {isExpanded && (
-                                <pre className="mt-1 font-mono text-[10.5px] text-zinc-300 bg-[#0A0C10] rounded p-2 overflow-x-auto max-h-48">
+                                <pre className="mt-1 font-mono text-[10.5px] text-code-fg bg-code border border-line-subtle rounded p-2 overflow-x-auto max-h-48">
                                   {JSON.stringify(ev.detail, null, 2)}
                                 </pre>
                               )}
