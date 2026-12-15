@@ -48,8 +48,12 @@ const (
 	ActionSetSessionConfig   = "set_session_config"
 	ActionRespondInteraction = "respond_interaction"
 	ActionTakeoverNative     = "takeover_native"
-	ActionRewindSession      = "rewind_session"
-	ActionForkSession        = "fork_session"
+	ActionRewindSession        = "rewind_session"
+	ActionForkSession          = "fork_session"
+	ActionCancelQueuedPrompt   = "cancel_queued_prompt"
+	ActionInsertQueuedPrompt   = "insert_queued_prompt"
+
+	EventSessionQueueUpdated = "session.queue_updated"
 
 	ActionListSessions        = "list_sessions_summary"
 	ActionReadMessages        = "read_messages"
@@ -195,6 +199,7 @@ type SessionSummary struct {
 	Effort                  string `json:"effort,omitempty"`
 	AgentMode               string `json:"agent_mode,omitempty"`
 	PendingInteractionCount int    `json:"pending_interaction_count,omitempty"`
+	QueuedPromptCount       int    `json:"queued_prompt_count,omitempty"`
 	LastContentSeq          int64  `json:"last_content_seq"`
 	LastReadSeq             int64  `json:"last_read_seq"`
 	LastUserSeq             int64  `json:"last_user_seq,omitempty"`
@@ -322,6 +327,9 @@ type SessionLiveState struct {
 	AvailableCommands      []SlashCommand       `json:"available_commands,omitempty"`
 	PendingRewindBeforeSeq int64                `json:"pending_rewind_before_seq,omitempty"`
 	PendingRewindPrompt    string               `json:"pending_rewind_prompt,omitempty"`
+	QueuedPrompts          []QueuedPromptView   `json:"queued_prompts,omitempty"`
+	QueuePaused            bool                 `json:"queue_paused,omitempty"`
+	QueuePauseReason       string               `json:"queue_pause_reason,omitempty"`
 	LastError              string               `json:"last_error,omitempty"`
 	LastErrorAt            int64                `json:"last_error_at,omitempty"`
 }
@@ -408,10 +416,48 @@ type ForkSessionResponse struct {
 	Summary SessionSummary `json:"summary"`
 }
 
+type QueuedPromptView struct {
+	QueueID         string   `json:"queue_id"`
+	Text            string   `json:"text"`
+	Preview         string   `json:"preview"`
+	AttachmentCount int      `json:"attachment_count,omitempty"`
+	ImageCount      int      `json:"image_count,omitempty"`
+	FilePaths       []string `json:"file_paths,omitempty"`
+	CreatedAt       int64    `json:"created_at"`
+	State           string   `json:"state"` // "queued" | "dispatching" | "paused"
+}
+
+type QueuedPromptActionRequest struct {
+	Agent     string `json:"agent"`
+	SessionID string `json:"session_id"`
+	QueueID   string `json:"queue_id"`
+}
+
+type QueuedPromptActionResponse struct {
+	OK            bool               `json:"ok"`
+	QueuedPrompts []QueuedPromptView `json:"queued_prompts"`
+	QueuePaused   bool               `json:"queue_paused,omitempty"`
+	PauseReason   string             `json:"pause_reason,omitempty"`
+}
+
+type SessionQueueUpdatedEvent struct {
+	MachineID     string             `json:"machine_id"`
+	AgentType     string             `json:"agent_type"`
+	SessionID     string             `json:"session_id"`
+	QueuedPrompts []QueuedPromptView `json:"queued_prompts"`
+	QueuePaused   bool               `json:"queue_paused,omitempty"`
+	PauseReason   string             `json:"pause_reason,omitempty"`
+}
+
 type SendPromptResponse struct {
-	OK               bool            `json:"ok"`
-	ReboundSessionID string          `json:"rebound_session_id,omitempty"`
-	Summary          *SessionSummary `json:"summary,omitempty"`
+	OK               bool               `json:"ok"`
+	ReboundSessionID string             `json:"rebound_session_id,omitempty"`
+	Summary          *SessionSummary    `json:"summary,omitempty"`
+	Queued           bool               `json:"queued,omitempty"`
+	QueuedPrompt     *QueuedPromptView  `json:"queued_prompt,omitempty"`
+	QueuedPrompts    []QueuedPromptView `json:"queued_prompts,omitempty"`
+	QueuePaused      bool               `json:"queue_paused,omitempty"`
+	PauseReason      string             `json:"pause_reason,omitempty"`
 }
 
 type SessionReboundEvent struct {
@@ -489,6 +535,8 @@ func IsControlWriteAction(action string) bool {
 		ActionTakeoverNative,
 		ActionRewindSession,
 		ActionForkSession,
+		ActionCancelQueuedPrompt,
+		ActionInsertQueuedPrompt,
 		ActionCreateTask,
 		ActionCancelTask,
 		ActionRetryTask,
