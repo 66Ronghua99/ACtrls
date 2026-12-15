@@ -1,7 +1,9 @@
 import {
   EventTaskGroupUpdated,
+  type BotSummary,
   type HydraClient,
   type InitBotPackRequest,
+  type ProjectScopeSummary,
   type TaskAskItem,
   type TaskGroupSummary,
   type TaskSummary,
@@ -91,6 +93,92 @@ export function formatContextChips(
     out.push({ key, value: formatted });
   }
   return out;
+}
+
+export interface FormattedTaskGroupContext {
+  branchLabel: string | null;
+  otherChips: Array<{ key: string; value: string }>;
+}
+
+export function formatTaskGroupContext(
+  context?: Record<string, unknown>
+): FormattedTaskGroupContext {
+  const allChips = formatContextChips(context);
+  let baseBranch = "";
+  let targetBranch = "";
+  const otherChips: Array<{ key: string; value: string }> = [];
+
+  for (const chip of allChips) {
+    if (chip.key === "base_branch") {
+      baseBranch = chip.value;
+    } else if (chip.key === "target_branch") {
+      targetBranch = chip.value;
+    } else {
+      otherChips.push(chip);
+    }
+  }
+
+  let branchLabel: string | null = null;
+  if (targetBranch && baseBranch) {
+    branchLabel = `${targetBranch} → ${baseBranch}`;
+  } else if (targetBranch) {
+    branchLabel = targetBranch;
+  } else if (baseBranch) {
+    branchLabel = baseBranch;
+  }
+
+  return { branchLabel, otherChips };
+}
+
+export function filterVisibleTaskScopes(
+  scopes: ReadonlyArray<ProjectScopeSummary>,
+  allTasks: ReadonlyArray<TaskSummary>,
+  taskGroups: ReadonlyArray<TaskGroupSummary>,
+  selectedScope: string
+): ProjectScopeSummary[] {
+  const activeProjectRoots = new Set<string>();
+  for (const t of allTasks) {
+    if (t.project_root) activeProjectRoots.add(t.project_root);
+  }
+  for (const g of taskGroups) {
+    if (g.project_root) activeProjectRoots.add(g.project_root);
+  }
+  return scopes.filter((sc) => {
+    if (sc.scope_root === "") return true;
+    if (sc.scope_root === selectedScope) return true;
+    if (sc.bot_count > 0 || sc.running_tasks > 0 || sc.needs_you_count > 0) return true;
+    return activeProjectRoots.has(sc.scope_root);
+  });
+}
+
+export interface BotsHealthSummary {
+  total: number;
+  enabled: number;
+  running: number;
+  untrusted: number;
+  errored: number;
+  needsAttention: boolean;
+}
+
+export function summarizeBotsHealth(bots: ReadonlyArray<BotSummary>): BotsHealthSummary {
+  let enabled = 0;
+  let running = 0;
+  let untrusted = 0;
+  let errored = 0;
+  for (const b of bots) {
+    if (b.trust_status === "trusted" && b.enabled) enabled++;
+    if (b.active_runs > 0) running += b.active_runs;
+    if (b.trust_status !== "trusted") untrusted++;
+    if (b.validation_error) errored++;
+  }
+  return {
+    total: bots.length,
+    enabled,
+    running,
+    untrusted,
+    errored,
+    needsAttention: untrusted > 0 || errored > 0,
+  };
 }
 
 export async function dispatchSignedTaskAction(opts: {
