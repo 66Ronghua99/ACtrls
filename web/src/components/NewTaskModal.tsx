@@ -3,9 +3,59 @@ import { Plus, X } from "lucide-react";
 import type {
   ACtrlsClient,
   ProjectScopeSummary,
+  TaskGroupSummary,
   TaskTypeSummary,
   VaultKeyManager,
 } from "@actrls/protocol";
+
+export function filterSelectableTaskGroups(
+  taskGroups: ReadonlyArray<TaskGroupSummary> | undefined,
+  scopeRoot: string
+): TaskGroupSummary[] {
+  return (taskGroups ?? []).filter(
+    (g) => g.status !== "archived" && g.project_root === scopeRoot
+  );
+}
+
+export function buildCreateTaskPayload(opts: {
+  type: string;
+  title: string;
+  scopeRoot: string;
+  taskGroupId?: string;
+  fields: Record<string, unknown>;
+  bodyMD: string;
+  narrowWorkspace?: string;
+  requireCompleteApproval?: boolean;
+  modelOverride?: string;
+  effortOverride?: string;
+}): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    type: opts.type,
+    title: opts.title.trim(),
+    project_root: opts.scopeRoot,
+    fields: opts.fields,
+    body_md: opts.bodyMD,
+  };
+  const trimmedGroupId = (opts.taskGroupId ?? "").trim();
+  if (trimmedGroupId) {
+    payload.task_group_id = trimmedGroupId;
+  }
+  if (opts.narrowWorkspace || opts.requireCompleteApproval) {
+    const grant: Record<string, unknown> = {};
+    if (opts.narrowWorkspace) grant.workspace_mode = opts.narrowWorkspace;
+    if (opts.requireCompleteApproval) grant.approval_on_complete = true;
+    payload.permission_grant = grant;
+  }
+  const model = (opts.modelOverride ?? "").trim();
+  const effort = (opts.effortOverride ?? "").trim();
+  if (model || effort) {
+    payload.runtime_override = {
+      model: model || undefined,
+      effort: effort || undefined,
+    };
+  }
+  return payload;
+}
 
 interface Props {
   client: ACtrlsClient;
@@ -13,8 +63,10 @@ interface Props {
   machineId: string;
   scopes: ProjectScopeSummary[];
   taskTypes: TaskTypeSummary[];
+  taskGroups?: TaskGroupSummary[];
   defaultScopeRoot: string;
   defaultTaskType?: string;
+  defaultTaskGroupId?: string;
   onClose: () => void;
   onCreated: () => void;
   onRequestUnlock: () => void;
@@ -26,13 +78,24 @@ export function NewTaskModal({
   machineId,
   scopes,
   taskTypes,
+  taskGroups,
   defaultScopeRoot,
   defaultTaskType,
+  defaultTaskGroupId,
   onClose,
   onCreated,
   onRequestUnlock,
 }: Props) {
   const [scopeRoot, setScopeRoot] = useState(defaultScopeRoot);
+  const availableTaskGroups = useMemo(
+    () => filterSelectableTaskGroups(taskGroups, scopeRoot),
+    [taskGroups, scopeRoot]
+  );
+  const [taskGroupId, setTaskGroupId] = useState(defaultTaskGroupId ?? "");
+  const effectiveTaskGroupId = availableTaskGroups.some((g) => g.id === taskGroupId)
+    ? taskGroupId
+    : "";
+
   const availableTypes = useMemo(() => {
     const filtered = taskTypes.filter(
       (t) => t.scope_root === scopeRoot || t.scope_root === ""
@@ -110,25 +173,18 @@ export function NewTaskModal({
       }
     }
 
-    const payload: Record<string, unknown> = {
+    const payload = buildCreateTaskPayload({
       type: selectedTypeSpec?.name || taskType,
-      title: title.trim(),
-      project_root: scopeRoot,
+      title,
+      scopeRoot,
+      taskGroupId: effectiveTaskGroupId,
       fields: fieldsPayload,
-      body_md: bodyMD,
-    };
-    if (narrowWorkspace || requireCompleteApproval) {
-      const grant: Record<string, unknown> = {};
-      if (narrowWorkspace) grant.workspace_mode = narrowWorkspace;
-      if (requireCompleteApproval) grant.approval_on_complete = true;
-      payload.permission_grant = grant;
-    }
-    if (modelOverride.trim() || effortOverride.trim()) {
-      payload.runtime_override = {
-        model: modelOverride.trim() || undefined,
-        effort: effortOverride.trim() || undefined,
-      };
-    }
+      bodyMD,
+      narrowWorkspace,
+      requireCompleteApproval,
+      modelOverride,
+      effortOverride,
+    });
 
     setSubmitting(true);
     setErr("");
@@ -185,7 +241,10 @@ export function NewTaskModal({
               <span className="text-zinc-400">Scope / Project</span>
               <select
                 value={scopeRoot}
-                onChange={(e) => setScopeRoot(e.target.value)}
+                onChange={(e) => {
+                  setScopeRoot(e.target.value);
+                  setTaskGroupId("");
+                }}
                 className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2.5 py-1.5 text-xs text-zinc-100"
               >
                 {scopes.map((sc) => (
@@ -211,6 +270,23 @@ export function NewTaskModal({
               </select>
             </label>
           </div>
+
+          <label className="block space-y-1 text-xs">
+            <span className="text-zinc-400">Task Group (optional)</span>
+            <select
+              aria-label="Task Group"
+              value={effectiveTaskGroupId}
+              onChange={(e) => setTaskGroupId(e.target.value)}
+              className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2.5 py-1.5 text-xs text-zinc-100"
+            >
+              <option value="">Standalone (None)</option>
+              {availableTaskGroups.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.title} ({g.status})
+                </option>
+              ))}
+            </select>
+          </label>
 
           {selectedTypeSpec?.description && (
             <p className="text-[11px] text-zinc-400">{selectedTypeSpec.description}</p>
