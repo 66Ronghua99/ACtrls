@@ -753,7 +753,7 @@ export function DesktopWorkbench({
               }`}
             />
             <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
-              ACtrls
+              Hydra
             </span>
           </div>
 

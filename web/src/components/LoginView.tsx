@@ -44,7 +44,7 @@ export function LoginView({ client, onLoggedIn }: Props) {
         className="w-full max-w-sm rounded-2xl border border-white/[0.08] bg-[#111318] p-6 space-y-4 shadow-2xl"
       >
         <div>
-          <h1 className="text-lg font-semibold tracking-tight text-zinc-100">ACtrls</h1>
+          <h1 className="text-lg font-semibold tracking-tight text-zinc-100">Hydra</h1>
           <p className="text-xs text-zinc-500 mt-0.5">Personal Coding Agent Control Plane</p>
         </div>
 
