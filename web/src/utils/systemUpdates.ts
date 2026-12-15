@@ -23,6 +23,8 @@ import {
   type WireFrame,
 } from "@actrls/protocol";
 
+export type UpdateTab = "release" | "dev";
+
 export type RolloutSnapshotSource = "start" | "ws" | "poll";
 
 export interface GroupedCommits {
@@ -116,6 +118,19 @@ export function formatTargetSummary(selectHub: boolean, machineCount: number): s
     parts.push("Hub");
   }
   return parts.join(" + ");
+}
+
+export function formatIsoTime(raw: string | undefined): string {
+  if (!raw) return "";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return d.toISOString().replace("T", " ").slice(0, 16) + " UTC";
+}
+
+export function shortCommit(commit: string | undefined, fallback?: string): string {
+  if (fallback?.trim()) return fallback.trim();
+  const c = commit?.trim() ?? "";
+  return c.length > 7 ? c.slice(0, 7) : c;
 }
 
 export function isRolloutInProgress(snap: FleetUpdateSnapshot | null | undefined): boolean {
