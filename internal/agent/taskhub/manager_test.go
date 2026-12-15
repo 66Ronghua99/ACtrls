@@ -1354,6 +1354,20 @@ func TestInheritWorktreeReadOnlyAutoGCProtectionAndCleanTreeCheck(t *testing.T) 
 			}
 		}
 	}
+	rt.onSendPrompt = func(_, _, _, prompt string, _ runtime.ConfigPatch) *protocol.RPCError {
+		if m := tokenFileExtractRe.FindStringSubmatch(prompt); len(m) == 2 {
+			if tokBytes, err := os.ReadFile(m[1]); err == nil {
+				tok := strings.TrimSpace(string(tokBytes))
+				go func() {
+					time.Sleep(15 * time.Millisecond)
+					if rc2, ok := mgr.LookupRunToken(tok); ok {
+						_, _, _ = mgr.CompleteRun(ctx, rc2, "LGTM clean", nil)
+					}
+				}()
+			}
+		}
+		return nil
+	}
 
 	mgr.Start(ctx)
 	defer mgr.Shutdown()
@@ -1421,6 +1435,12 @@ func TestInheritWorktreeReadOnlyAutoGCProtectionAndCleanTreeCheck(t *testing.T) 
 		t.Fatalf("expected readonly-auto patch (ToolApprovalMode=readonly, AutoApproveTools=false), got %+v", rPatch)
 	}
 
+	// Pause review-bot scheduling before failing the gate so auto-retry does not launch
+	// concurrently while sneaky.txt is still on disk.
+	if err := mgr.SetBotEnabled(ctx, protocol.SetBotEnabledRequest{ScopeRoot: repo, BotID: "review-bot", Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+
 	// While review-bot is running, dirty the worktree -> CompleteRun MUST fail readonly-clean-tree check!
 	_ = os.WriteFile(filepath.Join(dWT, "sneaky.txt"), []byte("dirty\n"), 0o600)
 	rc, ok := mgr.LookupRunToken(rTok)
@@ -1435,24 +1455,11 @@ func TestInheritWorktreeReadOnlyAutoGCProtectionAndCleanTreeCheck(t *testing.T) 
 		t.Fatalf("expected readonly-clean-tree gate failure on dirty worktree, got %+v", gates)
 	}
 
-	// Clean up stray file so auto-retry succeeds cleanly.
+	// Clean up stray file, then re-enable review-bot so auto-retry resumes in-place cleanly.
 	_ = os.Remove(filepath.Join(dWT, "sneaky.txt"))
-	// Wait briefly for retry (which resumes in-place via SendPrompt or CreateSession), complete it cleanly.
-	rt.onSendPrompt = func(_, _, _, prompt string, _ runtime.ConfigPatch) *protocol.RPCError {
-		if m := tokenFileExtractRe.FindStringSubmatch(prompt); len(m) == 2 {
-			if tokBytes, err := os.ReadFile(m[1]); err == nil {
-				tok := strings.TrimSpace(string(tokBytes))
-				go func() {
-					time.Sleep(15 * time.Millisecond)
-					if rc2, ok := mgr.LookupRunToken(tok); ok {
-						_, _, _ = mgr.CompleteRun(ctx, rc2, "LGTM clean", nil)
-					}
-				}()
-			}
-		}
-		return nil
+	if err := mgr.SetBotEnabled(ctx, protocol.SetBotEnabledRequest{ScopeRoot: repo, BotID: "review-bot", Enabled: true}); err != nil {
+		t.Fatal(err)
 	}
-	mgr.triggerSchedule()
 
 	children, _ := st.ListChildren(ctx, devTask.ID)
 	if len(children) != 1 {
