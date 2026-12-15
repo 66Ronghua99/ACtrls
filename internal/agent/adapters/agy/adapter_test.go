@@ -1461,3 +1461,324 @@ func TestAgyAskQuestionHydratesTruncatedGenericAlignedAndLineDrifted(t *testing.
 		}
 	})
 }
+
+func TestAgyAskQuestionRendersCompactFullMultiAndFallbackShapes(t *testing.T) {
+	t.Run("compact-stringified-appended-and-empty-content", func(t *testing.T) {
+		root := t.TempDir()
+		logDir := filepath.Join(root, "conv-ask-compact", ".system_generated", "logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		tp := filepath.Join(logDir, "transcript.jsonl")
+		fixture := strings.Join([]string{
+			// Earlier PLANNER_RESPONSE ask_question must not hijack Title from USER_INPUT.
+			`{"step_index":0,"type":"PLANNER_RESPONSE","thinking":"secret early thoughts","tool_calls":[{"name":"ask_question","args":{"question":"Early confirm?","options":["Yes","No"]}}],"content":"","created_at":"2026-12-15T10:00:00Z"}`,
+			`{"step_index":1,"type":"USER_INPUT","cwd":"/tmp/proj","content":"<USER_REQUEST>\nConfigure service\n</USER_REQUEST>","created_at":"2026-12-15T10:00:01Z"}`,
+			// Lead-in content + compact JSON-stringified args.questions + non-ask_question tool args (must NEVER leak).
+			`{"step_index":2,"type":"PLANNER_RESPONSE","thinking":"hidden chain of thought","content":"Before I scaffold the repo, two quick choices:","tool_calls":[{"name":"read_file","args":{"Path":"/etc/passwd","secret":"LEAK_READ_FILE_ARG"}},{"name":"ask_question","args":{"questions":"[{\"question\":\"Which database should we use?\",\"options\":[\"(Recommended) PostgreSQL\",\"SQLite\"],\"is_multi_select\":false},{\"question\":\"Which extras do you want?\",\"options\":[\"Metrics\",\"Tracing\"],\"is_multi_select\":true}]"}},{"name":"run_command","args":{"CommandLine":"echo LEAK_RUN_CMD_ARG"}}],"created_at":"2026-12-15T10:00:02Z"}`,
+			`{"step_index":3,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:02Z\nSECRET_READ_OUTPUT"}`,
+			`{"step_index":4,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:03Z\nA1: (Recommended) PostgreSQL\nA2: Metrics, Tracing","created_at":"2026-12-15T10:00:04Z"}`,
+			`{"step_index":5,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:04Z\nSECRET_CMD_STDOUT"}`,
+			// Empty content with missing/empty ask_question args must emit nothing (backward compatibility).
+			`{"step_index":6,"type":"PLANNER_RESPONSE","thinking":"no args","tool_calls":[{"name":"ask_question"}],"content":""}`,
+			`{"step_index":7,"type":"PLANNER_RESPONSE","thinking":"empty questions","tool_calls":[{"name":"ask_question","args":{"questions":"[]"}}],"content":""}`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(tp, []byte(fixture), 0o644); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+
+		a := New(root, "agy")
+		rec, err := a.ParseSessionFile(tp)
+		if err != nil {
+			t.Fatalf("ParseSessionFile: %v", err)
+		}
+		if rec.Title != "Configure service" {
+			t.Fatalf("expected Title from USER_INPUT, got %q", rec.Title)
+		}
+		if len(rec.Messages) != 4 {
+			t.Fatalf("expected 4 messages, got %d: %+v", len(rec.Messages), rec.Messages)
+		}
+		wantMsg0 := "**Early confirm?**\n- Yes\n- No"
+		if rec.Messages[0].Role != "assistant" || rec.Messages[0].Markdown != wantMsg0 {
+			t.Fatalf("msg[0] got=(%q, %q) want=(assistant, %q)", rec.Messages[0].Role, rec.Messages[0].Markdown, wantMsg0)
+		}
+		if rec.Messages[1].Role != "user" || rec.Messages[1].Markdown != "Configure service" {
+			t.Fatalf("msg[1] unexpected: %+v", rec.Messages[1])
+		}
+		wantMsg2 := strings.Join([]string{
+			"Before I scaffold the repo, two quick choices:",
+			"",
+			"**1. Which database should we use?**",
+			"- (Recommended) PostgreSQL",
+			"- SQLite",
+			"",
+			"**2. Which extras do you want?** *(select all that apply)*",
+			"- Metrics",
+			"- Tracing",
+		}, "\n")
+		if rec.Messages[2].Role != "assistant" || rec.Messages[2].Markdown != wantMsg2 {
+			t.Fatalf("msg[2] got:\n%s\nwant:\n%s", rec.Messages[2].Markdown, wantMsg2)
+		}
+		if rec.Messages[3].Role != "user" || rec.Messages[3].Markdown != "A1: (Recommended) PostgreSQL\nA2: Metrics, Tracing" {
+			t.Fatalf("msg[3] unexpected reply: %+v", rec.Messages[3])
+		}
+		if rec.LatestAssistantSeq != 3 || rec.LatestUserSeq != 4 {
+			t.Fatalf("unexpected seqs: assistant=%d user=%d", rec.LatestAssistantSeq, rec.LatestUserSeq)
+		}
+		for _, m := range rec.Messages {
+			for _, forbidden := range []string{"secret early thoughts", "hidden chain of thought", "LEAK_READ_FILE_ARG", "LEAK_RUN_CMD_ARG", "SECRET_READ_OUTPUT", "SECRET_CMD_STDOUT", "read_file", "run_command"} {
+				if strings.Contains(m.Markdown, forbidden) {
+					t.Fatalf("Content-Only Sync violated: found %q in %q", forbidden, m.Markdown)
+				}
+			}
+		}
+	})
+
+	t.Run("full-transcript-json-array-option-objects-and-aliases", func(t *testing.T) {
+		root := t.TempDir()
+		logDir := filepath.Join(root, "conv-ask-full", ".system_generated", "logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		fullPath := filepath.Join(logDir, "transcript_full.jsonl")
+		fixture := strings.Join([]string{
+			`{"step_index":0,"type":"USER_INPUT","cwd":"/tmp/proj","content":"Deploy app"}`,
+			`{"step_index":1,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question","args":{"questions":[{"prompt":"Pick deployment target","options":[{"label":"Docker","description":"Single container"},{"title":"Kubernetes","description":"Helm chart"}],"multi_select":true}]}}]}`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(fullPath, []byte(fixture), 0o644); err != nil {
+			t.Fatalf("write full: %v", err)
+		}
+
+		a := New(root, "agy")
+		rec, err := a.ParseSessionFile(fullPath)
+		if err != nil {
+			t.Fatalf("ParseSessionFile: %v", err)
+		}
+		if len(rec.Messages) != 2 {
+			t.Fatalf("expected 2 messages, got %d: %+v", len(rec.Messages), rec.Messages)
+		}
+		want := strings.Join([]string{
+			"**Pick deployment target** *(select all that apply)*",
+			"- Docker — Single container",
+			"- Kubernetes — Helm chart",
+		}, "\n")
+		if rec.Messages[1].Role != "assistant" || rec.Messages[1].Markdown != want {
+			t.Fatalf("unexpected full transcript ask_question markdown:\ngot:\n%s\nwant:\n%s", rec.Messages[1].Markdown, want)
+		}
+	})
+}
+
+func TestAgyAskQuestionHydratesTruncatedToolCallsAlignedDriftedAndCombined(t *testing.T) {
+	t.Run("line-aligned-truncated-tool-calls-and-combined-content", func(t *testing.T) {
+		root := t.TempDir()
+		logDir := filepath.Join(root, "conv-ask-trunc-aligned", ".system_generated", "logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		compactPath := filepath.Join(logDir, "transcript.jsonl")
+		fullPath := filepath.Join(logDir, "transcript_full.jsonl")
+
+		fullLeadIn := "Detailed context: " + strings.Repeat("c", 4200) + " end context."
+		longQuestion := "Which architecture should we choose for " + strings.Repeat("x", 300) + "?"
+		compactLines := []string{
+			`{"step_index":0,"type":"USER_INPUT","cwd":"/tmp/proj","content":"Plan architecture"}`,
+			// Case 1: Empty content + truncated mid-JSON args.questions string + truncated_fields=["tool_calls"].
+			`{"step_index":1,"type":"PLANNER_RESPONSE","content":"","truncated_fields":["tool_calls"],"tool_calls":[{"name":"ask_question","args":{"questions":"[{\"question\":\"Which architecture should we cho\n<truncated 400 bytes>"}}]}`,
+			// Case 2: Both content and tool_calls truncated in same PLANNER_RESPONSE.
+			`{"step_index":2,"type":"PLANNER_RESPONSE","content":"Detailed context:\n<truncated 4150 bytes>\nend context.","truncated_fields":["content","tool_calls"],"tool_calls":[{"name":"ask_question","args":{"questions":"[{\"question\":\"Confirm rollout?\",\"options\":[\"Stage <truncated 200 bytes>\"]}]"}}]}`,
+			// Case 3: Non-ask_question truncated tool_calls must NOT emit or leak anything.
+			`{"step_index":3,"type":"PLANNER_RESPONSE","content":"","truncated_fields":["tool_calls"],"tool_calls":[{"name":"write_file","args":{"Content":"SECRET <truncated 9000 bytes>"}}]}`,
+		}
+		fullLines := []string{
+			`{"step_index":0,"type":"USER_INPUT","cwd":"/tmp/proj","content":"Plan architecture"}`,
+			`{"step_index":1,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"` + longQuestion + `","options":["Monolith","Microservices"],"is_multi_select":false}]}}]}`,
+			`{"step_index":2,"type":"PLANNER_RESPONSE","content":"` + fullLeadIn + `","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Confirm rollout?","options":["Stage first","Direct prod"],"is_multi_select":false}]}}]}`,
+			`{"step_index":3,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"write_file","args":{"Content":"FULL_SECRET_WRITE_CONTENT"}}]}`,
+		}
+		if err := os.WriteFile(compactPath, []byte(strings.Join(compactLines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fullPath, []byte(strings.Join(fullLines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		a := New(root, "agy")
+		rec, err := a.ParseSessionFile(compactPath)
+		if err != nil {
+			t.Fatalf("ParseSessionFile: %v", err)
+		}
+		if len(rec.Messages) != 3 {
+			t.Fatalf("expected 3 messages, got %d: %+v", len(rec.Messages), rec.Messages)
+		}
+		want1 := "**" + longQuestion + "**\n- Monolith\n- Microservices"
+		if rec.Messages[1].Markdown != want1 {
+			t.Fatalf("msg[1] not hydrated:\ngot:\n%s\nwant:\n%s", rec.Messages[1].Markdown, want1)
+		}
+		want2 := fullLeadIn + "\n\n**Confirm rollout?**\n- Stage first\n- Direct prod"
+		if rec.Messages[2].Markdown != want2 {
+			t.Fatalf("msg[2] combined content+ask_question hydration mismatch:\ngot len=%d want len=%d", len(rec.Messages[2].Markdown), len(want2))
+		}
+		for _, m := range rec.Messages {
+			if strings.Contains(m.Markdown, "FULL_SECRET_WRITE_CONTENT") || strings.Contains(m.Markdown, "write_file") {
+				t.Fatalf("non-ask_question tool_calls leaked: %q", m.Markdown)
+			}
+		}
+	})
+
+	t.Run("line-drifted-fallback-hydration", func(t *testing.T) {
+		root := t.TempDir()
+		logDir := filepath.Join(root, "conv-ask-trunc-drifted", ".system_generated", "logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		compactPath := filepath.Join(logDir, "transcript.jsonl")
+		fullPath := filepath.Join(logDir, "transcript_full.jsonl")
+
+		compactLines := []string{
+			`{"step_index":0,"type":"USER_INPUT","content":"Start"}`,
+			``,
+			// Line 3 in compact, but step_index=3 is on line 4 in full due to extra GENERIC rows.
+			`{"step_index":3,"type":"PLANNER_RESPONSE","content":"Quick question:","tool_calls":[{"name":"ask_question","args":{"questions":"[{\"question\":\"Pick env?\n<truncated 120 bytes>"}}]}`,
+		}
+		fullLines := []string{
+			`{"step_index":0,"type":"USER_INPUT","content":"Start"}`,
+			`{"step_index":1,"type":"GENERIC","content":"extra line 1"}`,
+			`{"step_index":2,"type":"GENERIC","content":"extra line 2"}`,
+			`{"step_index":3,"type":"PLANNER_RESPONSE","content":"Quick question:","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Pick env?","options":["Staging","Production"],"is_multi_select":false}]}}]}`,
+		}
+		if err := os.WriteFile(compactPath, []byte(strings.Join(compactLines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fullPath, []byte(strings.Join(fullLines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		a := New(root, "agy")
+		rec, err := a.ParseSessionFile(compactPath)
+		if err != nil {
+			t.Fatalf("ParseSessionFile: %v", err)
+		}
+		want := "Quick question:\n\n**Pick env?**\n- Staging\n- Production"
+		if len(rec.Messages) != 2 || rec.Messages[1].Markdown != want {
+			t.Fatalf("expected drifted ask_question hydration, got %+v", rec.Messages)
+		}
+	})
+
+	t.Run("rejects-cross-wired-mismatched-full-question", func(t *testing.T) {
+		root := t.TempDir()
+		logDir := filepath.Join(root, "conv-ask-mismatch", ".system_generated", "logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		compactPath := filepath.Join(logDir, "transcript.jsonl")
+		fullPath := filepath.Join(logDir, "transcript_full.jsonl")
+
+		compactLines := []string{
+			`{"step_index":0,"type":"PLANNER_RESPONSE","content":"","truncated_fields":["tool_calls"],"tool_calls":[{"name":"ask_question","args":{"questions":"[{\"question\":\"Expected prefix\\n<truncated 50 bytes>\",\"options\":[\"A\"]}]"}}]}`,
+		}
+		fullLines := []string{
+			`{"step_index":0,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Unrelated stale question","options":["Z"]}]}}]}`,
+		}
+		if err := os.WriteFile(compactPath, []byte(strings.Join(compactLines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fullPath, []byte(strings.Join(fullLines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		a := New(root, "agy")
+		rec, err := a.ParseSessionFile(compactPath)
+		if err != nil {
+			t.Fatalf("ParseSessionFile: %v", err)
+		}
+		if len(rec.Messages) != 1 || strings.Contains(rec.Messages[0].Markdown, "Unrelated stale question") {
+			t.Fatalf("mismatched full ask_question must not overwrite compact preview: %+v", rec.Messages)
+		}
+		if !strings.Contains(rec.Messages[0].Markdown, "Expected prefix") {
+			t.Fatalf("expected compact fallback preserved, got %q", rec.Messages[0].Markdown)
+		}
+	})
+
+	t.Run("cache-invalidates-when-full-transcript-appears-for-truncated-ask-question", func(t *testing.T) {
+		root := t.TempDir()
+		logDir := filepath.Join(root, "conv-ask-cache", ".system_generated", "logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		compactPath := filepath.Join(logDir, "transcript.jsonl")
+		fullPath := filepath.Join(logDir, "transcript_full.jsonl")
+
+		compact := strings.Join([]string{
+			`{"step_index":0,"type":"USER_INPUT","content":"Start"}`,
+			`{"step_index":1,"type":"PLANNER_RESPONSE","content":"","truncated_fields":["tool_calls"],"tool_calls":[{"name":"ask_question","args":{"questions":"[{\"question\":\"Truncated mid-json"}}]}`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(compactPath, []byte(compact), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		a := New(root, "agy")
+		// Initially transcript_full.jsonl is missing: degrades gracefully (only USER_INPUT emitted).
+		rec1, err := a.ParseSessionFile(compactPath)
+		if err != nil {
+			t.Fatalf("ParseSessionFile initial: %v", err)
+		}
+		if len(rec1.Messages) != 1 || a.parseCount.Load() != 1 {
+			t.Fatalf("expected 1 message and parseCount=1 before full appears, got len=%d parse=%d", len(rec1.Messages), a.parseCount.Load())
+		}
+
+		// Now transcript_full.jsonl appears: cache invalidates and hydrates the ask_question prompt.
+		full := strings.Join([]string{
+			`{"step_index":0,"type":"USER_INPUT","content":"Start"}`,
+			`{"step_index":1,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Hydrated question?","options":["Alpha","Beta"],"is_multi_select":false}]}}]}`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(fullPath, []byte(full), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rec2, err := a.ParseSessionFile(compactPath)
+		if err != nil {
+			t.Fatalf("ParseSessionFile after full appears: %v", err)
+		}
+		want := "**Hydrated question?**\n- Alpha\n- Beta"
+		if a.parseCount.Load() != 2 || len(rec2.Messages) != 2 || rec2.Messages[1].Markdown != want {
+			t.Fatalf("expected cache invalidation and hydration, parse=%d msgs=%+v", a.parseCount.Load(), rec2.Messages)
+		}
+	})
+}
+
+func TestAgyAskQuestionMalformedArgsDegradeGracefully(t *testing.T) {
+	root := t.TempDir()
+	logDir := filepath.Join(root, "conv-ask-corrupt", ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	tp := filepath.Join(logDir, "transcript.jsonl")
+	fixture := strings.Join([]string{
+		`{"step_index":0,"type":"USER_INPUT","cwd":"/tmp/proj","content":"Test corrupt args"}`,
+		// Corrupt stringified JSON with empty content: emits nothing, no crash.
+		`{"step_index":1,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question","args":{"questions":"{not-an-array"}}]}`,
+		// Corrupt args object with non-empty content: keeps content cleanly.
+		`{"step_index":2,"type":"PLANNER_RESPONSE","content":"Lead-in survives.","tool_calls":[{"name":"ask_question","args":12345}]}`,
+		// Mixed valid and invalid items/options inside array: skips corrupt entries, renders valid question & option.
+		`{"step_index":3,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question","args":{"questions":[123,null,{"question":""},{"question":"Still works?","options":[999,{"label":""},{"label":"Yes","description":"Proceed"}],"is_multi_select":"bad-bool"}]}}]}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(tp, []byte(fixture), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	a := New(root, "agy")
+	rec, err := a.ParseSessionFile(tp)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if len(rec.Messages) != 3 {
+		t.Fatalf("expected 3 messages, got %d: %+v", len(rec.Messages), rec.Messages)
+	}
+	if rec.Messages[1].Markdown != "Lead-in survives." {
+		t.Fatalf("expected lead-in to survive corrupt ask_question args, got %q", rec.Messages[1].Markdown)
+	}
+	want2 := "**Still works?**\n- Yes — Proceed"
+	if rec.Messages[2].Markdown != want2 {
+		t.Fatalf("expected valid sibling question to render, got %q want %q", rec.Messages[2].Markdown, want2)
+	}
+}
