@@ -8,6 +8,8 @@ import {
   ExternalLink,
   FileCode2,
   GitBranch,
+  Layers,
+  Lock,
   Play,
   RotateCcw,
   ShieldAlert,
@@ -80,6 +82,8 @@ export function statusBadgeClass(status: string): string {
       return "bg-sky-500/15 text-sky-300 border-sky-500/25";
     case "ready":
       return "bg-indigo-500/15 text-indigo-300 border-indigo-500/25";
+    case "staged":
+      return "bg-zinc-500/15 text-zinc-300 border-zinc-500/25";
     case "needs_you":
     case "pending_approval":
       return "bg-amber-500/15 text-amber-300 border-amber-500/30";
@@ -90,6 +94,120 @@ export function statusBadgeClass(status: string): string {
     default:
       return "bg-white/[0.06] text-zinc-300 border-white/[0.1]";
   }
+}
+
+export function taskGroupStatusBadgeClass(status: string): string {
+  switch (status) {
+    case "active":
+      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/25";
+    case "paused":
+    case "pending_approval":
+      return "bg-amber-500/15 text-amber-300 border-amber-500/30";
+    case "draft":
+      return "bg-indigo-500/15 text-indigo-300 border-indigo-500/25";
+    case "archived":
+      return "bg-zinc-500/15 text-zinc-400 border-zinc-500/25";
+    default:
+      return "bg-white/[0.06] text-zinc-300 border-white/[0.1]";
+  }
+}
+
+export interface WaitingReasonMeta {
+  label: string;
+  kind: "lock" | "deps" | "group" | "other";
+}
+
+export function formatWaitingReason(reason?: string): WaitingReasonMeta | null {
+  const raw = (reason ?? "").trim();
+  if (!raw) return null;
+  if (raw.startsWith("waiting_lock:")) {
+    return {
+      label: `Waiting on lock: ${raw.slice("waiting_lock:".length)}`,
+      kind: "lock",
+    };
+  }
+  if (raw.startsWith("lock:")) {
+    return {
+      label: `Waiting on lock: ${raw.slice("lock:".length)}`,
+      kind: "lock",
+    };
+  }
+  if (raw === "waiting_dependencies") {
+    return { label: "Waiting on deps", kind: "deps" };
+  }
+  if (raw === "waiting_group_paused") {
+    return { label: "Group paused", kind: "group" };
+  }
+  if (raw === "waiting_group_limit") {
+    return { label: "Group limit", kind: "group" };
+  }
+  if (raw === "waiting_group_approval") {
+    return { label: "Awaiting group approval", kind: "group" };
+  }
+  return { label: raw, kind: "other" };
+}
+
+export function waitingReasonBadgeClass(kind: WaitingReasonMeta["kind"]): string {
+  switch (kind) {
+    case "lock":
+      return "bg-amber-500/15 text-amber-300 border-amber-500/30";
+    case "deps":
+      return "bg-violet-500/15 text-violet-300 border-violet-500/30";
+    case "group":
+      return "bg-sky-500/15 text-sky-300 border-sky-500/30";
+    default:
+      return "bg-zinc-500/15 text-zinc-300 border-zinc-500/30";
+  }
+}
+
+export function TaskDetailWaitingCallout({
+  task,
+}: {
+  task: TaskDetailResponse["task"];
+}) {
+  if (task.status !== "ready") return null;
+  const waiting = formatWaitingReason(task.waiting_reason);
+  if (!waiting) return null;
+  return (
+    <div
+      data-testid="task-waiting-callout"
+      className={`rounded-xl border px-3 py-2.5 flex items-start gap-2.5 text-xs ${waitingReasonBadgeClass(
+        waiting.kind
+      )}`}
+    >
+      {waiting.kind === "lock" ? (
+        <Lock className="h-4 w-4 shrink-0 mt-0.5" />
+      ) : (
+        <Clock className="h-4 w-4 shrink-0 mt-0.5" />
+      )}
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="font-semibold">{waiting.label}</div>
+        <div className="text-[11px] opacity-85">
+          Queued in <span className="font-mono">ready</span> state and will dispatch automatically
+          once unblocked.
+          {waiting.kind === "deps" && task.depends_on && task.depends_on.length > 0 && (
+            <span className="ml-1 font-mono">
+              (deps: {task.depends_on.join(", ")}
+              {task.depends_mode === "chain" ? " · chain" : ""})
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function TaskGroupBadge({ taskGroupId }: { taskGroupId?: string }) {
+  if (!taskGroupId) return null;
+  return (
+    <span
+      data-testid="task-group-badge"
+      className="inline-flex items-center gap-1 rounded border border-indigo-500/25 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-300"
+    >
+      <Layers className="h-3 w-3 shrink-0" />
+      {taskGroupId}
+    </span>
+  );
 }
 
 function eventIcon(kind: string) {
@@ -217,7 +335,7 @@ export function TaskDetailDrawer({
         {/* Header */}
         <div className="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between gap-2 shrink-0 bg-[#0B0D12]">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="font-mono text-[11px] text-zinc-400">{taskId}</span>
               {detail && (
                 <span
@@ -233,6 +351,7 @@ export function TaskDetailDrawer({
                   {detail.task.type}
                 </span>
               )}
+              {detail && <TaskGroupBadge taskGroupId={detail.task.task_group_id} />}
             </div>
             <h2 className="text-sm font-semibold text-zinc-100 truncate mt-0.5">
               {detail?.task.title ?? "Loading task..."}
@@ -374,6 +493,9 @@ export function TaskDetailDrawer({
                 </div>
               )}
 
+              {/* Waiting Reason Callout */}
+              <TaskDetailWaitingCallout task={detail.task} />
+
               {/* Decision Summary Card */}
               <div className="rounded-xl border border-white/[0.07] bg-[#13161F] p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -397,7 +519,10 @@ export function TaskDetailDrawer({
                   <div className="flex items-center gap-1.5">
                     {detail.task.status === "ready" && detail.task.type !== "finish" && (
                       <span
-                        title="Queued and waiting for an available bot concurrency slot"
+                        title={
+                          formatWaitingReason(detail.task.waiting_reason)?.label ??
+                          "Queued and waiting for an available bot concurrency slot"
+                        }
                         className="h-6 inline-flex items-center gap-1 rounded border border-indigo-500/25 bg-indigo-500/10 px-2 text-[11px] font-medium text-indigo-200"
                       >
                         <Clock className="h-3 w-3" />

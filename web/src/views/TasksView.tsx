@@ -5,36 +5,57 @@ import {
   BarChart3,
   BookOpen,
   Bot,
+  ChevronDown,
+  ChevronRight,
   Clock,
   FolderGit2,
   GitBranch,
   Globe,
   Layers,
+  Lock,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
+  XCircle,
 } from "lucide-react";
-import type {
-  ACtrlsClient,
-  BotGroupSummary,
-  BotSummary,
-  ListBotsResponse,
-  ListTasksResponse,
-  ListWorktreesResponse,
-  MachineInfo,
-  SessionSummary,
-  TaskAskItem,
-  TaskMetricsResponse,
-  TaskSummary,
-  VaultKeyManager,
-  WorktreeInfo,
+import {
+  ActionApproveTaskGroup,
+  ActionArchiveTaskGroup,
+  ActionCancelTaskGroup,
+  ActionListTaskGroups,
+  ActionUpdateTaskGroup,
+  EventTaskGroupUpdated,
+  type ACtrlsClient,
+  type BotGroupSummary,
+  type BotSummary,
+  type InitBotPackRequest,
+  type ListBotsResponse,
+  type ListTaskGroupsResponse,
+  type ListTasksResponse,
+  type ListWorktreesResponse,
+  type MachineInfo,
+  type SessionSummary,
+  type TaskAskItem,
+  type TaskGroupSummary,
+  type TaskMetricsResponse,
+  type TaskSummary,
+  type VaultKeyManager,
+  type WorktreeInfo,
 } from "@actrls/protocol";
 import { BotMemoryModal } from "../components/BotMemoryModal.js";
 import { NewTaskModal } from "../components/NewTaskModal.js";
-import { statusBadgeClass, TaskDetailDrawer } from "../components/TaskDetailDrawer.js";
+import {
+  formatWaitingReason,
+  statusBadgeClass,
+  TaskDetailDrawer,
+  taskGroupStatusBadgeClass,
+  waitingReasonBadgeClass,
+} from "../components/TaskDetailDrawer.js";
 
 interface Props {
   client: ACtrlsClient;
@@ -58,7 +79,7 @@ interface Props {
 type ProjectSubTab = "tasks" | "groups" | "worktrees";
 
 const STARTER_PACKS: Array<{
-  id: "solo" | "dev-pr-flow" | "cron-ops" | "pr-ci-hardened";
+  id: InitBotPackRequest["pack"];
   title: string;
   desc: string;
 }> = [
@@ -73,6 +94,11 @@ const STARTER_PACKS: Array<{
     desc: "3-bot pipeline with isolated git worktrees, independent review, and Owner merge approval.",
   },
   {
+    id: "feature-branch-flow",
+    title: "Feature Branch Flow",
+    desc: "Multi-feature parallel branch development with per-branch serial merge and Owner-approved release merge into dev.",
+  },
+  {
     id: "cron-ops",
     title: "Scheduled Ops Watcher",
     desc: "Weekday cron read-only health check bot with Needs You escalation.",
@@ -83,6 +109,800 @@ const STARTER_PACKS: Array<{
     desc: "Full Dev/Review/Merge team + hourly CI/PR watcher with rate limits & strict hop caps.",
   },
 ];
+
+export function shouldRefreshTasksOnEvent(action?: string): boolean {
+  return (
+    action === "task.updated" ||
+    action === "task.ask" ||
+    action === "task.chain_completed" ||
+    action === "bot.registry" ||
+    action === EventTaskGroupUpdated
+  );
+}
+
+export function computeNeedsYouCount(
+  openAsks: ReadonlyArray<TaskAskItem>,
+  taskGroups: ReadonlyArray<TaskGroupSummary>
+): number {
+  const pendingGroups = taskGroups.filter((g) => g.status === "pending_approval").length;
+  return openAsks.length + pendingGroups;
+}
+
+export function formatContextChips(
+  context?: Record<string, unknown>
+): Array<{ key: string; value: string }> {
+  if (!context) return [];
+  const out: Array<{ key: string; value: string }> = [];
+  for (const key of Object.keys(context).sort()) {
+    const raw = context[key];
+    if (raw === undefined || raw === null || raw === "") continue;
+    let formatted: string;
+    if (typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean") {
+      formatted = String(raw);
+    } else {
+      try {
+        formatted = JSON.stringify(raw);
+      } catch {
+        formatted = String(raw);
+      }
+    }
+    out.push({ key, value: formatted });
+  }
+  return out;
+}
+
+export async function dispatchSignedTaskAction(opts: {
+  client: ACtrlsClient;
+  vault: VaultKeyManager;
+  machineId: string;
+  action: string;
+  payload: unknown;
+  onRequestUnlock: () => void;
+}): Promise<{ ok: boolean; error?: string; locked?: boolean }> {
+  if (!opts.machineId) return { ok: false };
+  if (!opts.vault.isUnlocked()) {
+    opts.onRequestUnlock();
+    return { ok: false, locked: true };
+  }
+  try {
+    const env = await opts.vault.signWriteEnvelope(opts.machineId, opts.action, opts.payload);
+    const resp = await opts.client.rpc(opts.machineId, opts.action, env);
+    if (resp.error) {
+      return { ok: false, error: resp.error.message };
+    }
+    return { ok: true };
+  } catch (e) {
+    return {
+      ok: false,
+      error: e instanceof Error ? e.message : "Signed action failed",
+    };
+  }
+}
+
+export function WaitingReasonPill({ task }: { task: TaskSummary }) {
+  if (task.status !== "ready") return null;
+  const waiting = formatWaitingReason(task.waiting_reason);
+  if (!waiting) return null;
+  return (
+    <span
+      data-testid="waiting-reason-badge"
+      title={waiting.label}
+      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium max-w-[220px] truncate ${waitingReasonBadgeClass(
+        waiting.kind
+      )}`}
+    >
+      {waiting.kind === "lock" ? (
+        <Lock className="h-2.5 w-2.5 shrink-0" />
+      ) : (
+        <Clock className="h-2.5 w-2.5 shrink-0" />
+      )}
+      <span className="truncate">{waiting.label}</span>
+    </span>
+  );
+}
+
+export function TaskRow({
+  task: t,
+  onSelectTask,
+}: {
+  task: TaskSummary;
+  onSelectTask: (taskId: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onSelectTask(t.id)}
+      className="w-full flex items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#13161F] hover:bg-white/[0.05] px-3 py-2.5 text-left transition"
+    >
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-mono text-[10.5px] text-zinc-500">{t.id}</span>
+          <span className="rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-300">
+            {t.type}
+          </span>
+          <span className="text-xs font-medium text-zinc-100 truncate">{t.title}</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-zinc-400">
+          <span>Bot: {t.assigned_bot_id || t.target_bot_id || "pending"}</span>
+          {t.assigned_cli && <span className="font-mono">({t.assigned_cli})</span>}
+          {t.branch_name && (
+            <span className="inline-flex items-center gap-1 font-mono text-sky-300">
+              <GitBranch className="h-3 w-3" />
+              {t.branch_name}
+            </span>
+          )}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+        <WaitingReasonPill task={t} />
+        {(t.open_ask_count ?? 0) > 0 && (
+          <span className="rounded-full bg-amber-500/20 border border-amber-500/35 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+            Needs You
+          </span>
+        )}
+        <span
+          className={`rounded-md border px-2 py-0.5 text-[10.5px] font-medium ${statusBadgeClass(
+            t.status
+          )}`}
+        >
+          {t.status}
+        </span>
+      </div>
+    </button>
+  );
+}
+
+export function NeedsYouBanner({
+  asks,
+  pendingGroups,
+  allTasks,
+  taskById,
+  busyAction,
+  onSelectTask,
+  onSignedAction,
+}: {
+  asks: TaskAskItem[];
+  pendingGroups: TaskGroupSummary[];
+  allTasks: TaskSummary[];
+  taskById: Map<string, TaskSummary>;
+  busyAction: boolean;
+  onSelectTask: (taskId: string) => void;
+  onSignedAction: (action: string, payload: unknown) => void | Promise<void>;
+}) {
+  const totalCount = asks.length + pendingGroups.length;
+  if (totalCount === 0) return null;
+
+  return (
+    <div
+      data-testid="needs-you-banner"
+      className="rounded-xl border border-amber-500/35 bg-amber-950/20 p-3 space-y-2.5"
+    >
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+          <ShieldAlert className="h-4 w-4 text-amber-400" />
+          <span>Needs You ({totalCount})</span>
+        </div>
+        <span className="text-[11px] text-amber-300/70">Ed25519 Owner decision required</span>
+      </div>
+
+      {pendingGroups.length > 0 && (
+        <div className="space-y-2">
+          {pendingGroups.map((group) => {
+            const chips = formatContextChips(group.context);
+            const memberTasks = allTasks
+              .filter((t) => t.task_group_id === group.id)
+              .slice()
+              .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
+            const botLimitsEntries = group.bot_limits
+              ? Object.entries(group.bot_limits).sort(([a], [b]) => a.localeCompare(b))
+              : [];
+            return (
+              <div
+                key={group.id}
+                data-testid={`pending-group-${group.id}`}
+                className="rounded-lg border border-amber-500/30 bg-[#0D0F14]/90 p-3 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                        <Layers className="h-3 w-3" />
+                        pending_approval
+                      </span>
+                      {group.project_name && (
+                        <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-300">
+                          {group.project_name}
+                        </span>
+                      )}
+                      <span className="text-xs font-semibold text-zinc-100">{group.title}</span>
+                      <span className="font-mono text-[10.5px] text-zinc-500">{group.id}</span>
+                    </div>
+                    {group.description && (
+                      <p className="text-xs text-zinc-300">{group.description}</p>
+                    )}
+                    {(chips.length > 0 || botLimitsEntries.length > 0) && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {chips.map((c) => (
+                          <span
+                            key={c.key}
+                            className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] text-sky-200"
+                          >
+                            {c.key}: {c.value}
+                          </span>
+                        ))}
+                        {botLimitsEntries.map(([botId, limit]) => (
+                          <span
+                            key={botId}
+                            className="rounded border border-indigo-500/25 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-200"
+                          >
+                            limit {botId}={limit}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() =>
+                        void onSignedAction(ActionApproveTaskGroup, {
+                          task_group_id: group.id,
+                          decision: "approve",
+                        })
+                      }
+                      className="h-7 rounded-md bg-emerald-600 hover:bg-emerald-500 px-3 text-xs font-medium text-white disabled:opacity-50"
+                    >
+                      Approve Group
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() =>
+                        void onSignedAction(ActionApproveTaskGroup, {
+                          task_group_id: group.id,
+                          decision: "cancel",
+                        })
+                      }
+                      className="h-7 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 text-xs text-rose-200 disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+
+                {/* Full preview of staged member tasks & dependencies */}
+                <div className="rounded-lg border border-white/[0.06] bg-[#0A0C10] p-2 space-y-1">
+                  <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                    Staged Tasks ({memberTasks.length || group.counts.total})
+                  </div>
+                  {memberTasks.length === 0 ? (
+                    <div className="text-[11px] text-zinc-400">
+                      {group.counts.total} task{group.counts.total === 1 ? "" : "s"} in this group.
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      {memberTasks.map((mt) => (
+                        <button
+                          key={mt.id}
+                          type="button"
+                          onClick={() => onSelectTask(mt.id)}
+                          className="w-full flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.05] bg-[#12151E] hover:bg-white/[0.04] px-2.5 py-1.5 text-left transition"
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-[10px] text-zinc-500">{mt.id}</span>
+                              <span className="rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                                {mt.type}
+                              </span>
+                              <span className="text-xs text-zinc-100 truncate">{mt.title}</span>
+                            </div>
+                            {mt.depends_on && mt.depends_on.length > 0 && (
+                              <div className="text-[10.5px] text-violet-300/90 font-mono">
+                                depends on:{" "}
+                                {mt.depends_on
+                                  .map((depId) => {
+                                    const dep = taskById.get(depId);
+                                    return dep ? `${depId} (${dep.title})` : depId;
+                                  })
+                                  .join(", ")}
+                                {mt.depends_mode === "chain" ? " [chain]" : ""}
+                              </div>
+                            )}
+                          </div>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] ${statusBadgeClass(
+                              mt.status
+                            )}`}
+                          >
+                            {mt.status}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {asks.length > 0 && (
+        <div className="space-y-1.5">
+          {asks.map((ask) => {
+            const t = taskById.get(ask.task_id);
+            return (
+              <div
+                key={ask.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/20 bg-[#0D0F14]/80 px-3 py-2"
+              >
+                <button
+                  type="button"
+                  onClick={() => onSelectTask(ask.task_id)}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <div className="flex items-center gap-1.5 text-[11px] text-amber-300">
+                    <span className="font-mono">{ask.kind}</span>
+                    {t?.project_name && (
+                      <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-300">
+                        {t.project_name}
+                      </span>
+                    )}
+                    <span className="text-zinc-200 font-medium truncate">
+                      {t?.title || ask.task_id}
+                    </span>
+                  </div>
+                  <p className="text-xs text-zinc-300 truncate mt-0.5">{ask.prompt}</p>
+                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {ask.kind === "gate_exhausted" ? (
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() =>
+                        void onSignedAction("resolve_task_ask", {
+                          ask_id: ask.id,
+                          decision: "retry",
+                        })
+                      }
+                      className="h-6 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 text-[11px] font-medium text-white disabled:opacity-50"
+                    >
+                      Retry
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() =>
+                        void onSignedAction("resolve_task_ask", {
+                          ask_id: ask.id,
+                          decision: ask.kind === "human_finish" ? "acknowledge" : "approve",
+                        })
+                      }
+                      className="h-6 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 text-[11px] font-medium text-white disabled:opacity-50"
+                    >
+                      {ask.kind === "human_finish" ? "Acknowledge" : "Approve"}
+                    </button>
+                  )}
+                  {(ask.kind === "approval_complete" || ask.kind === "bot_question") && (
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() =>
+                        void onSignedAction("resolve_task_ask", {
+                          ask_id: ask.id,
+                          decision: "reject",
+                        })
+                      }
+                      className="h-6 rounded-md border border-amber-500/30 bg-amber-500/15 hover:bg-amber-500/25 px-2 text-[11px] text-amber-200 disabled:opacity-50"
+                    >
+                      Reject
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    onClick={() =>
+                      void onSignedAction("resolve_task_ask", {
+                        ask_id: ask.id,
+                        decision: "cancel",
+                      })
+                    }
+                    className="h-6 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2 text-[11px] text-rose-200 disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function hasNonTerminalGroupTasks(counts: TaskGroupSummary["counts"]): boolean {
+  return (
+    (counts.staged ?? 0) +
+      (counts.pending_approval ?? 0) +
+      (counts.ready ?? 0) +
+      (counts.running ?? 0) +
+      (counts.gate_checking ?? 0) +
+      (counts.needs_you ?? 0) >
+    0
+  );
+}
+
+export function TaskGroupCard({
+  group,
+  tasks,
+  collapsed,
+  busyAction,
+  confirmingCancel = false,
+  onConfirmCancelChange,
+  onToggleCollapse,
+  onSignedAction,
+  onAddTask,
+  renderTasks,
+}: {
+  group: TaskGroupSummary;
+  tasks: TaskSummary[];
+  collapsed: boolean;
+  busyAction: boolean;
+  confirmingCancel?: boolean;
+  onConfirmCancelChange?: (confirming: boolean) => void;
+  onToggleCollapse: () => void;
+  onSignedAction: (action: string, payload: unknown) => void | Promise<void>;
+  onAddTask?: () => void;
+  renderTasks: (tasks: TaskSummary[]) => React.ReactNode;
+}) {
+  const chips = formatContextChips(group.context);
+  const completed = group.counts.completed ?? 0;
+  const total = group.counts.total ?? tasks.length;
+  const running = (group.counts.running ?? 0) + (group.counts.gate_checking ?? 0);
+  const needsYou = group.counts.needs_you ?? 0;
+  const failed = group.counts.failed ?? 0;
+  const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+  const archiveBlocked = hasNonTerminalGroupTasks(group.counts);
+
+  return (
+    <div
+      data-testid={`task-group-card-${group.id}`}
+      className="rounded-2xl border border-white/[0.09] bg-[#10131C] overflow-hidden"
+    >
+      <div className="p-3 space-y-2 bg-[#121622]/70">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            aria-expanded={!collapsed}
+            onClick={onToggleCollapse}
+            className="min-w-0 flex-1 flex flex-wrap items-center gap-2 text-left"
+          >
+            {collapsed ? (
+              <ChevronRight className="h-4 w-4 text-zinc-400 shrink-0" />
+            ) : (
+              <ChevronDown className="h-4 w-4 text-zinc-400 shrink-0" />
+            )}
+            <Layers className="h-4 w-4 text-indigo-400 shrink-0" />
+            <span className="text-xs font-semibold text-zinc-100 truncate">{group.title}</span>
+            <span className="font-mono text-[10.5px] text-zinc-500">{group.id}</span>
+            <span
+              className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${taskGroupStatusBadgeClass(
+                group.status
+              )}`}
+            >
+              {group.status}
+            </span>
+          </button>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {onAddTask && group.status !== "archived" && (
+              <button
+                type="button"
+                onClick={onAddTask}
+                className="h-6 inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08] px-2 text-[10.5px] text-zinc-200"
+              >
+                <Plus className="h-3 w-3" />
+                <span>Task</span>
+              </button>
+            )}
+            {group.status === "active" && (
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() =>
+                  void onSignedAction(ActionUpdateTaskGroup, {
+                    task_group_id: group.id,
+                    status: "paused",
+                  })
+                }
+                className="h-6 inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 px-2 text-[10.5px] font-medium text-amber-200 disabled:opacity-50"
+              >
+                <Pause className="h-3 w-3" />
+                <span>Pause</span>
+              </button>
+            )}
+            {group.status === "paused" && (
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() =>
+                  void onSignedAction(ActionUpdateTaskGroup, {
+                    task_group_id: group.id,
+                    status: "active",
+                  })
+                }
+                className="h-6 inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/15 hover:bg-emerald-500/25 px-2 text-[10.5px] font-medium text-emerald-200 disabled:opacity-50"
+              >
+                <Play className="h-3 w-3" />
+                <span>Resume</span>
+              </button>
+            )}
+            {(group.status === "draft" || group.status === "pending_approval") && (
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() =>
+                  void onSignedAction(ActionApproveTaskGroup, {
+                    task_group_id: group.id,
+                    decision: "approve",
+                  })
+                }
+                className="h-6 inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 text-[10.5px] font-medium text-white disabled:opacity-50"
+              >
+                <span>Approve Group</span>
+              </button>
+            )}
+            {group.status !== "archived" && (
+              <>
+                {confirmingCancel ? (
+                  <div className="inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-950/35 px-1.5 py-0.5 text-[10.5px] text-rose-200">
+                    <span>Cancel all tasks?</span>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => {
+                        onConfirmCancelChange?.(false);
+                        void onSignedAction(ActionCancelTaskGroup, {
+                          task_group_id: group.id,
+                          reason: "Cancelled by owner",
+                        });
+                      }}
+                      className="rounded bg-rose-600 hover:bg-rose-500 px-1.5 py-0.5 text-[10px] font-medium text-white disabled:opacity-50"
+                    >
+                      Confirm Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onConfirmCancelChange?.(false)}
+                      className="text-zinc-400 hover:text-zinc-200 px-1"
+                    >
+                      Keep
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    onClick={() => {
+                      if (onConfirmCancelChange) {
+                        onConfirmCancelChange(true);
+                      } else {
+                        void onSignedAction(ActionCancelTaskGroup, {
+                          task_group_id: group.id,
+                          reason: "Cancelled by owner",
+                        });
+                      }
+                    }}
+                    className="h-6 inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2 text-[10.5px] text-rose-200 disabled:opacity-50"
+                  >
+                    <XCircle className="h-3 w-3" />
+                    <span>Cancel Group</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busyAction || archiveBlocked}
+                  title={
+                    archiveBlocked
+                      ? "Finish or cancel active/queued tasks before archiving this group"
+                      : "Archive this task group"
+                  }
+                  onClick={() =>
+                    void onSignedAction(ActionArchiveTaskGroup, {
+                      task_group_id: group.id,
+                    })
+                  }
+                  className="h-6 inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08] px-2 text-[10.5px] text-zinc-300 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Archive className="h-3 w-3" />
+                  <span>Archive</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {group.description && <p className="text-[11px] text-zinc-400">{group.description}</p>}
+
+        {/* Context chips & rollup progress counts */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {chips.map((c) => (
+              <span
+                key={c.key}
+                className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] text-sky-200"
+              >
+                {c.key}: {c.value}
+              </span>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[10.5px]">
+            <span className="font-mono text-zinc-300 tabular-nums">
+              {completed}/{total} completed
+            </span>
+            {running > 0 && (
+              <span className="rounded bg-sky-500/15 border border-sky-500/25 px-1.5 py-0.5 text-sky-300 tabular-nums">
+                {running} running
+              </span>
+            )}
+            {needsYou > 0 && (
+              <span className="rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 text-amber-300 tabular-nums">
+                {needsYou} needs you
+              </span>
+            )}
+            {failed > 0 && (
+              <span className="rounded bg-rose-500/15 border border-rose-500/25 px-1.5 py-0.5 text-rose-300 tabular-nums">
+                {failed} failed
+              </span>
+            )}
+          </div>
+        </div>
+
+        {total > 0 && (
+          <div className="h-1 w-full rounded-full bg-white/[0.06] overflow-hidden">
+            <div
+              className="h-full bg-emerald-500/70 transition-all"
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+        )}
+      </div>
+
+      {!collapsed && (
+        <div className="p-3 border-t border-white/[0.06]">
+          {tasks.length === 0 ? (
+            <div className="text-xs text-zinc-500 text-center py-3">
+              No matching tasks in this group.
+            </div>
+          ) : (
+            renderTasks(tasks)
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function TaskGroupsAndStandaloneSection({
+  groups,
+  tasks,
+  hasActiveFilter,
+  collapsedGroups,
+  confirmCancelGroupId,
+  busyAction,
+  onConfirmCancelGroupChange,
+  onToggleCollapse,
+  onSignedAction,
+  onAddTaskToGroup,
+  renderTasks,
+}: {
+  groups: TaskGroupSummary[];
+  tasks: TaskSummary[];
+  hasActiveFilter: boolean;
+  collapsedGroups: Record<string, boolean>;
+  confirmCancelGroupId?: string | null;
+  busyAction: boolean;
+  onConfirmCancelGroupChange?: (groupId: string | null) => void;
+  onToggleCollapse: (groupId: string) => void;
+  onSignedAction: (action: string, payload: unknown) => void | Promise<void>;
+  onAddTaskToGroup?: (group: TaskGroupSummary) => void;
+  renderTasks: (tasks: TaskSummary[]) => React.ReactNode;
+}) {
+  const tasksByGroup = new Map<string, TaskSummary[]>();
+  const standaloneTasks: TaskSummary[] = [];
+  for (const t of tasks) {
+    if (t.task_group_id) {
+      const arr = tasksByGroup.get(t.task_group_id) ?? [];
+      arr.push(t);
+      tasksByGroup.set(t.task_group_id, arr);
+    } else {
+      standaloneTasks.push(t);
+    }
+  }
+
+  const knownGroupIds = new Set(groups.map((g) => g.id));
+  const visibleGroups: Array<{ group: TaskGroupSummary; items: TaskSummary[] }> = [];
+  for (const g of groups) {
+    const items = tasksByGroup.get(g.id) ?? [];
+    if (hasActiveFilter && items.length === 0) continue;
+    visibleGroups.push({ group: g, items });
+  }
+
+  // Keep tasks whose group is archived/unlisted attached to a fallback card instead of dropping them.
+  for (const [gid, items] of tasksByGroup.entries()) {
+    if (knownGroupIds.has(gid)) continue;
+    const completed = items.filter((x) => x.status === "completed").length;
+    const running = items.filter((x) => x.status === "running" || x.status === "gate_checking").length;
+    const needsYou = items.filter((x) => x.status === "needs_you").length;
+    visibleGroups.push({
+      group: {
+        id: gid,
+        project_root: items[0]?.project_root ?? "",
+        project_name: items[0]?.project_name,
+        title: `Task Group ${gid}`,
+        status: "archived",
+        counts: {
+          total: items.length,
+          completed,
+          running,
+          needs_you: needsYou,
+        },
+        created_by: "",
+        created_at: items[0]?.created_at ?? 0,
+        updated_at: items[0]?.updated_at ?? 0,
+      },
+      items,
+    });
+  }
+
+  if (visibleGroups.length === 0 && standaloneTasks.length === 0) {
+    return <>{renderTasks([])}</>;
+  }
+
+  return (
+    <div className="space-y-4">
+      {visibleGroups.length > 0 && (
+        <div className="space-y-3">
+          {visibleGroups.map(({ group, items }) => (
+            <TaskGroupCard
+              key={group.id}
+              group={group}
+              tasks={items}
+              collapsed={Boolean(collapsedGroups[group.id])}
+              confirmingCancel={confirmCancelGroupId === group.id}
+              onConfirmCancelChange={
+                onConfirmCancelGroupChange
+                  ? (confirming) => onConfirmCancelGroupChange(confirming ? group.id : null)
+                  : undefined
+              }
+              busyAction={busyAction}
+              onToggleCollapse={() => onToggleCollapse(group.id)}
+              onSignedAction={onSignedAction}
+              onAddTask={onAddTaskToGroup ? () => onAddTaskToGroup(group) : undefined}
+              renderTasks={renderTasks}
+            />
+          ))}
+        </div>
+      )}
+
+      {standaloneTasks.length > 0 && (
+        <div data-testid="standalone-tasks-section" className="space-y-2">
+          <div className="flex items-center justify-between">
+            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+              Standalone Tasks ({standaloneTasks.length})
+            </h3>
+          </div>
+          {renderTasks(standaloneTasks)}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function groupTasksByRoot(tasks: TaskSummary[]): Array<{ rootId: string; items: TaskSummary[] }> {
   const byRoot = new Map<string, TaskSummary[]>();
@@ -139,6 +959,8 @@ export function TasksView({
 
   const [botsData, setBotsData] = useState<ListBotsResponse | null>(null);
   const [tasksData, setTasksData] = useState<ListTasksResponse | null>(null);
+  const [taskGroups, setTaskGroups] = useState<TaskGroupSummary[]>([]);
+  const [collapsedTaskGroups, setCollapsedTaskGroups] = useState<Record<string, boolean>>({});
   const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([]);
   const [metrics, setMetrics] = useState<TaskMetricsResponse | null>(null);
 
@@ -151,12 +973,14 @@ export function TasksView({
   const [newTaskDefaults, setNewTaskDefaults] = useState<{
     scopeRoot: string;
     taskType?: string;
+    taskGroupId?: string;
   } | null>(null);
   const [memoryTarget, setMemoryTarget] = useState<{
     scopeRoot: string;
     botId: string;
   } | null>(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
+  const [confirmCancelGroupId, setConfirmCancelGroupId] = useState<string | null>(null);
 
   const reqSeqRef = useRef(0);
 
@@ -164,6 +988,8 @@ export function TasksView({
   useEffect(() => {
     setBotsData(null);
     setTasksData(null);
+    setTaskGroups([]);
+    setCollapsedTaskGroups({});
     setWorktrees([]);
     setMetrics(null);
     setSelectedScope("");
@@ -172,6 +998,7 @@ export function TasksView({
     setNewTaskDefaults(null);
     setMemoryTarget(null);
     setConfirmArchive(false);
+    setConfirmCancelGroupId(null);
   }, [machineId]);
 
   const refreshAll = useCallback(async () => {
@@ -180,9 +1007,10 @@ export function TasksView({
     setLoading(true);
     setErr("");
     try {
-      const [bResp, tResp, mResp, wResp] = await Promise.all([
+      const [bResp, tResp, tgResp, mResp, wResp] = await Promise.all([
         client.rpc<ListBotsResponse>(machineId, "list_bots", {}),
         client.rpc<ListTasksResponse>(machineId, "list_tasks", { scope: "all", limit: 300 }),
+        client.rpc<ListTaskGroupsResponse>(machineId, ActionListTaskGroups, { scope: "all" }),
         client.rpc<TaskMetricsResponse>(machineId, "get_task_metrics", {
           project_root: selectedScope || undefined,
         }),
@@ -195,9 +1023,15 @@ export function TasksView({
       else if (bResp.payload) setBotsData(bResp.payload);
 
       if (tResp.error) setErr(tResp.error.message);
-      else if (tResp.payload) {
-        setTasksData(tResp.payload);
-        onNeedsYouCountChange?.(tResp.payload.open_asks?.length ?? 0);
+      else if (tResp.payload) setTasksData(tResp.payload);
+
+      if (tgResp.error) setErr(tgResp.error.message);
+      else if (tgResp.payload) setTaskGroups(tgResp.payload.groups ?? []);
+
+      if (tResp.payload && tgResp.payload) {
+        onNeedsYouCountChange?.(
+          computeNeedsYouCount(tResp.payload.open_asks ?? [], tgResp.payload.groups ?? [])
+        );
       }
 
       if (mResp.payload) setMetrics(mResp.payload);
@@ -216,18 +1050,13 @@ export function TasksView({
     void refreshAll();
   }, [refreshAll]);
 
-  // Debounced live refresh scoped strictly to the active machine's ephemeral task.* / bot.registry events.
+  // Debounced live refresh scoped strictly to the active machine's ephemeral task.* / task_group.updated / bot.registry events.
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | null = null;
     const unsub = client.subscribeEvent((frame) => {
       if (frame.type !== "event") return;
       if (frame.machine_id && frame.machine_id !== machineId) return;
-      if (
-        frame.action === "task.updated" ||
-        frame.action === "task.ask" ||
-        frame.action === "task.chain_completed" ||
-        frame.action === "bot.registry"
-      ) {
+      if (shouldRefreshTasksOnEvent(frame.action)) {
         if (timer !== null) clearTimeout(timer);
         timer = setTimeout(() => {
           timer = null;
@@ -250,15 +1079,19 @@ export function TasksView({
     setBusyAction(true);
     setErr("");
     try {
-      const env = await vault.signWriteEnvelope(machineId, action, payload);
-      const resp = await client.rpc(machineId, action, env);
-      if (resp.error) {
-        setErr(resp.error.message);
+      const res = await dispatchSignedTaskAction({
+        client,
+        vault,
+        machineId,
+        action,
+        payload,
+        onRequestUnlock,
+      });
+      if (!res.ok) {
+        if (res.error) setErr(res.error);
         return;
       }
       await refreshAll();
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Signed action failed");
     } finally {
       setBusyAction(false);
     }
@@ -299,6 +1132,32 @@ export function TasksView({
     [allGroups, selectedScope]
   );
 
+  const scopedTaskGroups = useMemo(
+    () =>
+      isGlobalView
+        ? taskGroups
+        : taskGroups.filter((g) => g.project_root === selectedScope),
+    [taskGroups, isGlobalView, selectedScope]
+  );
+
+  const allPendingApprovalGroups = useMemo(
+    () => taskGroups.filter((g) => g.status === "pending_approval"),
+    [taskGroups]
+  );
+
+  const scopedPendingApprovalGroups = useMemo(
+    () => scopedTaskGroups.filter((g) => g.status === "pending_approval"),
+    [scopedTaskGroups]
+  );
+
+  const pendingGroupsByScope = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const g of allPendingApprovalGroups) {
+      map.set(g.project_root, (map.get(g.project_root) ?? 0) + 1);
+    }
+    return map;
+  }, [allPendingApprovalGroups]);
+
   const scopedTasks = useMemo(() => {
     let list = isGlobalView
       ? allTasks
@@ -333,19 +1192,37 @@ export function TasksView({
   }, [scopedBots]);
 
   const globalTasksByProject = useMemo(() => {
-    const map = new Map<string, { name: string; root: string; tasks: TaskSummary[] }>();
+    const map = new Map<
+      string,
+      { name: string; root: string; tasks: TaskSummary[]; groups: TaskGroupSummary[] }
+    >();
     for (const t of scopedTasks) {
       const key = t.project_root || "";
       const cur = map.get(key) ?? {
         name: t.project_root ? t.project_name || t.project_root : "Global",
         root: key,
         tasks: [],
+        groups: [],
       };
       cur.tasks.push(t);
       map.set(key, cur);
     }
+    for (const g of taskGroups) {
+      const key = g.project_root || "";
+      const existing = map.get(key);
+      if (existing) {
+        existing.groups.push(g);
+      } else if (statusFilter === "all") {
+        map.set(key, {
+          name: g.project_root ? g.project_name || g.project_root : "Global",
+          root: key,
+          tasks: [],
+          groups: [g],
+        });
+      }
+    }
     return Array.from(map.values());
-  }, [scopedTasks]);
+  }, [scopedTasks, taskGroups, statusFilter]);
 
   const copyInitPrompt = () => {
     const text =
@@ -376,108 +1253,8 @@ export function TasksView({
     );
   }
 
-  const renderAskBanner = (asks: TaskAskItem[]) => {
-    if (asks.length === 0) return null;
-    return (
-      <div className="rounded-xl border border-amber-500/35 bg-amber-950/20 p-3 space-y-2">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
-            <ShieldAlert className="h-4 w-4 text-amber-400" />
-            <span>Needs You ({asks.length})</span>
-          </div>
-          <span className="text-[11px] text-amber-300/70">Ed25519 Owner decision required</span>
-        </div>
-        <div className="space-y-1.5">
-          {asks.map((ask) => {
-            const t = taskById.get(ask.task_id);
-            return (
-              <div
-                key={ask.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/20 bg-[#0D0F14]/80 px-3 py-2"
-              >
-                <button
-                  type="button"
-                  onClick={() => setDetailTaskId(ask.task_id)}
-                  className="min-w-0 flex-1 text-left"
-                >
-                  <div className="flex items-center gap-1.5 text-[11px] text-amber-300">
-                    <span className="font-mono">{ask.kind}</span>
-                    {t?.project_name && (
-                      <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-300">
-                        {t.project_name}
-                      </span>
-                    )}
-                    <span className="text-zinc-200 font-medium truncate">
-                      {t?.title || ask.task_id}
-                    </span>
-                  </div>
-                  <p className="text-xs text-zinc-300 truncate mt-0.5">{ask.prompt}</p>
-                </button>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {ask.kind === "gate_exhausted" ? (
-                    <button
-                      type="button"
-                      disabled={busyAction}
-                      onClick={() =>
-                        void sendSigned("resolve_task_ask", {
-                          ask_id: ask.id,
-                          decision: "retry",
-                        })
-                      }
-                      className="h-6 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 text-[11px] font-medium text-white disabled:opacity-50"
-                    >
-                      Retry
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={busyAction}
-                      onClick={() =>
-                        void sendSigned("resolve_task_ask", {
-                          ask_id: ask.id,
-                          decision: ask.kind === "human_finish" ? "acknowledge" : "approve",
-                        })
-                      }
-                      className="h-6 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 text-[11px] font-medium text-white disabled:opacity-50"
-                    >
-                      {ask.kind === "human_finish" ? "Acknowledge" : "Approve"}
-                    </button>
-                  )}
-                  {(ask.kind === "approval_complete" || ask.kind === "bot_question") && (
-                    <button
-                      type="button"
-                      disabled={busyAction}
-                      onClick={() =>
-                        void sendSigned("resolve_task_ask", {
-                          ask_id: ask.id,
-                          decision: "reject",
-                        })
-                      }
-                      className="h-6 rounded-md border border-amber-500/30 bg-amber-500/15 hover:bg-amber-500/25 px-2 text-[11px] text-amber-200 disabled:opacity-50"
-                    >
-                      Reject
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={busyAction}
-                    onClick={() =>
-                      void sendSigned("resolve_task_ask", {
-                        ask_id: ask.id,
-                        decision: "cancel",
-                      })
-                    }
-                    className="h-6 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2 text-[11px] text-rose-200 disabled:opacity-50"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-    );
+  const toggleTaskGroupCollapsed = (groupId: string) => {
+    setCollapsedTaskGroups((prev) => ({ ...prev, [groupId]: !prev[groupId] }));
   };
 
   const renderColdStartCard = (targetScope: string) => (
@@ -720,46 +1497,7 @@ export function TasksView({
   );
 
   const renderTaskRow = (t: TaskSummary) => (
-    <button
-      key={t.id}
-      type="button"
-      onClick={() => setDetailTaskId(t.id)}
-      className="w-full flex items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#13161F] hover:bg-white/[0.05] px-3 py-2.5 text-left transition"
-    >
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="font-mono text-[10.5px] text-zinc-500">{t.id}</span>
-          <span className="rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-300">
-            {t.type}
-          </span>
-          <span className="text-xs font-medium text-zinc-100 truncate">{t.title}</span>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-zinc-400">
-          <span>Bot: {t.assigned_bot_id || t.target_bot_id || "pending"}</span>
-          {t.assigned_cli && <span className="font-mono">({t.assigned_cli})</span>}
-          {t.branch_name && (
-            <span className="inline-flex items-center gap-1 font-mono text-sky-300">
-              <GitBranch className="h-3 w-3" />
-              {t.branch_name}
-            </span>
-          )}
-        </div>
-      </div>
-      <div className="flex items-center gap-1.5 shrink-0">
-        {(t.open_ask_count ?? 0) > 0 && (
-          <span className="rounded-full bg-amber-500/20 border border-amber-500/35 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
-            Needs You
-          </span>
-        )}
-        <span
-          className={`rounded-md border px-2 py-0.5 text-[10.5px] font-medium ${statusBadgeClass(
-            t.status
-          )}`}
-        >
-          {t.status}
-        </span>
-      </div>
-    </button>
+    <TaskRow key={t.id} task={t} onSelectTask={(id) => setDetailTaskId(id)} />
   );
 
   const renderTaskList = (tasks: TaskSummary[]) => {
@@ -799,6 +1537,7 @@ export function TasksView({
                 </button>
                 {/* Pipeline progress chips */}
                 <div className="flex flex-wrap items-center gap-1">
+                  {items.length === 1 && <WaitingReasonPill task={head} />}
                   {items.map((step, idx) => (
                     <React.Fragment key={step.id}>
                       {idx > 0 && <ArrowRight className="h-3 w-3 text-zinc-600" />}
@@ -992,11 +1731,18 @@ export function TasksView({
                   {sc.running_tasks > 0 && (
                     <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
                   )}
-                  {(isGlob ? allOpenAsks.length : sc.needs_you_count) > 0 && (
-                    <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums">
-                      {isGlob ? allOpenAsks.length : sc.needs_you_count}
-                    </span>
-                  )}
+                  {(() => {
+                    const scopeNeedsYou = isGlob
+                      ? computeNeedsYouCount(allOpenAsks, taskGroups)
+                      : sc.needs_you_count + (pendingGroupsByScope.get(sc.scope_root) ?? 0);
+                    return (
+                      scopeNeedsYou > 0 && (
+                        <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums">
+                          {scopeNeedsYou}
+                        </span>
+                      )
+                    );
+                  })()}
                   <span className="text-[10px] text-zinc-500 tabular-nums">{sc.bot_count}</span>
                 </span>
               </button>
@@ -1006,7 +1752,15 @@ export function TasksView({
 
         {/* Right Main Content */}
         <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-4">
-          {renderAskBanner(scopedOpenAsks)}
+          <NeedsYouBanner
+            asks={scopedOpenAsks}
+            pendingGroups={scopedPendingApprovalGroups}
+            allTasks={allTasks}
+            taskById={taskById}
+            busyAction={busyAction}
+            onSelectTask={(id) => setDetailTaskId(id)}
+            onSignedAction={sendSigned}
+          />
 
           {isGlobalView ? (
             /* ---- GLOBAL VIEW: Pure flat Bot list + cross-project Tasks overview ---- */
@@ -1066,7 +1820,24 @@ export function TasksView({
                             <span className="text-zinc-500 font-normal">({sec.tasks.length})</span>
                           </button>
                         </div>
-                        {renderTaskList(sec.tasks)}
+                        <TaskGroupsAndStandaloneSection
+                          groups={sec.groups}
+                          tasks={sec.tasks}
+                          hasActiveFilter={statusFilter !== "all"}
+                          collapsedGroups={collapsedTaskGroups}
+                          confirmCancelGroupId={confirmCancelGroupId}
+                          onConfirmCancelGroupChange={setConfirmCancelGroupId}
+                          busyAction={busyAction}
+                          onToggleCollapse={toggleTaskGroupCollapsed}
+                          onSignedAction={sendSigned}
+                          onAddTaskToGroup={(g) =>
+                            setNewTaskDefaults({
+                              scopeRoot: g.project_root,
+                              taskGroupId: g.id,
+                            })
+                          }
+                          renderTasks={renderTaskList}
+                        />
                       </div>
                     ))}
                   </div>
@@ -1139,7 +1910,26 @@ export function TasksView({
                 )}
               </div>
 
-              {projectSubTab === "tasks" && renderTaskList(scopedTasks)}
+              {projectSubTab === "tasks" && (
+                <TaskGroupsAndStandaloneSection
+                  groups={scopedTaskGroups}
+                  tasks={scopedTasks}
+                  hasActiveFilter={statusFilter !== "all" || groupFilter !== "all"}
+                  collapsedGroups={collapsedTaskGroups}
+                  confirmCancelGroupId={confirmCancelGroupId}
+                  onConfirmCancelGroupChange={setConfirmCancelGroupId}
+                  busyAction={busyAction}
+                  onToggleCollapse={toggleTaskGroupCollapsed}
+                  onSignedAction={sendSigned}
+                  onAddTaskToGroup={(g) =>
+                    setNewTaskDefaults({
+                      scopeRoot: g.project_root,
+                      taskGroupId: g.id,
+                    })
+                  }
+                  renderTasks={renderTaskList}
+                />
+              )}
 
               {projectSubTab === "groups" &&
                 (scopedGroups.length === 0 ? (
@@ -1232,8 +2022,10 @@ export function TasksView({
           machineId={machineId}
           scopes={scopes}
           taskTypes={allTaskTypes}
+          taskGroups={taskGroups}
           defaultScopeRoot={newTaskDefaults.scopeRoot}
           defaultTaskType={newTaskDefaults.taskType}
+          defaultTaskGroupId={newTaskDefaults.taskGroupId}
           onClose={() => setNewTaskDefaults(null)}
           onCreated={() => void refreshAll()}
           onRequestUnlock={onRequestUnlock}
