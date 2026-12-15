@@ -2446,8 +2446,8 @@ func TestBotAndACPChildSessionInboxIsolation(t *testing.T) {
 		if len(sessions) != 1 {
 			t.Fatalf("expected 1 session, got %d", len(sessions))
 		}
-		if !sessions[0].IsAutomated {
-			t.Fatalf("expected bot session IsAutomated=true even when active in runtime, got %+v", sessions[0])
+		if !sessions[0].IsAutomated || !sessions[0].IsBot {
+			t.Fatalf("expected bot session IsAutomated=true and IsBot=true even when active in runtime, got %+v", sessions[0])
 		}
 		if sessions[0].HasUnread {
 			t.Fatalf("expected bot session HasUnread=false, got %+v", sessions[0])
@@ -2461,8 +2461,8 @@ func TestBotAndACPChildSessionInboxIsolation(t *testing.T) {
 			t.Fatalf("expected 0 session.turn_completed for bot session, got %d", got)
 		}
 		sessions, _ = mgr.ListSessions(ctx)
-		if !sessions[0].IsAutomated || sessions[0].HasUnread {
-			t.Fatalf("expected bot session to remain automated & read after reply, got %+v", sessions[0])
+		if !sessions[0].IsAutomated || !sessions[0].IsBot || sessions[0].HasUnread {
+			t.Fatalf("expected bot session to remain automated, is_bot=true & read after reply, got %+v", sessions[0])
 		}
 	})
 
@@ -2519,11 +2519,11 @@ func TestBotAndACPChildSessionInboxIsolation(t *testing.T) {
 		if parent == nil || child == nil {
 			t.Fatalf("expected both parent and child sessions, got %+v", sessions)
 		}
-		if parent.IsAutomated {
-			t.Fatalf("expected parent session IsAutomated=false, got true")
+		if parent.IsAutomated || parent.IsBot {
+			t.Fatalf("expected parent session IsAutomated=false and IsBot=false, got %+v", parent)
 		}
-		if !child.IsAutomated {
-			t.Fatalf("expected child CLI session spawned during active native turn to have IsAutomated=true, got %+v", child)
+		if !child.IsAutomated || child.IsBot {
+			t.Fatalf("expected child CLI session spawned during active native turn to have IsAutomated=true and IsBot=false, got %+v", child)
 		}
 		if child.HasUnread {
 			t.Fatalf("expected child CLI session HasUnread=false, got %+v", child)

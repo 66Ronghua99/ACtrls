@@ -203,6 +203,7 @@ type SessionSummary struct {
 	Watched                 bool   `json:"watched"`
 	Pinned                  bool   `json:"pinned,omitempty"`
 	IsAutomated             bool   `json:"is_automated,omitempty"`
+	IsBot                   bool   `json:"is_bot,omitempty"`
 	LastCompletedAt         int64  `json:"last_completed_at,omitempty"`
 	RunningSince            int64  `json:"running_since,omitempty"`
 	LastActivityAt          int64  `json:"last_activity_at,omitempty"`
