@@ -102,6 +102,10 @@ func extractCommandFromRawInput(raw json.RawMessage) (string, bool) {
 	if json.Unmarshal(raw, &obj) != nil {
 		return "", false
 	}
+	return extractCommandFromRawMap(obj)
+}
+
+func extractCommandFromRawMap(obj map[string]any) (string, bool) {
 	for _, k := range []string{"command", "CommandLine", "cmd"} {
 		if v, ok := obj[k]; ok {
 			if s, okStr := v.(string); okStr && strings.TrimSpace(s) != "" {
@@ -116,11 +120,11 @@ func extractCommandFromRawInput(raw json.RawMessage) (string, bool) {
 // non-interactive read-only bots (git inspection, repository test/lint/build verification,
 // safe read utilities, and ACtrls task-reporting CLI calls).
 func IsReadOnlyAutoApprovedCommand(cmd string) bool {
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
+	if strings.ContainsAny(cmd, "\x00\r") {
 		return false
 	}
-	if strings.ContainsAny(cmd, "\x00\n\r") {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
 		return false
 	}
 	segments, ok := splitShellSegments(cmd)
@@ -168,7 +172,15 @@ func splitShellSegments(cmd string) ([][]string, bool) {
 
 	for i := 0; i < len(cmd); i++ {
 		ch := cmd[i]
+		if ch == '\x00' || ch == '\r' {
+			return nil, false
+		}
 		if escaped {
+			// Reject backslash-newline continuations (both unquoted and inside double quotes)
+			// so shell line-joining cannot splice operators or `$`+`(` command substitutions.
+			if ch == '\n' {
+				return nil, false
+			}
 			curTok.WriteByte(ch)
 			inTok = true
 			escaped = false
@@ -218,10 +230,10 @@ func splitShellSegments(cmd string) ([][]string, bool) {
 			inTok = true
 		case ' ', '\t':
 			flushTok()
-		case ';', '`':
+		case '\n', ';', '`':
 			return nil, false
 		case '$':
-			if i+1 < len(cmd) && cmd[i+1] == '(' {
+			if i+1 < len(cmd) && (cmd[i+1] == '(' || cmd[i+1] == '\'') {
 				return nil, false
 			}
 			curTok.WriteByte(ch)
@@ -329,6 +341,9 @@ func isReadOnlySegment(tokens []string) bool {
 		return false
 	}
 	args := tokens[idx:]
+	if strings.ContainsAny(args[0], "\n\r\x00") {
+		return false
+	}
 	bin := filepath.Base(args[0])
 	// Reject explicit path execution of unknown binaries except standard /usr/bin /bin /opt/homebrew/bin /usr/local/bin.
 	if strings.Contains(args[0], "/") {

@@ -2257,3 +2257,40 @@ func TestManagerResumeTaskRespectsNeedsYouConcurrencySlot(t *testing.T) {
 		t.Fatalf("timed out waiting for queued task B to auto-resume after task A freed slot")
 	}
 }
+
+func TestBuildBotPreambleForbidsBuiltinQuestionTools(t *testing.T) {
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: filepath.Join(globalDir, "worktrees"),
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		RunSockPath: filepath.Join(globalDir, "run.sock"),
+	})
+
+	preamble := mgr.buildBotPreamble(
+		Task{ID: "tsk-1", RootID: "tsk-1", Type: "dev.code", Title: "Fix bug", ProjectRoot: globalDir},
+		TaskRun{ID: "run-1", Attempt: 1},
+		BotSpec{ID: "dev-bot", SoulMD: "Test soul"},
+		nil,
+		&RunTokenContext{TokenFile: filepath.Join(globalDir, "run-1.tok")},
+	)
+
+	for _, want := range []string{
+		"## ACtrls Task Control CLI (Mandatory Protocol)",
+		"ask_question",
+		"ask_user_question",
+		"requestUserInput",
+		"actrl task ask",
+	} {
+		if !strings.Contains(preamble, want) {
+			t.Fatalf("expected buildBotPreamble to contain %q, got:\n%s", want, preamble)
+		}
+	}
+}
