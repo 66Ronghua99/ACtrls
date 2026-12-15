@@ -1055,7 +1055,11 @@ func TestResumeFirstAutoRetryTimeoutRestartFallbacksAndManualRetry(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		claimedTask, run1, err := st.ClaimNextReady(ctx, repo, false, "dev-bot", "grp-dev-code", []string{"dev.code"}, 3)
+		claimedTask, run1, err := st.ClaimNextReady(ctx, repo, false, BotSpec{
+			ID:      "dev-bot",
+			Accepts: []string{"dev.code"},
+			Budget:  BotBudgetSpec{MaxConcurrency: 3},
+		}, "grp-dev-code", []string{"dev.code"})
 		if err != nil || claimedTask == nil || run1 == nil {
 			t.Fatalf("ClaimNextReady: %v", err)
 		}

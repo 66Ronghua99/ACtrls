@@ -1544,12 +1544,58 @@ func (m *Manager) scheduleRegistryForScope(
 				ctx,
 				taskScope,
 				isGlobalBot,
-				bot.ID,
+				bot,
 				reg.BotGroup[bot.ID],
 				accepts,
-				bot.Budget.EffectiveConcurrency(),
 			)
-			if err != nil || task == nil || run == nil {
+			if err != nil {
+				var lockErr *TaskLockResolutionError
+				if errors.As(err, &lockErr) && lockErr.TaskID != "" {
+					// Only fail the task when this bot is the sole consumer or explicitly targeted,
+					// preventing silent infinite scheduler spin without breaking multi-bot scopes.
+					otherConsumer := false
+					if lockErr.TargetBotID == "" && !excludeTypes[lockErr.TaskType] {
+						for otherID, otherBot := range reg.Bots {
+							if otherID == bot.ID || rep.BotErrs[otherID] != "" {
+								continue
+							}
+							otherTrust, otherEnabled := m.trustStateForBot(ctx, otherBot)
+							if otherTrust != TrustStatusTrusted || !otherEnabled {
+								continue
+							}
+							for _, a := range otherBot.Accepts {
+								if a == lockErr.TaskType {
+									otherConsumer = true
+									break
+								}
+							}
+							if otherConsumer {
+								break
+							}
+						}
+					}
+					if !otherConsumer {
+						if updated, uErr := m.store.UpdateTaskResultIfStatus(ctx, lockErr.TaskID, TaskStatusReady, TaskStatusFailed, lockErr.Error(), nil); uErr == nil && updated {
+							_, _ = m.store.AppendEvent(ctx, TaskEvent{
+								TaskID:  lockErr.TaskID,
+								Kind:    "error",
+								Summary: "Failed to resolve resource locks",
+								Detail: map[string]any{
+									"bot_id": bot.ID,
+									"error":  lockErr.Error(),
+								},
+							})
+							m.emitEvent(protocol.EventTaskUpdated, map[string]any{
+								"task_id":      lockErr.TaskID,
+								"project_root": taskScope,
+								"status":       TaskStatusFailed,
+							})
+						}
+					}
+				}
+				break
+			}
+			if task == nil || run == nil {
 				break
 			}
 			recentRuns++
