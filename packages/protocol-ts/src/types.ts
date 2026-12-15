@@ -412,8 +412,23 @@ export interface BotRuntimeSummary {
   timeout_sec?: number;
 }
 
+export interface ResourceLockSummary {
+  key: string;
+  limit: number;
+}
+
+export type BotWorkspaceMode =
+  | "none"
+  | "readonly"
+  | "inherit_worktree"
+  | "worktree"
+  | "branch_worktree"
+  | "direct";
+
 export interface BotWorkspaceSummary {
-  mode: "none" | "readonly" | "inherit_worktree" | "worktree" | "direct";
+  mode: BotWorkspaceMode;
+  branch_field?: string;
+  create_from_field?: string;
   shared_paths?: string[];
   retain_hours?: number;
 }
@@ -452,6 +467,7 @@ export interface BotSummary {
   runtime: BotRuntimeSummary;
   workspace: BotWorkspaceSummary;
   permissions: BotPermissionsSummary;
+  locks?: ResourceLockSummary[];
   gate_commands?: string[];
   triggers?: BotCronSummary[];
   max_concurrency: number;
@@ -497,7 +513,7 @@ export interface ListBotsResponse {
 }
 
 export interface TaskPermissionGrant {
-  workspace_mode?: "none" | "readonly" | "inherit_worktree" | "worktree" | "direct";
+  workspace_mode?: BotWorkspaceMode;
   cli_permission?: string;
   emit_tasks?: boolean;
   network?: boolean;
@@ -520,10 +536,12 @@ export interface TaskSummary {
   project_root: string;
   project_name?: string;
   group_id?: string;
+  task_group_id?: string;
   target_bot_id?: string;
   assigned_bot_id?: string;
   assigned_cli?: string;
   status: TaskStatus;
+  waiting_reason?: string;
   active_run_id?: string;
   active_session_id?: string;
   branch_name?: string;
@@ -584,6 +602,7 @@ export interface ListTasksRequest {
   scope?: "all" | "global" | "project";
   project_root?: string;
   group_id?: string;
+  task_group_id?: string;
   bot_id?: string;
   status?: string;
   root_id?: string;
@@ -613,6 +632,7 @@ export interface CreateTaskRequest {
   type: string;
   title: string;
   project_root?: string;
+  task_group_id?: string;
   target_bot_id?: string;
   fields?: Record<string, unknown>;
   body_md?: string;
@@ -648,7 +668,7 @@ export interface SetBotEnabledRequest {
 
 export interface InitBotPackRequest {
   scope_root?: string;
-  pack: "solo" | "dev-pr-flow" | "cron-ops" | "pr-ci-hardened";
+  pack: "solo" | "dev-pr-flow" | "cron-ops" | "pr-ci-hardened" | "feature-branch-flow";
   auto_trust?: boolean;
 }
 
@@ -701,6 +721,125 @@ export interface TaskMetricsResponse {
 export interface ArchiveTasksResponse {
   archived: number;
   purged: number;
+}
+
+// ---- Lightweight Task Groups & Bot Capability Schema ----
+
+export const ActionListTaskGroups = "list_task_groups" as const;
+export const ActionGetTaskGroupDetail = "get_task_group_detail" as const;
+export const ActionGetBotSchema = "get_bot_schema" as const;
+export const ActionCreateTaskGroup = "create_task_group" as const;
+export const ActionApproveTaskGroup = "approve_task_group" as const;
+export const ActionUpdateTaskGroup = "update_task_group" as const;
+export const ActionCancelTaskGroup = "cancel_task_group" as const;
+export const ActionArchiveTaskGroup = "archive_task_group" as const;
+export const EventTaskGroupUpdated = "task_group.updated" as const;
+
+export type TaskGroupStatus =
+  | "draft"
+  | "pending_approval"
+  | "active"
+  | "paused"
+  | "archived";
+
+export interface TaskGroupCounts {
+  total: number;
+  staged?: number;
+  pending_approval?: number;
+  ready?: number;
+  running?: number;
+  gate_checking?: number;
+  needs_you?: number;
+  completed?: number;
+  failed?: number;
+  cancelled?: number;
+}
+
+export interface TaskGroupSummary {
+  id: string;
+  project_root: string;
+  project_name?: string;
+  title: string;
+  description?: string;
+  status: TaskGroupStatus;
+  derived_status?: string;
+  context?: Record<string, unknown>;
+  bot_limits?: Record<string, number>;
+  counts: TaskGroupCounts;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ListTaskGroupsRequest {
+  scope?: "all" | "global" | "project";
+  project_root?: string;
+  status?: string;
+  include_archived?: boolean;
+}
+
+export interface ListTaskGroupsResponse {
+  machine_id: string;
+  groups: TaskGroupSummary[];
+}
+
+export interface GetTaskGroupDetailRequest {
+  task_group_id: string;
+}
+
+export interface TaskGroupDetailResponse {
+  machine_id: string;
+  group: TaskGroupSummary;
+  tasks: TaskSummary[];
+}
+
+export interface CreateTaskGroupRequest {
+  project_root?: string;
+  title: string;
+  description?: string;
+  context?: Record<string, unknown>;
+  bot_limits?: Record<string, number>;
+  draft?: boolean;
+}
+
+export interface ApproveTaskGroupRequest {
+  task_group_id: string;
+  decision: "approve" | "cancel";
+  bot_limits?: Record<string, number>;
+  note?: string;
+}
+
+export interface UpdateTaskGroupRequest {
+  task_group_id: string;
+  status?: "active" | "paused";
+  title?: string;
+  description?: string;
+  bot_limits?: Record<string, number>;
+}
+
+export interface CancelTaskGroupRequest {
+  task_group_id: string;
+  reason?: string;
+}
+
+export interface ArchiveTaskGroupRequest {
+  task_group_id: string;
+}
+
+export interface BotSchemaEntry {
+  name: string;
+  description: string;
+  requires_git?: boolean;
+  implicit_lock?: string;
+}
+
+export interface BotSchemaResponse {
+  version: string;
+  workspace_modes: BotSchemaEntry[];
+  cli_permissions: BotSchemaEntry[];
+  lock_placeholders: BotSchemaEntry[];
+  depends_modes: BotSchemaEntry[];
+  starter_packs: BotSchemaEntry[];
 }
 
 export interface BundledSkillStatus {
