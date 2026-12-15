@@ -1116,7 +1116,9 @@ func isKnownAction(action string) bool {
 		protocol.ActionArchiveTasks,
 		protocol.ActionSyncMachineSkills,
 		protocol.ActionUninstallMachineSkills,
-		protocol.ActionSelfUpdate:
+		protocol.ActionSelfUpdate,
+		protocol.ActionGetMachineNetworkConfig,
+		protocol.ActionSetMachineNetworkConfig:
 		return true
 	default:
 		return false

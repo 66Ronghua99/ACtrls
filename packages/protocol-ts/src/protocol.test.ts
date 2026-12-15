@@ -4,16 +4,22 @@ import { ACtrlsClient } from "./client.js";
 import { parseProjectFileLink } from "./markdownLinks.js";
 import { VaultKeyManager } from "./signer.js";
 import {
+  ActionGetMachineNetworkConfig,
   ActionHubSelfUpdate,
   ActionSelfUpdate,
+  ActionSetHubNetworkConfig,
+  ActionSetMachineNetworkConfig,
   ErrUpdateInProgress,
   EventFleetUpdateProgress,
   type FleetUpdateRequest,
   type FleetUpdateSnapshot,
+  type NetworkAccelConfigView,
   type SelfUpdateRequest,
+  type SetHubNetworkConfigPayload,
+  type SetMachineNetworkConfigPayload,
   type SystemUpdatesResponse,
   type SystemVersionResponse,
-} from "./types.js";
+} from "./index.js";
 
 // Cross-check vectors generated directly from Go internal/crypto/ed25519.go
 // DeriveOwnerKeyFromPassphrase("my-strong-vault-pass", []byte("0123456789abcdef"))
@@ -1185,6 +1191,290 @@ describe("ACtrlsClient system update & fleet rollout endpoints", () => {
     expect(unsupportedRpc.error).toEqual({
       code: "ERR_UPDATE_NOT_SUPPORTED",
       message: "service manager not detected",
+    });
+  });
+});
+
+describe("network acceleration config protocol & client methods", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("matches Go canonical bytes and Ed25519 signing for set_machine_network_config and set_hub_network_config", async () => {
+    expect(ActionGetMachineNetworkConfig).toBe("get_machine_network_config");
+    expect(ActionSetMachineNetworkConfig).toBe("set_machine_network_config");
+    expect(ActionSetHubNetworkConfig).toBe("set_hub_network_config");
+
+    const machinePayload: SetMachineNetworkConfigPayload = {
+      proxy_url: "http://proxy.example.com:8080",
+      preserve_proxy_credentials: true,
+      no_proxy: "localhost,127.0.0.1,.internal",
+      mirror_url: "https://mirror.example.com/github",
+      apply_to_runtimes: true,
+      mode: "proxy",
+    };
+    const machineOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-net-m1",
+        machine_id: "m-01",
+        action: ActionSetMachineNetworkConfig,
+        issued_at: 1796220200,
+        nonce: "nonce-net-m1",
+        payload: machinePayload,
+      })
+    );
+    expect(machineOut).toBe(
+      `{"action":"set_machine_network_config","issued_at":1796220200,"machine_id":"m-01","nonce":"nonce-net-m1","payload":{"apply_to_runtimes":true,"mirror_url":"https://mirror.example.com/github","mode":"proxy","no_proxy":"localhost,127.0.0.1,.internal","preserve_proxy_credentials":true,"proxy_url":"http://proxy.example.com:8080"},"req_id":"req-net-m1"}`
+    );
+
+    const directPayload: SetMachineNetworkConfigPayload = {
+      mode: "direct",
+      apply_to_runtimes: false,
+    };
+    const directOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-net-m2",
+        machine_id: "m-01",
+        action: ActionSetMachineNetworkConfig,
+        issued_at: 1796220201,
+        nonce: "nonce-net-m2",
+        payload: directPayload,
+      })
+    );
+    expect(directOut).toBe(
+      `{"action":"set_machine_network_config","issued_at":1796220201,"machine_id":"m-01","nonce":"nonce-net-m2","payload":{"apply_to_runtimes":false,"mode":"direct"},"req_id":"req-net-m2"}`
+    );
+
+    const hubPayload: SetHubNetworkConfigPayload = {
+      proxy_url: "socks5://127.0.0.1:1080",
+      preserve_proxy_credentials: true,
+      mirror_url: "https://ghproxy.example.com/",
+      mode: "mirror",
+    };
+    const hubOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-net-hub-1",
+        machine_id: "hub",
+        action: ActionSetHubNetworkConfig,
+        issued_at: 1796220202,
+        nonce: "nonce-net-hub-1",
+        payload: hubPayload,
+      })
+    );
+    expect(hubOut).toBe(
+      `{"action":"set_hub_network_config","issued_at":1796220202,"machine_id":"hub","nonce":"nonce-net-hub-1","payload":{"mirror_url":"https://ghproxy.example.com/","mode":"mirror","preserve_proxy_credentials":true,"proxy_url":"socks5://127.0.0.1:1080"},"req_id":"req-net-hub-1"}`
+    );
+
+    // Sign both payloads via VaultKeyManager and verify against Go Ed25519 public key.
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const signedMachine = await vm.signWriteEnvelope(
+      "m-01",
+      ActionSetMachineNetworkConfig,
+      machinePayload
+    );
+    const signedHub = await vm.signWriteEnvelope("hub", ActionSetHubNetworkConfig, hubPayload);
+
+    const goPubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    for (const env of [signedMachine, signedHub]) {
+      const { owner_sig, ...unsigned } = env;
+      const verified = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        goPubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(verified).toBe(true);
+    }
+  });
+
+  it("calls Hub GET/PUT /api/system/network-config and extracts errors cleanly", async () => {
+    const client = new ACtrlsClient("https://hub.example.com");
+
+    const hubView: NetworkAccelConfigView = {
+      mode: "mirror",
+      mirror_url: "https://ghproxy.example.com/",
+      effective_source: "store",
+      updated_at: 1796220202,
+    };
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const signedHub = await vm.signWriteEnvelope<SetHubNetworkConfigPayload>(
+      "hub",
+      ActionSetHubNetworkConfig,
+      {
+        mode: "mirror",
+        mirror_url: "https://ghproxy.example.com/",
+      }
+    );
+
+    const ac = new AbortController();
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(hubView), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(hubView), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: "ERR_INVALID_SIGNATURE",
+            error: "invalid owner signature",
+          }),
+          { status: 403, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "hub network config unavailable" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+
+    await expect(client.getHubNetworkConfig(ac.signal)).resolves.toEqual(hubView);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://hub.example.com/api/system/network-config");
+    expect(fetchSpy.mock.calls[0]?.[1]?.signal).toBe(ac.signal);
+    expect(fetchSpy.mock.calls[0]?.[1]?.credentials).toBe("include");
+
+    await expect(client.setHubNetworkConfig(signedHub)).resolves.toEqual(hubView);
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe("https://hub.example.com/api/system/network-config");
+    expect(fetchSpy.mock.calls[1]?.[1]?.method).toBe("PUT");
+    expect(fetchSpy.mock.calls[1]?.[1]?.headers).toEqual({ "Content-Type": "application/json" });
+    expect(fetchSpy.mock.calls[1]?.[1]?.body).toBe(JSON.stringify(signedHub));
+    expect(fetchSpy.mock.calls[1]?.[1]?.credentials).toBe("include");
+
+    await expect(client.setHubNetworkConfig(signedHub)).rejects.toThrow(
+      "ERR_INVALID_SIGNATURE: invalid owner signature"
+    );
+    await expect(client.getHubNetworkConfig()).rejects.toThrow("hub network config unavailable");
+  });
+
+  it("routes getMachineNetworkConfig and setMachineNetworkConfig via machine RPC", async () => {
+    const client = new ACtrlsClient("https://hub.example.com");
+
+    const machineView: NetworkAccelConfigView = {
+      mode: "proxy",
+      proxy_url: "http://proxy.example.com:8080",
+      has_proxy_credentials: true,
+      no_proxy: "localhost,127.0.0.1",
+      apply_to_runtimes: true,
+      effective_source: "config",
+      updated_at: 1796220210,
+    };
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const signedMachine = await vm.signWriteEnvelope<SetMachineNetworkConfigPayload>(
+      "m-01",
+      ActionSetMachineNetworkConfig,
+      {
+        mode: "proxy",
+        proxy_url: "http://proxy.example.com:8080",
+        preserve_proxy_credentials: true,
+        no_proxy: "localhost,127.0.0.1",
+        apply_to_runtimes: true,
+      }
+    );
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            type: "rpc_response",
+            machine_id: "m-01",
+            action: ActionGetMachineNetworkConfig,
+            payload: machineView,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            type: "rpc_response",
+            machine_id: "m-01",
+            action: ActionSetMachineNetworkConfig,
+            payload: machineView,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            type: "rpc_response",
+            machine_id: "m-01",
+            action: ActionSetMachineNetworkConfig,
+            error: {
+              code: "ERR_MACHINE_READONLY",
+              message: "machine is in readonly mode",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+    const getRes = await client.getMachineNetworkConfig("m-01");
+    expect(getRes).toEqual({
+      type: "rpc_response",
+      machine_id: "m-01",
+      action: ActionGetMachineNetworkConfig,
+      payload: machineView,
+    });
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://hub.example.com/api/machines/m-01/rpc");
+    expect(fetchSpy.mock.calls[0]?.[1]?.method).toBe("POST");
+    expect(fetchSpy.mock.calls[0]?.[1]?.body).toBe(
+      JSON.stringify({ action: ActionGetMachineNetworkConfig, payload: {} })
+    );
+
+    const setRes = await client.setMachineNetworkConfig("m-01", signedMachine);
+    expect(setRes).toEqual({
+      type: "rpc_response",
+      machine_id: "m-01",
+      action: ActionSetMachineNetworkConfig,
+      payload: machineView,
+    });
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe("https://hub.example.com/api/machines/m-01/rpc");
+    expect(fetchSpy.mock.calls[1]?.[1]?.method).toBe("POST");
+    expect(fetchSpy.mock.calls[1]?.[1]?.body).toBe(
+      JSON.stringify({ action: ActionSetMachineNetworkConfig, payload: signedMachine })
+    );
+
+    const errRes = await client.setMachineNetworkConfig("m-01", signedMachine);
+    expect(errRes.error).toEqual({
+      code: "ERR_MACHINE_READONLY",
+      message: "machine is in readonly mode",
     });
   });
 });
