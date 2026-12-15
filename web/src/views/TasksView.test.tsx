@@ -8,6 +8,8 @@ import {
   ActionUpdateTaskGroup,
   EventTaskGroupUpdated,
   type ACtrlsClient,
+  type BotGroupSummary,
+  type BotSummary,
   type MachineInfo,
   type ProjectScopeSummary,
   type TaskAskItem,
@@ -15,17 +17,19 @@ import {
   type TaskSummary,
   type VaultKeyManager,
 } from "@actrls/protocol";
+import { TasksView } from "./TasksView.js";
 import {
   computeNeedsYouCount,
   dispatchSignedTaskAction,
+  formatDuration,
   hasNonTerminalGroupTasks,
-  NeedsYouBanner,
   shouldRefreshTasksOnEvent,
-  TaskGroupCard,
-  TaskGroupsAndStandaloneSection,
-  TaskRow,
-  TasksView,
-} from "./TasksView.js";
+  TASK_STATUS_FILTER_OPTIONS,
+} from "../components/tasks/tasksUtils.js";
+import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
+import { TaskGroupCard, TaskGroupsAndStandaloneSection } from "../components/tasks/TaskGroupSection.js";
+import { TaskList, TaskRow } from "../components/tasks/TaskList.js";
+import { BotCard, BotGroupCard, ColdStartCard } from "../components/tasks/BotRegistryPanels.js";
 import {
   canResumeTask,
   deriveBotSessionStatus,
@@ -739,5 +743,331 @@ describe("NewTaskModal Task Group selector & payload", () => {
       bodyMD: "",
     });
     expect("task_group_id" in standalone).toBe(false);
+  });
+});
+
+function makeBot(overrides: Partial<BotSummary>): BotSummary {
+  return {
+    id: "dev-bot",
+    scope_root: "/repo/actrls",
+    project_name: "ACtrls",
+    name: "Dev Bot",
+    description: "Implements scoped features in isolated worktrees",
+    enabled: true,
+    trust_status: "trusted",
+    config_hash: "sha256-abc",
+    accepts: ["dev.code"],
+    emits: ["code.review"],
+    group_id: "grp-1",
+    runtime: {
+      cli: "agy",
+      model: "gemini-4-neon",
+      effort: "high",
+    },
+    workspace: {
+      mode: "worktree",
+    },
+    permissions: {
+      cli_permission: "full",
+      emit_tasks: true,
+      network: false,
+      notify_owner: true,
+      approval_on_start: false,
+      approval_on_complete: false,
+    },
+    max_concurrency: 2,
+    max_retries: 2,
+    max_hops: 5,
+    active_runs: 1,
+    ...overrides,
+  };
+}
+
+describe("TaskList (empty, flat mode, and causal-tree mode)", () => {
+  it("renders empty-state onboarding prompt when task list is empty", () => {
+    const html = renderToStaticMarkup(
+      <TaskList tasks={[]} causalMode onSelectTask={() => {}} />
+    );
+    expect(html).toContain("No tasks match this filter yet.");
+    expect(html).toContain("actrl task create");
+  });
+
+  it("renders flat TaskRows when causalMode is false and forwards selection clicks", () => {
+    const t1 = makeTask({ id: "tsk-flat-1", title: "First task", status: "running" });
+    const t2 = makeTask({
+      id: "tsk-flat-2",
+      root_id: "tsk-flat-1",
+      hop_count: 1,
+      type: "code.review",
+      title: "Review first task",
+      status: "ready",
+    });
+
+    const html = renderToStaticMarkup(
+      <TaskList tasks={[t1, t2]} causalMode={false} onSelectTask={() => {}} />
+    );
+    expect(html).toContain("First task");
+    expect(html).toContain("Review first task");
+    expect(html).not.toContain("chain tsk-flat-1");
+
+    const onSelectTask = vi.fn();
+    const tree = TaskList({ tasks: [t1, t2], causalMode: false, onSelectTask });
+    expect(React.isValidElement(tree)).toBe(true);
+    const renderedRows = (tree as React.ReactElement<{ children: React.ReactElement[] }>).props
+      .children;
+    expect(renderedRows).toHaveLength(2);
+    const firstRowEl = TaskRow({ task: t1, onSelectTask });
+    firstRowEl.props.onClick?.();
+    expect(onSelectTask).toHaveBeenCalledWith("tsk-flat-1");
+  });
+
+  it("groups chains by root_id in causal mode with pipeline step chips, waiting pill, and step selection", () => {
+    const rootStep = makeTask({
+      id: "tsk-root",
+      root_id: "tsk-root",
+      hop_count: 0,
+      type: "dev.code",
+      title: "Decompose TasksView",
+      status: "completed",
+      created_at: 100,
+      updated_at: 110,
+    });
+    const reviewStep = makeTask({
+      id: "tsk-rev",
+      root_id: "tsk-root",
+      hop_count: 1,
+      type: "code.review",
+      title: "Review TasksView decomposition",
+      status: "running",
+      created_at: 120,
+      updated_at: 200,
+    });
+    const soloWaiting = makeTask({
+      id: "tsk-solo",
+      root_id: "tsk-solo",
+      hop_count: 0,
+      type: "pr.merge",
+      title: "Queued merge",
+      status: "ready",
+      waiting_reason: "waiting_lock:git-branch:dev",
+      created_at: 150,
+      updated_at: 150,
+    });
+
+    const html = renderToStaticMarkup(
+      <TaskList tasks={[reviewStep, soloWaiting, rootStep]} causalMode onSelectTask={() => {}} />
+    );
+    expect(html).toContain("chain tsk-root · 2 steps");
+    expect(html).toContain("dev.code ✓");
+    expect(html).toContain("code.review ●");
+    expect(html).toContain("chain tsk-solo · 1 step");
+    expect(html).toContain('data-testid="waiting-reason-badge"');
+    expect(html).toContain("Waiting on lock: git-branch:dev");
+    // Chain with newer updated_at (tsk-root: 200) must appear before older chain (tsk-solo: 150)
+    expect(html.indexOf("chain tsk-root")).toBeLessThan(html.indexOf("chain tsk-solo"));
+
+    const onSelectTask = vi.fn();
+    const tree = TaskList({
+      tasks: [reviewStep, rootStep],
+      causalMode: true,
+      onSelectTask,
+    });
+    const reviewChipBtns = findButtonsByText(tree, "code.review ●");
+    expect(reviewChipBtns).toHaveLength(1);
+    reviewChipBtns[0]!.props.onClick?.();
+    expect(onSelectTask).toHaveBeenCalledWith("tsk-rev");
+  });
+
+  it("exposes shared status filter options and duration formatting helpers", () => {
+    expect(TASK_STATUS_FILTER_OPTIONS.map((o) => o.value)).toEqual([
+      "all",
+      "running",
+      "ready",
+      "needs_you",
+      "completed",
+      "failed",
+    ]);
+    expect(formatDuration(0)).toBe("—");
+    expect(formatDuration(42)).toBe("42s");
+    expect(formatDuration(90)).toBe("1.5m");
+  });
+});
+
+describe("BotRegistryPanels (ColdStartCard, BotCard, BotGroupCard)", () => {
+  it("renders ColdStartCard with scope title, copy toggle, and signed init_bot_pack dispatch", async () => {
+    const onCopyInitPrompt = vi.fn();
+    const onSignedAction = vi.fn();
+
+    const repoHtml = renderToStaticMarkup(
+      <ColdStartCard
+        targetScope="/repo/actrls"
+        copiedPrompt={false}
+        busyAction={false}
+        onCopyInitPrompt={onCopyInitPrompt}
+        onSignedAction={onSignedAction}
+      />
+    );
+    expect(repoHtml).toContain("Initialize Bots (actrls)");
+    expect(repoHtml).toContain("Copy actrl-bot-init Prompt");
+    expect(repoHtml).toContain("Initialize &amp; Trust dev-pr-flow");
+
+    const copiedHtml = renderToStaticMarkup(
+      <ColdStartCard
+        targetScope=""
+        copiedPrompt
+        busyAction={false}
+        onCopyInitPrompt={onCopyInitPrompt}
+        onSignedAction={onSignedAction}
+      />
+    );
+    expect(copiedHtml).toContain("Initialize Bots (Global)");
+    expect(copiedHtml).toContain("Copied Skill Prompt!");
+
+    const tree = ColdStartCard({
+      targetScope: "/repo/actrls",
+      copiedPrompt: false,
+      busyAction: false,
+      onCopyInitPrompt,
+      onSignedAction,
+    });
+    findButtonsByText(tree, "Copy actrl-bot-init Prompt")[0]!.props.onClick?.();
+    expect(onCopyInitPrompt).toHaveBeenCalledTimes(1);
+
+    await findButtonsByText(tree, "Initialize & Trust dev-pr-flow")[0]!.props.onClick?.();
+    expect(onSignedAction).toHaveBeenCalledWith("init_bot_pack", {
+      scope_root: "/repo/actrls",
+      pack: "dev-pr-flow",
+      auto_trust: true,
+    });
+  });
+
+  it("renders BotCard trust/pause controls, metadata badges, validation errors, and dispatches signed actions", async () => {
+    const onOpenMemory = vi.fn();
+    const onSignedAction = vi.fn();
+
+    const trustedBot = makeBot({
+      id: "dev-bot",
+      enabled: true,
+      trust_status: "trusted",
+      triggers: [
+        {
+          id: "cron-1",
+          schedule: "0 9 * * 1-5",
+          task_type: "dev.code",
+          title: "Daily check",
+          skip_if_running: true,
+        },
+      ],
+      validation_error: "invalid gate command",
+    });
+
+    const html = renderToStaticMarkup(
+      <BotCard
+        bot={trustedBot}
+        showScopeBadge
+        busyAction={false}
+        onOpenMemory={onOpenMemory}
+        onSignedAction={onSignedAction}
+      />
+    );
+    expect(html).toContain("Dev Bot");
+    expect(html).toContain("(dev-bot)");
+    expect(html).toContain("ACtrls");
+    expect(html).toContain("agy · gemini-4-neon (high)");
+    expect(html).toContain("ws: worktree");
+    expect(html).toContain("runs: 1/2");
+    expect(html).toContain("in: dev.code");
+    expect(html).toContain("out: code.review");
+    expect(html).toContain("0 9 * * 1-5");
+    expect(html).toContain("invalid gate command");
+    expect(html).toContain("Enabled");
+
+    const trustedTree = BotCard({
+      bot: trustedBot,
+      showScopeBadge: true,
+      busyAction: false,
+      onOpenMemory,
+      onSignedAction,
+    });
+    findButtonsByText(trustedTree, "Memory")[0]!.props.onClick?.();
+    expect(onOpenMemory).toHaveBeenCalledWith({ scopeRoot: "/repo/actrls", botId: "dev-bot" });
+
+    await findButtonsByText(trustedTree, "Enabled")[0]!.props.onClick?.();
+    expect(onSignedAction).toHaveBeenCalledWith("set_bot_enabled", {
+      scope_root: "/repo/actrls",
+      bot_id: "dev-bot",
+      enabled: false,
+    });
+
+    const modifiedBot = makeBot({
+      id: "review-bot",
+      trust_status: "modified",
+      config_hash: "sha256-new",
+    });
+    const modifiedTree = BotCard({
+      bot: modifiedBot,
+      showScopeBadge: false,
+      busyAction: false,
+      onOpenMemory,
+      onSignedAction,
+    });
+    await findButtonsByText(modifiedTree, "Re-Trust")[0]!.props.onClick?.();
+    expect(onSignedAction).toHaveBeenCalledWith("trust_bot", {
+      scope_root: "/repo/actrls",
+      bot_id: "review-bot",
+      config_hash: "sha256-new",
+      enabled: true,
+    });
+  });
+
+  it("renders BotGroupCard flow graph, cyclic badge, member bots, and dispatches entry task", () => {
+    const devBot = makeBot({ id: "dev-bot", name: "Dev Bot" });
+    const botById = new Map<string, BotSummary>([["/repo/actrls|dev-bot", devBot]]);
+    const group: BotGroupSummary = {
+      id: "grp-dev",
+      scope_root: "/repo/actrls",
+      name: "Dev Pipeline",
+      entry_types: ["dev.code"],
+      bot_ids: ["dev-bot", "missing-bot"],
+      has_cycle: true,
+      edges: [
+        { task_type: "dev.code", to_bot_id: "dev-bot" },
+        { from_bot_id: "dev-bot", task_type: "pr.merge", to_bot_id: "human" },
+      ],
+    };
+
+    const onDispatchEntry = vi.fn();
+    const html = renderToStaticMarkup(
+      <BotGroupCard
+        group={group}
+        botById={botById}
+        busyAction={false}
+        onDispatchEntry={onDispatchEntry}
+        onOpenMemory={() => {}}
+        onSignedAction={() => {}}
+      />
+    );
+    expect(html).toContain("Dev Pipeline");
+    expect(html).toContain("cyclic (hop-bounded)");
+    expect(html).toContain("Dispatch dev.code");
+    expect(html).toContain("I/O Flow Graph (accepts → emits)");
+    expect(html).toContain("Entry");
+    expect(html).toContain("[dev-bot]");
+    expect(html).toContain("Human");
+    expect(html).toContain("Dev Bot");
+
+    const tree = BotGroupCard({
+      group,
+      botById,
+      busyAction: false,
+      onDispatchEntry,
+      onOpenMemory: () => {},
+      onSignedAction: () => {},
+    });
+    findButtonsByText(tree, "Dispatch dev.code")[0]!.props.onClick?.();
+    expect(onDispatchEntry).toHaveBeenCalledWith({
+      scopeRoot: "/repo/actrls",
+      taskType: "dev.code",
+    });
   });
 });
