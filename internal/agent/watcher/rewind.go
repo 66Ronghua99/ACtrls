@@ -389,9 +389,14 @@ func (m *Manager) CheckpointDiff(ctx context.Context, agentType, sessionID strin
 
 func findUserTurnOrdinal(msgs []protocol.ContentMessage, targetSeq int64) (targetMsg *protocol.ContentMessage, userTurnIdx int) {
 	userIdx := -1
+	lastUserTurnID := ""
 	for i := range msgs {
 		if msgs[i].Role == "user" {
-			userIdx++
+			tid := strings.TrimSpace(msgs[i].TurnID)
+			if tid == "" || tid != lastUserTurnID {
+				userIdx++
+			}
+			lastUserTurnID = tid
 		}
 		if msgs[i].Seq == targetSeq {
 			cp := msgs[i]

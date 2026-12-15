@@ -666,18 +666,20 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 	}
 
 	type parsedEntry struct {
-		lineNum       int
-		hasStepIndex  bool
-		stepIndex     int
-		rowType       string
-		content       string
-		ts            int64
-		imgCount      int
-		needsFullText bool
+		lineNum            int
+		hasStepIndex       bool
+		stepIndex          int
+		rowType            string
+		content            string
+		ts                 int64
+		imgCount           int
+		needsFullText      bool
+		isAskQuestionReply bool
 	}
 
 	reader := bufio.NewReaderSize(f, readBufSize)
 	var entries []parsedEntry
+	var pendingToolCalls []string
 	needHydration := false
 	lineNum := 0
 	for {
@@ -685,7 +687,9 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 		if len(rawLine) > 0 || oversized || readErr == nil {
 			lineNum++
 		}
-		if !oversized && len(rawLine) > 0 {
+		if oversized {
+			pendingToolCalls = nil
+		} else if len(rawLine) > 0 {
 			line := bytes.TrimSpace(rawLine)
 			if len(line) > 0 {
 				var row struct {
@@ -701,13 +705,18 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 					CWD             string            `json:"cwd"`
 					Workspace       string            `json:"workspace"`
 					Images          []json.RawMessage `json:"images"`
-					Attachments     []struct {
+					ToolCalls       []struct {
+						Name string `json:"name"`
+					} `json:"tool_calls"`
+					Attachments []struct {
 						Type     string `json:"type"`
 						MIMEType string `json:"mime_type"`
 						MimeType string `json:"mimeType"`
 					} `json:"attachments"`
 				}
-				if json.Unmarshal(line, &row) == nil {
+				if json.Unmarshal(line, &row) != nil {
+					pendingToolCalls = nil
+				} else {
 					if rec.ProjectPath == "" {
 						switch {
 						case strings.TrimSpace(row.ProjectPath) != "":
@@ -725,6 +734,7 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 					}
 					switch row.Type {
 					case "USER_INPUT":
+						pendingToolCalls = nil
 						imgCount := len(row.Images)
 						for _, att := range row.Attachments {
 							if strings.EqualFold(att.Type, "image") ||
@@ -751,6 +761,7 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 						}
 						entries = append(entries, entry)
 					case "ERROR_MESSAGE":
+						pendingToolCalls = nil
 						errText := protocol.ExtractSanitizedError(row.Error, row.Content, row.Message)
 						if errText == "" {
 							errText = "Agent encountered an error"
@@ -762,7 +773,12 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 							ts:      ts,
 						})
 					case "PLANNER_RESPONSE":
-						// Strictly read Content only; thinking and tool_calls are intentionally excluded.
+						// Track tool_calls names strictly for positional correlation with ask_question GENERIC replies;
+						// never emit thinking or tool_calls content.
+						pendingToolCalls = pendingToolCalls[:0]
+						for _, tc := range row.ToolCalls {
+							pendingToolCalls = append(pendingToolCalls, tc.Name)
+						}
 						needsFull := needsContentHydration(row.TruncatedFields, row.Content)
 						if needsFull {
 							needHydration = true
@@ -774,6 +790,40 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 								content:       row.Content,
 								ts:            ts,
 								needsFullText: needsFull,
+							}
+							if row.StepIndex != nil {
+								entry.hasStepIndex = true
+								entry.stepIndex = *row.StepIndex
+							}
+							entries = append(entries, entry)
+						}
+					case "GENERIC":
+						var toolName string
+						if len(pendingToolCalls) > 0 {
+							toolName = pendingToolCalls[0]
+							pendingToolCalls = pendingToolCalls[1:]
+						}
+						if !strings.EqualFold(strings.TrimSpace(toolName), "ask_question") {
+							break
+						}
+						if st := strings.TrimSpace(row.Status); st != "" && !strings.EqualFold(st, "DONE") {
+							break
+						}
+						if hasNonEmptyJSONError(row.Error) {
+							break
+						}
+						needsFull := needsContentHydration(row.TruncatedFields, row.Content)
+						if needsFull {
+							needHydration = true
+						}
+						if strings.TrimSpace(row.Content) != "" || needsFull {
+							entry := parsedEntry{
+								lineNum:            lineNum,
+								rowType:            row.Type,
+								content:            row.Content,
+								ts:                 ts,
+								needsFullText:      needsFull,
+								isAskQuestionReply: true,
 							}
 							if row.StepIndex != nil {
 								entry.hasStepIndex = true
@@ -861,6 +911,25 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 				})
 				rec.LatestAssistantSeq = seq
 				rec.LatestAssistantMarkdown = c
+			}
+		case "GENERIC":
+			if !entry.isAskQuestionReply {
+				continue
+			}
+			c := cleanAgyAskQuestionReply(entry.content)
+			if c != "" {
+				hasUnrecoveredErr = false
+				lastErr = ""
+				lastErrAt = 0
+				seq++
+				rec.Messages = append(rec.Messages, protocol.ContentMessage{
+					Seq:       seq,
+					Role:      "user",
+					Markdown:  c,
+					Timestamp: entry.ts,
+					Origin:    "local",
+				})
+				rec.LatestUserSeq = seq
 			}
 		case "ERROR_MESSAGE":
 			// Content-Only Sync: never emit ERROR_MESSAGE into rec.Messages or advance seq.
@@ -978,6 +1047,7 @@ func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydratio
 	byLine := make(map[int]fullHydrationTarget, len(targets))
 	byStep := make(map[int][]fullHydrationTarget, len(targets))
 	maxNeededLine := 0
+	remainingGenericSteps := 0
 	for _, tgt := range targets {
 		byLine[tgt.lineNum] = tgt
 		if tgt.lineNum > maxNeededLine {
@@ -985,6 +1055,9 @@ func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydratio
 		}
 		if tgt.hasStepIndex {
 			byStep[tgt.stepIndex] = append(byStep[tgt.stepIndex], tgt)
+			if tgt.rowType == "GENERIC" {
+				remainingGenericSteps++
+			}
 		}
 	}
 
@@ -1003,6 +1076,8 @@ func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydratio
 		for _, tgt := range cands {
 			if tgt.entryIdx != entryIdx {
 				rest = append(rest, tgt)
+			} else if tgt.rowType == "GENERIC" {
+				remainingGenericSteps--
 			}
 		}
 		if len(rest) == 0 {
@@ -1021,11 +1096,17 @@ func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydratio
 		var rest []fullHydrationTarget
 		for _, tgt := range cands {
 			if _, already := hydrated[tgt.entryIdx]; already {
+				if tgt.rowType == "GENERIC" {
+					remainingGenericSteps--
+				}
 				continue
 			}
 			if !matched && tgt.rowType == rowType && fullContentMatchesCompact(tgt.compactContent, content) {
 				hydrated[tgt.entryIdx] = content
 				delete(byLine, tgt.lineNum)
+				if tgt.rowType == "GENERIC" {
+					remainingGenericSteps--
+				}
 				matched = true
 				continue
 			}
@@ -1104,7 +1185,9 @@ func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydratio
 		}
 		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
 		if !oversized && len(rawLine) > 0 {
-			if bytes.Contains(rawLine, []byte(`"USER_INPUT"`)) || bytes.Contains(rawLine, []byte(`"PLANNER_RESPONSE"`)) {
+			if bytes.Contains(rawLine, []byte(`"USER_INPUT"`)) ||
+				bytes.Contains(rawLine, []byte(`"PLANNER_RESPONSE"`)) ||
+				(remainingGenericSteps > 0 && bytes.Contains(rawLine, []byte(`"GENERIC"`))) {
 				line := bytes.TrimSpace(rawLine)
 				if len(line) > 0 {
 					var row struct {
@@ -1173,6 +1256,115 @@ func cleanAgyUserInput(raw string) string {
 		}
 	}
 	return strings.TrimSpace(trimmed)
+}
+
+func hasNonEmptyJSONError(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return strings.TrimSpace(s) != ""
+	}
+	return true
+}
+
+var agyAskErrorOrCancelPrefixes = []string{
+	"encountered error in step execution:",
+	"error in step execution:",
+	"error executing tool",
+	"tool execution failed",
+	"step execution failed",
+	"user cancelled",
+	"user canceled",
+	"user declined",
+	"user rejected",
+	"question cancelled",
+	"question canceled",
+	"cancelled by user",
+	"canceled by user",
+}
+
+func isAgyPreambleLine(line string) bool {
+	lower := strings.ToLower(strings.TrimSpace(line))
+	return strings.HasPrefix(lower, "created at:") ||
+		strings.HasPrefix(lower, "completed at:") ||
+		strings.HasPrefix(lower, "duration:")
+}
+
+func isAnswerLabelPrefix(line string, minNum int) (rest string, ok bool) {
+	if len(line) < 3 || line[0] != 'A' {
+		return "", false
+	}
+	i := 1
+	num := 0
+	for i < len(line) && line[i] >= '0' && line[i] <= '9' {
+		num = num*10 + int(line[i]-'0')
+		i++
+	}
+	if i == 1 || num < minNum || i >= len(line) || line[i] != ':' {
+		return "", false
+	}
+	return line[i+1:], true
+}
+
+func hasSubsequentAnswerLabel(body string) bool {
+	lines := strings.Split(body, "\n")
+	for _, line := range lines[1:] {
+		if _, ok := isAnswerLabelPrefix(line, 2); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanAgyAskQuestionReply(raw string) string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+	idx := 0
+	for idx < len(lines) {
+		trimmedLine := strings.TrimSpace(lines[idx])
+		if trimmedLine == "" || isAgyPreambleLine(trimmedLine) {
+			idx++
+			continue
+		}
+		break
+	}
+	body := strings.TrimSpace(strings.Join(lines[idx:], "\n"))
+	if body == "" {
+		return ""
+	}
+	lower := strings.ToLower(body)
+	for _, prefix := range agyAskErrorOrCancelPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return ""
+		}
+	}
+	if rest, ok := isAnswerLabelPrefix(body, 1); ok && strings.HasPrefix(body, "A1:") {
+		if !hasSubsequentAnswerLabel(body) {
+			return strings.TrimSpace(rest)
+		}
+		// Multi-question reply: ensure at least one answer line contains actual text.
+		hasContent := false
+		for _, line := range strings.Split(body, "\n") {
+			if after, isLabel := isAnswerLabelPrefix(line, 1); isLabel {
+				if strings.TrimSpace(after) != "" {
+					hasContent = true
+					break
+				}
+			} else if strings.TrimSpace(line) != "" {
+				hasContent = true
+				break
+			}
+		}
+		if !hasContent {
+			return ""
+		}
+		return body
+	}
+	return body
 }
 
 func (a *Adapter) buildPermissionArgs(opts adapters.PromptOptions) []string {

@@ -682,3 +682,121 @@ func TestOrcaSessionLazyMonitorBlocksWhileRunningAndControlsInPlaceWhenIdle(t *t
 		t.Fatalf("expected SendPrompt blocked when Orca starts a newer turn, got %v", rpcErr)
 	}
 }
+
+func TestCodexRewindAndForkOrdinalWithMidTurnRequestUserInput(t *testing.T) {
+	// Direct unit checks on findUserTurnOrdinal:
+	msgs := []protocol.ContentMessage{
+		{Seq: 1, Role: "user", Markdown: "Build API", TurnID: "t-0"},
+		{Seq: 2, Role: "assistant", Markdown: "Which database?", TurnID: "t-0"},
+		{Seq: 3, Role: "user", Markdown: "PostgreSQL", TurnID: "t-0"}, // mid-turn request_user_input reply
+		{Seq: 4, Role: "user", Markdown: "Yes, enable TLS", TurnID: "t-0"},
+		{Seq: 5, Role: "assistant", Markdown: "API built.", TurnID: "t-0"},
+		{Seq: 6, Role: "user", Markdown: "Add tests", TurnID: "t-1"},
+		{Seq: 7, Role: "assistant", Markdown: "Tests added.", TurnID: "t-1"},
+		{Seq: 8, Role: "user", Markdown: "Deploy", TurnID: ""}, // turn without explicit TurnID
+	}
+	for _, tc := range []struct {
+		seq     int64
+		wantIdx int
+	}{
+		{1, 0},
+		{2, 0},
+		{3, 0},
+		{4, 0},
+		{5, 0},
+		{6, 1},
+		{7, 1},
+		{8, 2},
+	} {
+		msg, idx := findUserTurnOrdinal(msgs, tc.seq)
+		if msg == nil || idx != tc.wantIdx {
+			t.Fatalf("findUserTurnOrdinal(seq=%d) = (%v, %d), want idx=%d", tc.seq, msg, idx, tc.wantIdx)
+		}
+	}
+
+	// End-to-end Manager RewindSession & ForkSession check verifying exact userTurnIdx passed to Codex driver.
+	root := t.TempDir()
+	proj := filepath.Join(root, "codex-proj")
+	watchRoot := filepath.Join(root, "codex-sessions")
+	_ = os.MkdirAll(proj, 0o755)
+	_ = os.MkdirAll(watchRoot, 0o755)
+	c1File := filepath.Join(watchRoot, "c-ask.jsonl")
+	_ = os.WriteFile(c1File, []byte("stub"), 0o644)
+
+	st, err := store.Open(filepath.Join(root, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m-cdx-ask",
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"codex"},
+	}
+	adp := &stubRewindAdapter{
+		name:       "codex",
+		watchRoots: []string{watchRoot},
+		records: map[string]adapters.SessionRecord{
+			c1File: {
+				AgentType:   "codex",
+				SessionID:   "c-ask",
+				Title:       "Build API",
+				ProjectPath: proj,
+				FilePath:    c1File,
+				Status:      "idle",
+				UpdatedAt:   1000,
+				Messages: []protocol.ContentMessage{
+					{Seq: 1, Role: "user", Markdown: "Build API", TurnID: "t-0", Timestamp: 100, Origin: "remote"},
+					{Seq: 2, Role: "user", Markdown: "PostgreSQL", TurnID: "t-0", Timestamp: 101, Origin: "local"},
+					{Seq: 3, Role: "assistant", Markdown: "API built.", TurnID: "t-0", Timestamp: 102, Origin: "local"},
+					{Seq: 4, Role: "user", Markdown: "Add tests", TurnID: "t-1", Timestamp: 103, Origin: "remote"},
+					{Seq: 5, Role: "assistant", Markdown: "Tests added.", TurnID: "t-1", Timestamp: 104, Origin: "local"},
+				},
+				LatestUserSeq:           4,
+				LatestAssistantSeq:      5,
+				LatestAssistantMarkdown: "Tests added.",
+			},
+		},
+	}
+
+	mgr := NewManager(cfg, st, nil, []adapters.AgentAdapter{adp}, nil)
+	var gotRevertIdx int = -1
+	baseDrv := &stubRewindDriver{
+		agentType:       "codex",
+		supportsRevert:  true,
+		supportsMidFork: true,
+		onRevertTruncateFn: func(_ string, userTurnIdx int) {
+			gotRevertIdx = userTurnIdx
+			adp.mu.Lock()
+			rec := adp.records[c1File]
+			rec.Messages = rec.Messages[:3]
+			rec.LatestUserSeq = 2
+			rec.LatestAssistantSeq = 3
+			rec.LatestAssistantMarkdown = "API built."
+			adp.records[c1File] = rec
+			adp.mu.Unlock()
+		},
+	}
+	codexDrv := &stubCodexRewindDriver{stubRewindDriver: baseDrv}
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{codexDrv}, runtime.ManagerCallbacks{})
+	defer rtMgr.Shutdown(context.Background())
+	mgr.SetRuntime(rtMgr)
+
+	ctx := context.Background()
+	mgr.InitBaseline(ctx)
+
+	// Rewind to Seq=4 ("Add tests", Turn 1) must resolve userTurnIdx=1 (NOT 2 despite mid-turn Seq=2 reply).
+	rw, rpcErr := mgr.RewindSession(ctx, protocol.RewindSessionPayload{
+		Agent:              "codex",
+		SessionID:          "c-ask",
+		TargetSeq:          4,
+		RewindConversation: true,
+	})
+	if rpcErr != nil || !rw.ConversationRewound || rw.RestoredPromptText != "Add tests" {
+		t.Fatalf("unexpected codex rewind response: %+v err=%v", rw, rpcErr)
+	}
+	if gotRevertIdx != 1 {
+		t.Fatalf("expected Codex revert userTurnIdx=1, got %d", gotRevertIdx)
+	}
+}

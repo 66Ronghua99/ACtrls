@@ -650,3 +650,63 @@ func TestCodexParseCacheConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCodexRequestUserInputSurfacesRepliesWithTurnIDAndStripsOtherTools(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "rollout-ask.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-15T10:00:00Z","payload":{"session_id":"codex-ask","cwd":"/tmp/proj"}}`,
+		`{"type":"turn_context","timestamp":"2026-12-15T10:00:01Z","payload":{"turn_id":"turn-1"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Create service"}]}}`,
+		// Normal shell tool call + output must stay stripped.
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:02Z","payload":{"type":"function_call","name":"shell","call_id":"call-sh","arguments":"{\"cmd\":\"ls\"}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:02Z","payload":{"type":"function_call_output","call_id":"call-sh","output":"SECRET_SHELL_OUTPUT"}}`,
+		// Single-question request_user_input
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:03Z","payload":{"type":"function_call","name":"request_user_input","call_id":"call-q1","arguments":"{\"questions\":[{\"id\":\"lang\",\"header\":\"Language\"}]}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:04Z","payload":{"type":"function_call_output","call_id":"call-q1","output":"{\"answers\":{\"lang\":{\"answers\":[\"Go\"]}}}"}}`,
+		// Multi-question request_user_input preserves question order & headers
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:05Z","payload":{"type":"function_call","name":"request_user_input","call_id":"call-q2","arguments":"{\"questions\":[{\"id\":\"z_db\",\"header\":\"Database\"},{\"id\":\"a_auth\",\"header\":\"Auth\"}]}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:06Z","payload":{"type":"function_call_output","call_id":"call-q2","output":"{\"answers\":{\"a_auth\":{\"answers\":[\"Ed25519\",\"TOTP\"]},\"z_db\":{\"answers\":[\"SQLite\"]}}}"}}`,
+		// Cancelled (empty answers) & errored request_user_input must be skipped
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:07Z","payload":{"type":"function_call","name":"request_user_input","call_id":"call-empty","arguments":"{}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:07Z","payload":{"type":"function_call_output","call_id":"call-empty","output":"{\"answers\":{}}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:08Z","payload":{"type":"function_call","name":"request_user_input","call_id":"call-err","arguments":"{}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:08Z","payload":{"type":"function_call_output","call_id":"call-err","output":"User cancelled"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:09Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Service scaffolded."}]}}`,
+		`{"type":"event_msg","timestamp":"2026-12-15T10:00:10Z","payload":{"type":"task_complete"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(fpath, []byte(fixture), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	a := New(dir, "codex")
+	rec, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if rec.Title != "Create service" {
+		t.Fatalf("unexpected title: %q", rec.Title)
+	}
+	want := []struct {
+		role   string
+		md     string
+		turnID string
+	}{
+		{"user", "Create service", "turn-1"},
+		{"user", "Go", "turn-1"},
+		{"user", "Database: SQLite\nAuth: Ed25519, TOTP", "turn-1"},
+		{"assistant", "Service scaffolded.", "turn-1"},
+	}
+	if len(rec.Messages) != len(want) {
+		t.Fatalf("expected %d messages, got %d: %+v", len(want), len(rec.Messages), rec.Messages)
+	}
+	for i, w := range want {
+		got := rec.Messages[i]
+		if got.Role != w.role || got.Markdown != w.md || got.TurnID != w.turnID {
+			t.Fatalf("msg[%d] got=(role=%q md=%q turn=%q) want=(role=%q md=%q turn=%q)", i, got.Role, got.Markdown, got.TurnID, w.role, w.md, w.turnID)
+		}
+	}
+	if rec.LatestUserSeq != 3 || rec.LatestAssistantSeq != 4 {
+		t.Fatalf("unexpected seqs: user=%d assistant=%d", rec.LatestUserSeq, rec.LatestAssistantSeq)
+	}
+}

@@ -701,3 +701,58 @@ func TestKimiParseCacheConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestKimiAskUserQuestionSurfacesRepliesDeduplicatesAndStripsOtherTools(t *testing.T) {
+	dir := t.TempDir()
+	wirePath := filepath.Join(dir, "wire.jsonl")
+	wire := strings.Join([]string{
+		`{"type":"turn.prompt","time":1700000001,"input":[{"type":"text","text":"Deploy app"}]}`,
+		// 1. context.append_message toolCalls + role:"tool"
+		`{"type":"context.append_message","time":1700000002,"message":{"role":"assistant","content":"","toolCalls":[{"id":"tc-ask-1","name":"AskUserQuestion"},{"id":"tc-read-1","name":"read_file"}]}}`,
+		`{"type":"context.append_message","time":1700000003,"message":{"role":"tool","toolCallId":"tc-read-1","content":"SECRET_FILE_DATA"}}`,
+		`{"type":"context.append_message","time":1700000004,"message":{"role":"tool","toolCallId":"tc-ask-1","content":"{\"answers\":{\"Target env\":\"staging\"}}"}}`,
+		// 2. context.append_loop_event tool.call + tool.result AND duplicate role:"tool" with same toolCallId
+		`{"type":"context.append_loop_event","time":1700000005,"event":{"type":"content.part","stepUuid":"step-1","part":{"type":"text","text":"Checking options."}}}`,
+		`{"type":"context.append_loop_event","time":1700000006,"event":{"type":"tool.call","stepUuid":"step-1","toolCallId":"tc-ask-2","name":"AskUserQuestion"}}`,
+		`{"type":"context.append_loop_event","time":1700000007,"event":{"type":"tool.call","stepUuid":"step-1","toolCallId":"tc-shell-2","name":"shell"}}`,
+		`{"type":"context.append_loop_event","time":1700000008,"event":{"type":"tool.result","stepUuid":"step-1","toolCallId":"tc-shell-2","output":"SECRET_SHELL_OUT"}}`,
+		`{"type":"context.append_loop_event","time":1700000009,"event":{"type":"tool.result","stepUuid":"step-1","toolCallId":"tc-ask-2","returnValue":{"is_error":false,"output":"{\"answers\":{\"DB\":\"PostgreSQL\",\"Cache\":\"Redis\"}}"}}}`,
+		`{"type":"context.append_message","time":1700000010,"message":{"role":"tool","toolCallId":"tc-ask-2","content":"{\"answers\":{\"DB\":\"PostgreSQL\",\"Cache\":\"Redis\"}}"}}`,
+		// 3. Errored and cancelled AskUserQuestion results must be skipped.
+		`{"type":"context.append_loop_event","time":1700000011,"event":{"type":"tool.call","stepUuid":"step-1","toolCallId":"tc-ask-err","name":"AskUserQuestion"}}`,
+		`{"type":"context.append_loop_event","time":1700000012,"event":{"type":"tool.result","stepUuid":"step-1","toolCallId":"tc-ask-err","returnValue":{"is_error":true,"output":"User cancelled"}}}`,
+		`{"type":"context.append_loop_event","time":1700000013,"event":{"type":"content.part","stepUuid":"step-1","part":{"type":"text","text":"Deploying now."}}}`,
+		`{"type":"turn.end","time":1700000014}`,
+	}, "\n") + "\n"
+	writeFile(t, wirePath, wire)
+
+	a := New(dir, "kimi")
+	rec, err := a.ParseSessionFile(wirePath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if rec.Title != "Deploy app" {
+		t.Fatalf("unexpected title: %q", rec.Title)
+	}
+	want := []struct {
+		role string
+		md   string
+	}{
+		{"user", "Deploy app"},
+		{"user", "staging"},
+		{"assistant", "Checking options."},
+		{"user", "Cache: Redis\nDB: PostgreSQL"},
+		{"assistant", "Deploying now."},
+	}
+	if len(rec.Messages) != len(want) {
+		t.Fatalf("expected %d messages, got %d: %+v", len(want), len(rec.Messages), rec.Messages)
+	}
+	for i, w := range want {
+		if rec.Messages[i].Role != w.role || rec.Messages[i].Markdown != w.md {
+			t.Fatalf("msg[%d] got=(role=%q md=%q) want=(role=%q md=%q)", i, rec.Messages[i].Role, rec.Messages[i].Markdown, w.role, w.md)
+		}
+	}
+	if rec.LatestUserSeq != 4 || rec.LatestAssistantSeq != 5 {
+		t.Fatalf("unexpected seqs: user=%d assistant=%d", rec.LatestUserSeq, rec.LatestAssistantSeq)
+	}
+}

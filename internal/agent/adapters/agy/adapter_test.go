@@ -1237,3 +1237,227 @@ func TestAgyParseCacheConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestAgyAskQuestionRepliesSingleMultiParallelAndFiltering(t *testing.T) {
+	root := t.TempDir()
+	logDir := filepath.Join(root, "conv-ask", ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	tp := filepath.Join(logDir, "transcript.jsonl")
+	fixture := strings.Join([]string{
+		// Earlier ask_question before USER_INPUT must NOT hijack Title, and unanswered tool_calls must NOT advance LatestAssistantSeq.
+		`{"step_index":0,"type":"USER_INPUT","cwd":"/tmp/proj","content":"<USER_REQUEST>\nSet up database\n</USER_REQUEST>","created_at":"2026-12-15T10:00:00Z"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","thinking":"need db choice","tool_calls":[{"name":"ask_question"}],"content":"","created_at":"2026-12-15T10:00:01Z"}`,
+		`{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:01Z\nCompleted At: 2026-12-15T10:00:05Z\nDuration: 4s\nA1: PostgreSQL","created_at":"2026-12-15T10:00:05Z"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","content":"Using PostgreSQL. Next two questions.","tool_calls":[{"name":"read_file"},{"name":"ask_question"}],"created_at":"2026-12-15T10:00:06Z"}`,
+		`{"step_index":4,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:06Z\nSECRET_READ_FILE_OUTPUT"}`,
+		`{"step_index":5,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:07Z\nCompleted At: 2026-12-15T10:00:12Z\nDuration: 5s\nA1: Option A\nA2: Custom line 1\nCustom line 2","created_at":"2026-12-15T10:00:12Z"}`,
+		// Reverse parallel order: [ask_question, run_command]
+		`{"step_index":6,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question"},{"name":"run_command"}],"created_at":"2026-12-15T10:00:13Z"}`,
+		`{"step_index":7,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:13Z\nA1: Single multi-line\nsecond line","created_at":"2026-12-15T10:00:15Z"}`,
+		`{"step_index":8,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:15Z\nSECRET_RUN_COMMAND_STDOUT"}`,
+		// Cancelled / errored / rejected / incomplete / error-preamble ask_question rows must be skipped.
+		`{"step_index":9,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question"}]}`,
+		`{"step_index":10,"type":"GENERIC","status":"CANCELLED","content":"Created At: 2026-12-15T10:00:16Z\nA1: should skip cancelled"}`,
+		`{"step_index":11,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question"}]}`,
+		`{"step_index":12,"type":"GENERIC","status":"ERROR","content":"Created At: 2026-12-15T10:00:17Z\nA1: should skip error status"}`,
+		`{"step_index":13,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question"}]}`,
+		`{"step_index":14,"type":"GENERIC","status":"REJECTED","content":"Created At: 2026-12-15T10:00:18Z\nA1: should skip rejected"}`,
+		`{"step_index":15,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question"}]}`,
+		`{"step_index":16,"type":"GENERIC","status":"RUNNING","content":"Created At: 2026-12-15T10:00:19Z\nA1: should skip running"}`,
+		`{"step_index":17,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question"}]}`,
+		`{"step_index":18,"type":"GENERIC","status":"DONE","error":"tool failed","content":"Created At: 2026-12-15T10:00:20Z\nA1: should skip error field"}`,
+		`{"step_index":19,"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"ask_question"}]}`,
+		`{"step_index":20,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:21Z\nEncountered error in step execution: user cancelled"}`,
+		`{"step_index":21,"type":"PLANNER_RESPONSE","content":"All configured.","created_at":"2026-12-15T10:00:25Z"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(tp, []byte(fixture), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	a := New(root, "agy")
+	rec, err := a.ParseSessionFile(tp)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if rec.Title != "Set up database" {
+		t.Fatalf("expected title from USER_INPUT, got %q", rec.Title)
+	}
+	want := []struct {
+		role string
+		md   string
+	}{
+		{"user", "Set up database"},
+		{"user", "PostgreSQL"},
+		{"assistant", "Using PostgreSQL. Next two questions."},
+		{"user", "A1: Option A\nA2: Custom line 1\nCustom line 2"},
+		{"user", "Single multi-line\nsecond line"},
+		{"assistant", "All configured."},
+	}
+	if len(rec.Messages) != len(want) {
+		t.Fatalf("expected %d messages, got %d: %+v", len(want), len(rec.Messages), rec.Messages)
+	}
+	for i, w := range want {
+		got := rec.Messages[i]
+		if got.Role != w.role || got.Markdown != w.md || got.Seq != int64(i+1) {
+			t.Fatalf("msg[%d] got=(seq=%d role=%q md=%q) want=(seq=%d role=%q md=%q)", i, got.Seq, got.Role, got.Markdown, i+1, w.role, w.md)
+		}
+	}
+	if rec.LatestUserSeq != 5 || rec.LatestAssistantSeq != 6 || rec.LatestAssistantMarkdown != "All configured." {
+		t.Fatalf("unexpected seqs: user=%d assistant=%d md=%q", rec.LatestUserSeq, rec.LatestAssistantSeq, rec.LatestAssistantMarkdown)
+	}
+	for _, m := range rec.Messages {
+		if strings.Contains(m.Markdown, "SECRET_") || strings.Contains(m.Markdown, "should skip") || strings.Contains(m.Markdown, "Created At:") {
+			t.Fatalf("leaked non-answer content: %q", m.Markdown)
+		}
+	}
+
+	// Appending an ask_question reply must advance LatestUserSeq ONLY (never LatestAssistantSeq).
+	f, err := os.OpenFile(tp, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open append: %v", err)
+	}
+	_, _ = f.WriteString(`{"step_index":22,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}],"content":""}` + "\n")
+	_, _ = f.WriteString(`{"step_index":23,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:30Z\nA1: Yes, deploy now"}` + "\n")
+	_ = f.Close()
+
+	rec2, err := a.ParseSessionFile(tp)
+	if err != nil {
+		t.Fatalf("ParseSessionFile after append: %v", err)
+	}
+	if rec2.LatestAssistantSeq != 6 {
+		t.Fatalf("ask_question reply must NOT advance LatestAssistantSeq: got %d want 6", rec2.LatestAssistantSeq)
+	}
+	if rec2.LatestUserSeq != 7 {
+		t.Fatalf("expected LatestUserSeq=7, got %d", rec2.LatestUserSeq)
+	}
+	if len(rec2.Messages) != 7 || rec2.Messages[6].Role != "user" || rec2.Messages[6].Markdown != "Yes, deploy now" {
+		t.Fatalf("unexpected appended reply message: %+v", rec2.Messages)
+	}
+}
+
+func TestAgyAskQuestionClearsQueueOnCorruptAndOversizedLines(t *testing.T) {
+	root := t.TempDir()
+	logDir := filepath.Join(root, "conv-desync", ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	tp := filepath.Join(logDir, "transcript.jsonl")
+	hugeLine := `{"type":"GENERIC","content":"` + strings.Repeat("Z", adapters.MaxJSONLLineBytes+64*1024) + `"}`
+	fixture := strings.Join([]string{
+		`{"step_index":0,"type":"USER_INPUT","content":"Check desync"}`,
+		// 1. Corrupt JSON between PLANNER_RESPONSE(ask_question) and GENERIC clears queue.
+		`{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}],"content":""}`,
+		`{corrupt json line`,
+		`{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:01Z\nA1: LEAKED_AFTER_CORRUPT"}`,
+		// 2. Oversized line between PLANNER_RESPONSE(ask_question) and GENERIC clears queue.
+		`{"step_index":3,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}],"content":""}`,
+		hugeLine,
+		`{"step_index":4,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:02Z\nA1: LEAKED_AFTER_OVERSIZED"}`,
+		// 3. ERROR_MESSAGE between PLANNER_RESPONSE(ask_question) and GENERIC clears queue.
+		`{"step_index":5,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}],"content":""}`,
+		`{"step_index":6,"type":"ERROR_MESSAGE","message":"boom"}`,
+		`{"step_index":7,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:03Z\nA1: LEAKED_AFTER_ERROR"}`,
+		// 4. Subsequent clean ask_question clears hasUnrecoveredErr and emits properly.
+		`{"step_index":8,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}],"content":""}`,
+		`{"step_index":9,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:04Z\nA1: Clean recovered reply"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(tp, []byte(fixture), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	a := New(root, "agy")
+	rec, err := a.ParseSessionFile(tp)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if rec.Status != "idle" || rec.LastError != "" {
+		t.Fatalf("expected error cleared after recovered ask_question reply, got status=%q err=%q", rec.Status, rec.LastError)
+	}
+	if len(rec.Messages) != 2 {
+		t.Fatalf("expected 2 messages (USER_INPUT + Clean recovered reply), got %d: %+v", len(rec.Messages), rec.Messages)
+	}
+	if rec.Messages[1].Role != "user" || rec.Messages[1].Markdown != "Clean recovered reply" {
+		t.Fatalf("unexpected second message: %+v", rec.Messages[1])
+	}
+}
+
+func TestAgyAskQuestionHydratesTruncatedGenericAlignedAndLineDrifted(t *testing.T) {
+	t.Run("line-aligned", func(t *testing.T) {
+		root := t.TempDir()
+		logDir := filepath.Join(root, "conv-ask-aligned", ".system_generated", "logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		compactPath := filepath.Join(logDir, "transcript.jsonl")
+		fullPath := filepath.Join(logDir, "transcript_full.jsonl")
+
+		fullAnswer := "Long answer start " + strings.Repeat("q", 5000) + " end"
+		compactLines := []string{
+			`{"step_index":0,"type":"USER_INPUT","content":"Start"}`,
+			`{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}],"content":""}`,
+			`{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:00Z\nA1: Long answer start\n<truncated 4950 bytes>\nend","truncated_fields":["content"]}`,
+		}
+		fullLines := []string{
+			`{"step_index":0,"type":"USER_INPUT","content":"Start"}`,
+			`{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}],"content":""}`,
+			`{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:00Z\nA1: ` + fullAnswer + `"}`,
+		}
+		if err := os.WriteFile(compactPath, []byte(strings.Join(compactLines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fullPath, []byte(strings.Join(fullLines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		a := New(root, "agy")
+		rec, err := a.ParseSessionFile(compactPath)
+		if err != nil {
+			t.Fatalf("ParseSessionFile: %v", err)
+		}
+		if len(rec.Messages) != 2 || rec.Messages[1].Role != "user" || rec.Messages[1].Markdown != fullAnswer {
+			t.Fatalf("expected line-aligned hydrated ask_question reply, got len=%d msgs=%+v", len(rec.Messages), rec.Messages)
+		}
+	})
+
+	t.Run("line-drifted-fallback", func(t *testing.T) {
+		root := t.TempDir()
+		logDir := filepath.Join(root, "conv-ask-drifted", ".system_generated", "logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		compactPath := filepath.Join(logDir, "transcript.jsonl")
+		fullPath := filepath.Join(logDir, "transcript_full.jsonl")
+
+		fullAnswer := "Drifted answer start " + strings.Repeat("d", 4800) + " tail"
+		compactLines := []string{
+			`{"step_index":0,"type":"USER_INPUT","content":"Start"}`,
+			``,
+			`{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}],"content":""}`,
+			`{"step_index":4,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:00Z\nA1: Drifted answer start\n<truncated 4750 bytes>\ntail","truncated_fields":["content"]}`,
+		}
+		fullLines := []string{
+			`{"step_index":0,"type":"USER_INPUT","content":"Start"}`,
+			`{"step_index":1,"type":"GENERIC","status":"DONE","content":"unrelated extra generic line"}`,
+			`{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}],"content":""}`,
+			`{"step_index":3,"type":"GENERIC","status":"DONE","content":"another unrelated generic line"}`,
+			`{"step_index":4,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T10:00:00Z\nA1: ` + fullAnswer + `"}`,
+		}
+		if err := os.WriteFile(compactPath, []byte(strings.Join(compactLines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fullPath, []byte(strings.Join(fullLines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		a := New(root, "agy")
+		rec, err := a.ParseSessionFile(compactPath)
+		if err != nil {
+			t.Fatalf("ParseSessionFile: %v", err)
+		}
+		if len(rec.Messages) != 2 || rec.Messages[1].Role != "user" || rec.Messages[1].Markdown != fullAnswer {
+			t.Fatalf("expected line-drifted hydrated ask_question reply, got len=%d msgs=%+v", len(rec.Messages), rec.Messages)
+		}
+	})
+}
