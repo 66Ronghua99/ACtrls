@@ -1,6 +1,7 @@
+/// <reference types="vite/client" />
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ActionApproveTaskGroup,
   ActionArchiveTaskGroup,
@@ -17,7 +18,14 @@ import {
   type TaskSummary,
   type VaultKeyManager,
 } from "@actrls/protocol";
-import { TasksView } from "./TasksView.js";
+import {
+  readStoredTasksViewMode,
+  TASKS_VIEW_MODE_STORAGE_KEY,
+  TasksView,
+  TasksViewModeSwitcher,
+  writeStoredTasksViewMode,
+} from "./TasksView.js";
+import tasksViewSource from "./TasksView.tsx?raw";
 import {
   computeNeedsYouCount,
   dispatchSignedTaskAction,
@@ -26,7 +34,11 @@ import {
   shouldRefreshTasksOnEvent,
   TASK_STATUS_FILTER_OPTIONS,
 } from "../components/tasks/tasksUtils.js";
-import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
+import {
+  CompactNeedsYouBannerView,
+  formatNeedsYouBreakdown,
+  NeedsYouBanner,
+} from "../components/tasks/NeedsYouBanner.js";
 import { TaskGroupCard, TaskGroupsAndStandaloneSection } from "../components/tasks/TaskGroupSection.js";
 import { TaskList, TaskRow } from "../components/tasks/TaskList.js";
 import { BotCard, BotGroupCard, ColdStartCard } from "../components/tasks/BotRegistryPanels.js";
@@ -1069,5 +1081,328 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, BotGroupCard)", () => {
       scopeRoot: "/repo/actrls",
       taskType: "dev.code",
     });
+  });
+});
+
+describe("TasksView [Blocks | Workflow] switcher & localStorage persistence", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function makeMemoryStorage(initial: Record<string, string> = {}) {
+    const map = new Map<string, string>(Object.entries(initial));
+    return {
+      getItem: vi.fn((key: string) => map.get(key) ?? null),
+      setItem: vi.fn((key: string, value: string) => {
+        map.set(key, value);
+      }),
+      map,
+    };
+  }
+
+  it("reads and persists actrls.tasks.viewMode safely with fallback to blocks", () => {
+    expect(TASKS_VIEW_MODE_STORAGE_KEY).toBe("actrls.tasks.viewMode");
+    expect(readStoredTasksViewMode(null)).toBe("blocks");
+
+    const store = makeMemoryStorage();
+    expect(readStoredTasksViewMode(store)).toBe("blocks");
+
+    writeStoredTasksViewMode("workflow", store);
+    expect(store.setItem).toHaveBeenCalledWith("actrls.tasks.viewMode", "workflow");
+    expect(readStoredTasksViewMode(store)).toBe("workflow");
+
+    writeStoredTasksViewMode("blocks", store);
+    expect(readStoredTasksViewMode(store)).toBe("blocks");
+
+    // Unknown stored values fall back cleanly to blocks
+    const invalidStore = makeMemoryStorage({ "actrls.tasks.viewMode": "unknown" });
+    expect(readStoredTasksViewMode(invalidStore)).toBe("blocks");
+
+    // Throwing/restricted storage does not crash
+    const throwingStore = {
+      getItem: () => {
+        throw new Error("SecurityError");
+      },
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+    };
+    expect(readStoredTasksViewMode(throwingStore)).toBe("blocks");
+    expect(() => writeStoredTasksViewMode("workflow", throwingStore)).not.toThrow();
+  });
+
+  it("renders segmented [Blocks | Workflow] toggle and dispatches mode switches", () => {
+    const onChange = vi.fn();
+
+    const blocksHtml = renderToStaticMarkup(
+      <TasksViewModeSwitcher value="blocks" onChange={onChange} />
+    );
+    expect(blocksHtml).toContain('data-testid="tasks-view-mode-switcher"');
+    expect(blocksHtml).toContain('data-testid="tasks-view-mode-blocks" aria-pressed="true"');
+    expect(blocksHtml).toContain('data-testid="tasks-view-mode-workflow" aria-pressed="false"');
+
+    const workflowHtml = renderToStaticMarkup(
+      <TasksViewModeSwitcher value="workflow" onChange={onChange} />
+    );
+    expect(workflowHtml).toContain('data-testid="tasks-view-mode-blocks" aria-pressed="false"');
+    expect(workflowHtml).toContain('data-testid="tasks-view-mode-workflow" aria-pressed="true"');
+
+    const tree = TasksViewModeSwitcher({ value: "blocks", onChange });
+    findButtonsByText(tree, "Workflow")[0]!.props.onClick?.();
+    expect(onChange).toHaveBeenCalledWith("workflow");
+    findButtonsByText(tree, "Blocks")[0]!.props.onClick?.();
+    expect(onChange).toHaveBeenCalledWith("blocks");
+  });
+
+  it("switches Global view between Blocks and Workflow DAG panel with proper container overflow ergonomics", () => {
+    const blocksStore = makeMemoryStorage({ [TASKS_VIEW_MODE_STORAGE_KEY]: "blocks" });
+    vi.stubGlobal("localStorage", blocksStore);
+
+    const blocksHtml = renderToStaticMarkup(
+      <TasksView
+        client={mockClient()}
+        vault={mockVault()}
+        machines={[onlineMachine]}
+        selectedMachineId="m-1"
+        onOpenBotSession={() => {}}
+        onRequestUnlock={() => {}}
+      />
+    );
+    expect(blocksHtml).toContain('data-testid="tasks-view-mode-switcher"');
+    expect(blocksHtml).toContain('data-view-mode="blocks"');
+    expect(blocksHtml).toContain("overflow-y-auto p-4 space-y-4");
+    expect(blocksHtml).toContain("All Bots (0)");
+    expect(blocksHtml).toContain("Tasks Across Projects (0)");
+    expect(blocksHtml).not.toContain('data-testid="workflow-graph-panel"');
+
+    const workflowStore = makeMemoryStorage({ [TASKS_VIEW_MODE_STORAGE_KEY]: "workflow" });
+    vi.stubGlobal("localStorage", workflowStore);
+
+    const workflowHtml = renderToStaticMarkup(
+      <TasksView
+        client={mockClient()}
+        vault={mockVault()}
+        machines={[onlineMachine]}
+        selectedMachineId="m-1"
+        onOpenBotSession={() => {}}
+        onRequestUnlock={() => {}}
+      />
+    );
+    expect(workflowHtml).toContain('data-testid="tasks-view-mode-switcher"');
+    expect(workflowHtml).toContain('data-testid="tasks-view-mode-workflow" aria-pressed="true"');
+    expect(workflowHtml).toContain('data-view-mode="workflow"');
+    expect(workflowHtml).toContain("flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden p-4 gap-3");
+    expect(workflowHtml).toContain('data-testid="workflow-graph-panel"');
+    expect(workflowHtml).not.toContain("All Bots (0)");
+    expect(workflowHtml).not.toContain("Tasks Across Projects");
+  });
+
+  it("switches Project Tasks sub-tab between Blocks and Workflow while hiding Causal Tree toggle and keeping Bot Groups/Worktrees untouched", () => {
+    const blocksStore = makeMemoryStorage({ [TASKS_VIEW_MODE_STORAGE_KEY]: "blocks" });
+    vi.stubGlobal("localStorage", blocksStore);
+
+    const projectBlocksHtml = renderToStaticMarkup(
+      <TasksView
+        client={mockClient()}
+        vault={mockVault()}
+        machines={[onlineMachine]}
+        selectedMachineId="m-1"
+        defaultScope="/repo/actrls"
+        defaultProjectSubTab="tasks"
+        onOpenBotSession={() => {}}
+        onRequestUnlock={() => {}}
+      />
+    );
+    expect(projectBlocksHtml).toContain('data-testid="tasks-view-mode-switcher"');
+    expect(projectBlocksHtml).toContain("View: Causal Tree");
+    expect(projectBlocksHtml).toContain('data-view-mode="blocks"');
+    expect(projectBlocksHtml).toContain("overflow-y-auto p-4 space-y-4");
+    expect(projectBlocksHtml).not.toContain('data-testid="workflow-graph-panel"');
+
+    const workflowStore = makeMemoryStorage({ [TASKS_VIEW_MODE_STORAGE_KEY]: "workflow" });
+    vi.stubGlobal("localStorage", workflowStore);
+
+    const projectWorkflowHtml = renderToStaticMarkup(
+      <TasksView
+        client={mockClient()}
+        vault={mockVault()}
+        machines={[onlineMachine]}
+        selectedMachineId="m-1"
+        defaultScope="/repo/actrls"
+        defaultProjectSubTab="tasks"
+        onOpenBotSession={() => {}}
+        onRequestUnlock={() => {}}
+      />
+    );
+    expect(projectWorkflowHtml).toContain('data-testid="tasks-view-mode-switcher"');
+    expect(projectWorkflowHtml).toContain('data-testid="tasks-view-mode-workflow" aria-pressed="true"');
+    expect(projectWorkflowHtml).toContain('data-testid="workflow-graph-panel"');
+    expect(projectWorkflowHtml).toContain('data-view-mode="workflow"');
+    expect(projectWorkflowHtml).toContain("flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden p-4 gap-3");
+    expect(projectWorkflowHtml).not.toContain("View: Causal Tree");
+    expect(projectWorkflowHtml).not.toContain("View: Flat List");
+
+    // Bot Groups and Worktrees sub-tabs remain scrollable and unaffected even when viewMode is workflow
+    const groupsSubTabHtml = renderToStaticMarkup(
+      <TasksView
+        client={mockClient()}
+        vault={mockVault()}
+        machines={[onlineMachine]}
+        selectedMachineId="m-1"
+        defaultScope="/repo/actrls"
+        defaultProjectSubTab="groups"
+        onOpenBotSession={() => {}}
+        onRequestUnlock={() => {}}
+      />
+    );
+    expect(groupsSubTabHtml).toContain('data-view-mode="blocks"');
+    expect(groupsSubTabHtml).toContain("overflow-y-auto p-4 space-y-4");
+    expect(groupsSubTabHtml).not.toContain('data-testid="workflow-graph-panel"');
+
+    const worktreesSubTabHtml = renderToStaticMarkup(
+      <TasksView
+        client={mockClient()}
+        vault={mockVault()}
+        machines={[onlineMachine]}
+        selectedMachineId="m-1"
+        defaultScope="/repo/actrls"
+        defaultProjectSubTab="worktrees"
+        onOpenBotSession={() => {}}
+        onRequestUnlock={() => {}}
+      />
+    );
+    expect(worktreesSubTabHtml).toContain('data-view-mode="blocks"');
+    expect(worktreesSubTabHtml).toContain("No managed worktrees recorded for this project.");
+    expect(worktreesSubTabHtml).not.toContain('data-testid="workflow-graph-panel"');
+  });
+
+  it("wires WorkflowGraphPanel callbacks and compactCollapsible NeedsYouBanner in TasksView", () => {
+    expect(tasksViewSource).toContain("compactCollapsible={isWorkflowActive}");
+    expect(tasksViewSource).toContain("includeProjectBadge");
+    expect(tasksViewSource).toContain("onSelectTask={setDetailTaskId}");
+    expect(tasksViewSource).toContain("onOpenBotSession={onOpenBotSession}");
+    expect(tasksViewSource).toContain("onSignedAction={sendSigned}");
+    expect(tasksViewSource).toContain("onCreateTask={() => setNewTaskDefaults({ scopeRoot: selectedScope })}");
+    expect(tasksViewSource).toContain("onClearFilters={clearFilters}");
+  });
+});
+
+describe("NeedsYouBanner compactCollapsible mode", () => {
+  const pendingGroup = makeGroup({
+    id: "tg-compact-1",
+    title: "Compact Approval Group",
+    status: "pending_approval",
+    counts: { total: 1, staged: 1 },
+  });
+  const ask1: TaskAskItem = {
+    id: "ask-c1",
+    task_id: "tsk-c1",
+    kind: "approval_complete",
+    prompt: "Approve PR merge?",
+    status: "open",
+    created_at: 1796220001,
+  };
+  const ask2: TaskAskItem = {
+    id: "ask-c2",
+    task_id: "tsk-c2",
+    kind: "bot_question",
+    prompt: "Target branch name?",
+    status: "open",
+    created_at: 1796220002,
+  };
+  const allTasks = [
+    makeTask({
+      id: "tsk-c1",
+      title: "Merge feature",
+      task_group_id: pendingGroup.id,
+      status: "staged",
+    }),
+  ];
+  const taskById = new Map(allTasks.map((t) => [t.id, t]));
+
+  it("formats group and ask breakdown labels cleanly", () => {
+    expect(formatNeedsYouBreakdown(1, 2)).toBe("1 group · 2 asks");
+    expect(formatNeedsYouBreakdown(2, 1)).toBe("2 groups · 1 ask");
+    expect(formatNeedsYouBreakdown(1, 0)).toBe("1 group");
+    expect(formatNeedsYouBreakdown(0, 3)).toBe("3 asks");
+    expect(formatNeedsYouBreakdown(0, 0)).toBe("");
+  });
+
+  it("renders collapsed single-line attention bar by default when compactCollapsible is true and expands cleanly", () => {
+    const collapsedHtml = renderToStaticMarkup(
+      <NeedsYouBanner
+        asks={[ask1, ask2]}
+        pendingGroups={[pendingGroup]}
+        allTasks={allTasks}
+        taskById={taskById}
+        busyAction={false}
+        compactCollapsible
+        onSelectTask={() => {}}
+        onSignedAction={() => {}}
+      />
+    );
+    expect(collapsedHtml).toContain('data-testid="needs-you-banner"');
+    expect(collapsedHtml).toContain('data-compact="true"');
+    expect(collapsedHtml).toContain('data-expanded="false"');
+    expect(collapsedHtml).toContain("Needs You (3)");
+    expect(collapsedHtml).toContain("1 group · 2 asks");
+    expect(collapsedHtml).toContain('aria-expanded="false"');
+    expect(collapsedHtml).toContain("Expand");
+    expect(collapsedHtml).not.toContain("Compact Approval Group");
+    expect(collapsedHtml).not.toContain("Approve PR merge?");
+
+    const expandedHtml = renderToStaticMarkup(
+      <NeedsYouBanner
+        asks={[ask1, ask2]}
+        pendingGroups={[pendingGroup]}
+        allTasks={allTasks}
+        taskById={taskById}
+        busyAction={false}
+        compactCollapsible
+        defaultExpanded
+        onSelectTask={() => {}}
+        onSignedAction={() => {}}
+      />
+    );
+    expect(expandedHtml).toContain('data-testid="needs-you-banner"');
+    expect(expandedHtml).toContain('data-compact="true"');
+    expect(expandedHtml).toContain('data-expanded="true"');
+    expect(expandedHtml).toContain('aria-expanded="true"');
+    expect(expandedHtml).toContain("Collapse");
+    expect(expandedHtml).toContain("max-h-72 overflow-y-auto");
+    expect(expandedHtml).toContain("Compact Approval Group");
+    expect(expandedHtml).toContain("Approve Group");
+    expect(expandedHtml).toContain("Approve PR merge?");
+    expect(expandedHtml).toContain("Target branch name?");
+
+    // Toggle callback triggers cleanly in both collapsed and expanded states
+    const onToggle = vi.fn();
+    const collapsedTree = CompactNeedsYouBannerView({
+      asks: [ask1, ask2],
+      pendingGroups: [pendingGroup],
+      allTasks,
+      taskById,
+      busyAction: false,
+      expanded: false,
+      onToggleExpanded: onToggle,
+      onSelectTask: vi.fn(),
+      onSignedAction: vi.fn(),
+    });
+    findButtonsByText(collapsedTree, "Expand")[0]!.props.onClick?.();
+    expect(onToggle).toHaveBeenCalledTimes(1);
+
+    const expandedTree = CompactNeedsYouBannerView({
+      asks: [ask1, ask2],
+      pendingGroups: [pendingGroup],
+      allTasks,
+      taskById,
+      busyAction: false,
+      expanded: true,
+      onToggleExpanded: onToggle,
+      onSelectTask: vi.fn(),
+      onSignedAction: vi.fn(),
+    });
+    findButtonsByText(expandedTree, "Collapse")[0]!.props.onClick?.();
+    expect(onToggle).toHaveBeenCalledTimes(2);
   });
 });

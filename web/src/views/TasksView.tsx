@@ -5,7 +5,9 @@ import {
   Bot,
   FolderGit2,
   GitBranch,
+  GitFork,
   Globe,
+  LayoutList,
   Plus,
   RefreshCw,
   Sparkles,
@@ -34,6 +36,7 @@ import { BotCard, BotGroupCard, ColdStartCard } from "../components/tasks/BotReg
 import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
 import { TaskGroupsAndStandaloneSection } from "../components/tasks/TaskGroupSection.js";
 import { TaskList } from "../components/tasks/TaskList.js";
+import { WorkflowGraphPanel } from "../components/tasks/workflow/WorkflowGraphPanel.js";
 import {
   computeNeedsYouCount,
   dispatchSignedTaskAction,
@@ -41,6 +44,91 @@ import {
   shouldRefreshTasksOnEvent,
   TASK_STATUS_FILTER_OPTIONS,
 } from "../components/tasks/tasksUtils.js";
+
+export type TasksViewMode = "blocks" | "workflow";
+export const TASKS_VIEW_MODE_STORAGE_KEY = "actrls.tasks.viewMode";
+
+export function readStoredTasksViewMode(
+  storage?: Pick<Storage, "getItem"> | null
+): TasksViewMode {
+  try {
+    const store =
+      storage !== undefined
+        ? storage
+        : typeof localStorage !== "undefined"
+          ? localStorage
+          : null;
+    if (!store) return "blocks";
+    return store.getItem(TASKS_VIEW_MODE_STORAGE_KEY) === "workflow"
+      ? "workflow"
+      : "blocks";
+  } catch {
+    return "blocks";
+  }
+}
+
+export function writeStoredTasksViewMode(
+  mode: TasksViewMode,
+  storage?: Pick<Storage, "setItem"> | null
+): void {
+  try {
+    const store =
+      storage !== undefined
+        ? storage
+        : typeof localStorage !== "undefined"
+          ? localStorage
+          : null;
+    store?.setItem(TASKS_VIEW_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore restricted/unavailable storage (SSR, private mode, quota)
+  }
+}
+
+export function TasksViewModeSwitcher({
+  value,
+  onChange,
+}: {
+  value: TasksViewMode;
+  onChange: (mode: TasksViewMode) => void;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label="Tasks view mode"
+      data-testid="tasks-view-mode-switcher"
+      className="inline-flex items-center rounded-lg border border-white/[0.08] bg-[#13161F] p-0.5 shrink-0"
+    >
+      <button
+        type="button"
+        data-testid="tasks-view-mode-blocks"
+        aria-pressed={value === "blocks"}
+        onClick={() => onChange("blocks")}
+        className={`h-6 inline-flex items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition ${
+          value === "blocks"
+            ? "bg-indigo-500/20 text-indigo-200 border border-indigo-400/30"
+            : "text-zinc-400 hover:text-zinc-200 border border-transparent"
+        }`}
+      >
+        <LayoutList className="h-3.5 w-3.5 shrink-0" />
+        <span>Blocks</span>
+      </button>
+      <button
+        type="button"
+        data-testid="tasks-view-mode-workflow"
+        aria-pressed={value === "workflow"}
+        onClick={() => onChange("workflow")}
+        className={`h-6 inline-flex items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition ${
+          value === "workflow"
+            ? "bg-indigo-500/20 text-indigo-200 border border-indigo-400/30"
+            : "text-zinc-400 hover:text-zinc-200 border border-transparent"
+        }`}
+      >
+        <GitFork className="h-3.5 w-3.5 shrink-0" />
+        <span>Workflow</span>
+      </button>
+    </div>
+  );
+}
 
 interface Props {
   client: ACtrlsClient;
@@ -59,6 +147,8 @@ interface Props {
   onNeedsYouCountChange?: (count: number) => void;
   onOpenMachineSettings?: () => void;
   skillsNeedsUpdate?: boolean;
+  defaultScope?: string;
+  defaultProjectSubTab?: ProjectSubTab;
 }
 
 type ProjectSubTab = "tasks" | "groups" | "worktrees";
@@ -73,6 +163,8 @@ export function TasksView({
   onNeedsYouCountChange,
   onOpenMachineSettings,
   skillsNeedsUpdate = false,
+  defaultScope = "",
+  defaultProjectSubTab = "tasks",
 }: Props) {
   const activeMachine = useMemo(() => {
     if (machines.length === 0) return null;
@@ -86,11 +178,17 @@ export function TasksView({
   const machineId = activeMachine?.machine_id ?? "";
 
   // "" means Global view; non-empty string means a canonical Project / Git Repo root.
-  const [selectedScope, setSelectedScope] = useState<string>("");
-  const [projectSubTab, setProjectSubTab] = useState<ProjectSubTab>("tasks");
+  const [selectedScope, setSelectedScope] = useState<string>(defaultScope);
+  const [projectSubTab, setProjectSubTab] = useState<ProjectSubTab>(defaultProjectSubTab);
+  const [viewMode, setViewMode] = useState<TasksViewMode>(() => readStoredTasksViewMode());
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [groupFilter, setGroupFilter] = useState<string>("all");
   const [causalMode, setCausalMode] = useState<boolean>(true);
+
+  const handleViewModeChange = useCallback((next: TasksViewMode) => {
+    setViewMode(next);
+    writeStoredTasksViewMode(next);
+  }, []);
 
   const [botsData, setBotsData] = useState<ListBotsResponse | null>(null);
   const [tasksData, setTasksData] = useState<ListTasksResponse | null>(null);
@@ -128,8 +226,12 @@ export function TasksView({
     };
   }, []);
 
+  const prevMachineIdRef = useRef(machineId);
+
   // Reset scoped state cleanly when switching machines so Machine A data never leaks into Machine B.
   useEffect(() => {
+    if (prevMachineIdRef.current === machineId) return;
+    prevMachineIdRef.current = machineId;
     setBotsData(null);
     setTasksData(null);
     setTaskGroups([]);
@@ -407,6 +509,12 @@ export function TasksView({
     setCollapsedTaskGroups((prev) => ({ ...prev, [groupId]: !prev[groupId] }));
   };
 
+  const isWorkflowActive = viewMode === "workflow" && (isGlobalView || projectSubTab === "tasks");
+  const clearFilters = () => {
+    setStatusFilter("all");
+    setGroupFilter("all");
+  };
+
   return (
     <div className="h-full flex flex-col bg-[#0B0D12] text-zinc-100 overflow-hidden">
       {/* Top Toolbar */}
@@ -583,56 +691,44 @@ export function TasksView({
         </aside>
 
         {/* Right Main Content */}
-        <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-4">
+        <div
+          data-testid="tasks-main-pane"
+          data-view-mode={isWorkflowActive ? "workflow" : "blocks"}
+          className={
+            isWorkflowActive
+              ? "flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden p-4 gap-3"
+              : "flex-1 min-w-0 overflow-y-auto p-4 space-y-4"
+          }
+        >
           <NeedsYouBanner
             asks={scopedOpenAsks}
             pendingGroups={scopedPendingApprovalGroups}
             allTasks={allTasks}
             taskById={taskById}
             busyAction={busyAction}
+            compactCollapsible={isWorkflowActive}
             onSelectTask={setDetailTaskId}
             onSignedAction={sendSigned}
           />
 
           {isGlobalView ? (
-            /* ---- GLOBAL VIEW: Pure flat Bot list + cross-project Tasks overview ---- */
-            <div className="space-y-5">
-              <section className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                    All Bots ({allBots.length})
-                  </h2>
+            /* ---- GLOBAL VIEW: Blocks (All Bots + cross-project Tasks) | Workflow DAG ---- */
+            <div
+              className={
+                isWorkflowActive ? "flex-1 min-h-0 flex flex-col gap-3" : "space-y-5"
+              }
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2 shrink-0">
+                <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+                  <Globe className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
+                  <span>Global</span>
+                  <span className="text-zinc-500 font-normal">
+                    ({scopedTasks.length} {scopedTasks.length === 1 ? "task" : "tasks"})
+                  </span>
                 </div>
-                {allBots.length === 0 ? (
-                  <ColdStartCard
-                    targetScope=""
-                    copiedPrompt={copiedPrompt}
-                    busyAction={busyAction}
-                    onCopyInitPrompt={copyInitPrompt}
-                    onSignedAction={sendSigned}
-                  />
-                ) : (
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-                    {allBots.map((b) => (
-                      <BotCard
-                        key={`${b.scope_root}|${b.id}`}
-                        bot={b}
-                        showScopeBadge
-                        busyAction={busyAction}
-                        onOpenMemory={setMemoryTarget}
-                        onSignedAction={sendSigned}
-                      />
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              <section className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                    Tasks Across Projects ({scopedTasks.length})
-                  </h2>
+                <div className="flex flex-wrap items-center gap-1.5">
                   <select
+                    aria-label="Filter tasks by status"
                     value={statusFilter}
                     onChange={(e) => setStatusFilter(e.target.value)}
                     className="rounded-md border border-white/[0.08] bg-[#13161F] px-2 py-1 text-xs text-zinc-300"
@@ -643,63 +739,127 @@ export function TasksView({
                       </option>
                     ))}
                   </select>
+                  <TasksViewModeSwitcher value={viewMode} onChange={handleViewModeChange} />
                 </div>
+              </div>
 
-                {globalTasksByProject.length === 0 ? (
-                  <TaskList tasks={[]} causalMode={causalMode} onSelectTask={setDetailTaskId} />
-                ) : (
-                  <div className="space-y-4">
-                    {globalTasksByProject.map((sec) => (
-                      <div key={sec.root || "__global"} className="space-y-1.5">
-                        <div className="flex items-center justify-between">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedScope(sec.root)}
-                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-200 hover:text-indigo-300"
-                          >
-                            {sec.root ? (
-                              <FolderGit2 className="h-3.5 w-3.5 text-emerald-400" />
-                            ) : (
-                              <Globe className="h-3.5 w-3.5 text-indigo-400" />
-                            )}
-                            <span>{sec.name}</span>
-                            <span className="text-zinc-500 font-normal">({sec.tasks.length})</span>
-                          </button>
-                        </div>
-                        <TaskGroupsAndStandaloneSection
-                          groups={sec.groups}
-                          tasks={sec.tasks}
-                          hasActiveFilter={statusFilter !== "all"}
-                          collapsedGroups={collapsedTaskGroups}
-                          confirmCancelGroupId={confirmCancelGroupId}
-                          onConfirmCancelGroupChange={setConfirmCancelGroupId}
-                          busyAction={busyAction}
-                          onToggleCollapse={toggleTaskGroupCollapsed}
-                          onSignedAction={sendSigned}
-                          onAddTaskToGroup={(g) =>
-                            setNewTaskDefaults({
-                              scopeRoot: g.project_root,
-                              taskGroupId: g.id,
-                            })
-                          }
-                          renderTasks={(items) => (
-                            <TaskList
-                              tasks={items}
-                              causalMode={causalMode}
-                              onSelectTask={setDetailTaskId}
-                            />
-                          )}
-                        />
+              {viewMode === "workflow" ? (
+                <div className="flex-1 min-h-0 flex flex-col">
+                  <WorkflowGraphPanel
+                    key="__global"
+                    machineId={machineId}
+                    tasks={scopedTasks}
+                    groups={scopedTaskGroups}
+                    hasActiveFilter={statusFilter !== "all"}
+                    includeProjectBadge
+                    busyAction={busyAction}
+                    onSelectTask={setDetailTaskId}
+                    onOpenBotSession={onOpenBotSession}
+                    onSignedAction={sendSigned}
+                    onCreateTask={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
+                    onClearFilters={clearFilters}
+                  />
+                </div>
+              ) : (
+                <>
+                  <section className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                        All Bots ({allBots.length})
+                      </h2>
+                    </div>
+                    {allBots.length === 0 ? (
+                      <ColdStartCard
+                        targetScope=""
+                        copiedPrompt={copiedPrompt}
+                        busyAction={busyAction}
+                        onCopyInitPrompt={copyInitPrompt}
+                        onSignedAction={sendSigned}
+                      />
+                    ) : (
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                        {allBots.map((b) => (
+                          <BotCard
+                            key={`${b.scope_root}|${b.id}`}
+                            bot={b}
+                            showScopeBadge
+                            busyAction={busyAction}
+                            onOpenMemory={setMemoryTarget}
+                            onSignedAction={sendSigned}
+                          />
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                )}
-              </section>
+                    )}
+                  </section>
+
+                  <section className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                        Tasks Across Projects ({scopedTasks.length})
+                      </h2>
+                    </div>
+
+                    {globalTasksByProject.length === 0 ? (
+                      <TaskList tasks={[]} causalMode={causalMode} onSelectTask={setDetailTaskId} />
+                    ) : (
+                      <div className="space-y-4">
+                        {globalTasksByProject.map((sec) => (
+                          <div key={sec.root || "__global"} className="space-y-1.5">
+                            <div className="flex items-center justify-between">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedScope(sec.root)}
+                                className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-200 hover:text-indigo-300"
+                              >
+                                {sec.root ? (
+                                  <FolderGit2 className="h-3.5 w-3.5 text-emerald-400" />
+                                ) : (
+                                  <Globe className="h-3.5 w-3.5 text-indigo-400" />
+                                )}
+                                <span>{sec.name}</span>
+                                <span className="text-zinc-500 font-normal">({sec.tasks.length})</span>
+                              </button>
+                            </div>
+                            <TaskGroupsAndStandaloneSection
+                              groups={sec.groups}
+                              tasks={sec.tasks}
+                              hasActiveFilter={statusFilter !== "all"}
+                              collapsedGroups={collapsedTaskGroups}
+                              confirmCancelGroupId={confirmCancelGroupId}
+                              onConfirmCancelGroupChange={setConfirmCancelGroupId}
+                              busyAction={busyAction}
+                              onToggleCollapse={toggleTaskGroupCollapsed}
+                              onSignedAction={sendSigned}
+                              onAddTaskToGroup={(g) =>
+                                setNewTaskDefaults({
+                                  scopeRoot: g.project_root,
+                                  taskGroupId: g.id,
+                                })
+                              }
+                              renderTasks={(items) => (
+                                <TaskList
+                                  tasks={items}
+                                  causalMode={causalMode}
+                                  onSelectTask={setDetailTaskId}
+                                />
+                              )}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </>
+              )}
             </div>
           ) : (
             /* ---- PROJECT / GIT REPO VIEW: Tasks | Bot Groups | Worktrees ---- */
-            <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2">
+            <div
+              className={
+                isWorkflowActive ? "flex-1 min-h-0 flex flex-col gap-3" : "space-y-4"
+              }
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2 shrink-0">
                 <div className="flex items-center gap-1">
                   {(
                     [
@@ -750,43 +910,63 @@ export function TasksView({
                         </option>
                       ))}
                     </select>
-                    <button
-                      type="button"
-                      onClick={() => setCausalMode((v) => !v)}
-                      className="h-7 rounded-md border border-white/[0.08] bg-[#13161F] px-2.5 text-xs text-zinc-300 hover:bg-white/[0.06]"
-                    >
-                      {causalMode ? "View: Causal Tree" : "View: Flat List"}
-                    </button>
+                    {viewMode === "blocks" && (
+                      <button
+                        type="button"
+                        onClick={() => setCausalMode((v) => !v)}
+                        className="h-7 rounded-md border border-white/[0.08] bg-[#13161F] px-2.5 text-xs text-zinc-300 hover:bg-white/[0.06]"
+                      >
+                        {causalMode ? "View: Causal Tree" : "View: Flat List"}
+                      </button>
+                    )}
+                    <TasksViewModeSwitcher value={viewMode} onChange={handleViewModeChange} />
                   </div>
                 )}
               </div>
 
-              {projectSubTab === "tasks" && (
-                <TaskGroupsAndStandaloneSection
-                  groups={scopedTaskGroups}
-                  tasks={scopedTasks}
-                  hasActiveFilter={statusFilter !== "all" || groupFilter !== "all"}
-                  collapsedGroups={collapsedTaskGroups}
-                  confirmCancelGroupId={confirmCancelGroupId}
-                  onConfirmCancelGroupChange={setConfirmCancelGroupId}
-                  busyAction={busyAction}
-                  onToggleCollapse={toggleTaskGroupCollapsed}
-                  onSignedAction={sendSigned}
-                  onAddTaskToGroup={(g) =>
-                    setNewTaskDefaults({
-                      scopeRoot: g.project_root,
-                      taskGroupId: g.id,
-                    })
-                  }
-                  renderTasks={(items) => (
-                    <TaskList
-                      tasks={items}
-                      causalMode={causalMode}
+              {projectSubTab === "tasks" &&
+                (viewMode === "workflow" ? (
+                  <div className="flex-1 min-h-0 flex flex-col">
+                    <WorkflowGraphPanel
+                      key={selectedScope}
+                      machineId={machineId}
+                      tasks={scopedTasks}
+                      groups={scopedTaskGroups}
+                      hasActiveFilter={statusFilter !== "all" || groupFilter !== "all"}
+                      busyAction={busyAction}
                       onSelectTask={setDetailTaskId}
+                      onOpenBotSession={onOpenBotSession}
+                      onSignedAction={sendSigned}
+                      onCreateTask={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
+                      onClearFilters={clearFilters}
                     />
-                  )}
-                />
-              )}
+                  </div>
+                ) : (
+                  <TaskGroupsAndStandaloneSection
+                    groups={scopedTaskGroups}
+                    tasks={scopedTasks}
+                    hasActiveFilter={statusFilter !== "all" || groupFilter !== "all"}
+                    collapsedGroups={collapsedTaskGroups}
+                    confirmCancelGroupId={confirmCancelGroupId}
+                    onConfirmCancelGroupChange={setConfirmCancelGroupId}
+                    busyAction={busyAction}
+                    onToggleCollapse={toggleTaskGroupCollapsed}
+                    onSignedAction={sendSigned}
+                    onAddTaskToGroup={(g) =>
+                      setNewTaskDefaults({
+                        scopeRoot: g.project_root,
+                        taskGroupId: g.id,
+                      })
+                    }
+                    renderTasks={(items) => (
+                      <TaskList
+                        tasks={items}
+                        causalMode={causalMode}
+                        onSelectTask={setDetailTaskId}
+                      />
+                    )}
+                  />
+                ))}
 
               {projectSubTab === "groups" &&
                 (scopedGroups.length === 0 ? (
