@@ -12,8 +12,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
 )
 
@@ -281,7 +281,7 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]any{
-			"name":    "actrls",
+			"name":    "hydra",
 			"version": "0.2.0",
 		},
 	}

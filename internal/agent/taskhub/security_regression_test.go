@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func TestSecurityRegressions(t *testing.T) {

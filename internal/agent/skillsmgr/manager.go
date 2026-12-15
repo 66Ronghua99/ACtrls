@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/protocol"
-	bundledskills "github.com/cory/actrls/skills"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
+	bundledskills "github.com/66Ronghua99/Hydra/skills"
 )
 
 const (
@@ -60,14 +60,14 @@ type manifest struct {
 // Options configures a skills Manager. Zero fields fall back to user home defaults.
 type Options struct {
 	HomeDir    string
-	ManagedDir string // defaults to filepath.Join(HomeDir, ".actrl", "skills")
+	ManagedDir string // defaults to filepath.Join(HomeDir, ".hydra", "skills")
 	ListSkills func() ([]bundledskills.BundledSkill, string, error)
 	LookPath   func(file string) (string, error)
 	NowFunc    func() time.Time
 }
 
-// Manager manages ACtrls bundled platform skills in a unified managed directory
-// (~/.actrl/skills/) and links them safely into local CLI agents' skills directories.
+// Manager manages Hydra bundled platform skills in a unified managed directory
+// (~/.hydra/skills/) and links them safely into local CLI agents' skills directories.
 type Manager struct {
 	mu         sync.Mutex
 	cfg        *config.Config
@@ -85,7 +85,7 @@ func NewManager(cfg *config.Config, opts Options) *Manager {
 	}
 	managedDir := strings.TrimSpace(opts.ManagedDir)
 	if managedDir == "" && home != "" {
-		managedDir = filepath.Join(home, ".actrl", "skills")
+		managedDir = filepath.Join(home, ".hydra", "skills")
 	}
 	listFn := opts.ListSkills
 	if listFn == nil {
@@ -150,17 +150,17 @@ func (m *Manager) targetDir(td targetDef) string {
 	return filepath.Join(parts...)
 }
 
-func (m *Manager) findActrlCLI() string {
-	if p, err := m.lookPath("actrl"); err == nil && strings.TrimSpace(p) != "" {
+func (m *Manager) findCLIBinary(name string) string {
+	if p, err := m.lookPath(name); err == nil && strings.TrimSpace(p) != "" {
 		return p
 	}
 	// Check common user-local fallback locations if PATH in launchd/systemd is narrow.
 	candidates := []string{}
 	if m.homeDir != "" {
-		candidates = append(candidates, filepath.Join(m.homeDir, ".local", "bin", "actrl"))
+		candidates = append(candidates, filepath.Join(m.homeDir, ".local", "bin", name))
 	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "actrl"))
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), name))
 	}
 	for _, c := range candidates {
 		if info, err := os.Stat(c); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
@@ -168,6 +168,15 @@ func (m *Manager) findActrlCLI() string {
 		}
 	}
 	return ""
+}
+
+// findHydraCLI locates the primary `hydra` CLI binary, falling back to legacy `actrl`
+// during transition if `hydra` is not yet installed.
+func (m *Manager) findHydraCLI() string {
+	if p := m.findCLIBinary("hydra"); p != "" {
+		return p
+	}
+	return m.findCLIBinary("actrl")
 }
 
 // canonicalPath resolves symlinks for the longest existing prefix of p and appends the remainder.
@@ -241,7 +250,7 @@ func (m *Manager) saveManifest(mf manifest) error {
 
 func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(dst)
-	tmp, err := os.CreateTemp(dir, ".actrl-tmp-*")
+	tmp, err := os.CreateTemp(dir, ".hydra-tmp-*")
 	if err != nil {
 		return err
 	}
@@ -503,13 +512,13 @@ func (m *Manager) statusLocked() (*protocol.MachineSkillsStatusResponse, error) 
 		})
 	}
 
-	actrlPath := m.findActrlCLI()
+	cliPath := m.findHydraCLI()
 	return &protocol.MachineSkillsStatusResponse{
 		ManagedDir:        m.managedDir,
 		BundleHash:        bundleHash,
 		ManifestUpdatedAt: mf.UpdatedAt,
-		ActrlCLIPath:      actrlPath,
-		ActrlCLIAvailable: actrlPath != "",
+		ActrlCLIPath:      cliPath,
+		ActrlCLIAvailable: cliPath != "",
 		EnabledCLIs:       m.enabledList(),
 		Skills:            skillStatuses,
 		Targets:           targets,
@@ -559,7 +568,7 @@ func (m *Manager) resolveSelectedAgents(requested []string, defaultToEnabled boo
 	return append([]targetDef(nil), defaultTargetDefs...), nil
 }
 
-// Sync extracts/updates all bundled skills into ~/.actrl/skills/, cleans obsolete managed
+// Sync extracts/updates all bundled skills into ~/.hydra/skills/, cleans obsolete managed
 // skills/links recorded in .manifest.json, and installs/repairs per-skill symlinks for the selected agents.
 func (m *Manager) Sync(agents []string) (*protocol.MachineSkillsStatusResponse, error) {
 	m.mu.Lock()
@@ -598,7 +607,7 @@ func (m *Manager) Sync(agents []string) (*protocol.MachineSkillsStatusResponse, 
 	prevMF := m.loadManifest()
 	managedCanon := m.managedCanonicalDir()
 
-	// 1. Write/update every bundled skill atomically into ~/.actrl/skills/<name>/SKILL.md.
+	// 1. Write/update every bundled skill atomically into ~/.hydra/skills/<name>/SKILL.md.
 	currentSkillSet := make(map[string]bool, len(bundled))
 	newSkillsMap := make(map[string]manifestSkillRecord, len(bundled))
 	for _, sk := range bundled {
@@ -616,7 +625,7 @@ func (m *Manager) Sync(agents []string) (*protocol.MachineSkillsStatusResponse, 
 		newSkillsMap[sk.Name] = manifestSkillRecord{SHA256: sk.SHA256}
 	}
 
-	// 2. Prune obsolete skills previously managed by ACtrls that are no longer in the bundle.
+	// 2. Prune obsolete skills previously managed by Hydra that are no longer in the bundle.
 	for _, rec := range prevMF.Links {
 		if currentSkillSet[rec.Skill] {
 			continue
@@ -754,8 +763,8 @@ func (m *Manager) Sync(agents []string) (*protocol.MachineSkillsStatusResponse, 
 	return m.statusLocked()
 }
 
-// Uninstall removes ACtrls-managed symlinks for the selected agents (or all agents if empty).
-// It never removes user-owned files, directories, or symlinks pointing outside ~/.actrl/skills/.
+// Uninstall removes Hydra-managed symlinks for the selected agents (or all agents if empty).
+// It never removes user-owned files, directories, or symlinks pointing outside ~/.hydra/skills/.
 func (m *Manager) Uninstall(agents []string) (*protocol.MachineSkillsStatusResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

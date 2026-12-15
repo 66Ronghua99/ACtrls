@@ -100,7 +100,7 @@ func TestUpdaterApplyHubHappyPath(t *testing.T) {
 	})
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/releases/download/v0.2.0/actrls-hub.tar.gz" {
+		if r.URL.Path != "/releases/download/v0.2.0/hydra-hub.tar.gz" {
 			http.NotFound(w, r)
 			return
 		}
@@ -132,7 +132,7 @@ func TestUpdaterApplyHubHappyPath(t *testing.T) {
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "abcdef1234567",
-		AssetURL: srv.URL + "/releases/download/v0.2.0/actrls-hub.tar.gz",
+		AssetURL: srv.URL + "/releases/download/v0.2.0/hydra-hub.tar.gz",
 		SHA256:   archiveSHA,
 	})
 	if err != nil {
@@ -158,69 +158,80 @@ func TestUpdaterApplyHubHappyPath(t *testing.T) {
 	}
 }
 
-func TestUpdaterApplyAgentHappyPathWithCompanionActrl(t *testing.T) {
-	binDir := t.TempDir()
-	agentBin := filepath.Join(binDir, "agent-server")
-	actrlBin := filepath.Join(binDir, "actrl")
+func TestUpdaterApplyAgentHappyPathWithCompanionHydraAndLegacyActrl(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		compName string
+		tarName  string
+	}{
+		{name: "hydra companion", compName: "hydra", tarName: "hydra-agent.tar.gz"},
+		{name: "legacy actrl companion", compName: "actrl", tarName: "actrls-agent.tar.gz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			agentBin := filepath.Join(binDir, "agent-server")
+			compBin := filepath.Join(binDir, tc.compName)
 
-	oldAgent := fakeExecutableScript("agent-old", 0)
-	newAgent := fakeExecutableScript("agent-new", 0)
-	oldActrl := fakeExecutableScript("actrl-old", 0)
-	newActrl := fakeExecutableScript("actrl-new", 0)
-	writeFakeBinary(t, agentBin, oldAgent)
-	writeFakeBinary(t, actrlBin, oldActrl)
+			oldAgent := fakeExecutableScript("agent-old", 0)
+			newAgent := fakeExecutableScript("agent-new", 0)
+			oldComp := fakeExecutableScript(tc.compName+"-old", 0)
+			newComp := fakeExecutableScript(tc.compName+"-new", 0)
+			writeFakeBinary(t, agentBin, oldAgent)
+			writeFakeBinary(t, compBin, oldComp)
 
-	archiveBytes, archiveSHA := makeTarGz(t, []tarItem{
-		{Name: "agent-server", Body: newAgent},
-		{Name: "actrl", Body: newActrl},
-	})
+			archiveBytes, archiveSHA := makeTarGz(t, []tarItem{
+				{Name: "agent-server", Body: newAgent},
+				{Name: tc.compName, Body: newComp},
+			})
 
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(archiveBytes)
-	}))
-	defer srv.Close()
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(archiveBytes)
+			}))
+			defer srv.Close()
 
-	var capturedPlan RestartPlan
-	upd := New(Options{
-		Role:                 RoleAgent,
-		BinaryPath:           agentBin,
-		HTTPClient:           srv.Client(),
-		AllowedURLPrefixes:   []string{srv.URL + "/releases/download/"},
-		AllowedRedirectHosts: []string{"127.0.0.1"},
-		SkipServiceCheck:     true,
-		RestartFn: func(ctx context.Context, plan RestartPlan) error {
-			capturedPlan = plan
-			return nil
-		},
-	})
+			var capturedPlan RestartPlan
+			upd := New(Options{
+				Role:                 RoleAgent,
+				BinaryPath:           agentBin,
+				HTTPClient:           srv.Client(),
+				AllowedURLPrefixes:   []string{srv.URL + "/releases/download/"},
+				AllowedRedirectHosts: []string{"127.0.0.1"},
+				SkipServiceCheck:     true,
+				RestartFn: func(ctx context.Context, plan RestartPlan) error {
+					capturedPlan = plan
+					return nil
+				},
+			})
 
-	res, err := upd.Apply(context.Background(), ApplyParams{
-		Channel:  "dev",
-		Version:  "dev-20261214-1234567",
-		Commit:   "1234567890abcdef",
-		AssetURL: srv.URL + "/releases/download/dev-latest/actrls-agent.tar.gz",
-		SHA256:   strings.ToUpper(archiveSHA), // uppercase hex must also be accepted
-	})
-	if err != nil {
-		t.Fatalf("Apply agent failed: %v", err)
-	}
-	if res.Status != "restarting" || res.BackupPath != agentBin+".bak" {
-		t.Fatalf("unexpected result: %+v", res)
-	}
-	if capturedPlan.CompanionPath != actrlBin || capturedPlan.CompanionBackupPath != actrlBin+".bak" {
-		t.Fatalf("unexpected companion paths in plan: %+v", capturedPlan)
-	}
+			res, err := upd.Apply(context.Background(), ApplyParams{
+				Channel:  "dev",
+				Version:  "dev-20261214-1234567",
+				Commit:   "1234567890abcdef",
+				AssetURL: srv.URL + "/releases/download/dev-latest/" + tc.tarName,
+				SHA256:   strings.ToUpper(archiveSHA), // uppercase hex must also be accepted
+			})
+			if err != nil {
+				t.Fatalf("Apply agent failed: %v", err)
+			}
+			if res.Status != "restarting" || res.BackupPath != agentBin+".bak" {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+			if capturedPlan.CompanionPath != compBin || capturedPlan.CompanionBackupPath != compBin+".bak" {
+				t.Fatalf("unexpected companion paths in plan: %+v", capturedPlan)
+			}
 
-	gotAgent, _ := os.ReadFile(agentBin)
-	gotAgentBak, _ := os.ReadFile(agentBin + ".bak")
-	gotActrl, _ := os.ReadFile(actrlBin)
-	gotActrlBak, _ := os.ReadFile(actrlBin + ".bak")
-	if !bytes.Equal(gotAgent, newAgent) || !bytes.Equal(gotAgentBak, oldAgent) {
-		t.Fatalf("agent-server swap/backup mismatch")
-	}
-	if !bytes.Equal(gotActrl, newActrl) || !bytes.Equal(gotActrlBak, oldActrl) {
-		t.Fatalf("actrl swap/backup mismatch")
+			gotAgent, _ := os.ReadFile(agentBin)
+			gotAgentBak, _ := os.ReadFile(agentBin + ".bak")
+			gotComp, _ := os.ReadFile(compBin)
+			gotCompBak, _ := os.ReadFile(compBin + ".bak")
+			if !bytes.Equal(gotAgent, newAgent) || !bytes.Equal(gotAgentBak, oldAgent) {
+				t.Fatalf("agent-server swap/backup mismatch")
+			}
+			if !bytes.Equal(gotComp, newComp) || !bytes.Equal(gotCompBak, oldComp) {
+				t.Fatalf("%s swap/backup mismatch", tc.compName)
+			}
+		})
 	}
 }
 
@@ -266,18 +277,18 @@ func TestUpdaterAllowedHTTPSRedirectAndActrlSmokeFailure(t *testing.T) {
 		t.Fatalf("expected redirected hub binary to be installed")
 	}
 
-	// 2. Companion actrl failing smoke test leaves both agent-server and actrl untouched.
+	// 2. Companion hydra failing smoke test leaves both agent-server and hydra untouched.
 	agentDir := t.TempDir()
 	agentBin := filepath.Join(agentDir, "agent-server")
-	actrlBin := filepath.Join(agentDir, "actrl")
+	hydraBin := filepath.Join(agentDir, "hydra")
 	origAgent := fakeExecutableScript("orig-agent", 0)
-	origActrl := fakeExecutableScript("orig-actrl", 0)
+	origHydra := fakeExecutableScript("orig-hydra", 0)
 	writeFakeBinary(t, agentBin, origAgent)
-	writeFakeBinary(t, actrlBin, origActrl)
+	writeFakeBinary(t, hydraBin, origHydra)
 
-	badActrlArchive, badActrlSHA := makeTarGz(t, []tarItem{
+	badHydraArchive, badHydraSHA := makeTarGz(t, []tarItem{
 		{Name: "agent-server", Body: fakeExecutableScript("new-agent-ok", 0)},
-		{Name: "actrl", Body: fakeExecutableScript("new-actrl-broken", 1)},
+		{Name: "hydra", Body: fakeExecutableScript("new-hydra-broken", 1)},
 	})
 	// Oversized uncompressed entry (gzip bomb simulation) rejected.
 	bigEntryBytes := bytes.Repeat([]byte("Z"), 8192)
@@ -287,8 +298,8 @@ func TestUpdaterAllowedHTTPSRedirectAndActrlSmokeFailure(t *testing.T) {
 
 	agentSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/releases/download/v0.2.0/bad-actrl.tar.gz":
-			_, _ = w.Write(badActrlArchive)
+		case "/releases/download/v0.2.0/bad-hydra.tar.gz":
+			_, _ = w.Write(badHydraArchive)
 		case "/releases/download/v0.2.0/big-entry.tar.gz":
 			_, _ = w.Write(bigEntryArchive)
 		default:
@@ -309,16 +320,16 @@ func TestUpdaterAllowedHTTPSRedirectAndActrlSmokeFailure(t *testing.T) {
 	if _, err := agentUpd.Apply(context.Background(), ApplyParams{
 		Channel:  "release",
 		Version:  "v0.2.0",
-		AssetURL: agentSrv.URL + "/releases/download/v0.2.0/bad-actrl.tar.gz",
-		SHA256:   badActrlSHA,
-	}); err == nil || !strings.Contains(err.Error(), "smoke test failed for actrl") {
-		t.Fatalf("expected actrl smoke test failure, got %v", err)
+		AssetURL: agentSrv.URL + "/releases/download/v0.2.0/bad-hydra.tar.gz",
+		SHA256:   badHydraSHA,
+	}); err == nil || !strings.Contains(err.Error(), "smoke test failed for hydra") {
+		t.Fatalf("expected hydra smoke test failure, got %v", err)
 	}
 	if curAgent, _ := os.ReadFile(agentBin); !bytes.Equal(curAgent, origAgent) {
-		t.Fatalf("agent-server must remain untouched when actrl smoke test fails")
+		t.Fatalf("agent-server must remain untouched when hydra smoke test fails")
 	}
-	if curActrl, _ := os.ReadFile(actrlBin); !bytes.Equal(curActrl, origActrl) {
-		t.Fatalf("actrl must remain untouched when actrl smoke test fails")
+	if curHydra, _ := os.ReadFile(hydraBin); !bytes.Equal(curHydra, origHydra) {
+		t.Fatalf("hydra must remain untouched when hydra smoke test fails")
 	}
 
 	agentUpd.maxEntryBytes = 4096
@@ -712,8 +723,8 @@ func TestUpdaterNonServiceEnvironmentReturnsErrNotSupported(t *testing.T) {
 	agentUpd := New(Options{
 		Role:             RoleAgent,
 		BinaryPath:       agentBin,
-		ServiceLabel:     "com.actrls.test.missing.agent",
-		ServiceName:      "actrls-test-missing-agent",
+		ServiceLabel:     "com.hydra.test.missing.agent",
+		ServiceName:      "hydra-test-missing-agent",
 		SkipServiceCheck: false,
 	})
 	ok, reason := agentUpd.Eligible()
@@ -726,7 +737,7 @@ func TestUpdaterNonServiceEnvironmentReturnsErrNotSupported(t *testing.T) {
 	_, err := agentUpd.Apply(context.Background(), ApplyParams{
 		Channel:  "release",
 		Version:  "v0.2.0",
-		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent.tar.gz",
 		SHA256:   strings.Repeat("a", 64),
 	})
 	if !errors.Is(err, ErrNotSupported) {
@@ -736,8 +747,8 @@ func TestUpdaterNonServiceEnvironmentReturnsErrNotSupported(t *testing.T) {
 	hubUpd := New(Options{
 		Role:             RoleHub,
 		BinaryPath:       hubBin,
-		ServiceLabel:     "com.actrls.test.missing.hub",
-		ServiceName:      "actrls-test-missing-hub",
+		ServiceLabel:     "com.hydra.test.missing.hub",
+		ServiceName:      "hydra-test-missing-hub",
 		SkipServiceCheck: false,
 	})
 	ok, reason = hubUpd.Eligible()
@@ -759,6 +770,78 @@ func TestUpdaterNonServiceEnvironmentReturnsErrNotSupported(t *testing.T) {
 	})
 	if ok, reason := goRunUpd.Eligible(); ok || !strings.Contains(reason, "go-build") {
 		t.Fatalf("expected go-build binary rejected, got ok=%v reason=%q", ok, reason)
+	}
+}
+
+func TestUpdaterDefaultServiceFallsBackToLegacyInstalledService(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("OS service checks only apply on darwin/linux")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	binDir := t.TempDir()
+	agentBin := filepath.Join(binDir, "agent-server")
+	writeFakeBinary(t, agentBin, fakeExecutableScript("agent", 0))
+
+	// Create ONLY the legacy ACtrls service definition in the isolated HOME.
+	if runtime.GOOS == "darwin" {
+		laDir := filepath.Join(home, "Library", "LaunchAgents")
+		if err := os.MkdirAll(laDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(laDir, legacyAgentLabel+".plist"), []byte("<plist/>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		unitDir := filepath.Join(home, ".config", "systemd", "user")
+		if err := os.MkdirAll(unitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(unitDir, legacyAgentService+".service"), []byte("[Unit]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	upd := New(Options{
+		Role:             RoleAgent,
+		BinaryPath:       agentBin,
+		SkipServiceCheck: false,
+	})
+	ok, reason := upd.Eligible()
+	if !ok {
+		t.Fatalf("expected default updater to detect legacy installed service, got ineligible: %q", reason)
+	}
+	label, svc, resolvedOK, _ := upd.resolveInstalledService()
+	if !resolvedOK {
+		t.Fatalf("expected resolveInstalledService ok=true")
+	}
+	if runtime.GOOS == "darwin" && label != legacyAgentLabel {
+		t.Fatalf("resolved darwin label = %q, want %q", label, legacyAgentLabel)
+	}
+	if runtime.GOOS == "linux" && svc != legacyAgentService {
+		t.Fatalf("resolved linux service = %q, want %q", svc, legacyAgentService)
+	}
+
+	// Primary Hydra service takes precedence once installed.
+	if runtime.GOOS == "darwin" {
+		if err := os.WriteFile(filepath.Join(home, "Library", "LaunchAgents", DefaultAgentLabel+".plist"), []byte("<plist/>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := os.WriteFile(filepath.Join(home, ".config", "systemd", "user", DefaultAgentService+".service"), []byte("[Unit]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	label, svc, resolvedOK, _ = upd.resolveInstalledService()
+	if !resolvedOK {
+		t.Fatalf("expected resolveInstalledService ok=true after hydra service install")
+	}
+	if runtime.GOOS == "darwin" && label != DefaultAgentLabel {
+		t.Fatalf("resolved darwin label = %q, want %q", label, DefaultAgentLabel)
+	}
+	if runtime.GOOS == "linux" && svc != DefaultAgentService {
+		t.Fatalf("resolved linux service = %q, want %q", svc, DefaultAgentService)
 	}
 }
 

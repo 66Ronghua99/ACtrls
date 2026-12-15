@@ -16,7 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func waitForFileContent(t *testing.T, path string, timeout time.Duration) string {

@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 var tokenFileExtractRe = regexp.MustCompile(`--token-file\s+"([^"]+)"`)
@@ -3773,11 +3773,18 @@ func TestBuildBotPreambleForbidsBuiltinQuestionTools(t *testing.T) {
 	}
 	defer st.Close()
 
+	// 1. Primary hydra CLI when available in PATH.
 	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
 		GlobalDir:   globalDir,
 		WorktreeDir: filepath.Join(globalDir, "worktrees"),
 		TokenDir:    filepath.Join(globalDir, "tokens"),
 		RunSockPath: filepath.Join(globalDir, "run.sock"),
+		LookPath: func(name string) (string, error) {
+			if name == "hydra" {
+				return "/usr/local/bin/hydra", nil
+			}
+			return "", fmt.Errorf("not found")
+		},
 	})
 
 	preamble := mgr.buildBotPreamble(
@@ -3789,14 +3796,46 @@ func TestBuildBotPreambleForbidsBuiltinQuestionTools(t *testing.T) {
 	)
 
 	for _, want := range []string{
-		"## ACtrls Task Control CLI (Mandatory Protocol)",
+		"You are operating as an autonomous Hydra Bot.",
+		"## Hydra Task Control CLI (Mandatory Protocol)",
 		"ask_question",
 		"ask_user_question",
 		"requestUserInput",
-		"actrl task ask",
+		"hydra task ask",
+		"hydra --sock ",
 	} {
 		if !strings.Contains(preamble, want) {
 			t.Fatalf("expected buildBotPreamble to contain %q, got:\n%s", want, preamble)
+		}
+	}
+
+	// 2. Fallback to legacy actrl CLI when hydra is absent from PATH.
+	legacyMgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: filepath.Join(globalDir, "worktrees"),
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		RunSockPath: filepath.Join(globalDir, "run.sock"),
+		LookPath: func(name string) (string, error) {
+			if name == "actrl" {
+				return "/usr/local/bin/actrl", nil
+			}
+			return "", fmt.Errorf("not found")
+		},
+	})
+	legacyPreamble := legacyMgr.buildBotPreamble(
+		Task{ID: "tsk-2", RootID: "tsk-2", Type: "dev.code", Title: "Fix bug", ProjectRoot: globalDir},
+		TaskRun{ID: "run-2", Attempt: 1},
+		BotSpec{ID: "dev-bot", SoulMD: "Test soul"},
+		nil,
+		&RunTokenContext{TokenFile: filepath.Join(globalDir, "run-2.tok")},
+	)
+	for _, want := range []string{
+		"## Hydra Task Control CLI (Mandatory Protocol)",
+		"actrl task ask",
+		"actrl --sock ",
+	} {
+		if !strings.Contains(legacyPreamble, want) {
+			t.Fatalf("expected legacy fallback buildBotPreamble to contain %q, got:\n%s", want, legacyPreamble)
 		}
 	}
 }

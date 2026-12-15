@@ -576,7 +576,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "5026a8b91234567890abcdef1234567890abcdef",
-		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz",
 		SHA256:   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	}
 	rawReq, err := json.Marshal(req)
@@ -605,7 +605,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CanonicalWriteBytes(self_update): %v", err)
 	}
-	wantAgent := `{"action":"self_update","issued_at":1796220100,"machine_id":"m-01","nonce":"nonce-su-1","payload":{"asset_url":"https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","version":"v0.2.0"},"req_id":"req-su-1"}`
+	wantAgent := `{"action":"self_update","issued_at":1796220100,"machine_id":"m-01","nonce":"nonce-su-1","payload":{"asset_url":"https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","version":"v0.2.0"},"req_id":"req-su-1"}`
 	if string(canonAgent) != wantAgent {
 		t.Fatalf("canonical self_update mismatch:\ngot:  %s\nwant: %s", string(canonAgent), wantAgent)
 	}
@@ -614,7 +614,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "5026a8b91234567890abcdef1234567890abcdef",
-		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz",
 		SHA256:   "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
 	}
 	rawHubReq, err := json.Marshal(hubReq)
@@ -634,7 +634,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CanonicalWriteBytes(hub_self_update): %v", err)
 	}
-	wantHub := `{"action":"hub_self_update","issued_at":1796220101,"machine_id":"hub","nonce":"nonce-hub-1","payload":{"asset_url":"https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","version":"v0.2.0"},"req_id":"req-hub-1"}`
+	wantHub := `{"action":"hub_self_update","issued_at":1796220101,"machine_id":"hub","nonce":"nonce-hub-1","payload":{"asset_url":"https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","version":"v0.2.0"},"req_id":"req-hub-1"}`
 	if string(canonHub) != wantHub {
 		t.Fatalf("canonical hub_self_update mismatch:\ngot:  %s\nwant: %s", string(canonHub), wantHub)
 	}
@@ -669,7 +669,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 		Commit:        "5026a8b9",
 		ShortCommit:   "5026a8b",
 		BuiltAt:       "2026-12-14T12:00:00Z",
-		ReleaseURL:    "https://github.com/66Ronghua99/ACtrls/releases/tag/v0.2.0",
+		ReleaseURL:    "https://github.com/66Ronghua99/Hydra/releases/tag/v0.2.0",
 		BaseTag:       "v0.1.0",
 		Notes:         "## What's New",
 		Commits: []ReleaseCommit{
@@ -677,7 +677,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 		},
 		Artifacts: map[string]ReleaseArtifact{
 			"hub-linux-amd64": {
-				Filename: "actrls-hub-linux-amd64.tar.gz",
+				Filename: "hydra-hub-linux-amd64.tar.gz",
 				URL:      hubReq.AssetURL,
 				SHA256:   hubReq.SHA256,
 				Size:     18234567,
@@ -692,7 +692,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 		CommitsSinceCurrent: manifest.Commits,
 		Hub: UpdateNodeStatus{
 			Role:            "hub",
-			Name:            "ACtrls Hub",
+			Name:            "Hydra Hub",
 			Online:          true,
 			Version:         "v0.1.0",
 			Channel:         "release",
@@ -726,7 +726,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 			UpdatedAt:            1796220105,
 			Hub: &FleetNodeProgress{
 				Role:            "hub",
-				Name:            "ACtrls Hub",
+				Name:            "Hydra Hub",
 				Status:          "pending",
 				PreviousVersion: "v0.1.0",
 				TargetVersion:   "v0.2.0",
