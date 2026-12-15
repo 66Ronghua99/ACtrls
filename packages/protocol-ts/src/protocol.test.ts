@@ -6,6 +6,7 @@ import { VaultKeyManager } from "./signer.js";
 import {
   ActionApproveTaskGroup,
   ActionArchiveTaskGroup,
+  ActionCancelQueuedPrompt,
   ActionCancelTaskGroup,
   ActionCreateTaskGroup,
   ActionDismissError,
@@ -13,6 +14,7 @@ import {
   ActionGetMachineNetworkConfig,
   ActionGetTaskGroupDetail,
   ActionHubSelfUpdate,
+  ActionInsertQueuedPrompt,
   ActionListTaskGroups,
   ActionSelfUpdate,
   ActionSetHubNetworkConfig,
@@ -20,6 +22,7 @@ import {
   ActionUpdateTaskGroup,
   ErrUpdateInProgress,
   EventFleetUpdateProgress,
+  EventSessionQueueUpdated,
   EventTaskGroupUpdated,
   type ApproveTaskGroupRequest,
   type BotSchemaResponse,
@@ -31,7 +34,15 @@ import {
   type InitBotPackRequest,
   type ListTasksRequest,
   type NetworkAccelConfigView,
+  type QueuedPromptActionRequest,
+  type QueuedPromptActionResponse,
+  type QueuedPromptState,
+  type QueuedPromptView,
   type SelfUpdateRequest,
+  type SendPromptResponse,
+  type SessionLiveState,
+  type SessionQueueUpdatedEvent,
+  type SessionSummary,
   type SetHubNetworkConfigPayload,
   type SetMachineNetworkConfigPayload,
   type SystemUpdatesResponse,
@@ -1889,5 +1900,185 @@ describe("Task Groups, Resource Locks, Branch Worktree & Bot Schema contracts", 
     expect(listReq.task_group_id).toBe("tg-123");
     expect(createReq.task_group_id).toBe("tg-123");
     expect(initPack.pack).toBe("feature-branch-flow");
+  });
+});
+
+describe("Pending prompt queue contracts", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("exports pending prompt queue action and event constants", () => {
+    expect(ActionCancelQueuedPrompt).toBe("cancel_queued_prompt");
+    expect(ActionInsertQueuedPrompt).toBe("insert_queued_prompt");
+    expect(EventSessionQueueUpdated).toBe("session.queue_updated");
+  });
+
+  it("matches Go canonical bytes and Ed25519 signing for cancel_queued_prompt and insert_queued_prompt", async () => {
+    const cancelPayload: QueuedPromptActionRequest = {
+      queue_id: "q-001",
+      session_id: "sess-q-1",
+      agent: "codex",
+    };
+    const cancelCanonical = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-q-cancel",
+        machine_id: "m-01",
+        action: ActionCancelQueuedPrompt,
+        issued_at: 1796220400,
+        nonce: "nonce-q-cancel",
+        payload: cancelPayload,
+      })
+    );
+    expect(cancelCanonical).toBe(
+      `{"action":"cancel_queued_prompt","issued_at":1796220400,"machine_id":"m-01","nonce":"nonce-q-cancel","payload":{"agent":"codex","queue_id":"q-001","session_id":"sess-q-1"},"req_id":"req-q-cancel"}`
+    );
+
+    const insertPayload: QueuedPromptActionRequest = {
+      queue_id: "q-002",
+      session_id: "sess-q-2",
+      agent: "agy",
+    };
+    const insertCanonical = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-q-insert",
+        machine_id: "m-01",
+        action: ActionInsertQueuedPrompt,
+        issued_at: 1796220401,
+        nonce: "nonce-q-insert",
+        payload: insertPayload,
+      })
+    );
+    expect(insertCanonical).toBe(
+      `{"action":"insert_queued_prompt","issued_at":1796220401,"machine_id":"m-01","nonce":"nonce-q-insert","payload":{"agent":"agy","queue_id":"q-002","session_id":"sess-q-2"},"req_id":"req-q-insert"}`
+    );
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const signedCancel = await vm.signWriteEnvelope(
+      "m-01",
+      ActionCancelQueuedPrompt,
+      cancelPayload
+    );
+    const signedInsert = await vm.signWriteEnvelope(
+      "m-01",
+      ActionInsertQueuedPrompt,
+      insertPayload
+    );
+
+    expect(signedCancel.action).toBe(ActionCancelQueuedPrompt);
+    expect(signedInsert.action).toBe(ActionInsertQueuedPrompt);
+
+    const goPubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    for (const env of [signedCancel, signedInsert]) {
+      const { owner_sig, ...unsigned } = env;
+      const verified = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        goPubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(verified).toBe(true);
+    }
+  });
+
+  it("aligns QueuedPromptView, queue events, SendPromptResponse, SessionLiveState, and SessionSummary wire fields", () => {
+    const state: QueuedPromptState = "queued";
+    const view: QueuedPromptView = {
+      queue_id: "q-001",
+      text: "Refactor queue handler and add tests",
+      preview: "Refactor queue handler and add tests",
+      attachment_count: 2,
+      image_count: 1,
+      file_paths: ["internal/protocol/types.go"],
+      created_at: 1796220400,
+      state,
+    };
+    const serializedView = JSON.stringify(view);
+    expect(serializedView).not.toContain("data_base64");
+    expect(JSON.parse(serializedView)).toEqual(view);
+
+    const actionResp: QueuedPromptActionResponse = {
+      ok: true,
+      queued_prompts: [view],
+      queue_paused: true,
+      pause_reason: "pending_interaction",
+    };
+    expect(JSON.parse(JSON.stringify(actionResp))).toEqual(actionResp);
+
+    const ev: SessionQueueUpdatedEvent = {
+      machine_id: "m-01",
+      agent_type: "codex",
+      session_id: "sess-q-1",
+      queued_prompts: [view],
+      queue_paused: true,
+      pause_reason: "turn_error",
+    };
+    const serializedEv = JSON.stringify(ev);
+    expect(serializedEv).not.toContain("data_base64");
+    expect(JSON.parse(serializedEv)).toEqual(ev);
+
+    const summary: SessionSummary = {
+      machine_id: "m-01",
+      agent_type: "codex",
+      project_id: "proj-1",
+      project_name: "ACtrls",
+      project_path: "/Users/dev/ACtrls",
+      is_git_repo: true,
+      session_id: "sess-q-1",
+      title: "Queue test",
+      status: "running",
+      control_mode: "native",
+      queued_prompt_count: 2,
+      last_content_seq: 10,
+      last_read_seq: 10,
+      has_unread: false,
+      watched: false,
+    };
+    const sendResp: SendPromptResponse = {
+      ok: true,
+      summary,
+      queued: true,
+      queued_prompt: view,
+      queued_prompts: [view],
+      queue_paused: false,
+      pause_reason: undefined,
+    };
+    expect(JSON.parse(JSON.stringify(sendResp))).toEqual({
+      ok: true,
+      summary,
+      queued: true,
+      queued_prompt: view,
+      queued_prompts: [view],
+      queue_paused: false,
+    });
+
+    const liveState: SessionLiveState = {
+      agent_type: "codex",
+      session_id: "sess-q-1",
+      status: "running",
+      config: {
+        permission_mode: "default",
+        allow_full_access: false,
+        available_models: [],
+        runtime_active: true,
+      },
+      pending_interactions: [],
+      queued_prompts: [view],
+      queue_paused: true,
+      queue_pause_reason: "turn_aborted",
+    };
+    expect(JSON.parse(JSON.stringify(liveState))).toEqual(liveState);
   });
 });
