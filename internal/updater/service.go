@@ -15,9 +15,12 @@ import (
 
 type scriptHooks struct {
 	launchctlBin     string
+	plistBuddyBin    string
+	plutilBin        string
 	systemctlBin     string
 	curlBin          string
 	awkBin           string
+	unitPath         string
 	checkIntervalSec int
 	uid              int
 }
@@ -25,6 +28,8 @@ type scriptHooks struct {
 func defaultScriptHooks() scriptHooks {
 	return scriptHooks{
 		launchctlBin:     "/bin/launchctl",
+		plistBuddyBin:    "/usr/libexec/PlistBuddy",
+		plutilBin:        "/usr/bin/plutil",
 		systemctlBin:     "systemctl",
 		curlBin:          "curl",
 		awkBin:           "/usr/bin/awk",
@@ -132,6 +137,18 @@ func renderDarwinRestartScript(plan RestartPlan, restartLabel, plistPath, restar
 	fmt.Fprintf(&b, "LAUNCHCTL=%s\n", shellQuote(hooks.launchctlBin))
 	fmt.Fprintf(&b, "CURL=%s\n", shellQuote(hooks.curlBin))
 	fmt.Fprintf(&b, "AWK=%s\n", shellQuote(hooks.awkBin))
+	if plan.PreserveDetachedChildren {
+		plistBuddyBin := strings.TrimSpace(hooks.plistBuddyBin)
+		if plistBuddyBin == "" {
+			plistBuddyBin = "/usr/libexec/PlistBuddy"
+		}
+		plutilBin := strings.TrimSpace(hooks.plutilBin)
+		if plutilBin == "" {
+			plutilBin = "/usr/bin/plutil"
+		}
+		fmt.Fprintf(&b, "PLIST_BUDDY=%s\n", shellQuote(plistBuddyBin))
+		fmt.Fprintf(&b, "PLUTIL=%s\n", shellQuote(plutilBin))
+	}
 	b.WriteString(`DOMAIN="gui/${UID_NUM}"
 TARGET="${DOMAIN}/${SERVICE_LABEL}"
 
@@ -192,7 +209,76 @@ restore_backup() {
   rm -f "${tmp}"
   return 1
 }
+`)
+	if plan.PreserveDetachedChildren {
+		b.WriteString(`
+migrate_plist_abandon_process_group() {
+  [[ -f "${PLIST_PATH}" ]] || return 1
+  if grep -q '<key>AbandonProcessGroup</key>' "${PLIST_PATH}" 2>/dev/null; then
+    return 1
+  fi
+  local tmp_plist="${PLIST_PATH}.migrate.$$"
+  if ! cp -pf "${PLIST_PATH}" "${tmp_plist}"; then
+    rm -f "${tmp_plist}"
+    log "WARN: failed copying ${PLIST_PATH} for AbandonProcessGroup migration"
+    return 1
+  fi
+  if ! "${PLIST_BUDDY}" -c "Add :AbandonProcessGroup bool true" "${tmp_plist}" >> "${UPDATE_LOG}" 2>&1 \
+     && ! "${PLIST_BUDDY}" -c "Set :AbandonProcessGroup true" "${tmp_plist}" >> "${UPDATE_LOG}" 2>&1; then
+    rm -f "${tmp_plist}"
+    log "WARN: PlistBuddy failed adding AbandonProcessGroup to ${PLIST_PATH}"
+    return 1
+  fi
+  if ! "${PLUTIL}" -lint "${tmp_plist}" >/dev/null 2>&1; then
+    rm -f "${tmp_plist}"
+    log "WARN: plutil -lint failed after patching ${PLIST_PATH}; leaving original untouched"
+    return 1
+  fi
+  if ! mv -f "${tmp_plist}" "${PLIST_PATH}"; then
+    rm -f "${tmp_plist}"
+    log "WARN: failed atomically replacing ${PLIST_PATH}"
+    return 1
+  fi
+  log "Migrated ${PLIST_PATH}: added AbandonProcessGroup=true"
+  return 0
+}
 
+restart_target() {
+  if migrate_plist_abandon_process_group; then
+    if "${LAUNCHCTL}" print "${TARGET}" >/dev/null 2>&1; then
+      log "Reloading ${TARGET} via bootout/bootstrap to apply AbandonProcessGroup=true"
+      "${LAUNCHCTL}" bootout "${TARGET}" >> "${UPDATE_LOG}" 2>&1 || true
+      for _ in $(seq 1 25); do
+        if ! "${LAUNCHCTL}" print "${TARGET}" >/dev/null 2>&1; then
+          break
+        fi
+        sleep 0.2
+      done
+    fi
+    log "Bootstrapping migrated launchd service from ${PLIST_PATH}"
+    if ! "${LAUNCHCTL}" bootstrap "${DOMAIN}" "${PLIST_PATH}" >> "${UPDATE_LOG}" 2>&1; then
+      sleep 1
+      if ! "${LAUNCHCTL}" bootstrap "${DOMAIN}" "${PLIST_PATH}" >> "${UPDATE_LOG}" 2>&1; then
+        log "Bootstrap returned non-zero; attempting kickstart fallback"
+        "${LAUNCHCTL}" kickstart -k -p "${TARGET}" >> "${UPDATE_LOG}" 2>&1 || true
+      fi
+    fi
+    return 0
+  fi
+  if "${LAUNCHCTL}" print "${TARGET}" >/dev/null 2>&1; then
+    log "Kickstarting managed launchd service ${TARGET}"
+    "${LAUNCHCTL}" kickstart -k -p "${TARGET}" >> "${UPDATE_LOG}" 2>&1 || true
+  else
+    log "Bootstrapping launchd service from ${PLIST_PATH}"
+    if ! "${LAUNCHCTL}" bootstrap "${DOMAIN}" "${PLIST_PATH}" >> "${UPDATE_LOG}" 2>&1; then
+      log "Bootstrap returned non-zero; attempting kickstart fallback"
+      "${LAUNCHCTL}" kickstart -k -p "${TARGET}" >> "${UPDATE_LOG}" 2>&1 || true
+    fi
+  fi
+}
+`)
+	} else {
+		b.WriteString(`
 restart_target() {
   if "${LAUNCHCTL}" print "${TARGET}" >/dev/null 2>&1; then
     log "Kickstarting managed launchd service ${TARGET}"
@@ -205,7 +291,9 @@ restart_target() {
     fi
   fi
 }
-
+`)
+	}
+	b.WriteString(`
 log "Detached launchd self-updater started (delay=${DELAY_SEC}s, target=${TARGET})"
 if (( DELAY_SEC > 0 )); then
   sleep "${DELAY_SEC}"
@@ -287,6 +375,13 @@ func renderLinuxRestartScript(plan RestartPlan, helperScriptPath string, hooks s
 	fmt.Fprintf(&b, "CHECK_INTERVAL_SEC=%s\n", shellQuote(strconv.Itoa(hooks.checkIntervalSec)))
 	fmt.Fprintf(&b, "SYSTEMCTL=%s\n", shellQuote(hooks.systemctlBin))
 	fmt.Fprintf(&b, "CURL=%s\n", shellQuote(hooks.curlBin))
+	if plan.PreserveDetachedChildren && !plan.SystemdSystem {
+		if strings.TrimSpace(hooks.unitPath) != "" {
+			fmt.Fprintf(&b, "UNIT_PATH=%s\n", shellQuote(hooks.unitPath))
+		} else {
+			b.WriteString("UNIT_PATH=\"${HOME}/.config/systemd/user/${UNIT_FILE}\"\n")
+		}
+	}
 	b.WriteString(`USE_INTERNAL_SLEEP="${1:-0}"
 
 log() {
@@ -342,12 +437,67 @@ restore_backup() {
   rm -f "${tmp}"
   return 1
 }
-
+`)
+	if plan.PreserveDetachedChildren && !plan.SystemdSystem {
+		b.WriteString(`
+migrate_unit_kill_mode() {
+  [[ -f "${UNIT_PATH}" ]] || return 0
+  if grep -Eq '^KillMode=process$' "${UNIT_PATH}" 2>/dev/null; then
+    return 0
+  fi
+  local tmp_unit="${UNIT_PATH}.migrate.$$"
+  if ! cp -pf "${UNIT_PATH}" "${tmp_unit}"; then
+    rm -f "${tmp_unit}"
+    log "WARN: failed copying ${UNIT_PATH} for KillMode=process migration"
+    return 1
+  fi
+  if awk '
+BEGIN { in_svc = 0; inserted = 0 }
+/^\[Service\][ \t\r]*$/ {
+  in_svc = 1
+  print
+  if (!inserted) {
+    print "KillMode=process"
+    inserted = 1
+  }
+  next
+}
+/^\[.*\][ \t\r]*$/ {
+  in_svc = 0
+  print
+  next
+}
+in_svc && /^[ \t\r]*KillMode=/ {
+  next
+}
+{ print }
+END {
+  if (!inserted) {
+    exit 1
+  }
+}
+' "${UNIT_PATH}" > "${tmp_unit}"; then
+    if mv -f "${tmp_unit}" "${UNIT_PATH}"; then
+      log "Migrated ${UNIT_PATH}: added KillMode=process"
+      return 0
+    fi
+  fi
+  rm -f "${tmp_unit}"
+  log "WARN: failed migrating ${UNIT_PATH} to KillMode=process; leaving original untouched"
+  return 1
+}
+`)
+	}
+	b.WriteString(`
 log "Detached systemd self-updater started (delay=${DELAY_SEC}s, unit=${UNIT_FILE}, system=${SYSTEMD_SYSTEM})"
 if [[ "${USE_INTERNAL_SLEEP}" == "1" ]] && (( DELAY_SEC > 0 )); then
   sleep "${DELAY_SEC}"
 fi
-
+`)
+	if plan.PreserveDetachedChildren && !plan.SystemdSystem {
+		b.WriteString("\nmigrate_unit_kill_mode || true\n")
+	}
+	b.WriteString(`
 run_systemctl daemon-reload >> "${UPDATE_LOG}" 2>&1 || true
 run_systemctl restart "${UNIT_FILE}" >> "${UPDATE_LOG}" 2>&1 || true
 
@@ -440,6 +590,11 @@ func scheduleDarwinRestart(ctx context.Context, plan RestartPlan, logDir string,
 }
 
 func scheduleLinuxRestart(ctx context.Context, plan RestartPlan, logDir string, hooks scriptHooks) error {
+	if plan.PreserveDetachedChildren && !plan.SystemdSystem && strings.TrimSpace(hooks.unitPath) == "" {
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			hooks.unitPath = filepath.Join(home, ".config", "systemd", "user", plan.ServiceName+".service")
+		}
+	}
 	helperScriptPath := filepath.Join(logDir, plan.ServiceName+"-restart.sh")
 	scriptContent := renderLinuxRestartScript(plan, helperScriptPath, hooks)
 	if err := writeHelperFile(helperScriptPath, []byte(scriptContent), 0o700); err != nil {
