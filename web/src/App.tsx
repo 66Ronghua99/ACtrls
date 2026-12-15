@@ -1030,7 +1030,7 @@ export function App() {
                     }`}
                   />
                   <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
-                    ACtrls
+                    Hydra
                   </span>
                 </div>
                 <span className="h-4 w-px bg-white/[0.08] shrink-0" aria-hidden="true" />
