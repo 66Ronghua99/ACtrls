@@ -117,17 +117,17 @@ export const FileMentionPopover = forwardRef<FileMentionPopoverHandle, Props>(
       <div
         role="listbox"
         aria-label="Project file suggestions"
-        className="absolute bottom-full left-0 right-0 mb-1.5 z-30 max-h-56 overflow-y-auto rounded-xl border border-white/[0.1] bg-[#111318] shadow-2xl py-1"
+        className="absolute bottom-full left-0 right-0 mb-1.5 z-30 max-h-56 overflow-y-auto rounded-xl border border-line bg-surface shadow-2xl py-1"
       >
-        <div className="flex items-center justify-between px-2.5 py-1 text-[10.5px] text-zinc-500 border-b border-white/[0.05]">
+        <div className="flex items-center justify-between px-2.5 py-1 text-[10.5px] text-fg-muted border-b border-line-subtle">
           <span>Attach project file {query ? `matching "${query}"` : ""}</span>
-          {loading && <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />}
+          {loading && <Loader2 className="h-3 w-3 animate-spin text-fg-muted" />}
         </div>
 
-        {err && <div className="px-2.5 py-2 text-[11px] text-rose-300 font-mono">{err}</div>}
+        {err && <div className="px-2.5 py-2 text-[11px] text-danger font-mono">{err}</div>}
 
         {!err && !loading && entries.length === 0 && (
-          <div className="px-2.5 py-2 text-[11px] text-zinc-500">
+          <div className="px-2.5 py-2 text-[11px] text-fg-muted">
             No matching project files found.
           </div>
         )}
@@ -149,18 +149,18 @@ export const FileMentionPopover = forwardRef<FileMentionPopoverHandle, Props>(
               }}
               className={`w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs transition ${
                 isActive
-                  ? "bg-sky-500/15 text-zinc-100"
-                  : "text-zinc-300 hover:bg-white/[0.05]"
+                  ? "bg-accent-subtle text-fg"
+                  : "text-fg-secondary hover:bg-hover hover:text-fg"
               }`}
             >
               {isMd ? (
-                <FileText className="h-3.5 w-3.5 text-indigo-400/80 shrink-0" />
+                <FileText className="h-3.5 w-3.5 text-accent-text shrink-0" />
               ) : (
-                <FileCode2 className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                <FileCode2 className="h-3.5 w-3.5 text-fg-muted shrink-0" />
               )}
               <span className="truncate font-mono text-[11.5px] flex-1">{entry.path}</span>
               {typeof entry.size === "number" && entry.size > 0 && (
-                <span className="text-[10px] text-zinc-500 tabular-nums shrink-0">
+                <span className="text-[10px] text-fg-muted tabular-nums shrink-0">
                   {formatAttachmentBytes(entry.size)}
                 </span>
               )}
