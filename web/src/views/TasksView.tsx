@@ -30,13 +30,14 @@ import {
 import { BotMemoryModal } from "../components/BotMemoryModal.js";
 import { NewTaskModal } from "../components/NewTaskModal.js";
 import { statusBadgeClass, TaskDetailDrawer } from "../components/TaskDetailDrawer.js";
-import { BotCard, BotGroupCard, ColdStartCard } from "../components/tasks/BotRegistryPanels.js";
+import { BotGroupCard, ColdStartCard, GlobalBotsSection } from "../components/tasks/BotRegistryPanels.js";
 import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
 import { TaskGroupsAndStandaloneSection } from "../components/tasks/TaskGroupSection.js";
 import { TaskList } from "../components/tasks/TaskList.js";
 import {
   computeNeedsYouCount,
   dispatchSignedTaskAction,
+  filterVisibleTaskScopes,
   formatDuration,
   shouldRefreshTasksOnEvent,
   TASK_STATUS_FILTER_OPTIONS,
@@ -116,6 +117,9 @@ export function TasksView({
   } | null>(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [confirmCancelGroupId, setConfirmCancelGroupId] = useState<string | null>(null);
+  const [globalBotsExpandedOverride, setGlobalBotsExpandedOverride] = useState<boolean | null>(
+    null
+  );
 
   const reqSeqRef = useRef(0);
   const copiedPromptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -143,6 +147,7 @@ export function TasksView({
     setMemoryTarget(null);
     setConfirmArchive(false);
     setConfirmCancelGroupId(null);
+    setGlobalBotsExpandedOverride(null);
   }, [machineId]);
 
   const refreshAll = useCallback(async () => {
@@ -263,6 +268,20 @@ export function TasksView({
   const allBots = botsData?.bots ?? [];
   const allGroups = botsData?.groups ?? [];
   const allTaskTypes = botsData?.task_types ?? [];
+
+  const visibleScopes = useMemo(
+    () => filterVisibleTaskScopes(scopes, allTasks, taskGroups, selectedScope),
+    [scopes, allTasks, taskGroups, selectedScope]
+  );
+
+  const taskCountByScope = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const t of allTasks) {
+      if (!t.project_root) continue;
+      map.set(t.project_root, (map.get(t.project_root) ?? 0) + 1);
+    }
+    return map;
+  }, [allTasks]);
 
   const isGlobalView = selectedScope === "";
 
@@ -533,21 +552,25 @@ export function TasksView({
 
       {/* Main 2-column layout inside standalone Tasks Tab: Scope Rail + Content */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
-        {/* Left/Top Scope Navigation Rail (Global + Projects/Git Repos) */}
+        {/* Left/Top Scope Navigation Rail (Global + Active Projects/Git Repos) */}
         <aside
           aria-label="Task scopes"
           className="md:w-56 shrink-0 border-b md:border-b-0 md:border-r border-white/[0.06] bg-[#0D0F14] p-2 flex md:flex-col gap-1 overflow-x-auto md:overflow-y-auto"
         >
-          {scopes.map((sc) => {
+          {visibleScopes.map((sc) => {
             const active = selectedScope === sc.scope_root;
             const isGlob = sc.scope_root === "";
             const scopeNeedsYou = isGlob
               ? computeNeedsYouCount(allOpenAsks, taskGroups)
               : sc.needs_you_count + (pendingGroupsByScope.get(sc.scope_root) ?? 0);
+            const scopeTaskCount = isGlob
+              ? allTasks.length
+              : (taskCountByScope.get(sc.scope_root) ?? 0);
             return (
               <button
                 key={sc.scope_root || "__global"}
                 type="button"
+                title={`${scopeTaskCount} task${scopeTaskCount === 1 ? "" : "s"} · ${sc.bot_count} bot${sc.bot_count === 1 ? "" : "s"}`}
                 onClick={() => {
                   setSelectedScope(sc.scope_root);
                   setGroupFilter("all");
@@ -568,14 +591,17 @@ export function TasksView({
                 </span>
                 <span className="flex items-center gap-1 shrink-0">
                   {sc.running_tasks > 0 && (
-                    <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+                    <span
+                      title={`${sc.running_tasks} running`}
+                      className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse"
+                    />
                   )}
                   {scopeNeedsYou > 0 && (
                     <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums">
                       {scopeNeedsYou}
                     </span>
                   )}
-                  <span className="text-[10px] text-zinc-500 tabular-nums">{sc.bot_count}</span>
+                  <span className="text-[10px] text-zinc-500 tabular-nums">{scopeTaskCount}</span>
                 </span>
               </button>
             );
@@ -595,39 +621,9 @@ export function TasksView({
           />
 
           {isGlobalView ? (
-            /* ---- GLOBAL VIEW: Pure flat Bot list + cross-project Tasks overview ---- */
-            <div className="space-y-5">
+            /* ---- GLOBAL VIEW: Task-first cross-project overview + collapsible Bots below ---- */
+            <div className="space-y-4">
               <section className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                    All Bots ({allBots.length})
-                  </h2>
-                </div>
-                {allBots.length === 0 ? (
-                  <ColdStartCard
-                    targetScope=""
-                    copiedPrompt={copiedPrompt}
-                    busyAction={busyAction}
-                    onCopyInitPrompt={copyInitPrompt}
-                    onSignedAction={sendSigned}
-                  />
-                ) : (
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-                    {allBots.map((b) => (
-                      <BotCard
-                        key={`${b.scope_root}|${b.id}`}
-                        bot={b}
-                        showScopeBadge
-                        busyAction={busyAction}
-                        onOpenMemory={setMemoryTarget}
-                        onSignedAction={sendSigned}
-                      />
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              <section className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
                     Tasks Across Projects ({scopedTasks.length})
@@ -648,7 +644,7 @@ export function TasksView({
                 {globalTasksByProject.length === 0 ? (
                   <TaskList tasks={[]} causalMode={causalMode} onSelectTask={setDetailTaskId} />
                 ) : (
-                  <div className="space-y-4">
+                  <div className="space-y-3">
                     {globalTasksByProject.map((sec) => (
                       <div key={sec.root || "__global"} className="space-y-1.5">
                         <div className="flex items-center justify-between">
@@ -695,6 +691,18 @@ export function TasksView({
                   </div>
                 )}
               </section>
+
+              <GlobalBotsSection
+                bots={allBots}
+                hasAnyTasksOrGroups={allTasks.length > 0 || taskGroups.length > 0}
+                expandedOverride={globalBotsExpandedOverride}
+                onToggleExpanded={setGlobalBotsExpandedOverride}
+                copiedPrompt={copiedPrompt}
+                busyAction={busyAction}
+                onCopyInitPrompt={copyInitPrompt}
+                onOpenMemory={setMemoryTarget}
+                onSignedAction={sendSigned}
+              />
             </div>
           ) : (
             /* ---- PROJECT / GIT REPO VIEW: Tasks | Bot Groups | Worktrees ---- */
