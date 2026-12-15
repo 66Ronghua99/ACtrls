@@ -50,26 +50,26 @@ export function GitDiffModal({ client, machineId, projectPath, onClose }: Props)
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-[#090A0D]"
+      className="fixed inset-0 z-50 flex flex-col bg-canvas"
       role="dialog"
       aria-modal="true"
       aria-label="Git Diff"
     >
-      <header className="h-12 flex items-center justify-between gap-2 border-b border-white/[0.06] px-4 bg-[#0D0F14]">
-        <span className="text-xs font-mono text-zinc-200 truncate">Git Diff — {projectPath}</span>
+      <header className="h-12 flex items-center justify-between gap-2 border-b border-line-subtle px-4 bg-surface-subtle">
+        <span className="text-xs font-mono text-fg truncate">Git Diff — {projectPath}</span>
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             disabled={loading}
             onClick={() => void loadDiff()}
-            className="rounded-lg border border-white/[0.08] px-2.5 py-1 text-xs text-zinc-300 hover:text-zinc-100 disabled:opacity-50"
+            className="rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1 text-xs text-fg-secondary hover:text-fg disabled:opacity-50 transition"
           >
             {loading ? "Loading..." : "Refresh"}
           </button>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-white/[0.08] bg-[#171A21] hover:bg-white/[0.1] px-3 py-1 text-xs text-zinc-200"
+            className="rounded-lg border border-line bg-elevated hover:bg-active px-3 py-1 text-xs text-fg transition"
           >
             Close
           </button>
@@ -79,43 +79,43 @@ export function GitDiffModal({ client, machineId, projectPath, onClose }: Props)
         {err && (
           <div
             role="alert"
-            className="rounded-lg border border-amber-500/30 bg-amber-950/30 p-3 text-amber-200"
+            className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-warning"
           >
             {err}
           </div>
         )}
-        {loading && !data && !err && <p className="text-zinc-500">Loading git status and diff...</p>}
+        {loading && !data && !err && <p className="text-fg-muted">Loading git status and diff...</p>}
         {data && (
           <>
             <section>
-              <h3 className="text-zinc-500 mb-1.5">git status --short</h3>
-              <pre className="rounded-lg border border-white/[0.06] bg-[#111318] p-3 overflow-x-auto text-zinc-200">
+              <h3 className="text-fg-muted mb-1.5">git status --short</h3>
+              <pre className="rounded-lg border border-line-subtle bg-code p-3 overflow-x-auto text-code-fg">
                 {data.status_short || "(working tree clean)"}
               </pre>
             </section>
             {data.diff_stat && (
               <section>
-                <h3 className="text-zinc-500 mb-1.5">git diff --stat</h3>
-                <pre className="rounded-lg border border-white/[0.06] bg-[#111318] p-3 overflow-x-auto text-zinc-300">
+                <h3 className="text-fg-muted mb-1.5">git diff --stat</h3>
+                <pre className="rounded-lg border border-line-subtle bg-code p-3 overflow-x-auto text-code-fg">
                   {data.diff_stat}
                 </pre>
               </section>
             )}
             {data.unified_diff && (
               <section>
-                <h3 className="text-zinc-500 mb-1.5">git diff</h3>
-                <div className="rounded-lg border border-white/[0.06] bg-[#111318] p-3 overflow-x-auto">
+                <h3 className="text-fg-muted mb-1.5">git diff</h3>
+                <div className="rounded-lg border border-line-subtle bg-code p-3 overflow-x-auto leading-5">
                   {data.unified_diff.split("\n").map((line, i) => (
                     <div
                       key={i}
                       className={
                         line.startsWith("+") && !line.startsWith("+++")
-                          ? "text-emerald-400"
+                          ? "text-diff-add bg-diff-add-bg px-1 -mx-1 rounded-xs"
                           : line.startsWith("-") && !line.startsWith("---")
-                            ? "text-rose-400"
+                            ? "text-diff-del bg-diff-del-bg px-1 -mx-1 rounded-xs"
                             : line.startsWith("@@")
-                              ? "text-sky-400"
-                              : "text-zinc-300"
+                              ? "text-diff-hunk bg-diff-hunk-bg px-1 -mx-1 rounded-xs"
+                              : "text-code-fg"
                       }
                     >
                       {line || " "}

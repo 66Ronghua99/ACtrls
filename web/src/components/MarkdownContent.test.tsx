@@ -41,7 +41,44 @@ describe("MarkdownContent", () => {
     expect(classifyMarkdownHref("javascript:alert(1)", "/tmp/proj")).toEqual({
       kind: "inert",
     });
+    expect(classifyMarkdownHref("https://example.com/\u0007bad", "/tmp/proj")).toEqual({
+      kind: "inert",
+    });
     const fileRes = classifyMarkdownHref("file:///tmp/proj/src/app.ts#L10-L20", "/tmp/proj");
     expect(fileRes.kind).toBe("file");
+  });
+
+  it("uses semantic theme tokens across headings, code, blockquotes, tables, and links", () => {
+    const md = [
+      "# Heading",
+      "",
+      "> Quote text",
+      "",
+      "Inline `code` and [docs](https://example.com) and [app](file:///tmp/proj/src/app.ts#L5)",
+      "",
+      "```ts",
+      "const x = 1;",
+      "```",
+      "",
+      "| H |",
+      "| - |",
+      "| V |",
+    ].join("\n");
+
+    const html = renderToStaticMarkup(
+      React.createElement(MarkdownContent, {
+        markdown: md,
+        projectPath: "/tmp/proj",
+        onOpenFileLink: () => {},
+      })
+    );
+
+    expect(html).toContain("bg-code");
+    expect(html).toContain("bg-code-header");
+    expect(html).toContain("bg-code-inline");
+    expect(html).toContain("text-code-fg");
+    expect(html).toContain("text-accent-text");
+    expect(html).toContain("border-line-strong");
+    expect(html).not.toMatch(/bg-\[#[0-9a-fA-F]+\]|border-white\/|bg-white\//);
   });
 });

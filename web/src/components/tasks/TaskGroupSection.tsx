@@ -18,8 +18,11 @@ import {
   type TaskGroupSummary,
   type TaskSummary,
 } from "@actrls/protocol";
-import { taskGroupStatusBadgeClass } from "../TaskDetailDrawer.js";
-import { formatTaskGroupContext, hasNonTerminalGroupTasks } from "./tasksUtils.js";
+import {
+  formatTaskGroupContext,
+  hasNonTerminalGroupTasks,
+  taskGroupStatusBadgeClass,
+} from "./tasksUtils.js";
 
 export interface TaskGroupCardProps {
   group: TaskGroupSummary;
@@ -58,9 +61,9 @@ export function TaskGroupCard({
   return (
     <div
       data-testid={`task-group-card-${group.id}`}
-      className="rounded-xl border border-white/[0.09] bg-[#10131C] overflow-hidden"
+      className="rounded-xl border border-line bg-surface overflow-hidden"
     >
-      <div className="px-3 py-2 space-y-1.5 bg-[#121622]/70">
+      <div className="px-3 py-2 space-y-1.5 bg-surface-subtle">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"
@@ -70,12 +73,12 @@ export function TaskGroupCard({
             className="min-w-0 flex-1 flex items-center gap-1.5 text-left"
           >
             {collapsed ? (
-              <ChevronRight className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+              <ChevronRight className="h-3.5 w-3.5 text-fg-muted shrink-0" />
             ) : (
-              <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+              <ChevronDown className="h-3.5 w-3.5 text-fg-muted shrink-0" />
             )}
-            <Layers className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
-            <span className="text-xs font-semibold text-zinc-100 truncate">{group.title}</span>
+            <Layers className="h-3.5 w-3.5 text-accent-text shrink-0" />
+            <span className="text-xs font-semibold text-fg truncate">{group.title}</span>
             <span
               className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${taskGroupStatusBadgeClass(
                 group.status
@@ -90,7 +93,7 @@ export function TaskGroupCard({
               <button
                 type="button"
                 onClick={onAddTask}
-                className="h-6 inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08] px-2 text-[10.5px] text-zinc-200"
+                className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[10.5px] text-fg-secondary"
               >
                 <Plus className="h-3 w-3" />
                 <span>Task</span>
@@ -106,7 +109,7 @@ export function TaskGroupCard({
                     status: "paused",
                   })
                 }
-                className="h-6 inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 px-2 text-[10.5px] font-medium text-amber-200 disabled:opacity-50"
+                className="h-6 inline-flex items-center gap-1 rounded-md border border-warning-line bg-warning-subtle hover:opacity-90 px-2 text-[10.5px] font-medium text-warning disabled:opacity-50"
               >
                 <Pause className="h-3 w-3" />
                 <span>Pause</span>
@@ -122,7 +125,7 @@ export function TaskGroupCard({
                     status: "active",
                   })
                 }
-                className="h-6 inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/15 hover:bg-emerald-500/25 px-2 text-[10.5px] font-medium text-emerald-200 disabled:opacity-50"
+                className="h-6 inline-flex items-center gap-1 rounded-md border border-success-line bg-success-subtle hover:opacity-90 px-2 text-[10.5px] font-medium text-success disabled:opacity-50"
               >
                 <Play className="h-3 w-3" />
                 <span>Resume</span>
@@ -138,7 +141,7 @@ export function TaskGroupCard({
                     decision: "approve",
                   })
                 }
-                className="h-6 inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2 text-[10.5px] font-medium text-white disabled:opacity-50"
+                className="h-6 inline-flex items-center gap-1 rounded-md bg-success-solid hover:opacity-90 px-2 text-[10.5px] font-medium text-accent-fg disabled:opacity-50"
               >
                 <span>Approve</span>
               </button>
@@ -146,7 +149,7 @@ export function TaskGroupCard({
             {group.status !== "archived" && (
               <>
                 {confirmingCancel ? (
-                  <div className="inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-950/35 px-1.5 py-0.5 text-[10.5px] text-rose-200">
+                  <div className="inline-flex items-center gap-1 rounded-md border border-danger-line bg-danger-subtle px-1.5 py-0.5 text-[10.5px] text-danger">
                     <span>Cancel all tasks?</span>
                     <button
                       type="button"
@@ -158,14 +161,14 @@ export function TaskGroupCard({
                           reason: "Cancelled by owner",
                         });
                       }}
-                      className="rounded bg-rose-600 hover:bg-rose-500 px-1.5 py-0.5 text-[10px] font-medium text-white disabled:opacity-50"
+                      className="rounded bg-danger-solid hover:opacity-90 px-1.5 py-0.5 text-[10px] font-medium text-accent-fg disabled:opacity-50"
                     >
                       Confirm Cancel
                     </button>
                     <button
                       type="button"
                       onClick={() => onConfirmCancelChange?.(false)}
-                      className="text-zinc-400 hover:text-zinc-200 px-1"
+                      className="text-fg-muted hover:text-fg px-1"
                     >
                       Keep
                     </button>
@@ -184,7 +187,7 @@ export function TaskGroupCard({
                         });
                       }
                     }}
-                    className="h-6 inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2 text-[10.5px] text-rose-200 disabled:opacity-50"
+                    className="h-6 inline-flex items-center gap-1 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[10.5px] text-danger disabled:opacity-50"
                   >
                     <XCircle className="h-3 w-3" />
                     <span>Cancel</span>
@@ -203,7 +206,7 @@ export function TaskGroupCard({
                       task_group_id: group.id,
                     })
                   }
-                  className="h-6 inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08] px-2 text-[10.5px] text-zinc-300 disabled:opacity-40 disabled:cursor-not-allowed"
+                  className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[10.5px] text-fg-secondary disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <Archive className="h-3 w-3" />
                   <span>Archive</span>
@@ -214,7 +217,7 @@ export function TaskGroupCard({
         </div>
 
         {group.description && (
-          <p title={group.description} className="text-[11px] text-zinc-400 line-clamp-1">
+          <p title={group.description} className="text-[11px] text-fg-muted line-clamp-1">
             {group.description}
           </p>
         )}
@@ -225,16 +228,16 @@ export function TaskGroupCard({
             {branchLabel && (
               <span
                 title={branchLabel}
-                className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-sky-200"
+                className="inline-flex items-center gap-1 rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] text-info"
               >
-                <GitBranch className="h-2.5 w-2.5 shrink-0 text-sky-400" />
+                <GitBranch className="h-2.5 w-2.5 shrink-0 text-info" />
                 <span>{branchLabel}</span>
               </span>
             )}
             {otherChips.map((c) => (
               <span
                 key={c.key}
-                className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-sky-200"
+                className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] text-info"
               >
                 {c.key}: {c.value}
               </span>
@@ -244,22 +247,22 @@ export function TaskGroupCard({
           <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
             <span
               title={`${completed} of ${total} completed`}
-              className="font-mono text-zinc-300 tabular-nums"
+              className="font-mono text-fg-secondary tabular-nums"
             >
               {completed}/{total}
             </span>
             {running > 0 && (
-              <span className="rounded bg-sky-500/15 border border-sky-500/25 px-1.5 py-0.5 text-sky-300 tabular-nums">
+              <span className="rounded bg-info-subtle border border-info-line px-1.5 py-0.5 text-info tabular-nums">
                 {running} run
               </span>
             )}
             {needsYou > 0 && (
-              <span className="rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 text-amber-300 tabular-nums">
+              <span className="rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-warning tabular-nums">
                 {needsYou} ask
               </span>
             )}
             {failed > 0 && (
-              <span className="rounded bg-rose-500/15 border border-rose-500/25 px-1.5 py-0.5 text-rose-300 tabular-nums">
+              <span className="rounded bg-danger-subtle border border-danger-line px-1.5 py-0.5 text-danger tabular-nums">
                 {failed} fail
               </span>
             )}
@@ -267,9 +270,9 @@ export function TaskGroupCard({
         </div>
 
         {total > 0 && (
-          <div className="h-1 w-full rounded-full bg-white/[0.06] overflow-hidden">
+          <div className="h-1 w-full rounded-full bg-elevated overflow-hidden">
             <div
-              className="h-full bg-emerald-500/70 transition-all"
+              className="h-full bg-success-solid transition-all"
               style={{ width: `${pct}%` }}
             />
           </div>
@@ -277,9 +280,9 @@ export function TaskGroupCard({
       </div>
 
       {!collapsed && (
-        <div className="p-2 border-t border-white/[0.06]">
+        <div className="p-2 border-t border-line-subtle">
           {tasks.length === 0 ? (
-            <div className="text-xs text-zinc-500 text-center py-2.5">
+            <div className="text-xs text-fg-muted text-center py-2.5">
               No matching tasks in this group.
             </div>
           ) : (
@@ -398,7 +401,7 @@ export function TaskGroupsAndStandaloneSection({
       {standaloneTasks.length > 0 && (
         <div data-testid="standalone-tasks-section" className="space-y-2">
           <div className="flex items-center justify-between">
-            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-fg-muted">
               Standalone Tasks ({standaloneTasks.length})
             </h3>
           </div>

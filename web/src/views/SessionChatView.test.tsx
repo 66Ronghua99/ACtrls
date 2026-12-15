@@ -90,7 +90,7 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
     expect(busyBannerHtml).toContain("Dismissing...");
   });
 
-  it("renders amber silence-stall warning at >=60s and escalates to rose critical at >=180s with Stop action", () => {
+  it("renders warning silence-stall banner at >=60s and escalates to danger critical at >=180s with Stop action", () => {
     const now = Math.floor(Date.now() / 1000);
 
     const warnHtml = renderToStaticMarkup(
@@ -112,7 +112,7 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
     );
     expect(warnHtml).toContain('data-testid="session-stall-banner"');
     expect(warnHtml).toContain("No activity for 1m 15s");
-    expect(warnHtml).toContain("border-amber-500/35");
+    expect(warnHtml).toContain("border-warning-line");
     expect(warnHtml).toContain("Stop");
 
     const criticalHtml = renderToStaticMarkup(
@@ -134,11 +134,11 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
     );
     expect(criticalHtml).toContain('data-testid="session-stall-banner"');
     expect(criticalHtml).toContain("No activity for 3m 20s");
-    expect(criticalHtml).toContain("border-rose-500/40");
+    expect(criticalHtml).toContain("border-danger-line");
     expect(criticalHtml).toContain("Stop");
   });
 
-  it("renders amber retrying warning bar with Stop button when liveActivity phase is retrying", () => {
+  it("renders warning retrying bar with Stop button when liveActivity phase is retrying", () => {
     const html = renderToStaticMarkup(
       <SessionAlertBanners
         showTerminalError={false}
@@ -158,7 +158,7 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
     );
     expect(html).toContain('data-testid="session-retrying-banner"');
     expect(html).toContain("Retrying (attempt 3/8): unexpected EOF");
-    expect(html).toContain("border-amber-500/35");
+    expect(html).toContain("border-warning-line");
     expect(html).toContain("Stop");
   });
 
@@ -385,7 +385,8 @@ describe("QueuedPromptsDock and SessionChatView busy composer UX", () => {
       />
     );
     expect(html).toContain('data-testid="queued-prompts-paused-banner"');
-    expect(html).toContain("border-amber-500/35");
+    expect(html).toContain("border-warning-line");
+    expect(html).toContain("bg-warning-subtle");
     expect(html).toContain("Queue paused: Previous turn stopped");
     expect(html).toContain(">Send now<");
     expect(html).not.toContain(">Insert<");

@@ -54,8 +54,8 @@ function CodeBlock({ children, className }: { children: React.ReactNode; classNa
   };
 
   return (
-    <div className="my-2.5 rounded-lg border border-white/[0.08] bg-[#0D0F14] overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-1.5 bg-[#111318] border-b border-white/[0.05] text-[11px] text-zinc-400">
+    <div className="my-2.5 rounded-lg border border-line bg-code overflow-hidden">
+      <div className="flex items-center justify-between px-3 py-1.5 bg-code-header border-b border-line-subtle text-[11px] text-fg-muted">
         <span className="font-mono">
           {className?.replace("language-", "") || "code"} ({lines} lines)
         </span>
@@ -64,18 +64,18 @@ function CodeBlock({ children, className }: { children: React.ReactNode; classNa
             <button
               type="button"
               onClick={() => setCollapsed((c) => !c)}
-              className="hover:text-zinc-100 transition"
+              className="hover:text-fg transition"
             >
               {collapsed ? "Expand" : "Collapse"}
             </button>
           )}
-          <button type="button" onClick={() => void copy()} className="hover:text-zinc-100 transition">
+          <button type="button" onClick={() => void copy()} className="hover:text-fg transition">
             {copied ? "Copied" : "Copy"}
           </button>
         </div>
       </div>
       {!collapsed && (
-        <pre className="p-3 overflow-x-auto overscroll-x-contain text-xs leading-relaxed text-zinc-200 font-mono">
+        <pre className="p-3 overflow-x-auto overscroll-x-contain text-xs leading-relaxed text-code-fg font-mono">
           <code>{text}</code>
         </pre>
       )}
@@ -91,7 +91,7 @@ const STATIC_MARKDOWN_COMPONENTS: Components = {
     const isBlock = Boolean(className) || String(children).includes("\n");
     if (!isBlock) {
       return (
-        <code className="rounded bg-white/[0.07] border border-white/[0.06] px-1.5 py-0.5 font-mono text-[12px] text-zinc-200">
+        <code className="rounded bg-code-inline border border-line-subtle px-1.5 py-0.5 font-mono text-[12px] text-code-fg">
           {children}
         </code>
       );
@@ -99,13 +99,13 @@ const STATIC_MARKDOWN_COMPONENTS: Components = {
     return <CodeBlock className={className}>{children}</CodeBlock>;
   },
   h1({ children }) {
-    return <h1 className="text-lg font-semibold text-white mt-3 mb-1">{children}</h1>;
+    return <h1 className="text-lg font-semibold text-fg mt-3 mb-1">{children}</h1>;
   },
   h2({ children }) {
-    return <h2 className="text-base font-semibold text-white mt-3 mb-1">{children}</h2>;
+    return <h2 className="text-base font-semibold text-fg mt-3 mb-1">{children}</h2>;
   },
   h3({ children }) {
-    return <h3 className="text-sm font-semibold text-white mt-2 mb-1">{children}</h3>;
+    return <h3 className="text-sm font-semibold text-fg mt-2 mb-1">{children}</h3>;
   },
   p({ children }) {
     return <p className="leading-relaxed">{children}</p>;
@@ -118,13 +118,13 @@ const STATIC_MARKDOWN_COMPONENTS: Components = {
   },
   blockquote({ children }) {
     return (
-      <blockquote className="border-l-2 border-slate-700 pl-3 text-slate-400 italic">
+      <blockquote className="border-l-2 border-line-strong pl-3 text-fg-muted italic">
         {children}
       </blockquote>
     );
   },
   hr() {
-    return <hr className="border-slate-800 my-3" />;
+    return <hr className="border-line my-3" />;
   },
   table({ children }) {
     return (
@@ -135,13 +135,13 @@ const STATIC_MARKDOWN_COMPONENTS: Components = {
   },
   th({ children }) {
     return (
-      <th className="border border-slate-800 bg-slate-900 px-2 py-1 text-left font-medium text-slate-200">
+      <th className="border border-line bg-surface-subtle px-2 py-1 text-left font-medium text-fg">
         {children}
       </th>
     );
   },
   td({ children }) {
-    return <td className="border border-slate-800 px-2 py-1 text-slate-300">{children}</td>;
+    return <td className="border border-line px-2 py-1 text-fg-secondary">{children}</td>;
   },
 };
 
@@ -175,7 +175,7 @@ function MarkdownContentInner({ markdown, projectPath, onOpenFileLink }: Props) 
             <button
               type="button"
               onClick={() => onOpenFileLinkRef.current(classified.link)}
-              className="inline text-sky-400 underline decoration-sky-500/50 hover:text-sky-300 font-mono text-xs cursor-pointer"
+              className="inline text-accent-text underline decoration-accent-line hover:opacity-80 font-mono text-xs cursor-pointer transition"
             >
               {children}
             </button>
@@ -187,20 +187,20 @@ function MarkdownContentInner({ markdown, projectPath, onOpenFileLink }: Props) 
               href={classified.href}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-sky-400 underline hover:text-sky-300"
+              className="text-accent-text underline decoration-accent-line hover:opacity-80 transition"
             >
               {children}
             </a>
           );
         }
-        return <span className="text-slate-400">{children}</span>;
+        return <span className="text-fg-muted">{children}</span>;
       },
     }),
     []
   );
 
   return (
-    <div className="text-sm leading-relaxed text-slate-200 max-w-none break-words space-y-2">
+    <div className="text-sm leading-relaxed text-fg-secondary max-w-none break-words space-y-2">
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
         urlTransform={urlTransform}
