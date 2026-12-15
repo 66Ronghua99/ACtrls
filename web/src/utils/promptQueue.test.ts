@@ -15,11 +15,19 @@ import {
   applyQueueFromLiveState,
   applyQueueUpdatedEvent,
   applySendPromptQueueResponse,
+  beginLiveStateQueueSync,
+  beginMutationQueueSync,
+  commitLiveStateQueueSync,
+  commitMutationQueueSync,
+  createPromptQueueSyncCursor,
   executeSignedQueuedPromptAction,
   formatQueuePauseReason,
   getComposerQueuePresentation,
   matchesQueueEventSession,
   patchSessionsQueueCount,
+  recordQueueEventSync,
+  resetPromptQueueSync,
+  type PromptQueueState,
 } from "./promptQueue.js";
 
 function makeQueuedItem(overrides: Partial<QueuedPromptView> = {}): QueuedPromptView {
@@ -425,5 +433,312 @@ describe("promptQueue state reconciliation helpers", () => {
         payload: { agent: "codex", session_id: "sess-2", queue_id: "q-cancel" },
       },
     });
+  });
+});
+
+describe("promptQueue sync guard ordering (WS vs HTTP RPC)", () => {
+  function createHarness(initialQueue: PromptQueueState = EMPTY_PROMPT_QUEUE_STATE) {
+    let cursor = createPromptQueueSyncCursor();
+    let queue = initialQueue;
+
+    return {
+      getState: () => queue,
+      getCursor: () => cursor,
+      reset: () => {
+        cursor = resetPromptQueueSync(cursor);
+        queue = EMPTY_PROMPT_QUEUE_STATE;
+      },
+      onWsQueueUpdated: (
+        ev: Pick<SessionQueueUpdatedEvent, "queued_prompts" | "queue_paused" | "pause_reason">
+      ) => {
+        cursor = recordQueueEventSync(cursor);
+        queue = applyQueueUpdatedEvent(ev);
+      },
+      startLiveState: () => {
+        const started = beginLiveStateQueueSync(cursor);
+        cursor = started.cursor;
+        return (
+          live: Pick<SessionLiveState, "queued_prompts" | "queue_paused" | "queue_pause_reason">
+        ) => {
+          const commit = commitLiveStateQueueSync(cursor, started.token);
+          cursor = commit.cursor;
+          if (commit.applied) {
+            queue = applyQueueFromLiveState(live);
+          }
+          return commit.applied;
+        };
+      },
+      startSendPrompt: () => {
+        const started = beginMutationQueueSync(cursor);
+        cursor = started.cursor;
+        return (resp: SendPromptResponse) => {
+          const commit = commitMutationQueueSync(cursor, started.token);
+          cursor = commit.cursor;
+          if (commit.applied) {
+            queue = applySendPromptQueueResponse(queue, resp);
+          }
+          return commit.applied;
+        };
+      },
+      startQueuedAction: () => {
+        const started = beginMutationQueueSync(cursor);
+        cursor = started.cursor;
+        return (
+          resp: Pick<QueuedPromptActionResponse, "queued_prompts" | "queue_paused" | "pause_reason">
+        ) => {
+          const commit = commitMutationQueueSync(cursor, started.token);
+          cursor = commit.cursor;
+          if (commit.applied) {
+            queue = applyQueueActionResponse(resp);
+          }
+          return commit.applied;
+        };
+      },
+    };
+  }
+
+  it("ignores stale insert_queued_prompt HTTP response after WS events already drained the queue", () => {
+    const q1 = makeQueuedItem({ queue_id: "q-1", state: "queued" });
+    const q1Dispatching = { ...q1, state: "dispatching" as const };
+    const harness = createHarness({ items: [q1], paused: false, pauseReason: "" });
+
+    // User clicks Insert on q-1; HTTP RPC is in flight.
+    const finishInsert = harness.startQueuedAction();
+
+    // WS delivers dispatching, then empty drained queue before HTTP response parses.
+    harness.onWsQueueUpdated({ queued_prompts: [q1Dispatching], queue_paused: false });
+    expect(harness.getState().items).toEqual([q1Dispatching]);
+
+    harness.onWsQueueUpdated({ queued_prompts: [], queue_paused: false });
+    expect(harness.getState()).toEqual(EMPTY_PROMPT_QUEUE_STATE);
+
+    // Delayed HTTP RPC response still carries [q-1(dispatching)] and must NOT overwrite [].
+    const applied = finishInsert({ queued_prompts: [q1Dispatching], queue_paused: false });
+    expect(applied).toBe(false);
+    expect(harness.getState()).toEqual(EMPTY_PROMPT_QUEUE_STATE);
+  });
+
+  it("ignores stale queued and immediate send_prompt HTTP responses after newer WS updates", () => {
+    const q1 = makeQueuedItem({ queue_id: "q-1", state: "queued" });
+    const q1Paused = { ...q1, state: "paused" as const };
+
+    // Case 1: queued send_prompt where WS drains q-1 before HTTP response arrives.
+    const drainHarness = createHarness();
+    const finishQueuedSend = drainHarness.startSendPrompt();
+    drainHarness.onWsQueueUpdated({ queued_prompts: [q1], queue_paused: false });
+    drainHarness.onWsQueueUpdated({ queued_prompts: [], queue_paused: false });
+
+    expect(
+      finishQueuedSend({
+        ok: true,
+        queued: true,
+        queued_prompt: q1,
+        queued_prompts: [q1],
+        queue_paused: false,
+      })
+    ).toBe(false);
+    expect(drainHarness.getState()).toEqual(EMPTY_PROMPT_QUEUE_STATE);
+
+    // Case 2: queued send_prompt where WS pauses queue before HTTP response arrives.
+    const pauseHarness = createHarness();
+    const finishPausedSend = pauseHarness.startSendPrompt();
+    pauseHarness.onWsQueueUpdated({
+      queued_prompts: [q1Paused],
+      queue_paused: true,
+      pause_reason: "turn_error",
+    });
+
+    expect(
+      finishPausedSend({
+        ok: true,
+        queued: true,
+        queued_prompt: q1,
+        queued_prompts: [q1],
+        queue_paused: false,
+      })
+    ).toBe(false);
+    expect(pauseHarness.getState()).toEqual({
+      items: [q1Paused],
+      paused: true,
+      pauseReason: "turn_error",
+    });
+
+    // Case 3: immediate send_prompt carrying queued_prompts snapshot superseded by WS.
+    const immediateHarness = createHarness({ items: [q1], paused: false, pauseReason: "" });
+    const finishImmediateSend = immediateHarness.startSendPrompt();
+    immediateHarness.onWsQueueUpdated({ queued_prompts: [], queue_paused: false });
+
+    expect(
+      finishImmediateSend({
+        ok: true,
+        queued: false,
+        queued_prompts: [q1],
+        queue_paused: false,
+      })
+    ).toBe(false);
+    expect(immediateHarness.getState()).toEqual(EMPTY_PROMPT_QUEUE_STATE);
+  });
+
+  it("ignores stale cancel_queued_prompt HTTP response after WS delivers pause or drain", () => {
+    const q1 = makeQueuedItem({ queue_id: "q-1", state: "queued" });
+    const q2 = makeQueuedItem({ queue_id: "q-2", text: "Second", preview: "Second", state: "queued" });
+    const q2Paused = { ...q2, state: "paused" as const };
+    const harness = createHarness({ items: [q1, q2], paused: false, pauseReason: "" });
+
+    const finishCancel = harness.startQueuedAction();
+
+    // WS reflects cancel ([q2]), then previous turn fails and pauses queue ([q2(paused)]).
+    harness.onWsQueueUpdated({ queued_prompts: [q2], queue_paused: false });
+    harness.onWsQueueUpdated({
+      queued_prompts: [q2Paused],
+      queue_paused: true,
+      pause_reason: "turn_error",
+    });
+
+    // Stale HTTP response from cancel must not clear paused state.
+    expect(finishCancel({ queued_prompts: [q2], queue_paused: false })).toBe(false);
+    expect(harness.getState()).toEqual({
+      items: [q2Paused],
+      paused: true,
+      pauseReason: "turn_error",
+    });
+  });
+
+  it("preserves immediate HTTP-before-WS UI updates for send_prompt, insert, and cancel", () => {
+    const q1 = makeQueuedItem({ queue_id: "q-1", state: "queued" });
+    const q2 = makeQueuedItem({ queue_id: "q-2", text: "Second", preview: "Second", state: "queued" });
+    const q2Dispatching = { ...q2, state: "dispatching" as const };
+    const harness = createHarness();
+
+    // 1. send_prompt HTTP response arrives before WS.
+    const finishSend1 = harness.startSendPrompt();
+    expect(
+      finishSend1({
+        ok: true,
+        queued: true,
+        queued_prompt: q1,
+        queued_prompts: [q1],
+        queue_paused: false,
+      })
+    ).toBe(true);
+    expect(harness.getState().items).toEqual([q1]);
+
+    // Subsequent WS event still applies cleanly.
+    harness.onWsQueueUpdated({ queued_prompts: [q1, q2], queue_paused: false });
+    expect(harness.getState().items).toEqual([q1, q2]);
+
+    // 2. cancel_queued_prompt HTTP response arrives before WS.
+    const finishCancel = harness.startQueuedAction();
+    expect(finishCancel({ queued_prompts: [q2], queue_paused: false })).toBe(true);
+    expect(harness.getState().items).toEqual([q2]);
+
+    // 3. insert_queued_prompt HTTP response arrives before WS, then WS drains queue.
+    const finishInsert = harness.startQueuedAction();
+    expect(finishInsert({ queued_prompts: [q2Dispatching], queue_paused: false })).toBe(true);
+    expect(harness.getState().items).toEqual([q2Dispatching]);
+
+    harness.onWsQueueUpdated({ queued_prompts: [], queue_paused: false });
+    expect(harness.getState()).toEqual(EMPTY_PROMPT_QUEUE_STATE);
+  });
+
+  it("handles concurrent mutations in both completion orders without letting older responses win", () => {
+    const q1 = makeQueuedItem({ queue_id: "q-1" });
+    const q2 = makeQueuedItem({ queue_id: "q-2", text: "Second", preview: "Second" });
+    const q3 = makeQueuedItem({ queue_id: "q-3", text: "Third", preview: "Third" });
+
+    // Order A: M1 starts, M2 starts, M1 finishes first (ignored), M2 finishes second (applied).
+    const h1 = createHarness({ items: [q1, q2], paused: false, pauseReason: "" });
+    const finishM1 = h1.startQueuedAction(); // cancel q-1
+    const finishM2 = h1.startSendPrompt(); // queue q-3
+
+    expect(finishM1({ queued_prompts: [q2], queue_paused: false })).toBe(false);
+    expect(h1.getState().items).toEqual([q1, q2]);
+
+    expect(
+      finishM2({
+        ok: true,
+        queued: true,
+        queued_prompt: q3,
+        queued_prompts: [q2, q3],
+        queue_paused: false,
+      })
+    ).toBe(true);
+    expect(h1.getState().items).toEqual([q2, q3]);
+
+    // Order B: M1 starts, M2 starts, M2 finishes first (applied), M1 finishes second (ignored).
+    const h2 = createHarness({ items: [q1, q2], paused: false, pauseReason: "" });
+    const finishCancel1 = h2.startQueuedAction(); // cancel q-1
+    const finishCancel2 = h2.startQueuedAction(); // cancel q-2
+
+    expect(finishCancel2({ queued_prompts: [], queue_paused: false })).toBe(true);
+    expect(h2.getState()).toEqual(EMPTY_PROMPT_QUEUE_STATE);
+
+    expect(finishCancel1({ queued_prompts: [q2], queue_paused: false })).toBe(false);
+    expect(h2.getState()).toEqual(EMPTY_PROMPT_QUEUE_STATE);
+  });
+
+  it("protects against stale get_session_live_state across WS, mutations, overlapping fetches, reconnect, and session switches", () => {
+    const q1 = makeQueuedItem({ queue_id: "q-1" });
+    const q1Dispatching = { ...q1, state: "dispatching" as const };
+    const q2 = makeQueuedItem({ queue_id: "q-2", text: "Second", preview: "Second" });
+
+    // 1. WS arrives while get_session_live_state is in flight -> live state skipped.
+    const hWs = createHarness();
+    const finishLiveWs = hWs.startLiveState();
+    hWs.onWsQueueUpdated({ queued_prompts: [q1], queue_paused: false });
+    expect(finishLiveWs({ queued_prompts: [], queue_paused: false })).toBe(false);
+    expect(hWs.getState().items).toEqual([q1]);
+
+    // 2. Mutation starts & commits while get_session_live_state is in flight -> live state skipped.
+    const hMutFirst = createHarness();
+    const finishLiveMut1 = hMutFirst.startLiveState();
+    const finishSend1 = hMutFirst.startSendPrompt();
+    expect(
+      finishSend1({
+        ok: true,
+        queued: true,
+        queued_prompt: q1,
+        queued_prompts: [q1],
+        queue_paused: false,
+      })
+    ).toBe(true);
+    expect(finishLiveMut1({ queued_prompts: [], queue_paused: false })).toBe(false);
+    expect(hMutFirst.getState().items).toEqual([q1]);
+
+    // 3. Mutation starts while get_session_live_state is in flight and live state returns first ->
+    // stale live state is skipped and does NOT block the newer mutation from applying.
+    const hLiveFirst = createHarness({ items: [q1], paused: false, pauseReason: "" });
+    const finishLiveMut2 = hLiveFirst.startLiveState();
+    const finishCancel = hLiveFirst.startQueuedAction();
+    expect(finishLiveMut2({ queued_prompts: [q1], queue_paused: false })).toBe(false);
+    expect(finishCancel({ queued_prompts: [], queue_paused: false })).toBe(true);
+    expect(hLiveFirst.getState()).toEqual(EMPTY_PROMPT_QUEUE_STATE);
+
+    // 4. Overlapping get_session_live_state calls: older L1 returning first does not apply or block L2.
+    const hOverlap = createHarness();
+    const finishL1 = hOverlap.startLiveState();
+    const finishL2 = hOverlap.startLiveState();
+    expect(finishL1({ queued_prompts: [q1], queue_paused: false })).toBe(false);
+    expect(finishL2({ queued_prompts: [q1, q2], queue_paused: false })).toBe(true);
+    expect(hOverlap.getState().items).toEqual([q1, q2]);
+
+    // 5. Reconnect get_session_live_state started after a delayed insert commits first ->
+    // delayed insert response cannot resurrect dispatching item.
+    const hReconnect = createHarness({ items: [q1], paused: false, pauseReason: "" });
+    const finishDelayedInsert = hReconnect.startQueuedAction();
+    const finishReconnectLive = hReconnect.startLiveState();
+    expect(finishReconnectLive({ queued_prompts: [], queue_paused: false })).toBe(true);
+    expect(hReconnect.getState()).toEqual(EMPTY_PROMPT_QUEUE_STATE);
+    expect(finishDelayedInsert({ queued_prompts: [q1Dispatching], queue_paused: false })).toBe(false);
+    expect(hReconnect.getState()).toEqual(EMPTY_PROMPT_QUEUE_STATE);
+
+    // 6. Session switch reset invalidates both in-flight live state and in-flight mutation.
+    const hReset = createHarness({ items: [q1], paused: false, pauseReason: "" });
+    const finishOldLive = hReset.startLiveState();
+    const finishOldAction = hReset.startQueuedAction();
+    hReset.reset();
+    expect(finishOldLive({ queued_prompts: [q1], queue_paused: false })).toBe(false);
+    expect(finishOldAction({ queued_prompts: [q1], queue_paused: false })).toBe(false);
+    expect(hReset.getState()).toEqual(EMPTY_PROMPT_QUEUE_STATE);
   });
 });

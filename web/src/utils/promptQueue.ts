@@ -25,6 +25,137 @@ export const EMPTY_PROMPT_QUEUE_STATE: PromptQueueState = {
   pauseReason: "",
 };
 
+/**
+ * Pure monotonic cursor guarding prompt queue state reconciliation against
+ * out-of-order HTTP RPC responses (`get_session_live_state`, `send_prompt`,
+ * `insert_queued_prompt`, `cancel_queued_prompt`) racing with real-time
+ * `session.queue_updated` WebSocket events and session switches.
+ */
+export interface PromptQueueSyncCursor {
+  /** Incremented on session reset, WS queue events, and committed HTTP RPC snapshots. */
+  readonly syncGen: number;
+  /** Incremented on session reset, WS queue events, and every started mutation RPC. */
+  readonly mutationSeq: number;
+  /** Incremented on session reset and every started get_session_live_state RPC. */
+  readonly liveStateSeq: number;
+}
+
+export interface LiveStateQueueSyncToken {
+  readonly kind: "live_state";
+  readonly syncGen: number;
+  readonly mutationSeq: number;
+  readonly liveStateSeq: number;
+}
+
+export interface MutationQueueSyncToken {
+  readonly kind: "mutation";
+  readonly syncGen: number;
+  readonly mutationSeq: number;
+}
+
+export function createPromptQueueSyncCursor(): PromptQueueSyncCursor {
+  return { syncGen: 0, mutationSeq: 0, liveStateSeq: 0 };
+}
+
+export function resetPromptQueueSync(cursor: PromptQueueSyncCursor): PromptQueueSyncCursor {
+  return {
+    syncGen: cursor.syncGen + 1,
+    mutationSeq: cursor.mutationSeq + 1,
+    liveStateSeq: cursor.liveStateSeq + 1,
+  };
+}
+
+export function recordQueueEventSync(cursor: PromptQueueSyncCursor): PromptQueueSyncCursor {
+  return {
+    syncGen: cursor.syncGen + 1,
+    mutationSeq: cursor.mutationSeq + 1,
+    liveStateSeq: cursor.liveStateSeq,
+  };
+}
+
+export function beginLiveStateQueueSync(cursor: PromptQueueSyncCursor): {
+  cursor: PromptQueueSyncCursor;
+  token: LiveStateQueueSyncToken;
+} {
+  const liveStateSeq = cursor.liveStateSeq + 1;
+  return {
+    cursor: {
+      syncGen: cursor.syncGen,
+      mutationSeq: cursor.mutationSeq,
+      liveStateSeq,
+    },
+    token: {
+      kind: "live_state",
+      syncGen: cursor.syncGen,
+      mutationSeq: cursor.mutationSeq,
+      liveStateSeq,
+    },
+  };
+}
+
+export function commitLiveStateQueueSync(
+  cursor: PromptQueueSyncCursor,
+  token: LiveStateQueueSyncToken
+): {
+  cursor: PromptQueueSyncCursor;
+  applied: boolean;
+} {
+  if (
+    token.syncGen !== cursor.syncGen ||
+    token.mutationSeq !== cursor.mutationSeq ||
+    token.liveStateSeq !== cursor.liveStateSeq
+  ) {
+    return { cursor, applied: false };
+  }
+  return {
+    cursor: {
+      syncGen: cursor.syncGen + 1,
+      mutationSeq: cursor.mutationSeq,
+      liveStateSeq: cursor.liveStateSeq,
+    },
+    applied: true,
+  };
+}
+
+export function beginMutationQueueSync(cursor: PromptQueueSyncCursor): {
+  cursor: PromptQueueSyncCursor;
+  token: MutationQueueSyncToken;
+} {
+  const mutationSeq = cursor.mutationSeq + 1;
+  return {
+    cursor: {
+      syncGen: cursor.syncGen,
+      mutationSeq,
+      liveStateSeq: cursor.liveStateSeq,
+    },
+    token: {
+      kind: "mutation",
+      syncGen: cursor.syncGen,
+      mutationSeq,
+    },
+  };
+}
+
+export function commitMutationQueueSync(
+  cursor: PromptQueueSyncCursor,
+  token: MutationQueueSyncToken
+): {
+  cursor: PromptQueueSyncCursor;
+  applied: boolean;
+} {
+  if (token.syncGen !== cursor.syncGen || token.mutationSeq !== cursor.mutationSeq) {
+    return { cursor, applied: false };
+  }
+  return {
+    cursor: {
+      syncGen: cursor.syncGen + 1,
+      mutationSeq: cursor.mutationSeq,
+      liveStateSeq: cursor.liveStateSeq,
+    },
+    applied: true,
+  };
+}
+
 const PAUSE_REASON_LABELS: Record<string, string> = {
   pending_interaction: "Waiting for confirmation",
   turn_error: "Previous turn failed",

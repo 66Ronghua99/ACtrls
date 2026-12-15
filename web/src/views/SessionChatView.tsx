@@ -123,10 +123,18 @@ import {
   applyQueueFromLiveState,
   applyQueueUpdatedEvent,
   applySendPromptQueueResponse,
+  beginLiveStateQueueSync,
+  beginMutationQueueSync,
+  commitLiveStateQueueSync,
+  commitMutationQueueSync,
+  createPromptQueueSyncCursor,
   executeSignedQueuedPromptAction,
   getComposerQueuePresentation,
   matchesQueueEventSession,
+  recordQueueEventSync,
+  resetPromptQueueSync,
   type PromptQueueState,
+  type PromptQueueSyncCursor,
 } from "../utils/promptQueue.js";
 
 const TMUX_QUICK_KEYS = ["y", "n", "Enter", "C-c"] as const;
@@ -359,8 +367,7 @@ export function SessionChatView({
   const [promptQueue, setPromptQueue] = useState<PromptQueueState>(EMPTY_PROMPT_QUEUE_STATE);
   const [queueBusyIds, setQueueBusyIds] = useState<Set<string>>(() => new Set());
   const queueBusyIdsRef = useRef<Set<string>>(new Set());
-  const queueSyncGenRef = useRef(0);
-  const queueMutationSeqRef = useRef(0);
+  const queueSyncRef = useRef<PromptQueueSyncCursor>(createPromptQueueSyncCursor());
   const [liveActivity, setLiveActivity] = useState<LiveActivity | null>(null);
   const [liveError, setLiveError] = useState<{ message: string; at?: number } | null>(null);
   const [dismissedErrorKey, setDismissedErrorKey] = useState("");
@@ -663,7 +670,8 @@ export function SessionChatView({
 
   const loadLiveState = useCallback(async () => {
     const reqId = ++liveReqSeqRef.current;
-    const queueGen = queueSyncGenRef.current;
+    const liveQueueSync = beginLiveStateQueueSync(queueSyncRef.current);
+    queueSyncRef.current = liveQueueSync.cursor;
     try {
       const resp = await client.rpc<SessionLiveState>(
         session.machine_id,
@@ -679,7 +687,9 @@ export function SessionChatView({
         const payloadStatus = resp.payload.status;
         const isTerminalPayload = payloadStatus === "idle" || payloadStatus === "error";
         setLiveConfig(resp.payload.config);
-        if (queueGen === queueSyncGenRef.current) {
+        const queueCommit = commitLiveStateQueueSync(queueSyncRef.current, liveQueueSync.token);
+        queueSyncRef.current = queueCommit.cursor;
+        if (queueCommit.applied) {
           setPromptQueue(applyQueueFromLiveState(resp.payload));
         }
         if (payloadStatus) {
@@ -767,8 +777,7 @@ export function SessionChatView({
     prevPropStatusRef.current = { key: sessionKey, status: session.status };
     prevEffectiveStatusRef.current = { key: sessionKey, status: session.status };
     setPendingInteractions([]);
-    queueSyncGenRef.current += 1;
-    queueMutationSeqRef.current += 1;
+    queueSyncRef.current = resetPromptQueueSync(queueSyncRef.current);
     setPromptQueue(EMPTY_PROMPT_QUEUE_STATE);
     queueBusyIdsRef.current = new Set();
     setQueueBusyIds(new Set());
@@ -964,7 +973,7 @@ export function SessionChatView({
         if (!matchesQueueEventSession(frame.machine_id, ev, session)) {
           return;
         }
-        queueSyncGenRef.current += 1;
+        queueSyncRef.current = recordQueueEventSync(queueSyncRef.current);
         setPromptQueue(applyQueueUpdatedEvent(ev));
       }
     });
@@ -1578,7 +1587,8 @@ export function SessionChatView({
       return;
     }
     const sentSessionKey = sessionKey;
-    const mutationSeq = ++queueMutationSeqRef.current;
+    const mutationSync = beginMutationQueueSync(queueSyncRef.current);
+    queueSyncRef.current = mutationSync.cursor;
     const baseUserCount = countUserMessages(messagesRef.current);
     const baseLastSeq = maxMessageSeq(messagesRef.current);
     const optimisticMarkdown = formatOptimisticUserMarkdown(trimmed, sentImages.length, sentFiles);
@@ -1633,9 +1643,10 @@ export function SessionChatView({
         setActiveSlash(null);
 
         if (resp.payload?.queued === true) {
-          if (mutationSeq === queueMutationSeqRef.current) {
+          const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
+          queueSyncRef.current = queueCommit.cursor;
+          if (queueCommit.applied) {
             const queuedPayload = resp.payload;
-            queueSyncGenRef.current += 1;
             setPromptQueue((prev) => applySendPromptQueueResponse(prev, queuedPayload));
           }
           return;
@@ -1644,14 +1655,13 @@ export function SessionChatView({
         if (isAbortingSession(abortStateRef.current, sentSessionKey)) {
           clearAbortState();
         }
-        if (
-          resp.payload &&
-          Array.isArray(resp.payload.queued_prompts) &&
-          mutationSeq === queueMutationSeqRef.current
-        ) {
-          const immediatePayload = resp.payload;
-          queueSyncGenRef.current += 1;
-          setPromptQueue((prev) => applySendPromptQueueResponse(prev, immediatePayload));
+        if (resp.payload && Array.isArray(resp.payload.queued_prompts)) {
+          const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
+          queueSyncRef.current = queueCommit.cursor;
+          if (queueCommit.applied) {
+            const immediatePayload = resp.payload;
+            setPromptQueue((prev) => applySendPromptQueueResponse(prev, immediatePayload));
+          }
         }
         setPendingRewind(null);
         setUndoRestoreCheckpointId(null);
@@ -1711,7 +1721,8 @@ export function SessionChatView({
       return;
     }
     const startedSessionKey = sessionKey;
-    const mutationSeq = ++queueMutationSeqRef.current;
+    const mutationSync = beginMutationQueueSync(queueSyncRef.current);
+    queueSyncRef.current = mutationSync.cursor;
     const nextBusy = new Set(queueBusyIdsRef.current);
     nextBusy.add(queueId);
     queueBusyIdsRef.current = nextBusy;
@@ -1733,8 +1744,9 @@ export function SessionChatView({
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else if (resp.payload) {
-        if (mutationSeq === queueMutationSeqRef.current) {
-          queueSyncGenRef.current += 1;
+        const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
+        queueSyncRef.current = queueCommit.cursor;
+        if (queueCommit.applied) {
           setPromptQueue(applyQueueActionResponse(resp.payload));
         }
         if (action === ActionInsertQueuedPrompt) {
