@@ -73,6 +73,7 @@ export function filterActionableInbox(list: SessionSummary[]): SessionSummary[] 
   return sortSessionsByPriority(
     list.filter(
       (s) =>
+        !s.is_bot &&
         !s.is_automated &&
         (s.has_unread ||
           s.status === "running" ||
@@ -83,7 +84,7 @@ export function filterActionableInbox(list: SessionSummary[]): SessionSummary[] 
 }
 
 export function filterPinnedSessions(list: SessionSummary[]): SessionSummary[] {
-  return sortSessionsByRecency(list.filter((s) => Boolean(s.pinned)));
+  return sortSessionsByRecency(list.filter((s) => !s.is_bot && Boolean(s.pinned)));
 }
 
 export interface ProjectGroup {
@@ -117,7 +118,7 @@ export function groupProjectsForMachine(
 ): ProjectGroup[] {
   const byProject = new Map<string, SessionSummary[]>();
   for (const s of sessions) {
-    if (s.machine_id !== machineId) continue;
+    if (s.machine_id !== machineId || s.is_bot) continue;
     const arr = byProject.get(s.project_id) ?? [];
     arr.push(s);
     byProject.set(s.project_id, arr);
@@ -204,6 +205,9 @@ export function filterProjectSessions(
   const windowSec = opts.activeWindowSec ?? ACTIVE_WINDOW_SEC;
   const filtered = sessions.filter((s) => {
     if (s.machine_id !== opts.machineId || s.project_id !== opts.projectId) {
+      return false;
+    }
+    if (s.is_bot) {
       return false;
     }
     if (!opts.showAutomated && s.is_automated) {

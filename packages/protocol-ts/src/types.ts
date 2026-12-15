@@ -83,6 +83,7 @@ export interface SessionSummary {
   watched: boolean;
   pinned?: boolean;
   is_automated?: boolean;
+  is_bot?: boolean;
   last_completed_at?: number;
   running_since?: number;
   last_activity_at?: number;

@@ -603,6 +603,7 @@ export function App() {
     const counts: Record<string, number> = {};
     for (const s of allSessions) {
       if (
+        !s.is_bot &&
         !s.is_automated &&
         (s.has_unread || s.status === "waiting_input" || s.status === "error")
       ) {
@@ -1143,6 +1144,7 @@ export function App() {
                       status: opts.status ?? "idle",
                       control_mode: "managed",
                       is_automated: true,
+                      is_bot: true,
                       last_content_seq: 0,
                       last_read_seq: 0,
                       has_unread: false,

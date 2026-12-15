@@ -2238,6 +2238,7 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		Watched:                 watched,
 		Pinned:                  pinned,
 		IsAutomated:             effectiveAutomated,
+		IsBot:                   isBot,
 		LastCompletedAt:         cs.rec.UpdatedAt,
 		RunningSince:            runningSince,
 		LastActivityAt:          lastActivityAt,
