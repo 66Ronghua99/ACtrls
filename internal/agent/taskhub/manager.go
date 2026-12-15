@@ -3,6 +3,8 @@ package taskhub
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -44,6 +46,13 @@ type RuntimeExecutor interface {
 	AddTurnFinishedListener(fn func(key runtime.SessionKey, err error))
 }
 
+// LiveSessionChecker is an optional interface implemented by RuntimeExecutor
+// backends (such as broker-backed runtime.Manager) that can report whether a
+// CLI session survived an agent-server restart.
+type LiveSessionChecker interface {
+	HasLiveSession(agentType, sessionID string) bool
+}
+
 // RunTokenContext binds an in-memory short-lived ACTRL_RUN_TOKEN to a live Bot execution.
 // Mutable fields (State, SessionID, MaxHops, ReminderSent, LastActivityKey, GateCancel)
 // are strictly guarded by Manager.mu.
@@ -77,9 +86,11 @@ type RunTokenContext struct {
 	MaxRetries         int
 	Attempt            int
 	ReminderSent       bool
+	DeadlineUnix       int64
 	LastActivityKey    string
 	CancelTimeout      context.CancelFunc
 	GateCancel         context.CancelFunc
+	checkpointMu       sync.Mutex
 }
 
 type ManagerOptions struct {
@@ -226,6 +237,12 @@ func (m *Manager) isReadOnly() bool {
 	return m.guard != nil && m.guard.Mode() == config.ModeReadOnly
 }
 
+func (m *Manager) isShuttingDown() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.shuttingDown
+}
+
 func (m *Manager) checkWritable() error {
 	if m.isReadOnly() {
 		return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only mode"}
@@ -356,9 +373,10 @@ func (m *Manager) Start(ctx context.Context) {
 	m.started = true
 	m.mu.Unlock()
 
-	m.cleanupStaleTokenFiles()
+	keepRunIDs, keepTokenFiles, rehydratedWatchdogs := m.rehydrateSurvivingRuns(ctx)
+	m.cleanupStaleTokenFilesExcept(keepTokenFiles)
 
-	if stale, err := m.store.RecoverInterruptedRuns(ctx); err == nil {
+	if stale, err := m.store.RecoverInterruptedRunsExcept(ctx, keepRunIDs); err == nil {
 		for _, r := range stale {
 			_, _ = m.store.AppendEvent(ctx, TaskEvent{
 				TaskID:  r.TaskID,
@@ -388,6 +406,10 @@ func (m *Manager) Start(ctx context.Context) {
 				}
 			}
 		}
+	}
+
+	for _, w := range rehydratedWatchdogs {
+		m.startRunTimeoutWatchdog(w.runCtx, w.task, w.run, w.bot, w.rc, w.timeoutSec)
 	}
 
 	m.wg.Add(1)
@@ -509,6 +531,42 @@ func (m *Manager) Shutdown() {
 	m.baseCancel()
 	for _, id := range ids {
 		m.revokeRun(id, true)
+	}
+	for k, ds := range draining {
+		ds.signal()
+		m.finishDrainingSession(context.Background(), k, ds, false)
+	}
+	m.wg.Wait()
+}
+
+// DetachShutdown performs a graceful restart shutdown: it stops background loops,
+// cancels in-memory timeout watchdogs and in-flight gate contexts, and finishes
+// already-draining sessions WITHOUT revoking active runs, deleting active .tok
+// files, releasing DB resource locks, or closing live Bot runtime sessions.
+func (m *Manager) DetachShutdown() {
+	m.mu.Lock()
+	m.shuttingDown = true
+	cancels := make([]context.CancelFunc, 0, len(m.runsByID)*2)
+	for _, rc := range m.runsByID {
+		if rc.CancelTimeout != nil {
+			cancels = append(cancels, rc.CancelTimeout)
+		}
+		if rc.GateCancel != nil {
+			cancels = append(cancels, rc.GateCancel)
+		}
+	}
+	draining := make(map[runtime.SessionKey]*drainingSession, len(m.drainingSessions))
+	for k, ds := range m.drainingSessions {
+		if m.runsBySession[k] == nil {
+			draining[k] = ds
+		}
+		delete(m.drainingSessions, k)
+	}
+	m.mu.Unlock()
+
+	m.baseCancel()
+	for _, cancel := range cancels {
+		cancel()
 	}
 	for k, ds := range draining {
 		ds.signal()
@@ -1503,11 +1561,13 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 		m.mu.Lock()
 		rc := m.runsByID[ask.RunID]
 		var sessID, cli, workDir, tokenFile string
+		persistHopBump := false
 		if rc != nil && rc.State == runStateActive {
 			if req.Decision == "approve" {
 				// If this question was a hop-limit escalation, grant +2 extra hops.
 				if _, isHop := ask.Context["hop_limit"]; isHop {
 					rc.MaxHops += 2
+					persistHopBump = true
 				}
 			}
 			sessID = rc.SessionID
@@ -1516,6 +1576,9 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 			tokenFile = rc.TokenFile
 		}
 		m.mu.Unlock()
+		if persistHopBump {
+			m.persistRunCheckpointForContext(ctx, rc)
+		}
 
 		if sessID != "" && m.rt != nil {
 			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusRunning)
@@ -1566,7 +1629,7 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 // --- Scheduler & Execution ---
 
 func (m *Manager) scheduleOnce(ctx context.Context) {
-	if m.isReadOnly() || m.rt == nil {
+	if m.isReadOnly() || m.isShuttingDown() || ctx.Err() != nil || m.rt == nil {
 		return
 	}
 	scopes := m.collectScopes(ctx)
@@ -1774,6 +1837,12 @@ func (m *Manager) writeRunTokenFile(runID, token string) (string, error) {
 
 // cleanupStaleTokenFiles removes any leftover *.tok files in TokenDir left behind by a prior crash/SIGKILL.
 func (m *Manager) cleanupStaleTokenFiles() {
+	m.cleanupStaleTokenFilesExcept(nil)
+}
+
+// cleanupStaleTokenFilesExcept removes leftover *.tok files in TokenDir except
+// those basenames explicitly preserved for rehydrated live Bot runs.
+func (m *Manager) cleanupStaleTokenFilesExcept(keepFiles map[string]bool) {
 	dir := strings.TrimSpace(m.opts.TokenDir)
 	if dir == "" {
 		return
@@ -1788,6 +1857,9 @@ func (m *Manager) cleanupStaleTokenFiles() {
 	}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tok") {
+			continue
+		}
+		if keepFiles[entry.Name()] {
 			continue
 		}
 		full := filepath.Join(dir, entry.Name())
@@ -1820,7 +1892,21 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		maxHops = defaultMaxHops
 	}
 
-	runCtx, cancelTimeout := context.WithTimeout(ctx, time.Duration(eff.TimeoutSec)*time.Second)
+	var (
+		runCtx        context.Context
+		cancelTimeout context.CancelFunc
+		deadlineUnix  int64
+	)
+	if eff.TimeoutSec > 0 {
+		startedAt := run.StartedAt
+		if startedAt <= 0 {
+			startedAt = m.nowFunc().Unix()
+		}
+		deadlineUnix = startedAt + int64(eff.TimeoutSec)
+		runCtx, cancelTimeout = context.WithTimeout(ctx, time.Duration(eff.TimeoutSec)*time.Second)
+	} else {
+		runCtx, cancelTimeout = context.WithCancel(ctx)
+	}
 	rc := &RunTokenContext{
 		Token:              token,
 		TokenFile:          tokenFile,
@@ -1842,6 +1928,7 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		ApprovalOnComplete: eff.ApprovalOnComplete,
 		MaxRetries:         bot.Budget.MaxRetries,
 		Attempt:            run.Attempt,
+		DeadlineUnix:       deadlineUnix,
 		CancelTimeout:      cancelTimeout,
 	}
 
@@ -2036,6 +2123,9 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 
 	sessionID, _, rpcErr := m.rt.CreateSession(runCtx, eff.CLI, workDir, runtime.PromptInput{Text: preamble}, patch)
 	if rpcErr != nil {
+		if m.isShuttingDown() {
+			return
+		}
 		m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("runtime CreateSession failed: %s", rpcErr.Message))
 		return
 	}
@@ -2045,16 +2135,24 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 	if m.runsByID[run.ID] != rc || rc.State == runStateClosed {
 		m.mu.Unlock()
 		// Run was cancelled or completed while CreateSession was in flight: close orphan session immediately.
-		m.rt.CloseSession(m.baseCtx, eff.CLI, sessionID)
+		m.rt.CloseSession(context.WithoutCancel(m.baseCtx), eff.CLI, sessionID)
 		return
 	}
 	rc.SessionID = sessionID
 	m.runsBySession[sKey] = rc
+	detaching := m.shuttingDown
 	m.mu.Unlock()
 
-	_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, sessionID, wtPath, branchName, wtInherited)
-	_ = m.store.UpdateTaskRunBinding(ctx, task.ID, run.ID, sessionID, branchName, eff.CLI)
+	// Use a non-cancelled context so a concurrent DetachShutdown never drops the
+	// session binding / checkpoint for an already-created live broker session.
+	persistCtx := context.WithoutCancel(ctx)
+	_ = m.store.UpdateRunDetails(persistCtx, run.ID, eff.CLI, sessionID, wtPath, branchName, wtInherited)
+	m.persistRunCheckpointForContext(persistCtx, rc)
+	_ = m.store.UpdateTaskRunBinding(persistCtx, task.ID, run.ID, sessionID, branchName, eff.CLI)
 
+	if detaching {
+		return
+	}
 	if updated, err := m.store.GetTask(ctx, task.ID); err == nil {
 		m.emitTaskUpdated(*updated)
 	}
@@ -2283,7 +2381,7 @@ func (m *Manager) startRunTimeoutWatchdog(runCtx context.Context, task Task, run
 		defer m.wg.Done()
 		<-runCtx.Done()
 		m.mu.Lock()
-		active := m.runsByID[run.ID] == rc && rc.State != runStateClosed
+		active := !m.shuttingDown && m.runsByID[run.ID] == rc && rc.State != runStateClosed
 		m.mu.Unlock()
 		if active && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			m.abortActiveRun(m.baseCtx, run.ID, RunStatusInterrupted, "run timed out")
@@ -2463,19 +2561,27 @@ func (m *Manager) tryLaunchResumeInPlace(
 		}
 		resumePrompt := m.buildResumePrompt(task, run, *prevRun, rc, promptNote)
 		if rpcErr := m.rt.SendPrompt(runCtx, eff.CLI, prevRun.SessionID, workDir, runtime.PromptInput{Text: resumePrompt}, patch); rpcErr == nil {
-			_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, prevRun.SessionID, wtPath, branchName, wtInherited)
-			_ = m.store.UpdateTaskRunBinding(ctx, task.ID, run.ID, prevRun.SessionID, branchName, eff.CLI)
+			m.mu.Lock()
+			detaching := m.shuttingDown
+			m.mu.Unlock()
+			persistCtx := context.WithoutCancel(ctx)
+			_ = m.store.UpdateRunDetails(persistCtx, run.ID, eff.CLI, prevRun.SessionID, wtPath, branchName, wtInherited)
+			m.persistRunCheckpointForContext(persistCtx, rc)
+			_ = m.store.UpdateTaskRunBinding(persistCtx, task.ID, run.ID, prevRun.SessionID, branchName, eff.CLI)
 			evSummary := fmt.Sprintf("Auto-resumed in-place (attempt %d, session %s)", run.Attempt, prevRun.SessionID)
 			if manualResume {
 				evSummary = fmt.Sprintf("Resumed in-place (attempt %d, session %s)", run.Attempt, prevRun.SessionID)
 			}
-			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+			_, _ = m.store.AppendEvent(persistCtx, TaskEvent{
 				TaskID:  task.ID,
 				RunID:   run.ID,
 				Kind:    "lifecycle",
 				Summary: evSummary,
 				Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName, "session_id": prevRun.SessionID},
 			})
+			if detaching {
+				return true
+			}
 			if updated, getErr := m.store.GetTask(ctx, task.ID); getErr == nil {
 				m.emitTaskUpdated(*updated)
 			}
@@ -2522,6 +2628,9 @@ func (m *Manager) tryLaunchResumeInPlace(
 		}
 		sessionID, _, rpcErr := m.rt.CreateSession(runCtx, eff.CLI, workDir, runtime.PromptInput{Text: preamble}, patch)
 		if rpcErr != nil {
+			if m.isShuttingDown() {
+				return true
+			}
 			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("runtime CreateSession failed: %s", rpcErr.Message))
 			return true
 		}
@@ -2529,15 +2638,21 @@ func (m *Manager) tryLaunchResumeInPlace(
 		m.mu.Lock()
 		if m.runsByID[run.ID] != rc || rc.State == runStateClosed {
 			m.mu.Unlock()
-			m.rt.CloseSession(m.baseCtx, eff.CLI, sessionID)
+			m.rt.CloseSession(context.WithoutCancel(m.baseCtx), eff.CLI, sessionID)
 			return true
 		}
 		rc.SessionID = sessionID
 		m.runsBySession[sKey] = rc
+		detaching := m.shuttingDown
 		m.mu.Unlock()
 
-		_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, sessionID, wtPath, branchName, wtInherited)
-		_ = m.store.UpdateTaskRunBinding(ctx, task.ID, run.ID, sessionID, branchName, eff.CLI)
+		persistCtx := context.WithoutCancel(ctx)
+		_ = m.store.UpdateRunDetails(persistCtx, run.ID, eff.CLI, sessionID, wtPath, branchName, wtInherited)
+		m.persistRunCheckpointForContext(persistCtx, rc)
+		_ = m.store.UpdateTaskRunBinding(persistCtx, task.ID, run.ID, sessionID, branchName, eff.CLI)
+		if detaching {
+			return true
+		}
 		if updated, getErr := m.store.GetTask(ctx, task.ID); getErr == nil {
 			m.emitTaskUpdated(*updated)
 		}
@@ -2670,6 +2785,9 @@ func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *Sco
 func (m *Manager) LookupRunToken(token string) (*RunTokenContext, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.shuttingDown {
+		return nil, false
+	}
 	rc, ok := m.tokens[token]
 	if !ok || rc.State == runStateClosed {
 		return nil, false
@@ -2883,6 +3001,11 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	// Atomically claim the single completing slot on this run.
 	gateCtx, gateCancel := context.WithCancel(m.baseCtx)
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		gateCancel()
+		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}
+	}
 	if rc.State != runStateActive {
 		m.mu.Unlock()
 		gateCancel()
@@ -2936,35 +3059,41 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 		gateResults = append(gateResults, cmdResults...)
 		allPassed = cmdPassed
 	}
-	for _, gr := range gateResults {
-		state := "passed"
-		if !gr.Passed {
-			state = "failed"
-		}
-		ev, _ := m.store.AppendEvent(m.baseCtx, TaskEvent{
-			TaskID:  task.ID,
-			RunID:   rc.RunID,
-			Kind:    "gate",
-			Summary: fmt.Sprintf("Gate %q %s (exit=%d, %dms)", gr.Name, state, gr.ExitCode, gr.DurationMs),
-			Detail: map[string]any{
-				"cmd":         gr.Cmd,
-				"exit_code":   gr.ExitCode,
-				"duration_ms": gr.DurationMs,
-				"timed_out":   gr.TimedOut,
-				"output_tail": gr.OutputTail,
-			},
-		})
-		if ev != nil {
-			m.emitEvent(protocol.EventTaskEventAppended, ev)
+	if !m.isShuttingDown() {
+		for _, gr := range gateResults {
+			state := "passed"
+			if !gr.Passed {
+				state = "failed"
+			}
+			ev, _ := m.store.AppendEvent(m.baseCtx, TaskEvent{
+				TaskID:  task.ID,
+				RunID:   rc.RunID,
+				Kind:    "gate",
+				Summary: fmt.Sprintf("Gate %q %s (exit=%d, %dms)", gr.Name, state, gr.ExitCode, gr.DurationMs),
+				Detail: map[string]any{
+					"cmd":         gr.Cmd,
+					"exit_code":   gr.ExitCode,
+					"duration_ms": gr.DurationMs,
+					"timed_out":   gr.TimedOut,
+					"output_tail": gr.OutputTail,
+				},
+			})
+			if ev != nil {
+				m.emitEvent(protocol.EventTaskEventAppended, ev)
+			}
 		}
 	}
 
-	// Re-check run state after gates finish: if cancelled/aborted mid-gate, do NOT overwrite cancelled status!
+	// Re-check run state after gates finish: if cancelled/aborted/detaching mid-gate, do NOT overwrite status or revoke surviving run!
 	m.mu.Lock()
-	stillCompleting := m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting
+	shuttingDown := m.shuttingDown
+	stillCompleting := !shuttingDown && m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting
 	m.mu.Unlock()
+	if shuttingDown {
+		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}
+	}
 	if !stillCompleting || m.isReadOnly() {
-		updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+		updated, _ := m.store.GetTask(context.WithoutCancel(m.baseCtx), task.ID)
 		return updated, gateResults, nil
 	}
 
@@ -3582,6 +3711,10 @@ func (m *Manager) revokeRunGraceful(runID string) {
 
 func (m *Manager) onRuntimeActivity(key runtime.SessionKey, act protocol.LiveActivity) {
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
 	rc := m.runsBySession[key]
 	if rc == nil || rc.State != runStateActive {
 		m.mu.Unlock()
@@ -3623,6 +3756,10 @@ func (m *Manager) onRuntimeActivity(key runtime.SessionKey, act protocol.LiveAct
 
 func (m *Manager) onRuntimeInteractionRequested(key runtime.SessionKey, item protocol.PendingInteraction) {
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
 	rc := m.runsBySession[key]
 	if rc == nil || rc.State != runStateActive {
 		m.mu.Unlock()
@@ -3658,6 +3795,10 @@ func (m *Manager) onRuntimeInteractionRequested(key runtime.SessionKey, item pro
 
 func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
 	if ds := m.drainingSessions[key]; ds != nil {
 		delete(m.drainingSessions, key)
 		m.mu.Unlock()
@@ -3670,8 +3811,10 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 		return
 	}
 	alreadyReminded := rc.ReminderSent
+	persistReminder := false
 	if !alreadyReminded && turnErr == nil {
 		rc.ReminderSent = true
+		persistReminder = true
 	}
 	taskID := rc.TaskID
 	runID := rc.RunID
@@ -3682,6 +3825,10 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 	workDir := rc.WorkDir
 	tokenFile := rc.TokenFile
 	m.mu.Unlock()
+
+	if persistReminder {
+		m.persistRunCheckpointForContext(m.baseCtx, rc)
+	}
 
 	if m.isReadOnly() {
 		return
@@ -4913,4 +5060,424 @@ func mintRunToken() string {
 	var b [24]byte
 	_, _ = rand.Read(b[:])
 	return "rtk_" + hex.EncodeToString(b[:])
+}
+
+func sha256Hex(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func buildRunCheckpointLocked(rc *RunTokenContext) RunCheckpoint {
+	var allowed []string
+	if len(rc.AllowedEmits) > 0 {
+		allowed = make([]string, 0, len(rc.AllowedEmits))
+		for k, ok := range rc.AllowedEmits {
+			if ok {
+				allowed = append(allowed, k)
+			}
+		}
+		sort.Strings(allowed)
+	}
+	var gates []CommandGateSpec
+	if len(rc.GateCommands) > 0 {
+		gates = append([]CommandGateSpec(nil), rc.GateCommands...)
+	}
+	return RunCheckpoint{
+		TokenSHA256:        sha256Hex(rc.Token),
+		TokenFile:          rc.TokenFile,
+		EphemeralDir:       rc.EphemeralDir,
+		ScopeRoot:          rc.ScopeRoot,
+		RootID:             rc.RootID,
+		HopCount:           rc.HopCount,
+		MaxHops:            rc.MaxHops,
+		CanEmit:            rc.CanEmit,
+		AllowedEmits:       allowed,
+		CanNotify:          rc.CanNotify,
+		WorkDir:            rc.WorkDir,
+		WorkspaceMode:      rc.WorkspaceMode,
+		WorktreeInherited:  rc.WorktreeInherited,
+		VerifyCleanTree:    rc.VerifyCleanTree,
+		BaselineGitHEAD:    rc.BaselineGitHEAD,
+		BaselineGitStatus:  rc.BaselineGitStatus,
+		ProjectRoot:        rc.ProjectRoot,
+		BranchName:         rc.BranchName,
+		GateCommands:       gates,
+		ApprovalOnComplete: rc.ApprovalOnComplete,
+		MaxRetries:         rc.MaxRetries,
+		ReminderSent:       rc.ReminderSent,
+		DeadlineUnix:       rc.DeadlineUnix,
+	}
+}
+
+func (m *Manager) persistRunCheckpointForContext(ctx context.Context, rc *RunTokenContext) {
+	if m.store == nil || rc == nil {
+		return
+	}
+	rc.checkpointMu.Lock()
+	defer rc.checkpointMu.Unlock()
+
+	m.mu.Lock()
+	if m.runsByID[rc.RunID] != rc || rc.State == runStateClosed {
+		m.mu.Unlock()
+		return
+	}
+	runID := rc.RunID
+	cp := buildRunCheckpointLocked(rc)
+	m.mu.Unlock()
+
+	b, err := json.Marshal(cp)
+	if err != nil {
+		return
+	}
+	_ = m.store.UpdateRunCheckpoint(context.WithoutCancel(ctx), runID, string(b))
+}
+
+// readVerifiedRunToken validates that tokenFile resolves cleanly to a regular,
+// non-symlink *.tok file directly inside tokenDir and matches expectedSHA256
+// using constant-time comparison.
+func readVerifiedRunToken(tokenDir, tokenFile, expectedSHA256 string) (string, string, error) {
+	tokenDir = strings.TrimSpace(tokenDir)
+	tokenFile = strings.TrimSpace(tokenFile)
+	expectedSHA256 = strings.TrimSpace(expectedSHA256)
+	if tokenDir == "" || tokenFile == "" || len(expectedSHA256) != 64 {
+		return "", "", errors.New("missing token dir, token file, or sha256")
+	}
+	if strings.ContainsRune(tokenFile, '\x00') || !filepath.IsAbs(tokenFile) {
+		return "", "", errors.New("token file must be an absolute path")
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(tokenFile), "/") {
+		if seg == ".." {
+			return "", "", errors.New("token file contains path traversal")
+		}
+	}
+	dirInfo, err := os.Lstat(tokenDir)
+	if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
+		return "", "", errors.New("token dir missing or symlink")
+	}
+	cleanDir := filepath.Clean(tokenDir)
+	cleanFile := filepath.Clean(tokenFile)
+	rel, relErr := filepath.Rel(cleanDir, cleanFile)
+	if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		// Handle symlinked system prefixes (e.g. /var vs /private/var on macOS)
+		// by resolving only the parent directory, never the leaf token file itself.
+		evalDir, e1 := filepath.EvalSymlinks(cleanDir)
+		evalParent, e2 := filepath.EvalSymlinks(filepath.Dir(cleanFile))
+		if e1 != nil || e2 != nil {
+			return "", "", errors.New("token file outside token dir")
+		}
+		candidate := filepath.Join(filepath.Clean(evalParent), filepath.Base(cleanFile))
+		rel, relErr = filepath.Rel(filepath.Clean(evalDir), candidate)
+		if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return "", "", errors.New("token file outside token dir")
+		}
+	}
+	if rel != filepath.Base(rel) || !strings.HasSuffix(rel, ".tok") {
+		return "", "", errors.New("token file must be a direct .tok file inside token dir")
+	}
+	data, err := readFileNoSymlink(tokenDir, rel, 4096)
+	if err != nil {
+		return "", "", err
+	}
+	rawToken := strings.TrimSpace(string(data))
+	if rawToken == "" {
+		return "", "", errors.New("token file is empty")
+	}
+	actualHash := sha256Hex(rawToken)
+	if subtle.ConstantTimeCompare([]byte(actualHash), []byte(expectedSHA256)) != 1 {
+		return "", "", errors.New("token sha256 mismatch")
+	}
+	return rawToken, rel, nil
+}
+
+type rehydratedWatchdog struct {
+	runCtx     context.Context
+	task       Task
+	run        TaskRun
+	bot        BotSpec
+	rc         *RunTokenContext
+	timeoutSec int
+}
+
+// rehydrateSurvivingRuns selectively re-attaches broker-backed Bot runs that
+// survived an agent-server restart, restoring their in-memory RunTokenContext,
+// active worktree reservation, and timeout watchdogs while enforcing ModeReadOnly
+// and token integrity checks.
+func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, map[string]bool, []rehydratedWatchdog) {
+	if m.store == nil || m.rt == nil {
+		return nil, nil, nil
+	}
+	checker, ok := m.rt.(LiveSessionChecker)
+	if !ok {
+		return nil, nil, nil
+	}
+
+	runs, err := m.store.ListRunningRuns(ctx)
+	if err != nil || len(runs) == 0 {
+		return nil, nil, nil
+	}
+
+	// Emergency ModeReadOnly enforcement: never rehydrate runs; close any live Bot sessions
+	// and let RecoverInterruptedRunsExcept mark them interrupted and release DB locks.
+	if m.isReadOnly() {
+		for _, run := range runs {
+			if strings.TrimSpace(run.AgentType) != "" &&
+				strings.TrimSpace(run.SessionID) != "" &&
+				checker.HasLiveSession(run.AgentType, run.SessionID) {
+				_ = m.rt.CancelTurn(ctx, run.AgentType, run.SessionID)
+				m.rt.CloseSession(ctx, run.AgentType, run.SessionID)
+			}
+		}
+		return nil, nil, nil
+	}
+
+	keepRunIDs := make(map[string]bool)
+	keepTokenFiles := make(map[string]bool)
+	var watchdogs []rehydratedWatchdog
+	cleanTokenDir := filepath.Clean(strings.TrimSpace(m.opts.TokenDir))
+
+	for _, run := range runs {
+		if strings.TrimSpace(run.AgentType) == "" || strings.TrimSpace(run.SessionID) == "" {
+			continue
+		}
+		if !checker.HasLiveSession(run.AgentType, run.SessionID) {
+			continue
+		}
+		closeOrphan := func() {
+			_ = m.rt.CancelTurn(ctx, run.AgentType, run.SessionID)
+			m.rt.CloseSession(ctx, run.AgentType, run.SessionID)
+		}
+		if strings.TrimSpace(run.CheckpointJSON) == "" {
+			closeOrphan()
+			continue
+		}
+
+		var cp RunCheckpoint
+		if err := json.Unmarshal([]byte(run.CheckpointJSON), &cp); err != nil {
+			closeOrphan()
+			continue
+		}
+		rawToken, tokBaseName, err := readVerifiedRunToken(m.opts.TokenDir, cp.TokenFile, cp.TokenSHA256)
+		if err != nil {
+			closeOrphan()
+			continue
+		}
+
+		task, err := m.store.GetTask(ctx, run.TaskID)
+		if err != nil || task == nil {
+			closeOrphan()
+			continue
+		}
+		if task.Status != TaskStatusRunning && task.Status != TaskStatusGateChecking {
+			closeOrphan()
+			continue
+		}
+		if task.ActiveRunID != "" && task.ActiveRunID != run.ID {
+			closeOrphan()
+			continue
+		}
+
+		// Fail closed if the Bot definition cannot be resolved or is no longer trusted/enabled:
+		// never bypass command gates or trust unfiltered emit lists from SQLite.
+		_, b, _, bErr := m.resolveBotForTask(ctx, task.ProjectRoot, task.Type, run.BotID)
+		if bErr != nil || b == nil {
+			closeOrphan()
+			continue
+		}
+		trustStatus, botEnabled := m.trustStateForBot(ctx, *b)
+		if trustStatus != TrustStatusTrusted || !botEnabled {
+			closeOrphan()
+			continue
+		}
+		botSpec := *b
+		gateCommands := append([]CommandGateSpec(nil), b.Gates.Commands...)
+		botEmitSet := make(map[string]bool, len(b.Emits))
+		for _, e := range b.Emits {
+			botEmitSet[e] = true
+		}
+		allowedEmits := make(map[string]bool, len(cp.AllowedEmits))
+		for _, et := range cp.AllowedEmits {
+			if et != "" && botEmitSet[et] {
+				allowedEmits[et] = true
+			}
+		}
+
+		maxHops := cp.MaxHops
+		if maxHops <= 0 {
+			maxHops = defaultMaxHops
+		}
+		workDir := cp.WorkDir
+		if workDir == "" {
+			workDir = run.WorktreePath
+		}
+		projectRoot := cp.ProjectRoot
+		if projectRoot == "" {
+			projectRoot = task.ProjectRoot
+		}
+		rootID := cp.RootID
+		if rootID == "" {
+			rootID = task.RootID
+		}
+		branchName := cp.BranchName
+		if branchName == "" {
+			branchName = run.BranchName
+		}
+		ephemeralDir := validateEphemeralDir(cp.EphemeralDir)
+
+		var (
+			runCtx        context.Context
+			cancelTimeout context.CancelFunc
+			armWatchdog   bool
+			timeoutSec    int
+		)
+		if cp.DeadlineUnix > 0 {
+			armWatchdog = true
+			remaining := time.Duration(cp.DeadlineUnix-m.nowFunc().Unix()) * time.Second
+			if run.StartedAt > 0 && cp.DeadlineUnix > run.StartedAt {
+				timeoutSec = int(cp.DeadlineUnix - run.StartedAt)
+			} else if botSpec.Runtime.TimeoutSec > 0 {
+				timeoutSec = botSpec.Runtime.TimeoutSec
+			}
+			if remaining <= 0 {
+				runCtx, cancelTimeout = context.WithDeadline(m.baseCtx, time.Now().Add(-time.Second))
+			} else {
+				runCtx, cancelTimeout = context.WithTimeout(m.baseCtx, remaining)
+			}
+		} else {
+			runCtx, cancelTimeout = context.WithCancel(m.baseCtx)
+		}
+
+		sKey := runtime.SessionKey{AgentType: run.AgentType, SessionID: run.SessionID}
+		canonWT := ""
+		if strings.TrimSpace(run.WorktreePath) != "" {
+			canonWT = normalizeWorktreeKey(run.WorktreePath)
+		}
+
+		rc := &RunTokenContext{
+			Token:              rawToken,
+			TokenFile:          filepath.Join(cleanTokenDir, tokBaseName),
+			EphemeralDir:       ephemeralDir,
+			RunID:              run.ID,
+			TaskID:             run.TaskID,
+			BotID:              run.BotID,
+			ScopeRoot:          cp.ScopeRoot,
+			RootID:             rootID,
+			HopCount:           cp.HopCount,
+			MaxHops:            maxHops,
+			CanEmit:            cp.CanEmit,
+			AllowedEmits:       allowedEmits,
+			CanNotify:          cp.CanNotify,
+			WorkDir:            workDir,
+			WorkspaceMode:      cp.WorkspaceMode,
+			WorktreeInherited:  cp.WorktreeInherited || run.WorktreeInherited,
+			VerifyCleanTree:    cp.VerifyCleanTree,
+			BaselineGitHEAD:    cp.BaselineGitHEAD,
+			BaselineGitStatus:  cp.BaselineGitStatus,
+			ProjectRoot:        projectRoot,
+			BranchName:         branchName,
+			CLI:                run.AgentType,
+			SessionID:          run.SessionID,
+			State:              runStateActive,
+			GateCommands:       gateCommands,
+			ApprovalOnComplete: cp.ApprovalOnComplete,
+			MaxRetries:         cp.MaxRetries,
+			Attempt:            run.Attempt,
+			ReminderSent:       cp.ReminderSent,
+			DeadlineUnix:       cp.DeadlineUnix,
+			CancelTimeout:      cancelTimeout,
+		}
+
+		m.mu.Lock()
+		collision := m.runsByID[run.ID] != nil ||
+			m.tokens[rawToken] != nil ||
+			m.runsBySession[sKey] != nil ||
+			(canonWT != "" && m.activeWorktrees[canonWT] != "" && m.activeWorktrees[canonWT] != run.ID)
+		if !collision {
+			m.runsByID[run.ID] = rc
+			m.runsBySession[sKey] = rc
+			m.tokens[rawToken] = rc
+			if canonWT != "" {
+				m.activeWorktrees[canonWT] = run.ID
+			}
+		}
+		m.mu.Unlock()
+		if collision {
+			cancelTimeout()
+			closeOrphan()
+			continue
+		}
+
+		if task.Status == TaskStatusGateChecking {
+			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusRunning)
+			task.Status = TaskStatusRunning
+			m.emitTaskUpdated(*task)
+		}
+
+		ev, evErr := m.store.AppendEvent(ctx, TaskEvent{
+			TaskID:  task.ID,
+			RunID:   run.ID,
+			Kind:    "lifecycle",
+			Summary: "Re-attached live Bot run after agent-server restart",
+			Detail: map[string]any{
+				"session_id": run.SessionID,
+				"agent_type": run.AgentType,
+			},
+		})
+		if evErr == nil && ev != nil {
+			m.emitEvent(protocol.EventTaskEventAppended, ev)
+		}
+
+		keepRunIDs[run.ID] = true
+		keepTokenFiles[tokBaseName] = true
+
+		if armWatchdog {
+			watchdogs = append(watchdogs, rehydratedWatchdog{
+				runCtx:     runCtx,
+				task:       *task,
+				run:        run,
+				bot:        botSpec,
+				rc:         rc,
+				timeoutSec: timeoutSec,
+			})
+		}
+	}
+
+	return keepRunIDs, keepTokenFiles, watchdogs
+}
+
+// validateEphemeralDir verifies that raw resolves to a real, non-symlink
+// "actrl-ws-*" directory directly inside os.TempDir() so tampered checkpoint_json
+// can never trigger os.RemoveAll on arbitrary filesystem paths.
+func validateEphemeralDir(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !filepath.IsAbs(raw) || strings.ContainsRune(raw, '\x00') {
+		return ""
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(raw), "/") {
+		if seg == ".." {
+			return ""
+		}
+	}
+	clean := filepath.Clean(raw)
+	base := filepath.Base(clean)
+	if !strings.HasPrefix(base, "actrl-ws-") {
+		return ""
+	}
+	fi, err := os.Lstat(clean)
+	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return ""
+	}
+	tmpRoot, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		tmpRoot = filepath.Clean(os.TempDir())
+	} else {
+		tmpRoot = filepath.Clean(tmpRoot)
+	}
+	parentEval, err := filepath.EvalSymlinks(filepath.Dir(clean))
+	if err != nil {
+		return ""
+	}
+	if filepath.Clean(parentEval) != tmpRoot {
+		return ""
+	}
+	return clean
 }
