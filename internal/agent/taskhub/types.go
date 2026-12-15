@@ -42,7 +42,14 @@ const (
 	WorkspaceReadOnly        = "readonly"
 	WorkspaceInheritWorktree = "inherit_worktree"
 	WorkspaceWorktree        = "worktree"
+	WorkspaceBranchWorktree  = "branch_worktree"
 	WorkspaceDirect          = "direct"
+
+	TaskGroupStatusDraft           = "draft"
+	TaskGroupStatusPendingApproval = "pending_approval"
+	TaskGroupStatusActive          = "active"
+	TaskGroupStatusPaused          = "paused"
+	TaskGroupStatusArchived        = "archived"
 
 	RetryStrategyResume = "resume"
 	RetryStrategyFresh  = "fresh"
@@ -91,9 +98,11 @@ type BotRuntimeSpec struct {
 }
 
 type BotWorkspaceSpec struct {
-	Mode        string   `yaml:"mode" json:"mode"`
-	SharedPaths []string `yaml:"shared_paths,omitempty" json:"shared_paths,omitempty"`
-	RetainHours int      `yaml:"retain_hours,omitempty" json:"retain_hours,omitempty"`
+	Mode            string   `yaml:"mode" json:"mode"`
+	BranchField     string   `yaml:"branch_field,omitempty" json:"branch_field,omitempty"`
+	CreateFromField string   `yaml:"create_from_field,omitempty" json:"create_from_field,omitempty"`
+	SharedPaths     []string `yaml:"shared_paths,omitempty" json:"shared_paths,omitempty"`
+	RetainHours     int      `yaml:"retain_hours,omitempty" json:"retain_hours,omitempty"`
 }
 
 type BotActionsSpec struct {
@@ -141,13 +150,26 @@ func (c CronTriggerSpec) EffectiveSkipIfRunning() bool {
 	return *c.SkipIfRunning
 }
 
+type ResourceLockSpec struct {
+	Key   string `yaml:"key" json:"key"`
+	Limit int    `yaml:"limit,omitempty" json:"limit,omitempty"`
+}
+
+func (r ResourceLockSpec) EffectiveLimit() int {
+	if r.Limit <= 0 {
+		return 1
+	}
+	return r.Limit
+}
+
 type BotBudgetSpec struct {
-	MaxConcurrency int    `yaml:"max_concurrency,omitempty" json:"max_concurrency,omitempty"`
-	MaxRetries     int    `yaml:"max_retries,omitempty" json:"max_retries,omitempty"`
-	RetryStrategy  string `yaml:"retry_strategy,omitempty" json:"retry_strategy,omitempty"`
-	MaxHops        int    `yaml:"max_hops,omitempty" json:"max_hops,omitempty"`
-	MaxQueued      int    `yaml:"max_queued,omitempty" json:"max_queued,omitempty"`
-	RateLimitPerHr int    `yaml:"rate_limit_per_hour,omitempty" json:"rate_limit_per_hour,omitempty"`
+	MaxConcurrency int                `yaml:"max_concurrency,omitempty" json:"max_concurrency,omitempty"`
+	MaxRetries     int                `yaml:"max_retries,omitempty" json:"max_retries,omitempty"`
+	RetryStrategy  string             `yaml:"retry_strategy,omitempty" json:"retry_strategy,omitempty"`
+	MaxHops        int                `yaml:"max_hops,omitempty" json:"max_hops,omitempty"`
+	MaxQueued      int                `yaml:"max_queued,omitempty" json:"max_queued,omitempty"`
+	RateLimitPerHr int                `yaml:"rate_limit_per_hour,omitempty" json:"rate_limit_per_hour,omitempty"`
+	Locks          []ResourceLockSpec `yaml:"locks,omitempty" json:"locks,omitempty"`
 }
 
 func (b BotBudgetSpec) EffectiveConcurrency() int {
@@ -219,6 +241,27 @@ type ValidationReport struct {
 	BotErrs  map[string]string
 }
 
+type TaskGroup struct {
+	ID          string         `json:"id"`
+	ProjectRoot string         `json:"project_root"`
+	Title       string         `json:"title"`
+	Description string         `json:"description,omitempty"`
+	Status      string         `json:"status"`
+	Context     map[string]any `json:"context,omitempty"`
+	BotLimits   map[string]int `json:"bot_limits,omitempty"`
+	CreatedBy   string         `json:"created_by"`
+	CreatedAt   int64          `json:"created_at"`
+	UpdatedAt   int64          `json:"updated_at"`
+}
+
+type TaskGroupFilter struct {
+	Scope           string // all | global | project
+	ProjectRoot     string
+	Status          string
+	IncludeArchived bool
+	Limit           int
+}
+
 type Task struct {
 	ID              string                        `json:"id"`
 	RootID          string                        `json:"root_id"`
@@ -228,6 +271,7 @@ type Task struct {
 	Title           string                        `json:"title"`
 	ProjectRoot     string                        `json:"project_root"`
 	GroupID         string                        `json:"group_id,omitempty"`
+	TaskGroupID     string                        `json:"task_group_id,omitempty"`
 	TargetBotID     string                        `json:"target_bot_id,omitempty"`
 	AssignedBotID   string                        `json:"assigned_bot_id,omitempty"`
 	AssignedCLI     string                        `json:"assigned_cli,omitempty"`
@@ -315,6 +359,7 @@ type TaskFilter struct {
 	Scope           string // all | global | project
 	ProjectRoot     string
 	GroupID         string
+	TaskGroupID     string
 	BotID           string
 	Status          string
 	RootID          string
@@ -324,4 +369,17 @@ type TaskFilter struct {
 
 func IsTerminalTaskStatus(status string) bool {
 	return status == TaskStatusCompleted || status == TaskStatusFailed || status == TaskStatusCancelled
+}
+
+func IsValidTaskGroupStatus(status string) bool {
+	switch status {
+	case TaskGroupStatusDraft,
+		TaskGroupStatusPendingApproval,
+		TaskGroupStatusActive,
+		TaskGroupStatusPaused,
+		TaskGroupStatusArchived:
+		return true
+	default:
+		return false
+	}
 }

@@ -4,10 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func testBot(id string, accepts []string, maxConc int) BotSpec {
+	return BotSpec{
+		ID:      id,
+		Accepts: accepts,
+		Budget:  BotBudgetSpec{MaxConcurrency: maxConc},
+	}
+}
 
 func TestStoreDependenciesConcurrencyStagedAndRecovery(t *testing.T) {
 	ctx := context.Background()
@@ -38,8 +47,10 @@ func TestStoreDependenciesConcurrencyStagedAndRecovery(t *testing.T) {
 		t.Fatalf("CreateTask B: %v", err)
 	}
 
+	devBot := testBot("dev-bot", []string{"dev.code"}, 1)
+
 	// Claim should return A, not B (B's dependency is not completed).
-	claimed, runA, err := st.ClaimNextReady(ctx, "/repo/a", false, "dev-bot", "grp-1", []string{"dev.code"}, 1)
+	claimed, runA, err := st.ClaimNextReady(ctx, "/repo/a", false, devBot, "grp-1", devBot.Accepts)
 	if err != nil {
 		t.Fatalf("ClaimNextReady 1: %v", err)
 	}
@@ -48,7 +59,7 @@ func TestStoreDependenciesConcurrencyStagedAndRecovery(t *testing.T) {
 	}
 
 	// Concurrency cap=1 blocks claiming another task while A is running.
-	claimed2, _, err := st.ClaimNextReady(ctx, "/repo/a", false, "dev-bot", "grp-1", []string{"dev.code"}, 1)
+	claimed2, _, err := st.ClaimNextReady(ctx, "/repo/a", false, devBot, "grp-1", devBot.Accepts)
 	if err != nil {
 		t.Fatalf("ClaimNextReady 2: %v", err)
 	}
@@ -99,7 +110,7 @@ func TestStoreDependenciesConcurrencyStagedAndRecovery(t *testing.T) {
 	}
 
 	// Now B's dependency A is completed, so B can be claimed.
-	claimedB, runB, err := st.ClaimNextReady(ctx, "/repo/a", false, "dev-bot", "grp-1", []string{"dev.code"}, 1)
+	claimedB, runB, err := st.ClaimNextReady(ctx, "/repo/a", false, devBot, "grp-1", devBot.Accepts)
 	if err != nil {
 		t.Fatalf("ClaimNextReady B: %v", err)
 	}
@@ -221,8 +232,10 @@ func TestStoreChainAwareDependenciesAndArchiveProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	dagBot := testBot("dev-bot", []string{"dev.code"}, 3)
+
 	// Even though dev1 is completed, rev1 is still ready -> wave2 MUST remain blocked.
-	claimed, _, err := st.ClaimNextReady(ctx, "/repo/dag", false, "dev-bot", "grp", []string{"dev.code"}, 3)
+	claimed, _, err := st.ClaimNextReady(ctx, "/repo/dag", false, dagBot, "grp", dagBot.Accepts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,13 +257,13 @@ func TestStoreChainAwareDependenciesAndArchiveProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, _, _ := st.ClaimNextReady(ctx, "/repo/dag", false, "dev-bot", "grp", []string{"dev.code"}, 3); c != nil {
+	if c, _, _ := st.ClaimNextReady(ctx, "/repo/dag", false, dagBot, "grp", dagBot.Accepts); c != nil {
 		t.Fatalf("expected wave2 blocked while merge1 is running, got %+v", c)
 	}
 
 	// If merge1 FAILS -> wave2 MUST stay blocked (even though entire subtree is terminal!).
 	_ = st.UpdateTaskStatus(ctx, merge1.ID, TaskStatusFailed)
-	if c, _, _ := st.ClaimNextReady(ctx, "/repo/dag", false, "dev-bot", "grp", []string{"dev.code"}, 3); c != nil {
+	if c, _, _ := st.ClaimNextReady(ctx, "/repo/dag", false, dagBot, "grp", dagBot.Accepts); c != nil {
 		t.Fatalf("expected wave2 blocked when merge1 failed, got %+v", c)
 	}
 
@@ -268,7 +281,7 @@ func TestStoreChainAwareDependenciesAndArchiveProtection(t *testing.T) {
 
 	// If merge1 is Owner-cancelled (superseded=0) -> wave2 MUST stay blocked!
 	_ = st.UpdateTaskStatus(ctx, merge1.ID, TaskStatusCancelled)
-	if c, _, _ := st.ClaimNextReady(ctx, "/repo/dag", false, "dev-bot", "grp", []string{"dev.code"}, 3); c != nil {
+	if c, _, _ := st.ClaimNextReady(ctx, "/repo/dag", false, dagBot, "grp", dagBot.Accepts); c != nil {
 		t.Fatalf("expected wave2 blocked when non-superseded merge1 was cancelled, got %+v", c)
 	}
 
@@ -286,7 +299,7 @@ func TestStoreChainAwareDependenciesAndArchiveProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	claimed2, _, err := st.ClaimNextReady(ctx, "/repo/dag", false, "dev-bot", "grp", []string{"dev.code"}, 3)
+	claimed2, _, err := st.ClaimNextReady(ctx, "/repo/dag", false, dagBot, "grp", dagBot.Accepts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,6 +371,14 @@ func TestStoreQueueTaskForResumeAndIdempotentMigration(t *testing.T) {
 	}
 	defer st.Close()
 
+	// Verify legacy migration created task_group_id column, task_groups table, and task_run_locks table.
+	if tg, err := st.CreateTaskGroup(ctx, TaskGroup{ProjectRoot: "/repo/m", Title: "Migrated Group"}); err != nil || tg.ID == "" {
+		t.Fatalf("CreateTaskGroup on migrated DB: %v", err)
+	}
+	if locks, err := st.ActiveLockCounts(ctx, "/repo/m"); err != nil || len(locks) != 0 {
+		t.Fatalf("ActiveLockCounts on migrated DB: %+v err=%v", locks, err)
+	}
+
 	// Seed a staged child and open ask on the legacy task to verify QueueTaskForResume cleans them up.
 	stagedChild, err := st.CreateTask(ctx, Task{
 		RootID:      "tsk-legacy",
@@ -414,7 +435,8 @@ func TestStoreQueueTaskForResumeAndIdempotentMigration(t *testing.T) {
 	}
 
 	// ClaimNextReady returns preserved NextAttemptMode + ResumeNote and clears both in SQLite.
-	claimed, run, err := st.ClaimNextReady(ctx, "/repo/m", false, "merge-bot", "grp", []string{"pr.merge"}, 1)
+	mergeBot := testBot("merge-bot", []string{"pr.merge"}, 1)
+	claimed, run, err := st.ClaimNextReady(ctx, "/repo/m", false, mergeBot, "grp", mergeBot.Accepts)
 	if err != nil {
 		t.Fatalf("ClaimNextReady: %v", err)
 	}
@@ -452,5 +474,446 @@ func TestStoreQueueTaskForResumeAndIdempotentMigration(t *testing.T) {
 	}
 	if afterRetry.NextAttemptMode != RetryStrategyFresh || afterRetry.ResumeNote != "" {
 		t.Fatalf("expected QueueTaskForRetry to clear resume_note, got mode=%q note=%q", afterRetry.NextAttemptMode, afterRetry.ResumeNote)
+	}
+}
+
+func TestStoreCrossBotResourceLocksAndNoHeadOfLineStarvation(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	// Bot A uses branch_worktree (implicit git-branch:<target_branch> limit=1).
+	devBot := BotSpec{
+		ID:        "dev-bot",
+		Accepts:   []string{"dev.code"},
+		Workspace: BotWorkspaceSpec{Mode: WorkspaceBranchWorktree},
+		Budget:    BotBudgetSpec{MaxConcurrency: 4},
+	}
+	// Bot B uses explicit cross-bot lock on the same git-branch key.
+	mergeBot := BotSpec{
+		ID:        "merge-bot",
+		Accepts:   []string{"pr.merge"},
+		Workspace: BotWorkspaceSpec{Mode: WorkspaceReadOnly},
+		Budget: BotBudgetSpec{
+			MaxConcurrency: 4,
+			Locks:          []ResourceLockSpec{{Key: "git-branch:{{fields.target_branch}}", Limit: 1}},
+		},
+	}
+
+	// 1. Cross-bot serialization on the same branch & parallelization on distinct branches.
+	devBusy, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Work on feat/busy",
+		ProjectRoot: "/repo/x",
+		Status:      TaskStatusReady,
+		Fields:      map[string]any{"target_branch": "feat/busy"},
+		CreatedAt:   1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeSame, err := st.CreateTask(ctx, Task{
+		Type:        "pr.merge",
+		Title:       "Merge feat/busy",
+		ProjectRoot: "/repo/x",
+		Status:      TaskStatusReady,
+		Fields:      map[string]any{"target_branch": "feat/busy"},
+		CreatedAt:   1001,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeOther, err := st.CreateTask(ctx, Task{
+		Type:        "pr.merge",
+		Title:       "Merge feat/other",
+		ProjectRoot: "/repo/x",
+		Status:      TaskStatusReady,
+		Fields:      map[string]any{"target_branch": "feat/other"},
+		CreatedAt:   1002,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c1, run1, err := st.ClaimNextReady(ctx, "/repo/x", false, devBot, "grp", devBot.Accepts)
+	if err != nil || c1 == nil || c1.ID != devBusy.ID {
+		t.Fatalf("expected devBusy claimed, got c=%+v err=%v", c1, err)
+	}
+	counts, err := st.ActiveLockCounts(ctx, "/repo/x")
+	if err != nil || counts["git-branch:feat/busy"] != 1 {
+		t.Fatalf("expected active lock count 1 for git-branch:feat/busy, got %+v err=%v", counts, err)
+	}
+
+	// merge-bot must skip mergeSame (blocked by dev-bot's lock) and claim mergeOther in parallel!
+	c2, run2, err := st.ClaimNextReady(ctx, "/repo/x", false, mergeBot, "grp", mergeBot.Accepts)
+	if err != nil || c2 == nil || c2.ID != mergeOther.ID {
+		t.Fatalf("expected mergeOther claimed in parallel while mergeSame is lock-blocked, got c=%+v err=%v", c2, err)
+	}
+	// mergeSame is still blocked while run1 is running.
+	if c3, _, err := st.ClaimNextReady(ctx, "/repo/x", false, mergeBot, "grp", mergeBot.Accepts); err != nil || c3 != nil {
+		t.Fatalf("expected mergeSame blocked while run1 holds lock, got c=%+v err=%v", c3, err)
+	}
+
+	// 2. Head-of-line starvation test (>50 queued tasks blocked on feat/busy must NOT starve task #61 on feat/free).
+	for i := 0; i < 60; i++ {
+		if _, err := st.CreateTask(ctx, Task{
+			ID:          fmt.Sprintf("tsk-busy-%03d", i),
+			Type:        "dev.code",
+			Title:       fmt.Sprintf("Blocked task %d", i),
+			ProjectRoot: "/repo/x",
+			Status:      TaskStatusReady,
+			Fields:      map[string]any{"target_branch": "feat/busy"},
+			CreatedAt:   2000 + int64(i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	freeTask, err := st.CreateTask(ctx, Task{
+		ID:          "tsk-free-061",
+		Type:        "dev.code",
+		Title:       "Free branch task after 60 blocked tasks",
+		ProjectRoot: "/repo/x",
+		Status:      TaskStatusReady,
+		Fields:      map[string]any{"target_branch": "feat/free"},
+		CreatedAt:   3000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cFree, runFree, err := st.ClaimNextReady(ctx, "/repo/x", false, devBot, "grp", devBot.Accepts)
+	if err != nil || cFree == nil || cFree.ID != freeTask.ID {
+		t.Fatalf("expected freeTask claimed past 60 blocked tasks, got c=%+v err=%v", cFree, err)
+	}
+
+	// Finishing run1 releases git-branch:feat/busy so mergeSame can now be claimed.
+	if err := st.FinishRun(ctx, run1.ID, RunStatusCompleted, ""); err != nil {
+		t.Fatal(err)
+	}
+	countsAfter, err := st.ActiveLockCounts(ctx, "/repo/x")
+	if err != nil || countsAfter["git-branch:feat/busy"] != 0 || countsAfter["git-branch:feat/free"] != 1 || countsAfter["git-branch:feat/other"] != 1 {
+		t.Fatalf("unexpected active lock counts after FinishRun: %+v err=%v", countsAfter, err)
+	}
+	cMergeSame, _, err := st.ClaimNextReady(ctx, "/repo/x", false, mergeBot, "grp", mergeBot.Accepts)
+	if err != nil || cMergeSame == nil || cMergeSame.ID != mergeSame.ID {
+		t.Fatalf("expected mergeSame unlocked after run1 finished, got c=%+v err=%v", cMergeSame, err)
+	}
+
+	// RecoverInterruptedRuns releases all remaining active locks.
+	_ = run2
+	_ = runFree
+	if _, err := st.RecoverInterruptedRuns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	countsRecovered, err := st.ActiveLockCounts(ctx, "/repo/x")
+	if err != nil || len(countsRecovered) != 0 {
+		t.Fatalf("expected all locks released after RecoverInterruptedRuns, got %+v err=%v", countsRecovered, err)
+	}
+}
+
+func TestStoreImplicitDirectLocksMultiLimitAndMissingPlaceholderFailClosed(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Two different direct-mode bots serialize on the same project root.
+	directA := BotSpec{
+		ID:        "direct-a",
+		Accepts:   []string{"ops.a"},
+		Workspace: BotWorkspaceSpec{Mode: WorkspaceDirect},
+		Budget:    BotBudgetSpec{MaxConcurrency: 2},
+	}
+	directB := BotSpec{
+		ID:        "direct-b",
+		Accepts:   []string{"ops.b"},
+		Workspace: BotWorkspaceSpec{Mode: WorkspaceDirect},
+		Budget:    BotBudgetSpec{MaxConcurrency: 2},
+	}
+	tA, _ := st.CreateTask(ctx, Task{Type: "ops.a", Title: "Direct A", ProjectRoot: "/repo/dir", Status: TaskStatusReady})
+	tB, _ := st.CreateTask(ctx, Task{Type: "ops.b", Title: "Direct B", ProjectRoot: "/repo/dir", Status: TaskStatusReady})
+	tBOtherProj, _ := st.CreateTask(ctx, Task{Type: "ops.b", Title: "Direct B other", ProjectRoot: "/repo/other", Status: TaskStatusReady})
+
+	cA, runA, err := st.ClaimNextReady(ctx, "/repo/dir", false, directA, "g", directA.Accepts)
+	if err != nil || cA == nil || cA.ID != tA.ID {
+		t.Fatalf("expected tA claimed, got c=%+v err=%v", cA, err)
+	}
+	if cB, _, err := st.ClaimNextReady(ctx, "/repo/dir", false, directB, "g", directB.Accepts); err != nil || cB != nil {
+		t.Fatalf("expected direct-b blocked by implicit workspace-direct lock, got c=%+v err=%v", cB, err)
+	}
+	// Different project root runs in parallel.
+	if cOther, _, err := st.ClaimNextReady(ctx, "/repo/other", false, directB, "g", directB.Accepts); err != nil || cOther == nil || cOther.ID != tBOtherProj.ID {
+		t.Fatalf("expected direct-b on /repo/other to run in parallel, got c=%+v err=%v", cOther, err)
+	}
+	_ = st.FinishRun(ctx, runA.ID, RunStatusCompleted, "")
+	if cB, _, err := st.ClaimNextReady(ctx, "/repo/dir", false, directB, "g", directB.Accepts); err != nil || cB == nil || cB.ID != tB.ID {
+		t.Fatalf("expected direct-b unlocked after direct-a finished, got c=%+v err=%v", cB, err)
+	}
+
+	// 2. Shared lock with limit=2 allows 2 concurrent runs and blocks the 3rd.
+	gpuBot := BotSpec{
+		ID:      "gpu-bot",
+		Accepts: []string{"ml.train"},
+		Budget: BotBudgetSpec{
+			MaxConcurrency: 5,
+			Locks:          []ResourceLockSpec{{Key: "gpu-pool:{{fields.pool}}", Limit: 2}},
+		},
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := st.CreateTask(ctx, Task{
+			Type:        "ml.train",
+			Title:       fmt.Sprintf("Train %d", i),
+			ProjectRoot: "/repo/ml",
+			Status:      TaskStatusReady,
+			Fields:      map[string]any{"pool": "a100"},
+			CreatedAt:   100 + int64(i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c, _, err := st.ClaimNextReady(ctx, "/repo/ml", false, gpuBot, "g", gpuBot.Accepts); err != nil || c == nil {
+		t.Fatalf("expected slot 1 claimed, got c=%+v err=%v", c, err)
+	}
+	if c, _, err := st.ClaimNextReady(ctx, "/repo/ml", false, gpuBot, "g", gpuBot.Accepts); err != nil || c == nil {
+		t.Fatalf("expected slot 2 claimed, got c=%+v err=%v", c, err)
+	}
+	if c, _, err := st.ClaimNextReady(ctx, "/repo/ml", false, gpuBot, "g", gpuBot.Accepts); err != nil || c != nil {
+		t.Fatalf("expected slot 3 blocked by limit=2 lock, got c=%+v err=%v", c, err)
+	}
+
+	// 3. Missing lock placeholder fails closed: does not claim bad task, does not starve good task behind it,
+	//    and returns *TaskLockResolutionError once only bad task remains.
+	badTask, _ := st.CreateTask(ctx, Task{
+		ID:          "tsk-bad-lock",
+		Type:        "ml.train",
+		Title:       "Missing pool field",
+		ProjectRoot: "/repo/failclosed",
+		Status:      TaskStatusReady,
+		CreatedAt:   10,
+	})
+	goodTask, _ := st.CreateTask(ctx, Task{
+		ID:          "tsk-good-lock",
+		Type:        "ml.train",
+		Title:       "Has pool field",
+		ProjectRoot: "/repo/failclosed",
+		Status:      TaskStatusReady,
+		Fields:      map[string]any{"pool": "h100"},
+		CreatedAt:   20,
+	})
+	cGood, _, err := st.ClaimNextReady(ctx, "/repo/failclosed", false, gpuBot, "g", gpuBot.Accepts)
+	if err != nil || cGood == nil || cGood.ID != goodTask.ID {
+		t.Fatalf("expected goodTask claimed past badTask, got c=%+v err=%v", cGood, err)
+	}
+	cBad, _, err := st.ClaimNextReady(ctx, "/repo/failclosed", false, gpuBot, "g", gpuBot.Accepts)
+	var lockErr *TaskLockResolutionError
+	if cBad != nil || !errors.As(err, &lockErr) || lockErr.TaskID != badTask.ID {
+		t.Fatalf("expected *TaskLockResolutionError for badTask, got c=%+v err=%v", cBad, err)
+	}
+	persistedBad, err := st.GetTask(ctx, badTask.ID)
+	if err != nil || persistedBad.Status != TaskStatusReady {
+		t.Fatalf("expected badTask never claimed with bypassed locks, got %+v err=%v", persistedBad, err)
+	}
+}
+
+func TestStoreTaskGroupsCRUDLimitsPromotionAndMigration(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Create draft group with context & bot_limits.
+	grp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: "/repo/tg",
+		Title:       "Issue #5 Rollout",
+		Description: "Engine primitives",
+		Status:      TaskGroupStatusDraft,
+		Context:     map[string]any{"target_branch": "feat/issue-5"},
+		BotLimits:   map[string]int{"dev-bot": 1},
+	})
+	if err != nil {
+		t.Fatalf("CreateTaskGroup: %v", err)
+	}
+	otherGrp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: "/repo/tg",
+		Title:       "Other Group",
+		Status:      TaskGroupStatusDraft,
+	})
+	if err != nil {
+		t.Fatalf("CreateTaskGroup other: %v", err)
+	}
+	archivedGrp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: "/repo/tg",
+		Title:       "Old Archived Group",
+		Status:      TaskGroupStatusArchived,
+	})
+	if err != nil {
+		t.Fatalf("CreateTaskGroup archived: %v", err)
+	}
+
+	got, err := st.GetTaskGroup(ctx, grp.ID)
+	if err != nil || got.Title != "Issue #5 Rollout" || got.Context["target_branch"] != "feat/issue-5" || got.BotLimits["dev-bot"] != 1 {
+		t.Fatalf("GetTaskGroup mismatch: %+v err=%v", got, err)
+	}
+
+	// ListTaskGroups hides archived by default and shows all when IncludeArchived=true.
+	listed, err := st.ListTaskGroups(ctx, TaskGroupFilter{ProjectRoot: "/repo/tg"})
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("expected 2 non-archived groups, got %d err=%v", len(listed), err)
+	}
+	listedAll, err := st.ListTaskGroups(ctx, TaskGroupFilter{ProjectRoot: "/repo/tg", IncludeArchived: true})
+	if err != nil || len(listedAll) != 3 {
+		t.Fatalf("expected 3 total groups including %s, got %d err=%v", archivedGrp.ID, len(listedAll), err)
+	}
+
+	// 2. PromoteDraftGroupTasks must promote ONLY root staged tasks (parent_id = '') in grp.ID,
+	//    leaving bot-emitted staged children (parent_id != '') and other groups untouched.
+	rootStaged1, _ := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Draft root 1",
+		ProjectRoot: "/repo/tg",
+		TaskGroupID: grp.ID,
+		Status:      TaskStatusStaged,
+		CreatedAt:   100,
+	})
+	rootStaged2, _ := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Draft root 2",
+		ProjectRoot: "/repo/tg",
+		TaskGroupID: grp.ID,
+		Status:      TaskStatusStaged,
+		CreatedAt:   101,
+	})
+	childStaged, _ := st.CreateTask(ctx, Task{
+		RootID:      rootStaged1.ID,
+		ParentID:    rootStaged1.ID,
+		HopCount:    1,
+		Type:        "code.review",
+		Title:       "Bot-emitted staged child",
+		ProjectRoot: "/repo/tg",
+		TaskGroupID: grp.ID,
+		Status:      TaskStatusStaged,
+		CreatedAt:   102,
+	})
+	otherGrpStaged, _ := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Other group draft root",
+		ProjectRoot: "/repo/tg",
+		TaskGroupID: otherGrp.ID,
+		Status:      TaskStatusStaged,
+		CreatedAt:   103,
+	})
+	standaloneStaged, _ := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Standalone staged",
+		ProjectRoot: "/repo/tg",
+		Status:      TaskStatusStaged,
+		CreatedAt:   104,
+	})
+
+	if _, err := st.PromoteDraftGroupTasks(ctx, ""); err == nil {
+		t.Fatalf("expected error for empty groupID in PromoteDraftGroupTasks")
+	}
+	promoted, err := st.PromoteDraftGroupTasks(ctx, grp.ID)
+	if err != nil {
+		t.Fatalf("PromoteDraftGroupTasks: %v", err)
+	}
+	if len(promoted) != 2 || promoted[0].ID != rootStaged1.ID || promoted[1].ID != rootStaged2.ID {
+		t.Fatalf("unexpected promoted tasks: %+v", promoted)
+	}
+
+	// Verify bot-emitted staged child, other group task, and standalone task remain staged.
+	for _, id := range []string{childStaged.ID, otherGrpStaged.ID, standaloneStaged.ID} {
+		gotTask, err := st.GetTask(ctx, id)
+		if err != nil || gotTask.Status != TaskStatusStaged {
+			t.Fatalf("expected task %s to remain staged, got %+v err=%v", id, gotTask, err)
+		}
+	}
+
+	// 3. Tasks in draft/pending_approval/paused/archived groups MUST NOT be claimed.
+	devBot := BotSpec{
+		ID:      "dev-bot",
+		Accepts: []string{"dev.code"},
+		Budget:  BotBudgetSpec{MaxConcurrency: 3},
+	}
+	for _, nonActiveStatus := range []string{TaskGroupStatusDraft, TaskGroupStatusPendingApproval, TaskGroupStatusPaused, TaskGroupStatusArchived} {
+		if _, err := st.UpdateTaskGroup(ctx, TaskGroup{ID: grp.ID, Status: nonActiveStatus}); err != nil {
+			t.Fatalf("UpdateTaskGroup(%s): %v", nonActiveStatus, err)
+		}
+		if c, _, err := st.ClaimNextReady(ctx, "/repo/tg", false, devBot, "g", devBot.Accepts); err != nil || c != nil {
+			t.Fatalf("expected group status %q to block claiming, got c=%+v err=%v", nonActiveStatus, c, err)
+		}
+	}
+
+	// 4. Activate group: bot_limits["dev-bot"]=0 pauses dev-bot in this group.
+	if _, err := st.UpdateTaskGroup(ctx, TaskGroup{ID: grp.ID, Status: TaskGroupStatusActive, BotLimits: map[string]int{"dev-bot": 0}}); err != nil {
+		t.Fatalf("activate group with limit 0: %v", err)
+	}
+	if c0, _, err := st.ClaimNextReady(ctx, "/repo/tg", false, devBot, "g", devBot.Accepts); err != nil || c0 != nil {
+		t.Fatalf("expected bot_limits[dev-bot]=0 to block claiming, got c=%+v err=%v", c0, err)
+	}
+
+	// Set bot_limits["dev-bot"]=1: caps concurrency to 1 even though devBot.MaxConcurrency=3.
+	if _, err := st.UpdateTaskGroup(ctx, TaskGroup{ID: grp.ID, BotLimits: map[string]int{"dev-bot": 1}}); err != nil {
+		t.Fatalf("set bot_limits=1: %v", err)
+	}
+	c1, run1, err := st.ClaimNextReady(ctx, "/repo/tg", false, devBot, "g", devBot.Accepts)
+	if err != nil || c1 == nil || c1.ID != rootStaged1.ID {
+		t.Fatalf("expected rootStaged1 claimed in active group, got c=%+v err=%v", c1, err)
+	}
+	if c2, _, err := st.ClaimNextReady(ctx, "/repo/tg", false, devBot, "g", devBot.Accepts); err != nil || c2 != nil {
+		t.Fatalf("expected group bot_limits[dev-bot]=1 to cap second claim, got c=%+v err=%v", c2, err)
+	}
+
+	// Raise bot_limits["dev-bot"] to 10 (clamped by bot.EffectiveConcurrency()=3) -> rootStaged2 can now be claimed!
+	if _, err := st.UpdateTaskGroup(ctx, TaskGroup{ID: grp.ID, BotLimits: map[string]int{"dev-bot": 10}}); err != nil {
+		t.Fatalf("raise bot_limits: %v", err)
+	}
+	c2, run2, err := st.ClaimNextReady(ctx, "/repo/tg", false, devBot, "g", devBot.Accepts)
+	if err != nil || c2 == nil || c2.ID != rootStaged2.ID {
+		t.Fatalf("expected rootStaged2 claimed after raising bot_limits, got c=%+v err=%v", c2, err)
+	}
+
+	// Verify bot.EffectiveConcurrency() clamp: create 2 more tasks; bot max=3 allows 1 more (3rd) and blocks 4th.
+	t3, _ := st.CreateTask(ctx, Task{Type: "dev.code", Title: "Root 3", ProjectRoot: "/repo/tg", TaskGroupID: grp.ID, Status: TaskStatusReady, CreatedAt: 200})
+	_, _ = st.CreateTask(ctx, Task{Type: "dev.code", Title: "Root 4", ProjectRoot: "/repo/tg", TaskGroupID: grp.ID, Status: TaskStatusReady, CreatedAt: 201})
+	c3, run3, err := st.ClaimNextReady(ctx, "/repo/tg", false, devBot, "g", devBot.Accepts)
+	if err != nil || c3 == nil || c3.ID != t3.ID {
+		t.Fatalf("expected 3rd task claimed up to bot max_concurrency=3, got c=%+v err=%v", c3, err)
+	}
+	if c4, _, err := st.ClaimNextReady(ctx, "/repo/tg", false, devBot, "g", devBot.Accepts); err != nil || c4 != nil {
+		t.Fatalf("expected 4th task blocked by bot.EffectiveConcurrency=3 clamp, got c=%+v err=%v", c4, err)
+	}
+
+	// 5. Group context fallback resolves branch_worktree implicit lock even when task.Fields is empty.
+	_ = st.FinishRun(ctx, run1.ID, RunStatusCompleted, "")
+	_ = st.FinishRun(ctx, run2.ID, RunStatusCompleted, "")
+	_ = st.FinishRun(ctx, run3.ID, RunStatusCompleted, "")
+	branchBot := BotSpec{
+		ID:        "branch-bot",
+		Accepts:   []string{"dev.branch"},
+		Workspace: BotWorkspaceSpec{Mode: WorkspaceBranchWorktree},
+		Budget:    BotBudgetSpec{MaxConcurrency: 2},
+	}
+	tb1, _ := st.CreateTask(ctx, Task{Type: "dev.branch", Title: "Inherit group branch 1", ProjectRoot: "/repo/tg", TaskGroupID: grp.ID, Status: TaskStatusReady, CreatedAt: 300})
+	_, _ = st.CreateTask(ctx, Task{Type: "dev.branch", Title: "Inherit group branch 2", ProjectRoot: "/repo/tg", TaskGroupID: grp.ID, Status: TaskStatusReady, CreatedAt: 301})
+	cb1, _, err := st.ClaimNextReady(ctx, "/repo/tg", false, branchBot, "g", branchBot.Accepts)
+	if err != nil || cb1 == nil || cb1.ID != tb1.ID {
+		t.Fatalf("expected tb1 claimed using group context target_branch, got c=%+v err=%v", cb1, err)
+	}
+	if cb2, _, err := st.ClaimNextReady(ctx, "/repo/tg", false, branchBot, "g", branchBot.Accepts); err != nil || cb2 != nil {
+		t.Fatalf("expected tb2 serialized by implicit git-branch:feat/issue-5 from group context, got c=%+v err=%v", cb2, err)
+	}
+
+	// 6. ListTasks filters by TaskGroupID cleanly.
+	groupTasks, err := st.ListTasks(ctx, TaskFilter{TaskGroupID: grp.ID})
+	if err != nil || len(groupTasks) != 7 {
+		t.Fatalf("expected 7 tasks in group %s, got %d err=%v", grp.ID, len(groupTasks), err)
 	}
 }

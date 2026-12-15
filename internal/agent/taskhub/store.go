@@ -79,6 +79,7 @@ func (s *Store) migrate() error {
 			title TEXT NOT NULL,
 			project_root TEXT NOT NULL DEFAULT '',
 			group_id TEXT NOT NULL DEFAULT '',
+			task_group_id TEXT NOT NULL DEFAULT '',
 			target_bot_id TEXT NOT NULL DEFAULT '',
 			assigned_bot_id TEXT NOT NULL DEFAULT '',
 			assigned_cli TEXT NOT NULL DEFAULT '',
@@ -174,6 +175,29 @@ func (s *Store) migrate() error {
 			last_task_id TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY(scope_root, bot_id, trigger_id)
 		);`,
+
+		`CREATE TABLE IF NOT EXISTS task_groups (
+			id TEXT PRIMARY KEY,
+			project_root TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'active',
+			context_json TEXT NOT NULL DEFAULT '{}',
+			bot_limits_json TEXT NOT NULL DEFAULT '{}',
+			created_by TEXT NOT NULL DEFAULT 'owner',
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_task_groups_proj_status ON task_groups(project_root, status);`,
+
+		`CREATE TABLE IF NOT EXISTS task_run_locks (
+			run_id TEXT NOT NULL,
+			scope_root TEXT NOT NULL DEFAULT '',
+			lock_key TEXT NOT NULL,
+			PRIMARY KEY(run_id, lock_key),
+			FOREIGN KEY(run_id) REFERENCES task_runs(id) ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_task_run_locks_scope_key ON task_run_locks(scope_root, lock_key);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -190,11 +214,21 @@ func (s *Store) migrate() error {
 		{"tasks", "next_attempt_mode", "TEXT NOT NULL DEFAULT ''"},
 		{"tasks", "resume_note", "TEXT NOT NULL DEFAULT ''"},
 		{"tasks", "superseded", "INTEGER NOT NULL DEFAULT 0"},
+		{"tasks", "task_group_id", "TEXT NOT NULL DEFAULT ''"},
 		{"task_runs", "worktree_inherited", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, mig := range migrations {
 		if err := s.ensureColumn(mig.table, mig.column, mig.def); err != nil {
 			return err
+		}
+	}
+	postIndexStmts := []string{
+		`CREATE INDEX IF NOT EXISTS idx_tasks_task_group ON tasks(task_group_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_task_runs_status ON task_runs(status);`,
+	}
+	for _, stmt := range postIndexStmts {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate tasks.db index: %w", err)
 		}
 	}
 	return nil
@@ -290,13 +324,13 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (*Task, error) {
 	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO tasks (
-			id, root_id, parent_id, hop_count, type, title, project_root, group_id,
+			id, root_id, parent_id, hop_count, type, title, project_root, group_id, task_group_id,
 			target_bot_id, assigned_bot_id, assigned_cli, status,
 			fields_json, body_md, permission_grant_json, runtime_override_json,
 			depends_on_json, depends_mode, next_attempt_mode, resume_note, superseded, result_summary, deliverables_json,
 			active_run_id, active_session_id, branch_name, created_by, archived, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.RootID, t.ParentID, t.HopCount, t.Type, t.Title, t.ProjectRoot, t.GroupID,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.RootID, t.ParentID, t.HopCount, t.Type, t.Title, t.ProjectRoot, t.GroupID, t.TaskGroupID,
 		t.TargetBotID, t.AssignedBotID, t.AssignedCLI, t.Status,
 		fieldsJSON, t.BodyMD, grantJSON, overrideJSON,
 		depsJSON, t.DependsMode, t.NextAttemptMode, t.ResumeNote, boolToInt(t.Superseded), t.ResultSummary, delivJSON,
@@ -321,7 +355,7 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 		archivedInt   int
 	)
 	err := scanner.Scan(
-		&t.ID, &t.RootID, &t.ParentID, &t.HopCount, &t.Type, &t.Title, &t.ProjectRoot, &t.GroupID,
+		&t.ID, &t.RootID, &t.ParentID, &t.HopCount, &t.Type, &t.Title, &t.ProjectRoot, &t.GroupID, &t.TaskGroupID,
 		&t.TargetBotID, &t.AssignedBotID, &t.AssignedCLI, &t.Status,
 		&fieldsJSON, &t.BodyMD, &grantJSON, &overrideJSON,
 		&depsJSON, &t.DependsMode, &t.NextAttemptMode, &t.ResumeNote, &supersededInt, &t.ResultSummary, &delivJSON,
@@ -360,7 +394,7 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 }
 
 const taskSelectCols = `
-	id, root_id, parent_id, hop_count, type, title, project_root, group_id,
+	id, root_id, parent_id, hop_count, type, title, project_root, group_id, task_group_id,
 	target_bot_id, assigned_bot_id, assigned_cli, status,
 	fields_json, body_md, permission_grant_json, runtime_override_json,
 	depends_on_json, depends_mode, next_attempt_mode, resume_note, superseded, result_summary, deliverables_json,
@@ -405,6 +439,10 @@ func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]Task, error) {
 	if f.GroupID != "" {
 		where = append(where, "group_id = ?")
 		args = append(args, f.GroupID)
+	}
+	if f.TaskGroupID != "" {
+		where = append(where, "task_group_id = ?")
+		args = append(args, f.TaskGroupID)
 	}
 	if f.BotID != "" {
 		where = append(where, "(assigned_bot_id = ? OR target_bot_id = ?)")
@@ -833,24 +871,342 @@ func (s *Store) UpdateTaskHumanDelivery(ctx context.Context, taskID, assignedBot
 	return err
 }
 
-// ClaimNextReady atomically finds the oldest ready task eligible for (scopeRoot, botID, accepts),
-// verifies all depends_on tasks are completed, checks maxConcurrency, marks the task running,
-// and creates a new TaskRun row.
+const claimPageSize = 50
+
+// ActiveLockCounts returns the number of currently running runs holding each resource lock key
+// within scopeRoot.
+func (s *Store) ActiveLockCounts(ctx context.Context, scopeRoot string) (map[string]int, error) {
+	return activeLockCountsQuery(ctx, s.db, scopeRoot)
+}
+
+func activeLockCountsQuery(
+	ctx context.Context,
+	q interface {
+		QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	},
+	scopeRoot string,
+) (map[string]int, error) {
+	rows, err := q.QueryContext(ctx, `
+		SELECT l.lock_key, COUNT(*)
+		FROM task_run_locks l
+		JOIN task_runs r ON r.id = l.run_id
+		WHERE r.status = ? AND l.scope_root = ?
+		GROUP BY l.lock_key`,
+		RunStatusRunning, scopeRoot,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[string]int)
+	for rows.Next() {
+		var key string
+		var cnt int
+		if err := rows.Scan(&key, &cnt); err != nil {
+			return nil, err
+		}
+		counts[key] = cnt
+	}
+	return counts, rows.Err()
+}
+
+func scanTaskGroup(scanner interface{ Scan(dest ...any) error }) (TaskGroup, error) {
+	var (
+		g             TaskGroup
+		contextJSON   string
+		botLimitsJSON string
+	)
+	err := scanner.Scan(
+		&g.ID, &g.ProjectRoot, &g.Title, &g.Description, &g.Status,
+		&contextJSON, &botLimitsJSON, &g.CreatedBy, &g.CreatedAt, &g.UpdatedAt,
+	)
+	if err != nil {
+		return TaskGroup{}, err
+	}
+	if contextJSON != "" && contextJSON != "{}" {
+		_ = json.Unmarshal([]byte(contextJSON), &g.Context)
+	}
+	if botLimitsJSON != "" && botLimitsJSON != "{}" {
+		_ = json.Unmarshal([]byte(botLimitsJSON), &g.BotLimits)
+	}
+	return g, nil
+}
+
+const taskGroupSelectCols = `
+	id, project_root, title, description, status, context_json, bot_limits_json, created_by, created_at, updated_at
+`
+
+func validateBotLimits(limits map[string]int) error {
+	for botID, lim := range limits {
+		if strings.TrimSpace(botID) == "" {
+			return fmt.Errorf("bot_limits key must not be empty")
+		}
+		if lim < 0 {
+			return fmt.Errorf("bot_limits[%q] must be >= 0 (got %d)", botID, lim)
+		}
+	}
+	return nil
+}
+
+func (s *Store) CreateTaskGroup(ctx context.Context, g TaskGroup) (*TaskGroup, error) {
+	now := time.Now().Unix()
+	if strings.TrimSpace(g.ID) == "" {
+		g.ID = "tg-" + uuid.NewString()[:8]
+	}
+	if strings.TrimSpace(g.Title) == "" {
+		return nil, fmt.Errorf("task group title must not be empty")
+	}
+	if strings.TrimSpace(g.Status) == "" {
+		g.Status = TaskGroupStatusActive
+	}
+	if !IsValidTaskGroupStatus(g.Status) {
+		return nil, fmt.Errorf("invalid task group status %q", g.Status)
+	}
+	if err := validateBotLimits(g.BotLimits); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(g.CreatedBy) == "" {
+		g.CreatedBy = "owner"
+	}
+	if g.CreatedAt == 0 {
+		g.CreatedAt = now
+	}
+	g.UpdatedAt = now
+
+	ctxJSON, err := marshalJSONString(g.Context, "{}")
+	if err != nil {
+		return nil, err
+	}
+	limitsJSON, err := marshalJSONString(g.BotLimits, "{}")
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO task_groups (
+			id, project_root, title, description, status, context_json, bot_limits_json, created_by, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		g.ID, g.ProjectRoot, g.Title, g.Description, g.Status, ctxJSON, limitsJSON, g.CreatedBy, g.CreatedAt, g.UpdatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("insert task group: %w", err)
+	}
+	out := g
+	return &out, nil
+}
+
+func (s *Store) GetTaskGroup(ctx context.Context, groupID string) (*TaskGroup, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+taskGroupSelectCols+` FROM task_groups WHERE id = ?`, groupID)
+	g, err := scanTaskGroup(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &g, nil
+}
+
+func (s *Store) ListTaskGroups(ctx context.Context, f TaskGroupFilter) ([]TaskGroup, error) {
+	var where []string
+	var args []any
+
+	if !f.IncludeArchived && f.Status != TaskGroupStatusArchived {
+		where = append(where, "status != ?")
+		args = append(args, TaskGroupStatusArchived)
+	}
+	switch f.Scope {
+	case "global":
+		where = append(where, "project_root = ''")
+	case "project":
+		if f.ProjectRoot != "" {
+			where = append(where, "project_root = ?")
+			args = append(args, f.ProjectRoot)
+		} else {
+			where = append(where, "project_root != ''")
+		}
+	default:
+		if f.ProjectRoot != "" {
+			where = append(where, "project_root = ?")
+			args = append(args, f.ProjectRoot)
+		}
+	}
+	if f.Status != "" {
+		where = append(where, "status = ?")
+		args = append(args, f.Status)
+	}
+
+	query := `SELECT ` + taskGroupSelectCols + ` FROM task_groups`
+	if len(where) > 0 {
+		query += ` WHERE ` + strings.Join(where, " AND ")
+	}
+	query += ` ORDER BY created_at DESC, id DESC`
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	query += fmt.Sprintf(" LIMIT %d", limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]TaskGroup, 0)
+	for rows.Next() {
+		g, err := scanTaskGroup(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateTaskGroup(ctx context.Context, g TaskGroup) (*TaskGroup, error) {
+	if strings.TrimSpace(g.ID) == "" {
+		return nil, fmt.Errorf("task group id is required")
+	}
+	if g.Status != "" && !IsValidTaskGroupStatus(g.Status) {
+		return nil, fmt.Errorf("invalid task group status %q", g.Status)
+	}
+	if g.BotLimits != nil {
+		if err := validateBotLimits(g.BotLimits); err != nil {
+			return nil, err
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT `+taskGroupSelectCols+` FROM task_groups WHERE id = ?`, g.ID)
+	existing, err := scanTaskGroup(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(g.Title) != "" {
+		existing.Title = g.Title
+	}
+	if g.Description != "" {
+		existing.Description = g.Description
+	}
+	if g.Status != "" {
+		existing.Status = g.Status
+	}
+	if g.Context != nil {
+		existing.Context = g.Context
+	}
+	if g.BotLimits != nil {
+		existing.BotLimits = g.BotLimits
+	}
+	existing.UpdatedAt = time.Now().Unix()
+
+	ctxJSON, err := marshalJSONString(existing.Context, "{}")
+	if err != nil {
+		return nil, err
+	}
+	limitsJSON, err := marshalJSONString(existing.BotLimits, "{}")
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE task_groups
+		SET title = ?, description = ?, status = ?, context_json = ?, bot_limits_json = ?, updated_at = ?
+		WHERE id = ?`,
+		existing.Title, existing.Description, existing.Status, ctxJSON, limitsJSON, existing.UpdatedAt, existing.ID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &existing, nil
+}
+
+// PromoteDraftGroupTasks atomically promotes only root staged tasks belonging to groupID
+// (WHERE task_group_id = ? AND parent_id = '' AND status = 'staged') to ready, strictly
+// isolating them from bot-emitted staged child tasks (parent_id != '').
+func (s *Store) PromoteDraftGroupTasks(ctx context.Context, groupID string) ([]Task, error) {
+	if strings.TrimSpace(groupID) == "" {
+		return nil, fmt.Errorf("task group id is required")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT `+taskSelectCols+` FROM tasks
+		WHERE task_group_id = ? AND parent_id = '' AND status = ?
+		ORDER BY created_at ASC, id ASC`,
+		groupID, TaskStatusStaged,
+	)
+	if err != nil {
+		return nil, err
+	}
+	staged := make([]Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		staged = append(staged, t)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	now := time.Now().Unix()
+	if len(staged) > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks SET status = ?, updated_at = ?
+			WHERE task_group_id = ? AND parent_id = '' AND status = ?`,
+			TaskStatusReady, now, groupID, TaskStatusStaged,
+		); err != nil {
+			return nil, err
+		}
+		for i := range staged {
+			staged[i].Status = TaskStatusReady
+			staged[i].UpdatedAt = now
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return staged, nil
+}
+
+// ClaimNextReady atomically finds the oldest ready task eligible for (scopeRoot, bot, accepts),
+// verifies Task Group status and per-group bot_limits, checks all depends_on tasks are completed,
+// verifies bot maxConcurrency and cross-bot resource locks, paginates without head-of-line
+// starvation, marks the task running, inserts TaskRun + task_run_locks rows, and commits.
 func (s *Store) ClaimNextReady(
 	ctx context.Context,
 	scopeRoot string,
 	isGlobalBot bool,
-	botID string,
+	bot BotSpec,
 	groupID string,
 	accepts []string,
-	maxConcurrency int,
 ) (*Task, *TaskRun, error) {
 	if len(accepts) == 0 {
 		return nil, nil, nil
 	}
-	if maxConcurrency <= 0 {
-		maxConcurrency = 1
-	}
+	maxConcurrency := bot.Budget.EffectiveConcurrency()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -861,13 +1217,13 @@ func (s *Store) ClaimNextReady(
 	// Check current active runs for this bot (within scope if project bot, or globally if global bot).
 	var activeCount int
 	if isGlobalBot {
-		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE bot_id = ? AND status = ?`, botID, RunStatusRunning).Scan(&activeCount)
+		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_runs WHERE bot_id = ? AND status = ?`, bot.ID, RunStatusRunning).Scan(&activeCount)
 	} else {
 		err = tx.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM task_runs r
 			JOIN tasks t ON t.id = r.task_id
 			WHERE r.bot_id = ? AND r.status = ? AND t.project_root = ?`,
-			botID, RunStatusRunning, scopeRoot,
+			bot.ID, RunStatusRunning, scopeRoot,
 		).Scan(&activeCount)
 	}
 	if err != nil {
@@ -877,60 +1233,177 @@ func (s *Store) ClaimNextReady(
 		return nil, nil, nil
 	}
 
-	placeholders := make([]string, len(accepts))
-	args := make([]any, 0, len(accepts)+4)
-	args = append(args, TaskStatusReady)
-	for i, a := range accepts {
-		placeholders[i] = "?"
-		args = append(args, a)
-	}
-	args = append(args, botID)
-
-	query := `SELECT ` + taskSelectCols + ` FROM tasks WHERE archived = 0 AND status = ? AND type IN (` + strings.Join(placeholders, ",") + `) AND (target_bot_id = '' OR target_bot_id = ?)`
-	if !isGlobalBot {
-		query += ` AND project_root = ?`
-		args = append(args, scopeRoot)
-	} else if scopeRoot == "" {
-		// Global bots may claim global tasks or project tasks where no project bot claimed them.
-		// Manager passes scopeRoot="" for global tasks specifically, or a projectRoot fallback.
-		query += ` AND project_root = ''`
-	} else {
-		query += ` AND project_root = ?`
-		args = append(args, scopeRoot)
-	}
-	query += ` ORDER BY created_at ASC, id ASC LIMIT 25`
-
-	rows, err := tx.QueryContext(ctx, query, args...)
+	activeLocks, err := activeLockCountsQuery(ctx, tx, scopeRoot)
 	if err != nil {
 		return nil, nil, err
 	}
-	candidates := make([]Task, 0)
-	for rows.Next() {
-		t, err := scanTask(rows)
-		if err != nil {
-			_ = rows.Close()
-			return nil, nil, err
-		}
-		candidates = append(candidates, t)
+
+	placeholders := make([]string, len(accepts))
+	baseArgs := make([]any, 0, len(accepts)+4)
+	baseArgs = append(baseArgs, TaskStatusReady)
+	for i, a := range accepts {
+		placeholders[i] = "?"
+		baseArgs = append(baseArgs, a)
 	}
-	_ = rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
+	baseArgs = append(baseArgs, bot.ID)
+
+	baseWhere := `archived = 0 AND status = ? AND type IN (` + strings.Join(placeholders, ",") + `) AND (target_bot_id = '' OR target_bot_id = ?)`
+	if !isGlobalBot {
+		baseWhere += ` AND project_root = ?`
+		baseArgs = append(baseArgs, scopeRoot)
+	} else if scopeRoot == "" {
+		// Global bots may claim global tasks or project tasks where no project bot claimed them.
+		// Manager passes scopeRoot="" for global tasks specifically, or a projectRoot fallback.
+		baseWhere += ` AND project_root = ''`
+	} else {
+		baseWhere += ` AND project_root = ?`
+		baseArgs = append(baseArgs, scopeRoot)
 	}
 
-	var chosen *Task
-	for i := range candidates {
-		c := candidates[i]
-		ready, err := depsAllCompletedTx(ctx, tx, c.DependsOn, c.DependsMode)
+	groupCache := make(map[string]*TaskGroup)
+	groupLoaded := make(map[string]bool)
+	groupBotRunning := make(map[string]int)
+	groupBotRunningLoaded := make(map[string]bool)
+
+	var (
+		chosen       *Task
+		chosenLocks  []ResolvedLock
+		firstLockErr *TaskLockResolutionError
+		hasCursor    bool
+		lastCreated  int64
+		lastID       string
+	)
+
+	for {
+		query := `SELECT ` + taskSelectCols + ` FROM tasks WHERE ` + baseWhere
+		args := make([]any, 0, len(baseArgs)+3)
+		args = append(args, baseArgs...)
+		if hasCursor {
+			query += ` AND (created_at > ? OR (created_at = ? AND id > ?))`
+			args = append(args, lastCreated, lastCreated, lastID)
+		}
+		query += fmt.Sprintf(` ORDER BY created_at ASC, id ASC LIMIT %d`, claimPageSize)
+
+		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, nil, err
 		}
-		if ready {
-			chosen = &c
+		candidates := make([]Task, 0, claimPageSize)
+		for rows.Next() {
+			t, err := scanTask(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, nil, err
+			}
+			candidates = append(candidates, t)
+		}
+		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
+		if len(candidates) == 0 {
 			break
 		}
+
+		for i := range candidates {
+			c := candidates[i]
+
+			var groupCtx map[string]any
+			if c.TaskGroupID != "" {
+				if !groupLoaded[c.TaskGroupID] {
+					row := tx.QueryRowContext(ctx, `SELECT `+taskGroupSelectCols+` FROM task_groups WHERE id = ?`, c.TaskGroupID)
+					tg, gErr := scanTaskGroup(row)
+					if errors.Is(gErr, sql.ErrNoRows) {
+						groupCache[c.TaskGroupID] = nil
+					} else if gErr != nil {
+						return nil, nil, gErr
+					} else {
+						groupCache[c.TaskGroupID] = &tg
+					}
+					groupLoaded[c.TaskGroupID] = true
+				}
+				tg := groupCache[c.TaskGroupID]
+				if tg == nil || tg.Status != TaskGroupStatusActive {
+					continue
+				}
+				if limit, hasLimit := tg.BotLimits[bot.ID]; hasLimit {
+					effLimit := limit
+					if effLimit < 0 {
+						effLimit = 0
+					}
+					if effLimit > maxConcurrency {
+						effLimit = maxConcurrency
+					}
+					if !groupBotRunningLoaded[c.TaskGroupID] {
+						var cnt int
+						if err := tx.QueryRowContext(ctx, `
+							SELECT COUNT(*) FROM task_runs r
+							JOIN tasks t ON t.id = r.task_id
+							WHERE r.bot_id = ? AND r.status = ? AND t.task_group_id = ?`,
+							bot.ID, RunStatusRunning, c.TaskGroupID,
+						).Scan(&cnt); err != nil {
+							return nil, nil, err
+						}
+						groupBotRunning[c.TaskGroupID] = cnt
+						groupBotRunningLoaded[c.TaskGroupID] = true
+					}
+					if groupBotRunning[c.TaskGroupID] >= effLimit {
+						continue
+					}
+				}
+				groupCtx = tg.Context
+			}
+
+			ready, err := depsAllCompletedTx(ctx, tx, c.DependsOn, c.DependsMode)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !ready {
+				continue
+			}
+
+			locks, lockErr := ResolveTaskLocks(bot, c, groupCtx)
+			if lockErr != nil {
+				if firstLockErr == nil {
+					firstLockErr = &TaskLockResolutionError{
+						TaskID:      c.ID,
+						TaskType:    c.Type,
+						TargetBotID: c.TargetBotID,
+						BotID:       bot.ID,
+						Err:         lockErr,
+					}
+				}
+				continue
+			}
+			blockedByLock := false
+			for _, lk := range locks {
+				if activeLocks[lk.Key] >= lk.Limit {
+					blockedByLock = true
+					break
+				}
+			}
+			if blockedByLock {
+				continue
+			}
+
+			chosen = &c
+			chosenLocks = locks
+			break
+		}
+
+		if chosen != nil || len(candidates) < claimPageSize {
+			break
+		}
+		last := candidates[len(candidates)-1]
+		hasCursor = true
+		lastCreated = last.CreatedAt
+		lastID = last.ID
 	}
+
 	if chosen == nil {
+		if firstLockErr != nil {
+			return nil, nil, firstLockErr
+		}
 		return nil, nil, nil
 	}
 
@@ -943,7 +1416,7 @@ func (s *Store) ClaimNextReady(
 	run := TaskRun{
 		ID:        "run-" + uuid.NewString()[:8],
 		TaskID:    chosen.ID,
-		BotID:     botID,
+		BotID:     bot.ID,
 		Attempt:   prevAttempts + 1,
 		Status:    RunStatusRunning,
 		StartedAt: now,
@@ -957,8 +1430,18 @@ func (s *Store) ClaimNextReady(
 		return nil, nil, err
 	}
 
+	for _, lk := range chosenLocks {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO task_run_locks (run_id, scope_root, lock_key)
+			VALUES (?, ?, ?)`,
+			run.ID, scopeRoot, lk.Key,
+		); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	chosen.Status = TaskStatusRunning
-	chosen.AssignedBotID = botID
+	chosen.AssignedBotID = bot.ID
 	chosen.ActiveRunID = run.ID
 	if groupID != "" {
 		chosen.GroupID = groupID
@@ -1481,6 +1964,8 @@ func (s *Store) ListKnownProjectRoots(ctx context.Context) ([]string, error) {
 			SELECT project_root FROM tasks WHERE project_root != ''
 			UNION
 			SELECT scope_root AS project_root FROM bot_trust WHERE scope_root != ''
+			UNION
+			SELECT project_root FROM task_groups WHERE project_root != ''
 		) ORDER BY project_root ASC`)
 	if err != nil {
 		return nil, err

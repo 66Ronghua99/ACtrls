@@ -67,12 +67,22 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 			}
 		}
 		switch bot.Workspace.Mode {
-		case WorkspaceNone, WorkspaceReadOnly, WorkspaceInheritWorktree, WorkspaceWorktree, WorkspaceDirect:
+		case WorkspaceNone, WorkspaceReadOnly, WorkspaceInheritWorktree, WorkspaceWorktree, WorkspaceBranchWorktree, WorkspaceDirect:
 		default:
 			addBotErr(id, fmt.Sprintf("invalid workspace.mode %q", bot.Workspace.Mode))
 		}
-		if (bot.Workspace.Mode == WorkspaceWorktree || bot.Workspace.Mode == WorkspaceInheritWorktree) && reg.ScopeRoot != "" && !reg.IsGitRepo {
+		if (bot.Workspace.Mode == WorkspaceWorktree || bot.Workspace.Mode == WorkspaceInheritWorktree || bot.Workspace.Mode == WorkspaceBranchWorktree) && reg.ScopeRoot != "" && !reg.IsGitRepo {
 			addBotErr(id, fmt.Sprintf("workspace.mode=%s requires a Git repository project", bot.Workspace.Mode))
+		}
+		if bot.Workspace.BranchField != "" {
+			if err := ValidateFieldIdentifier(bot.Workspace.BranchField); err != nil {
+				addBotErr(id, fmt.Sprintf("workspace.branch_field: %v", err))
+			}
+		}
+		if bot.Workspace.CreateFromField != "" {
+			if err := ValidateFieldIdentifier(bot.Workspace.CreateFromField); err != nil {
+				addBotErr(id, fmt.Sprintf("workspace.create_from_field: %v", err))
+			}
 		}
 		switch bot.Permissions.CLIPermission {
 		case CLIPermDefault, CLIPermReadOnlyAuto, CLIPermWorkspaceWrite, CLIPermFullAccess:
@@ -110,6 +120,14 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 		case "", RetryStrategyResume, RetryStrategyFresh:
 		default:
 			addBotErr(id, fmt.Sprintf("invalid budget.retry_strategy %q (expected resume | fresh)", bot.Budget.RetryStrategy))
+		}
+		for i, lk := range bot.Budget.Locks {
+			if err := ValidateLockTemplate(lk.Key); err != nil {
+				addBotErr(id, fmt.Sprintf("budget.locks[%d]: %v", i, err))
+			}
+			if lk.Limit < 0 {
+				addBotErr(id, fmt.Sprintf("budget.locks[%d]: limit must be >= 0 (got %d)", i, lk.Limit))
+			}
 		}
 		for _, tr := range bot.Triggers {
 			if strings.TrimSpace(tr.ID) == "" {
