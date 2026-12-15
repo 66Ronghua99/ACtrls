@@ -96,9 +96,9 @@ export function SessionAlertBanners({
             type="button"
             disabled={abortBusy}
             onClick={onAbort}
-            className="shrink-0 inline-flex items-center gap-1 rounded-md border border-amber-400/35 bg-amber-900/50 hover:bg-amber-800/60 disabled:opacity-50 px-2 py-1 text-[11px] font-medium text-amber-100 transition"
+            className="shrink-0 min-w-[58px] inline-flex items-center justify-center gap-1 rounded-md border border-amber-400/35 bg-amber-900/50 hover:bg-amber-800/60 disabled:opacity-50 px-2 py-1 text-[11px] font-medium text-amber-100 transition"
           >
-            <Square className="h-2.5 w-2.5 fill-current" />
+            <Square className="h-2.5 w-2.5 shrink-0 fill-current" />
             <span>{abortBusy ? "..." : "Stop"}</span>
           </button>
         </div>
@@ -127,13 +127,13 @@ export function SessionAlertBanners({
             type="button"
             disabled={abortBusy}
             onClick={onAbort}
-            className={`shrink-0 inline-flex items-center gap-1 rounded-md border disabled:opacity-50 px-2 py-1 text-[11px] font-medium transition ${
+            className={`shrink-0 min-w-[58px] inline-flex items-center justify-center gap-1 rounded-md border disabled:opacity-50 px-2 py-1 text-[11px] font-medium transition ${
               stallState.level === "critical"
                 ? "border-rose-400/40 bg-rose-900/50 hover:bg-rose-800/60 text-rose-100"
                 : "border-amber-400/35 bg-amber-900/50 hover:bg-amber-800/60 text-amber-100"
             }`}
           >
-            <Square className="h-2.5 w-2.5 fill-current" />
+            <Square className="h-2.5 w-2.5 shrink-0 fill-current" />
             <span>{abortBusy ? "..." : "Stop"}</span>
           </button>
         </div>

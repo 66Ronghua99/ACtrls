@@ -529,3 +529,125 @@ func TestManagerSlashCommandsLiveStateAndBroadcast(t *testing.T) {
 		t.Fatalf("expected session status to remain idle after ERR_BAD_REQUEST, got %q", afterBad.Status)
 	}
 }
+
+func TestManagerCancelTurnSuppressesTrailingDeltasTimersAndActivities(t *testing.T) {
+	drv := newFakeDriver("agy")
+	var evMu sync.Mutex
+	var liveEvents []protocol.SessionLiveUpdateEvent
+	var activityListenerCalls int
+
+	mgr := NewManager(&config.Config{
+		MachineID: "m-cancel",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {DefaultPermission: "default", AllowFullAccess: true},
+		},
+	}, nil, []Driver{drv}, ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			evMu.Lock()
+			liveEvents = append(liveEvents, ev)
+			evMu.Unlock()
+		},
+	})
+	mgr.streamThrottle = 30 * time.Millisecond
+	mgr.AddActivityListener(func(_ SessionKey, _ protocol.LiveActivity) {
+		evMu.Lock()
+		activityListenerCalls++
+		evMu.Unlock()
+	})
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+	key := SessionKey{AgentType: "agy", SessionID: "s-cancel"}
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-cancel", "/proj", PromptInput{Text: "long task"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt: %v", rpcErr)
+	}
+
+	// First delta emits immediately; second delta arms streamTimer & sets streamDirty=true.
+	drv.cb.OnContentDelta(key, "t1", "Hello ")
+	drv.cb.OnContentDelta(key, "t1", "world")
+
+	evMu.Lock()
+	beforeCancelCount := len(liveEvents)
+	evMu.Unlock()
+
+	// CancelTurn while running must stop pending streamTimer and enter cancelling state.
+	if rpcErr := mgr.CancelTurn(ctx, "agy", "s-cancel"); rpcErr != nil {
+		t.Fatalf("CancelTurn: %v", rpcErr)
+	}
+
+	// Trailing activity, delta, and interaction while cancellation is in flight must be suppressed.
+	drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "tool", Label: "Running trailing tool"})
+	drv.cb.OnContentDelta(key, "t1", " trailing chunk")
+	drv.cb.OnInteractionRequested(key, protocol.PendingInteraction{
+		InteractionID: "int-trailing",
+		Kind:          "approval",
+		Title:         "Trailing approval",
+	})
+
+	// Wait past streamThrottle to prove the cancelled timer never flushes a stale streaming update.
+	time.Sleep(60 * time.Millisecond)
+
+	evMu.Lock()
+	afterCancelEvents := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents[beforeCancelCount:]...)
+	actCount := activityListenerCalls
+	evMu.Unlock()
+
+	if len(afterCancelEvents) != 0 {
+		t.Fatalf("expected zero live updates after CancelTurn before turn completion, got %+v", afterCancelEvents)
+	}
+	if actCount != 0 {
+		t.Fatalf("expected trailing activity listener calls suppressed, got %d", actCount)
+	}
+
+	live, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "s-cancel", "/proj", false)
+	if rpcErr != nil {
+		t.Fatalf("GetSessionLiveState: %v", rpcErr)
+	}
+	if live.StreamingMarkdown != "" || live.Activity != nil || len(live.PendingInteractions) != 0 {
+		t.Fatalf("expected cleared stream/activity/interactions while cancelling, got %+v", live)
+	}
+
+	// Turn completion clears cancelling and transitions cleanly to idle (even if driver reports cancel error).
+	drv.cb.OnTurnFinished(key, "t1", errors.New("context canceled"))
+
+	liveAfterDone, _ := mgr.GetSessionLiveState(ctx, "agy", "s-cancel", "/proj", false)
+	if liveAfterDone.Status != "idle" || liveAfterDone.LastError != "" {
+		t.Fatalf("expected clean idle status after cancelled turn finishes, got %+v", liveAfterDone)
+	}
+
+	evMu.Lock()
+	afterIdleCount := len(liveEvents)
+	evMu.Unlock()
+
+	// Trailing updates while idle must also be suppressed.
+	drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Ghost thinking"})
+	drv.cb.OnContentDelta(key, "t1", "ghost delta")
+
+	evMu.Lock()
+	if len(liveEvents) != afterIdleCount {
+		t.Fatalf("expected no live updates while idle, got %+v", liveEvents[afterIdleCount:])
+	}
+	evMu.Unlock()
+
+	// A new turn clears any cancelling state and resumes normal streaming/activity delivery.
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-cancel", "/proj", PromptInput{Text: "next turn"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("second SendPrompt: %v", rpcErr)
+	}
+	drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "tool", Label: "New turn tool"})
+	drv.cb.OnContentDelta(key, "t2", "Fresh reply")
+
+	liveNext, _ := mgr.GetSessionLiveState(ctx, "agy", "s-cancel", "/proj", false)
+	if liveNext.Status != "running" || liveNext.StreamingMarkdown != "Fresh reply" {
+		t.Fatalf("expected second turn to stream normally, got %+v", liveNext)
+	}
+
+	// Trailing interaction request for a closed/unknown session must not resurrect a ghost session.
+	drv.cb.OnInteractionRequested(SessionKey{AgentType: "agy", SessionID: "s-closed"}, protocol.PendingInteraction{
+		InteractionID: "int-ghost",
+		Kind:          "approval",
+		Title:         "Ghost approval",
+	})
+	if _, exists := mgr.OverlaySummary("agy", "s-closed"); exists {
+		t.Fatalf("expected closed session not to be resurrected by trailing interaction")
+	}
+}

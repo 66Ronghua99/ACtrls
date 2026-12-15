@@ -151,7 +151,7 @@ func (d *ACPDriver) handleStderrLineForDir(dirKey, line string) {
 	}
 	var active []*acpSessionMeta
 	for _, meta := range d.sessions {
-		if meta != nil && meta.activeTurn && meta.appDataDir == dirKey {
+		if meta != nil && !meta.turnUpdateSuppressed() && meta.appDataDir == dirKey {
 			active = append(active, meta)
 		}
 	}
