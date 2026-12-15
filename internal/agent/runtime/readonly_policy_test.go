@@ -35,6 +35,9 @@ func TestIsReadOnlyAutoApprovedCommand(t *testing.T) {
 		`find internal/agent/taskhub -name "*.go"`,
 		`actrl --sock "/tmp/run.sock" --token-file "/tmp/run.tok" task progress --message "reviewing diff"`,
 		`actrl --sock "/tmp/run.sock" --token-file "/tmp/run.tok" task emit --type pr.merge --title "Merge PR" --field branch=actrl/dev/tsk-1`,
+		"actrl --sock \"/tmp/run.sock\" --token-file \"/tmp/run.tok\" task emit --type pr.merge --title \"Merge PR\" --body \"Line 1\n\nLine 2\"",
+		"actrl --sock '/tmp/run.sock' --token-file '/tmp/run.tok' task emit --type pr.merge --title 'Merge PR' --body 'Line 1\n\nLine 2'",
+		"actrl task progress --message \"Step 1 complete\nRunning tests\"",
 		`actrl --sock "/tmp/run.sock" --token-file "/tmp/run.tok" task complete --summary "LGTM"`,
 		`git status && go test ./...`,
 	}
@@ -61,6 +64,19 @@ func TestIsReadOnlyAutoApprovedCommand(t *testing.T) {
 		`git status; rm -rf .`,
 		`git status && rm -rf .`,
 		"git status\nrm -rf .",
+		"actrl task progress --message \"ok\"\nrm -rf .",
+		"actrl task progress --message 'ok'\nrm -rf .",
+		"git status\\\nrm -rf .",
+		"actrl task progress --message \"hi\n$(whoami)\"",
+		"actrl task progress --message \"hi\n`whoami`\"",
+		"actrl task progress --message \"hi\\\n$(whoami)\"",
+		"actrl task progress --message \"$\\\n(whoami)\"",
+		"actrl task progress --message \"hi\r\nbye\"",
+		"\rgit status",
+		"actrl task progress --message \"hi\x00bye\"",
+		"git status\x00",
+		"actrl task progress --message \"unclosed\nline",
+		"echo $'a\\'; rm -rf .'",
 		`echo $(whoami)`,
 		"echo `whoami`",
 		`go test -exec sh ./...`,
@@ -138,6 +154,16 @@ func TestACPDriverReadOnlyAutoPolicy(t *testing.T) {
 		t.Fatalf("expected allowlisted command auto-approved, got %+v", out)
 	}
 
+	// 2b. Multiline quoted actrl task emit mentioning question -> auto-approved.
+	out = callPerm(
+		"actrl task emit --type pr.merge --body \"Reviewed AskKindBotQuestion\n\nAll tests pass\"",
+		"execute",
+		map[string]any{"command": "actrl task emit --type pr.merge --body \"Reviewed AskKindBotQuestion\n\nAll tests pass\""},
+	)
+	if out["optionId"] != "allow_1" {
+		t.Fatalf("expected multiline quoted actrl task emit auto-approved, got %+v", out)
+	}
+
 	// 3. Write tool -> auto-rejected (does NOT block).
 	out = callPerm("write_file", "edit", map[string]any{"path": "main.go"})
 	if out["optionId"] != "reject_1" {
@@ -150,8 +176,8 @@ func TestACPDriverReadOnlyAutoPolicy(t *testing.T) {
 		t.Fatalf("expected git commit auto-rejected, got %+v", out)
 	}
 
-	if len(autoApproved) != 2 {
-		t.Fatalf("expected 2 OnAutoApproved callbacks, got %v", autoApproved)
+	if len(autoApproved) != 3 {
+		t.Fatalf("expected 3 OnAutoApproved callbacks, got %v", autoApproved)
 	}
 }
 

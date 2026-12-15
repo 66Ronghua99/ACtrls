@@ -1861,17 +1861,59 @@ func pickAutoRejectOption(opts []struct {
 }
 
 func isACPQuestionRequest(title, kind string, rawInput json.RawMessage) bool {
-	norm := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(title + " " + kind))
-	if strings.Contains(norm, "askquestion") ||
-		strings.Contains(norm, "askuser") ||
-		strings.Contains(norm, "requestuserinput") ||
-		strings.Contains(norm, "question") {
+	normKind := normalizeToolIdentifier(kind)
+	switch normKind {
+	case "execute", "edit", "read", "delete", "move", "search", "think", "fetch":
+		return false
+	}
+
+	var rawObj map[string]any
+	if len(rawInput) > 0 && json.Unmarshal(rawInput, &rawObj) == nil && rawObj != nil {
+		if hasNonEmptyACPQuestions(rawObj["questions"]) {
+			return true
+		}
+		if _, hasCmd := extractCommandFromRawMap(rawObj); hasCmd || hasFilePathRawInput(rawObj) {
+			return false
+		}
+		if q, ok := rawObj["question"].(string); ok && strings.TrimSpace(q) != "" {
+			return true
+		}
+	}
+
+	switch normKind {
+	case "askquestion", "askuserquestion", "askuser", "requestuserinput", "question", "ask":
 		return true
 	}
-	var m map[string]any
-	if len(rawInput) > 0 && json.Unmarshal(rawInput, &m) == nil {
-		if _, ok := m["questions"]; ok {
+
+	if normKind == "" || normKind == "other" {
+		switch normalizeToolIdentifier(title) {
+		case "askquestion", "askuserquestion", "askuser", "requestuserinput":
 			return true
+		}
+	}
+
+	return false
+}
+
+func hasNonEmptyACPQuestions(v any) bool {
+	switch tv := v.(type) {
+	case []any:
+		return len(tv) > 0
+	case map[string]any:
+		return len(tv) > 0
+	case string:
+		return strings.TrimSpace(tv) != ""
+	default:
+		return false
+	}
+}
+
+func hasFilePathRawInput(obj map[string]any) bool {
+	for _, k := range []string{"path", "Path", "file_path", "TargetFile", "AbsolutePath"} {
+		if v, ok := obj[k]; ok {
+			if s, okStr := v.(string); okStr && strings.TrimSpace(s) != "" {
+				return true
+			}
 		}
 	}
 	return false

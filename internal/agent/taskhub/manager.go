@@ -2660,6 +2660,7 @@ func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *Sco
 		}
 	}
 	fmt.Fprintf(&b, "- Ask Owner / escalate blocker: `%s task ask --prompt \"...\" --option \"Approve\" --option \"Reject\"`\n", prefix)
+	b.WriteString("- Never call built-in interactive question tools (`ask_question`, `ask_user_question`, `requestUserInput`); always use `actrl task ask` and stop the turn when Owner input is needed.\n")
 	fmt.Fprintf(&b, "- Complete task (REQUIRED when done): `%s task complete --summary \"...\" [--deliverable key=val]`\n", prefix)
 	return b.String()
 }
