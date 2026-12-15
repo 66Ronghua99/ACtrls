@@ -10,7 +10,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { BotGroupSummary, BotSummary } from "@actrls/protocol";
-import { STARTER_PACKS } from "./tasksUtils.js";
+import { botTrustBadgeClass, STARTER_PACKS } from "./tasksUtils.js";
 
 export interface ColdStartCardProps {
   targetScope: string;
@@ -28,24 +28,24 @@ export function ColdStartCard({
   onSignedAction,
 }: ColdStartCardProps) {
   return (
-    <div className="rounded-2xl border border-white/[0.08] bg-[#12151E] p-4 space-y-3">
+    <div className="rounded-2xl border border-line bg-surface p-4 space-y-3">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-            <Sparkles className="h-4 w-4 text-indigo-400" />
+          <div className="flex items-center gap-2 text-sm font-semibold text-fg">
+            <Sparkles className="h-4 w-4 text-accent-text" />
             <span>Initialize Bots ({targetScope ? targetScope.split("/").pop() : "Global"})</span>
           </div>
-          <p className="text-xs text-zinc-400 mt-1">
+          <p className="text-xs text-fg-muted mt-1">
             No bots configured in this scope yet. Pick a Starter Pack (defaults to{" "}
-            <code className="font-mono text-zinc-200">agy · gemini-4-neon · high</code>) or let any
+            <code className="font-mono text-code-fg bg-code-inline px-1 rounded">agy · gemini-4-neon · high</code>) or let any
             coding session generate custom bots via{" "}
-            <code className="font-mono text-zinc-200">actrl-bot-init</code>.
+            <code className="font-mono text-code-fg bg-code-inline px-1 rounded">actrl-bot-init</code>.
           </p>
         </div>
         <button
           type="button"
           onClick={onCopyInitPrompt}
-          className="h-7 shrink-0 rounded-lg border border-indigo-400/30 bg-indigo-500/15 hover:bg-indigo-500/25 px-2.5 text-[11px] font-medium text-indigo-200"
+          className="h-7 shrink-0 rounded-lg border border-accent-line bg-accent-subtle hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-text"
         >
           {copiedPrompt ? "Copied Skill Prompt!" : "Copy actrl-bot-init Prompt"}
         </button>
@@ -55,11 +55,11 @@ export function ColdStartCard({
         {STARTER_PACKS.map((p) => (
           <div
             key={p.id}
-            className="rounded-xl border border-white/[0.07] bg-[#0B0D12] p-3 flex flex-col justify-between gap-2"
+            className="rounded-xl border border-line-subtle bg-surface-subtle p-3 flex flex-col justify-between gap-2"
           >
             <div>
-              <div className="text-xs font-semibold text-zinc-100">{p.title}</div>
-              <p className="text-[11px] text-zinc-400 mt-0.5">{p.desc}</p>
+              <div className="text-xs font-semibold text-fg">{p.title}</div>
+              <p className="text-[11px] text-fg-muted mt-0.5">{p.desc}</p>
             </div>
             <button
               type="button"
@@ -71,7 +71,7 @@ export function ColdStartCard({
                   auto_trust: true,
                 })
               }
-              className="h-7 w-full rounded-lg border border-white/[0.1] bg-white/[0.05] hover:bg-indigo-600 hover:border-indigo-500 text-xs font-medium text-zinc-100 transition disabled:opacity-50"
+              className="h-7 w-full rounded-lg border border-line bg-elevated hover:bg-accent hover:border-accent hover:text-accent-fg text-xs font-medium text-fg transition disabled:opacity-50"
             >
               Initialize & Trust {p.id}
             </button>
@@ -98,20 +98,20 @@ export function BotCard({
   onSignedAction,
 }: BotCardProps) {
   return (
-    <div className="rounded-xl border border-white/[0.07] bg-[#13161F] p-3 flex flex-col gap-2">
+    <div className="rounded-xl border border-line-subtle bg-surface p-3 flex flex-col gap-2">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
-            <Bot className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
-            <span className="text-xs font-semibold text-zinc-100">{b.name}</span>
-            <span className="font-mono text-[10.5px] text-zinc-500">({b.id})</span>
+            <Bot className="h-3.5 w-3.5 text-accent-text shrink-0" />
+            <span className="text-xs font-semibold text-fg">{b.name}</span>
+            <span className="font-mono text-[10.5px] text-fg-muted">({b.id})</span>
             {showScopeBadge && (
-              <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-300">
+              <span className="rounded border border-line-subtle bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
                 {b.scope_root ? b.project_name : "Global"}
               </span>
             )}
           </div>
-          {b.description && <p className="text-[11px] text-zinc-400 mt-0.5">{b.description}</p>}
+          {b.description && <p className="text-[11px] text-fg-muted mt-0.5">{b.description}</p>}
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -119,7 +119,7 @@ export function BotCard({
             type="button"
             onClick={() => onOpenMemory({ scopeRoot: b.scope_root, botId: b.id })}
             title="View/Edit MEMORY.md"
-            className="h-6 inline-flex items-center gap-1 rounded border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08] px-2 text-[10.5px] text-zinc-300"
+            className="h-6 inline-flex items-center gap-1 rounded border border-line bg-surface-subtle hover:bg-hover px-2 text-[10.5px] text-fg-secondary"
           >
             <BookOpen className="h-3 w-3" />
             <span>Memory</span>
@@ -137,7 +137,7 @@ export function BotCard({
                   enabled: true,
                 })
               }
-              className="h-6 inline-flex items-center gap-1 rounded bg-amber-600 hover:bg-amber-500 px-2 text-[10.5px] font-medium text-white disabled:opacity-50"
+              className="h-6 inline-flex items-center gap-1 rounded bg-warning-solid hover:opacity-90 px-2 text-[10.5px] font-medium text-accent-fg disabled:opacity-50"
             >
               <ShieldCheck className="h-3 w-3" />
               <span>{b.trust_status === "modified" ? "Re-Trust" : "Trust"}</span>
@@ -153,11 +153,10 @@ export function BotCard({
                   enabled: !b.enabled,
                 })
               }
-              className={`h-6 rounded border px-2 text-[10.5px] font-medium transition ${
+              className={`h-6 rounded border px-2 text-[10.5px] font-medium transition ${botTrustBadgeClass(
+                b.trust_status,
                 b.enabled
-                  ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                  : "border-white/[0.1] bg-white/[0.04] text-zinc-400 hover:text-zinc-200"
-              }`}
+              )}`}
             >
               {b.enabled ? "Enabled" : "Paused"}
             </button>
@@ -165,28 +164,28 @@ export function BotCard({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-zinc-400">
-        <span className="rounded bg-white/[0.04] px-1.5 py-0.5 font-mono text-zinc-300">
+      <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-fg-muted">
+        <span className="rounded bg-elevated px-1.5 py-0.5 font-mono text-fg-secondary">
           {b.runtime.cli}
           {b.runtime.model ? ` · ${b.runtime.model}` : ""}
           {b.runtime.effort ? ` (${b.runtime.effort})` : ""}
         </span>
-        <span className="rounded bg-white/[0.04] px-1.5 py-0.5">ws: {b.workspace.mode}</span>
-        <span className="rounded bg-white/[0.04] px-1.5 py-0.5">
+        <span className="rounded bg-elevated px-1.5 py-0.5 text-fg-secondary">ws: {b.workspace.mode}</span>
+        <span className="rounded bg-elevated px-1.5 py-0.5 text-fg-secondary">
           runs: {b.active_runs}/{b.max_concurrency}
         </span>
         {b.accepts.length > 0 && (
-          <span className="rounded bg-indigo-500/10 border border-indigo-500/20 px-1.5 py-0.5 font-mono text-indigo-300">
+          <span className="rounded bg-accent-subtle border border-accent-line px-1.5 py-0.5 font-mono text-accent-text">
             in: {b.accepts.join(", ")}
           </span>
         )}
         {b.emits.length > 0 && (
-          <span className="rounded bg-violet-500/10 border border-violet-500/20 px-1.5 py-0.5 font-mono text-violet-300">
+          <span className="rounded bg-info-subtle border border-info-line px-1.5 py-0.5 font-mono text-info">
             out: {b.emits.join(", ")}
           </span>
         )}
         {b.triggers && b.triggers.length > 0 && (
-          <span className="inline-flex items-center gap-1 rounded bg-sky-500/10 border border-sky-500/20 px-1.5 py-0.5 font-mono text-sky-300">
+          <span className="inline-flex items-center gap-1 rounded bg-info-subtle border border-info-line px-1.5 py-0.5 font-mono text-info">
             <Clock className="h-2.5 w-2.5" />
             {b.triggers.map((tr) => tr.schedule).join(", ")}
           </span>
@@ -194,7 +193,7 @@ export function BotCard({
       </div>
 
       {b.validation_error && (
-        <div className="text-[11px] text-rose-300 bg-rose-950/30 border border-rose-500/20 rounded px-2 py-1">
+        <div className="text-[11px] text-danger bg-danger-subtle border border-danger-line rounded px-2 py-1">
           {b.validation_error}
         </div>
       )}
@@ -220,13 +219,13 @@ export function BotGroupCard({
   onSignedAction,
 }: BotGroupCardProps) {
   return (
-    <div className="rounded-2xl border border-white/[0.08] bg-[#10131C] p-3.5 space-y-3">
+    <div className="rounded-2xl border border-line bg-surface p-3.5 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Layers className="h-4 w-4 text-indigo-400" />
-          <span className="text-xs font-semibold text-zinc-100">{g.name}</span>
+          <Layers className="h-4 w-4 text-accent-text" />
+          <span className="text-xs font-semibold text-fg">{g.name}</span>
           {g.has_cycle && (
-            <span className="rounded bg-amber-500/15 border border-amber-500/25 px-1.5 py-0.5 text-[10px] text-amber-300">
+            <span className="rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] text-warning">
               cyclic (hop-bounded)
             </span>
           )}
@@ -240,7 +239,7 @@ export function BotGroupCard({
                 taskType: g.entry_types[0],
               })
             }
-            className="h-6 inline-flex items-center gap-1 rounded-md bg-indigo-600 hover:bg-indigo-500 px-2.5 text-[11px] font-medium text-white"
+            className="h-6 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2.5 text-[11px] font-medium text-accent-fg"
           >
             <Plus className="h-3 w-3" />
             <span>Dispatch {g.entry_types[0]}</span>
@@ -250,32 +249,32 @@ export function BotGroupCard({
 
       {/* Phase 2 Visual I/O Flow Diagram */}
       {g.edges.length > 0 && (
-        <div className="rounded-xl border border-white/[0.06] bg-[#0A0C10] p-2.5 overflow-x-auto">
-          <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-1.5">
+        <div className="rounded-xl border border-line-subtle bg-surface-subtle p-2.5 overflow-x-auto">
+          <div className="text-[10px] uppercase tracking-wider text-fg-muted mb-1.5">
             I/O Flow Graph (accepts → emits)
           </div>
           <div className="flex flex-wrap items-center gap-2 text-[11px]">
             {g.edges.map((edge, idx) => (
               <div
                 key={`${edge.from_bot_id}-${edge.task_type}-${edge.to_bot_id}-${idx}`}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.07] bg-[#13161F] px-2 py-1"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line-subtle bg-surface px-2 py-1"
               >
-                <span className="font-mono text-zinc-300">
+                <span className="font-mono text-fg-secondary">
                   {edge.from_bot_id ? `[${edge.from_bot_id}]` : "Entry"}
                 </span>
-                <ArrowRight className="h-3 w-3 text-zinc-500" />
-                <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-300">
+                <ArrowRight className="h-3 w-3 text-fg-faint" />
+                <span className="rounded bg-accent-subtle px-1.5 py-0.5 font-mono text-[10.5px] text-accent-text">
                   {edge.task_type}
                 </span>
                 {edge.to_bot_id && (
                   <>
-                    <ArrowRight className="h-3 w-3 text-zinc-500" />
+                    <ArrowRight className="h-3 w-3 text-fg-faint" />
                     {edge.to_bot_id === "human" ? (
-                      <span className="rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 font-mono text-[10.5px] text-amber-300">
+                      <span className="rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 font-mono text-[10.5px] text-warning">
                         Human
                       </span>
                     ) : (
-                      <span className="font-mono text-emerald-300">[{edge.to_bot_id}]</span>
+                      <span className="font-mono text-success">[{edge.to_bot_id}]</span>
                     )}
                   </>
                 )}

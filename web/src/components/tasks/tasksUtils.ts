@@ -158,3 +158,73 @@ export function formatDuration(sec: number): string {
   if (sec < 60) return `${Math.round(sec)}s`;
   return `${(sec / 60).toFixed(1)}m`;
 }
+
+export type WaitingReasonKind = "lock" | "deps" | "group" | "other";
+
+export function statusBadgeClass(status: string): string {
+  switch (status) {
+    case "completed":
+      return "bg-success-subtle text-success border-success-line";
+    case "running":
+    case "gate_checking":
+      return "bg-info-subtle text-info border-info-line";
+    case "ready":
+    case "queued":
+      return "bg-accent-subtle text-accent-text border-accent-line";
+    case "staged":
+      return "bg-elevated text-fg-secondary border-line";
+    case "needs_you":
+    case "waiting_human":
+    case "pending_approval":
+      return "bg-warning-subtle text-warning border-warning-line";
+    case "failed":
+      return "bg-danger-subtle text-danger border-danger-line";
+    case "cancelled":
+      return "bg-elevated text-fg-muted border-line";
+    default:
+      return "bg-elevated text-fg-secondary border-line";
+  }
+}
+
+export function taskGroupStatusBadgeClass(status: string): string {
+  switch (status) {
+    case "active":
+      return "bg-success-subtle text-success border-success-line";
+    case "paused":
+    case "pending_approval":
+      return "bg-warning-subtle text-warning border-warning-line";
+    case "draft":
+      return "bg-accent-subtle text-accent-text border-accent-line";
+    case "archived":
+      return "bg-elevated text-fg-muted border-line";
+    default:
+      return "bg-elevated text-fg-secondary border-line";
+  }
+}
+
+export function waitingReasonBadgeClass(kind: WaitingReasonKind): string {
+  switch (kind) {
+    case "lock":
+      return "bg-warning-subtle text-warning border-warning-line";
+    case "deps":
+      return "bg-accent-subtle text-accent-text border-accent-line";
+    case "group":
+      return "bg-info-subtle text-info border-info-line";
+    default:
+      return "bg-elevated text-fg-secondary border-line";
+  }
+}
+
+export function botTrustBadgeClass(trustStatus: string, enabled?: boolean): string {
+  switch (trustStatus) {
+    case "trusted":
+      return enabled === false
+        ? "border-line bg-elevated text-fg-muted hover:text-fg-secondary hover:bg-hover"
+        : "border-success-line bg-success-subtle text-success hover:opacity-90";
+    case "modified":
+    case "untrusted":
+      return "border-warning-line bg-warning-subtle text-warning";
+    default:
+      return "border-line bg-elevated text-fg-muted";
+  }
+}
