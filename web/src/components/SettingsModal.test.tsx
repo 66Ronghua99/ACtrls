@@ -4,12 +4,16 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ActionHubSelfUpdate,
   ActionSelfUpdate,
+  ActionSetHubNetworkConfig,
+  ActionSetMachineNetworkConfig,
+  canonicalWriteBytes,
   EventFleetUpdateProgress,
   VaultKeyManager,
   type ACtrlsClient,
   type AgentSkillsTargetStatus,
   type FleetUpdateSnapshot,
   type MachineInfo,
+  type NetworkAccelConfigView,
   type SessionSummary,
   type SystemUpdatesResponse,
 } from "@actrls/protocol";
@@ -17,12 +21,15 @@ import { defaultSelectedAgents } from "./MachineSkillsSection.js";
 import { SettingsModal } from "./SettingsModal.js";
 import {
   buildSignedFleetUpdateRequest,
+  buildSignedSetHubNetworkConfig,
+  buildSignedSetMachineNetworkConfig,
   countActiveSessions,
   defaultFleetSelection,
   extractFleetUpdateSnapshot,
   groupReleaseCommits,
   hasFleetUpdateAvailable,
   mergeRolloutSnapshot,
+  validateNetworkAccelForm,
   versionMatchesTarget,
 } from "../utils/systemUpdates.js";
 
@@ -180,6 +187,16 @@ function makeClient() {
     getSystemVersion: vi.fn().mockResolvedValue({ version: "v0.2.0", channel: "release", os: "linux", arch: "amd64", eligible: true }),
     startFleetUpdate: vi.fn(),
     getFleetUpdateStatus: vi.fn().mockResolvedValue(null),
+    getHubNetworkConfig: vi.fn().mockResolvedValue({ mode: "direct", effective_source: "default" }),
+    setHubNetworkConfig: vi.fn().mockResolvedValue({ mode: "direct", effective_source: "store" }),
+    getMachineNetworkConfig: vi.fn().mockResolvedValue({
+      type: "rpc_response",
+      payload: { mode: "direct", effective_source: "default" },
+    }),
+    setMachineNetworkConfig: vi.fn().mockResolvedValue({
+      type: "rpc_response",
+      payload: { mode: "direct", effective_source: "config" },
+    }),
     checkHealthz: vi.fn().mockResolvedValue(true),
     subscribeEvent: vi.fn(() => () => {}),
   } as unknown as ACtrlsClient & {
@@ -830,5 +847,395 @@ describe("System updates orchestration & Ed25519 signing helpers", () => {
     expect(mergeRolloutSnapshot(sameSecRollout1, rollout2Running, "start")).toEqual(rollout2Running);
     expect(mergeRolloutSnapshot(sameSecRollout1, rollout2Running, "ws")).toEqual(rollout2Running);
     expect(mergeRolloutSnapshot(rollout2Running, sameSecRollout1, "poll")).toEqual(rollout2Running);
+  });
+});
+
+// Cross-check vector matching Go internal/crypto/ed25519.go
+// DeriveOwnerKeyFromPassphrase("my-strong-vault-pass", []byte("0123456789abcdef"))
+const GO_VECTOR_PASSPHRASE = "my-strong-vault-pass";
+const GO_VECTOR_SALT_B64 = btoa("0123456789abcdef");
+const GO_VECTOR_PUBKEY_B64 = "m+x3JYxPkCxzjbEz9/W4fOzSN+Py1Us8LxkvwFiaNfM=";
+
+function base64ToUint8Array(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(b64);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+describe("Network acceleration validation, Ed25519 signing, and SettingsModal SSR", () => {
+  it("signs set_hub_network_config envelopes with machine_id='hub' verifiable via Web Crypto Ed25519", async () => {
+    const lockedVault = new VaultKeyManager();
+    await expect(
+      buildSignedSetHubNetworkConfig(lockedVault, {
+        mode: "mirror",
+        mirror_url: "https://gh-proxy.example.com",
+      })
+    ).rejects.toThrow("Vault signing key is locked");
+
+    const unlockedVault = new VaultKeyManager();
+    await unlockedVault.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+
+    const env = await buildSignedSetHubNetworkConfig(unlockedVault, {
+      mode: "mirror",
+      mirror_url: "  https://gh-proxy.example.com/prefix  ",
+    });
+
+    expect(env.machine_id).toBe("hub");
+    expect(env.action).toBe(ActionSetHubNetworkConfig);
+    expect(env.payload).toEqual({
+      mode: "mirror",
+      mirror_url: "https://gh-proxy.example.com/prefix",
+    });
+    expect(env.owner_sig.length).toBeGreaterThan(20);
+
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    const { owner_sig, ...unsigned } = env;
+    const verified = await crypto.subtle.verify(
+      { name: "Ed25519" },
+      pubKey,
+      base64ToUint8Array(owner_sig),
+      new Uint8Array(canonicalWriteBytes(unsigned))
+    );
+    expect(verified).toBe(true);
+  });
+
+  it("signs set_machine_network_config envelopes including apply_to_runtimes, no_proxy, and preserve_proxy_credentials", async () => {
+    const unlockedVault = new VaultKeyManager();
+    await unlockedVault.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+
+    const env = await buildSignedSetMachineNetworkConfig(unlockedVault, "m-mac", {
+      mode: "proxy",
+      proxy_url: "http://alice:***@127.0.0.1:17890",
+      preserve_proxy_credentials: true,
+      no_proxy: "localhost,127.0.0.1,.corp.internal",
+      apply_to_runtimes: true,
+    });
+
+    expect(env.machine_id).toBe("m-mac");
+    expect(env.action).toBe(ActionSetMachineNetworkConfig);
+    expect(env.payload).toEqual({
+      mode: "proxy",
+      proxy_url: "http://alice:***@127.0.0.1:17890",
+      preserve_proxy_credentials: true,
+      no_proxy: "localhost,127.0.0.1,.corp.internal",
+      apply_to_runtimes: true,
+    });
+
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    const { owner_sig, ...unsigned } = env;
+    const verified = await crypto.subtle.verify(
+      { name: "Ed25519" },
+      pubKey,
+      base64ToUint8Array(owner_sig),
+      new Uint8Array(canonicalWriteBytes(unsigned))
+    );
+    expect(verified).toBe(true);
+
+    await expect(
+      buildSignedSetMachineNetworkConfig(unlockedVault, "   ", {
+        mode: "direct",
+        apply_to_runtimes: false,
+      })
+    ).rejects.toThrow("Machine ID is required");
+  });
+
+  it("validates direct, proxy, and mirror network acceleration inputs accurately", () => {
+    // Valid direct
+    expect(
+      validateNetworkAccelForm({ mode: "direct", proxyUrl: "", mirrorUrl: "" })
+    ).toBeNull();
+
+    // Valid proxy schemes
+    for (const proxyUrl of [
+      "http://127.0.0.1:17890",
+      "https://proxy.example.com:8443",
+      "socks5://127.0.0.1:1080",
+      "socks5h://user:pass@127.0.0.1:1080",
+      "socks5://[::1]:1080",
+    ]) {
+      expect(
+        validateNetworkAccelForm({ mode: "proxy", proxyUrl, mirrorUrl: "" })
+      ).toBeNull();
+    }
+
+    // Preserved credentials bypass proxy URL scheme/empty check
+    expect(
+      validateNetworkAccelForm({
+        mode: "proxy",
+        proxyUrl: "http://alice:***@127.0.0.1:17890",
+        mirrorUrl: "",
+        preserveProxyCredentials: true,
+      })
+    ).toBeNull();
+    expect(
+      validateNetworkAccelForm({
+        mode: "proxy",
+        proxyUrl: "",
+        mirrorUrl: "",
+        preserveProxyCredentials: true,
+      })
+    ).toBeNull();
+
+    // Invalid proxy inputs
+    expect(
+      validateNetworkAccelForm({ mode: "proxy", proxyUrl: "", mirrorUrl: "" })
+    ).toMatch(/required/i);
+    expect(
+      validateNetworkAccelForm({ mode: "proxy", proxyUrl: "ftp://127.0.0.1:21", mirrorUrl: "" })
+    ).toMatch(/http:\/\/, https:\/\/, socks5:\/\/, or socks5h:\/\//i);
+    expect(
+      validateNetworkAccelForm({ mode: "proxy", proxyUrl: "http://127.0.0.1:7890?a=1", mirrorUrl: "" })
+    ).toMatch(/query string or fragment/i);
+    expect(
+      validateNetworkAccelForm({ mode: "proxy", proxyUrl: "http://127.0.0.1:", mirrorUrl: "" })
+    ).toMatch(/host and port/i);
+    expect(
+      validateNetworkAccelForm({ mode: "proxy", proxyUrl: "socks5://", mirrorUrl: "" })
+    ).toMatch(/host/i);
+    expect(
+      validateNetworkAccelForm({
+        mode: "proxy",
+        proxyUrl: "http://127.0.0.1:7890\n",
+        mirrorUrl: "",
+        preserveProxyCredentials: true,
+      })
+    ).toMatch(/control characters/i);
+
+    // Valid mirror URLs
+    expect(
+      validateNetworkAccelForm({
+        mode: "mirror",
+        proxyUrl: "",
+        mirrorUrl: "https://gh-proxy.example.com",
+      })
+    ).toBeNull();
+    expect(
+      validateNetworkAccelForm({
+        mode: "mirror",
+        proxyUrl: "",
+        mirrorUrl: "https://gh-proxy.example.com/github/",
+      })
+    ).toBeNull();
+
+    // Invalid mirror URLs (non-HTTPS, userinfo, query, fragment, traversal)
+    expect(
+      validateNetworkAccelForm({
+        mode: "mirror",
+        proxyUrl: "",
+        mirrorUrl: "http://gh-proxy.example.com",
+      })
+    ).toMatch(/https:\/\//i);
+    expect(
+      validateNetworkAccelForm({
+        mode: "mirror",
+        proxyUrl: "",
+        mirrorUrl: "https://user:pass@gh-proxy.example.com",
+      })
+    ).toMatch(/userinfo|credentials/i);
+    expect(
+      validateNetworkAccelForm({
+        mode: "mirror",
+        proxyUrl: "",
+        mirrorUrl: "https://@gh-proxy.example.com",
+      })
+    ).toMatch(/userinfo|credentials/i);
+    expect(
+      validateNetworkAccelForm({
+        mode: "mirror",
+        proxyUrl: "",
+        mirrorUrl: "https://gh-proxy.example.com/?x=1",
+      })
+    ).toMatch(/query string or fragment/i);
+    expect(
+      validateNetworkAccelForm({
+        mode: "mirror",
+        proxyUrl: "",
+        mirrorUrl: "https://gh-proxy.example.com/#section",
+      })
+    ).toMatch(/query string or fragment/i);
+    expect(
+      validateNetworkAccelForm({
+        mode: "mirror",
+        proxyUrl: "",
+        mirrorUrl: "https://gh-proxy.example.com/a/../b",
+      })
+    ).toMatch(/path traversal/i);
+  });
+
+  it("renders machine Network Acceleration card in machine_skills with credential preservation, apply_to_runtimes, Hub-bypass note, and readonly/offline/locked guards", () => {
+    const proxyConfig: NetworkAccelConfigView = {
+      mode: "proxy",
+      proxy_url: "http://alice:***@127.0.0.1:17890",
+      has_proxy_credentials: true,
+      no_proxy: "localhost,.corp.local",
+      apply_to_runtimes: true,
+      effective_source: "config",
+    };
+
+    const html = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault(true)}
+        machines={[mockMachine]}
+        activeMachine={mockMachine}
+        sessions={[]}
+        initialSection="machine_skills"
+        initialMachineNetworkConfig={proxyConfig}
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+
+    expect(html).toContain('data-testid="machine-network-accel-card"');
+    expect(html).toContain("http://alice:***@127.0.0.1:17890");
+    expect(html).toContain("Saved credentials preserved");
+    expect(html).toContain("Apply proxy to spawned CLI runtimes");
+    expect(html).toContain("localhost,.corp.local");
+    expect(html).toContain(
+      "Loopback (127.0.0.1, localhost, ::1) and Hub address are always bypassed"
+    );
+    expect(html).toContain("Save Network Config");
+    expect(html).toContain('data-testid="machine-network-source-badge"');
+
+    // Locked Vault prompt
+    const lockedHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault(false)}
+        machines={[mockMachine]}
+        activeMachine={mockMachine}
+        sessions={[]}
+        initialSection="machine_skills"
+        initialMachineNetworkConfig={proxyConfig}
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(lockedHtml).toContain("Unlock Vault to Save");
+
+    // Read-only machine disables Save
+    const readonlyMachine: MachineInfo = { ...mockMachine, mode: "readonly" };
+    const readonlyHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault(true)}
+        machines={[readonlyMachine]}
+        activeMachine={readonlyMachine}
+        sessions={[]}
+        initialSection="machine_skills"
+        initialMachineNetworkConfig={proxyConfig}
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(readonlyHtml).toContain("Machine is in read-only mode.");
+    expect(readonlyHtml).toMatch(/<button[^>]*disabled=""[^>]*>[^<]*<svg[\s\S]*?Save Network Config/);
+
+    // Offline machine disables Save and displays offline notice
+    const offlineMachine: MachineInfo = { ...mockMachine, online: false };
+    const offlineHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault(true)}
+        machines={[offlineMachine]}
+        activeMachine={offlineMachine}
+        sessions={[]}
+        initialSection="machine_skills"
+        initialMachineNetworkConfig={proxyConfig}
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(offlineHtml).toContain("MacBook Pro is offline.");
+    expect(offlineHtml).toMatch(/<button[^>]*disabled=""[^>]*>[^<]*<svg[\s\S]*?Save Network Config/);
+  });
+
+  it("renders Hub Update Acceleration card and machine selector in system_updates section", () => {
+    const secondMachine: MachineInfo = {
+      ...mockMachine,
+      machine_id: "m-linux",
+      name: "Linux Build Box",
+      os: "linux",
+      arch: "amd64",
+      mode: "readonly",
+      online: true,
+    };
+    const offlineMachine: MachineInfo = {
+      ...mockMachine,
+      machine_id: "m-off",
+      name: "Offline Box",
+      online: false,
+    };
+
+    const hubMirrorConfig: NetworkAccelConfigView = {
+      mode: "mirror",
+      mirror_url: "https://gh-proxy.example.com",
+      effective_source: "store",
+    };
+    const macProxyConfig: NetworkAccelConfigView = {
+      mode: "proxy",
+      proxy_url: "socks5://127.0.0.1:1080",
+      apply_to_runtimes: true,
+      effective_source: "config",
+    };
+
+    const html = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault(true)}
+        machines={[offlineMachine, mockMachine, secondMachine]}
+        activeMachine={mockMachine}
+        sessions={[]}
+        initialSection="system_updates"
+        initialReleaseData={releaseResponse}
+        initialHubNetworkConfig={hubMirrorConfig}
+        initialMachineNetworkConfigs={{ "m-mac": macProxyConfig }}
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+
+    expect(html).toContain('data-testid="update-acceleration-section"');
+    expect(html).toContain("Update Acceleration — Hub &amp; Machines");
+    expect(html).toContain('data-testid="hub-network-accel-card"');
+    expect(html).toContain("https://gh-proxy.example.com");
+    expect(html).toContain("SHA-256 checksum verification");
+    expect(html).toContain('data-testid="hub-network-source-badge"');
+    expect(html).toContain("store");
+    expect(html).toContain('aria-label="Select machine for network acceleration"');
+    expect(html).toContain("MacBook Pro (online)");
+    expect(html).toContain("Linux Build Box (read-only)");
+    expect(html).toContain("Offline Box (offline)");
+    // Online machine prioritized as default selection, hydrating its initial proxy config
+    expect(html).toContain("Machine Acceleration — MacBook Pro");
+    expect(html).toContain("socks5://127.0.0.1:1080");
   });
 });

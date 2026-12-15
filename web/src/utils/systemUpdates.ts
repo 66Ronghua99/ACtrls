@@ -1,14 +1,20 @@
 import {
   ActionHubSelfUpdate,
   ActionSelfUpdate,
+  ActionSetHubNetworkConfig,
+  ActionSetMachineNetworkConfig,
   EventFleetUpdateProgress,
   type FleetMachineCommand,
   type FleetNodeProgress,
   type FleetUpdateRequest,
   type FleetUpdateSnapshot,
+  type NetworkAccelMode,
   type ReleaseCommit,
   type SelfUpdateRequest,
   type SessionSummary,
+  type SetHubNetworkConfigPayload,
+  type SetMachineNetworkConfigPayload,
+  type SignedWriteEnvelope,
   type SystemUpdatesResponse,
   type SystemVersionResponse,
   type UpdateManifest,
@@ -32,6 +38,10 @@ export interface FleetSelection {
 
 const COMMIT_PREFIX_RE = /^([a-z]+)(?:\([^)]+\))?!?:/i;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const PROXY_SCHEME_RE = /^(https?|socks5h?):\/\//i;
+const MIRROR_SCHEME_RE = /^https:\/\//i;
+const ALLOWED_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:"]);
+const MAX_NO_PROXY_LENGTH = 2048;
 
 export function isValidExternalHttpUrl(raw: string | undefined): boolean {
   const trimmed = raw?.trim() ?? "";
@@ -375,4 +385,239 @@ export async function buildSignedFleetUpdateRequest(params: {
     ...(hubCommand ? { hub_command: hubCommand } : {}),
     ...(machineCommands.length > 0 ? { machine_commands: machineCommands } : {}),
   };
+}
+
+function splitUrlAuthorityAndPath(raw: string): { authority: string; path: string } {
+  const schemeSep = raw.indexOf("://");
+  const rest = schemeSep >= 0 ? raw.slice(schemeSep + 3) : raw;
+  let end = rest.length;
+  for (const sep of ["/", "?", "#"]) {
+    const idx = rest.indexOf(sep);
+    if (idx >= 0 && idx < end) {
+      end = idx;
+    }
+  }
+  return {
+    authority: rest.slice(0, end),
+    path: rest.slice(end),
+  };
+}
+
+function hasEmptyPortSuffix(hostPart: string): boolean {
+  return !hostPart.endsWith("]") && hostPart.endsWith(":");
+}
+
+function hasPathTraversalSegment(rawPath: string): boolean {
+  if (!rawPath) return false;
+  for (const segment of rawPath.split("/")) {
+    if (!segment) continue;
+    if (segment === "..") return true;
+    try {
+      if (decodeURIComponent(segment) === "..") return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidPortString(portStr: string): boolean {
+  if (!portStr) return true;
+  if (!/^\d+$/.test(portStr)) return false;
+  const num = Number(portStr);
+  return Number.isInteger(num) && num >= 1 && num <= 65535;
+}
+
+export interface NetworkAccelFormInput {
+  mode: NetworkAccelMode;
+  proxyUrl: string;
+  mirrorUrl: string;
+  preserveProxyCredentials?: boolean;
+  noProxy?: string;
+}
+
+export function validateNetworkAccelForm(input: NetworkAccelFormInput): string | null {
+  const { mode, proxyUrl, mirrorUrl, preserveProxyCredentials = false, noProxy } = input;
+
+  if (mode !== "direct" && mode !== "proxy" && mode !== "mirror") {
+    return `Unsupported network acceleration mode: ${String(mode)}`;
+  }
+
+  if (noProxy !== undefined) {
+    if (CONTROL_CHAR_RE.test(noProxy)) {
+      return "No Proxy list must not contain control characters";
+    }
+    if (noProxy.length > MAX_NO_PROXY_LENGTH) {
+      return `No Proxy list exceeds maximum length of ${MAX_NO_PROXY_LENGTH} characters`;
+    }
+  }
+
+  if (mode === "direct") {
+    return null;
+  }
+
+  if (mode === "proxy") {
+    if (CONTROL_CHAR_RE.test(proxyUrl)) {
+      return "Proxy URL must not contain control characters";
+    }
+    if (preserveProxyCredentials) {
+      return null;
+    }
+    const trimmed = proxyUrl.trim();
+    if (!trimmed) {
+      return "Proxy URL is required when Proxy mode is selected";
+    }
+    if (!PROXY_SCHEME_RE.test(trimmed)) {
+      return "Proxy URL must start with http://, https://, socks5://, or socks5h://";
+    }
+    if (trimmed.includes("?") || trimmed.includes("#")) {
+      return "Proxy URL must not contain a query string or fragment";
+    }
+    const { authority } = splitUrlAuthorityAndPath(trimmed);
+    const atIdx = authority.lastIndexOf("@");
+    const hostPart = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+    if (!hostPart || hasEmptyPortSuffix(hostPart)) {
+      return "Proxy URL must include a valid host and port";
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return "Invalid proxy URL";
+    }
+    if (!ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
+      return "Proxy URL must start with http://, https://, socks5://, or socks5h://";
+    }
+    if (!parsed.hostname.trim()) {
+      return "Proxy URL must include a non-empty hostname";
+    }
+    if (parsed.search || parsed.hash) {
+      return "Proxy URL must not contain a query string or fragment";
+    }
+    if (!isValidPortString(parsed.port)) {
+      return "Proxy URL port must be between 1 and 65535";
+    }
+    return null;
+  }
+
+  // mode === "mirror"
+  if (CONTROL_CHAR_RE.test(mirrorUrl)) {
+    return "Mirror URL must not contain control characters";
+  }
+  const trimmed = mirrorUrl.trim();
+  if (!trimmed) {
+    return "Mirror URL is required when Mirror mode is selected";
+  }
+  if (!MIRROR_SCHEME_RE.test(trimmed)) {
+    return "Mirror URL must use https://";
+  }
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    return "Mirror URL must not contain a query string or fragment";
+  }
+  const { authority, path } = splitUrlAuthorityAndPath(trimmed);
+  if (authority.includes("@")) {
+    return "Mirror URL must not contain credentials (userinfo)";
+  }
+  if (!authority || hasEmptyPortSuffix(authority)) {
+    return "Mirror URL must include a valid host and port";
+  }
+  if (hasPathTraversalSegment(path)) {
+    return "Mirror URL must not contain path traversal segments";
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "Invalid mirror URL";
+  }
+  if (parsed.protocol.toLowerCase() !== "https:") {
+    return "Mirror URL must use https://";
+  }
+  if (parsed.username || parsed.password) {
+    return "Mirror URL must not contain credentials (userinfo)";
+  }
+  if (parsed.search || parsed.hash) {
+    return "Mirror URL must not contain a query string or fragment";
+  }
+  if (!parsed.hostname.trim()) {
+    return "Mirror URL must include a non-empty hostname";
+  }
+  if (!isValidPortString(parsed.port)) {
+    return "Mirror URL port must be between 1 and 65535";
+  }
+  return null;
+}
+
+export async function buildSignedSetHubNetworkConfig(
+  vault: VaultKeyManager,
+  payload: SetHubNetworkConfigPayload
+): Promise<SignedWriteEnvelope<SetHubNetworkConfigPayload>> {
+  if (!vault.isUnlocked()) {
+    throw new Error("Vault signing key is locked");
+  }
+
+  const proxyUrl = payload.proxy_url?.trim() ?? "";
+  const mirrorUrl = payload.mirror_url?.trim() ?? "";
+  const preserveCreds = Boolean(payload.preserve_proxy_credentials);
+
+  const validationError = validateNetworkAccelForm({
+    mode: payload.mode,
+    proxyUrl,
+    mirrorUrl,
+    preserveProxyCredentials: preserveCreds,
+  });
+  if (validationError) {
+    throw new Error(validationError);
+  }
+
+  const normalized: SetHubNetworkConfigPayload = {
+    mode: payload.mode,
+    ...(proxyUrl ? { proxy_url: proxyUrl } : {}),
+    ...(preserveCreds ? { preserve_proxy_credentials: true } : {}),
+    ...(mirrorUrl ? { mirror_url: mirrorUrl } : {}),
+  };
+
+  return vault.signWriteEnvelope("hub", ActionSetHubNetworkConfig, normalized);
+}
+
+export async function buildSignedSetMachineNetworkConfig(
+  vault: VaultKeyManager,
+  machineId: string,
+  payload: SetMachineNetworkConfigPayload
+): Promise<SignedWriteEnvelope<SetMachineNetworkConfigPayload>> {
+  if (!vault.isUnlocked()) {
+    throw new Error("Vault signing key is locked");
+  }
+
+  const trimmedMachineId = machineId.trim();
+  if (!trimmedMachineId) {
+    throw new Error("Machine ID is required");
+  }
+
+  const proxyUrl = payload.proxy_url?.trim() ?? "";
+  const mirrorUrl = payload.mirror_url?.trim() ?? "";
+  const noProxy = payload.no_proxy?.trim() ?? "";
+  const preserveCreds = Boolean(payload.preserve_proxy_credentials);
+
+  const validationError = validateNetworkAccelForm({
+    mode: payload.mode,
+    proxyUrl,
+    mirrorUrl,
+    preserveProxyCredentials: preserveCreds,
+    noProxy,
+  });
+  if (validationError) {
+    throw new Error(validationError);
+  }
+
+  const normalized: SetMachineNetworkConfigPayload = {
+    mode: payload.mode,
+    ...(proxyUrl ? { proxy_url: proxyUrl } : {}),
+    ...(preserveCreds ? { preserve_proxy_credentials: true } : {}),
+    ...(mirrorUrl ? { mirror_url: mirrorUrl } : {}),
+    ...(noProxy ? { no_proxy: noProxy } : {}),
+    apply_to_runtimes: Boolean(payload.apply_to_runtimes),
+  };
+
+  return vault.signWriteEnvelope(trimmedMachineId, ActionSetMachineNetworkConfig, normalized);
 }
