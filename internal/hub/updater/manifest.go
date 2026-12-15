@@ -2,14 +2,11 @@ package updater
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -44,12 +41,6 @@ var (
 		"objects.githubusercontent.com",
 		"release-assets.githubusercontent.com",
 	}
-
-	thisNetworkPrefix = netip.MustParsePrefix("0.0.0.0/8")
-	cgnatPrefix       = netip.MustParsePrefix("100.64.0.0/10")
-	ietfProtoPrefix   = netip.MustParsePrefix("192.0.0.0/24")
-	benchmarkPrefix   = netip.MustParsePrefix("198.18.0.0/15")
-	reservedV4Prefix  = netip.MustParsePrefix("240.0.0.0/4")
 )
 
 // Store defines the strictly read-only Hub store methods used by internal/hub/updater.
@@ -86,6 +77,7 @@ type ManifestOptions struct {
 	Rollouts        RolloutSnapshotProvider
 	ReleaseCacheTTL time.Duration
 	HTTPClient      *http.Client
+	NetworkConfig   selfupdater.NetworkConfig
 	APIBaseURL      string
 	DownloadBaseURL string
 	AllowedHosts    []string
@@ -102,7 +94,7 @@ type ManifestService struct {
 	hubUpdater            HubApplier
 	rollouts              RolloutSnapshotProvider
 	releaseCacheTTL       time.Duration
-	httpClient            *http.Client
+	customHTTPClient      *http.Client
 	apiBaseURL            string
 	downloadBaseURL       string
 	allowedHosts          map[string]struct{}
@@ -111,6 +103,9 @@ type ManifestService struct {
 	now                   func() time.Time
 
 	mu              sync.Mutex
+	netCfg          selfupdater.NetworkConfig
+	netTransport    *http.Transport
+	netConfigGen    uint64
 	releaseCache    *protocol.UpdateManifest
 	releaseCachedAt time.Time
 }
@@ -177,6 +172,17 @@ func NewManifestService(opts ManifestOptions) *ManifestService {
 		nowFn = time.Now
 	}
 
+	initialNetCfg := opts.NetworkConfig
+	var initialTransport *http.Transport
+	if selfupdater.ValidateNetworkConfig(initialNetCfg, allowInsecureHTTP) == nil {
+		initialNetCfg = selfupdater.NormalizeNetworkConfig(initialNetCfg)
+		if opts.HTTPClient == nil {
+			if tr, err := selfupdater.NewHTTPTransport(initialNetCfg, allowInsecureHTTP, 10*time.Second, ManifestFetchTimeout); err == nil {
+				initialTransport = tr
+			}
+		}
+	}
+
 	svc := &ManifestService{
 		repo:                  repo,
 		store:                 opts.Store,
@@ -190,34 +196,58 @@ func NewManifestService(opts ManifestOptions) *ManifestService {
 		allowInsecureTestHTTP: allowInsecureHTTP,
 		currentVersion:        curVerFn,
 		now:                   nowFn,
+		netCfg:                initialNetCfg,
+		netTransport:          initialTransport,
 	}
 
-	var client http.Client
 	if opts.HTTPClient != nil {
-		client = *opts.HTTPClient
+		client := *opts.HTTPClient
 		if client.Timeout <= 0 || client.Timeout > ManifestFetchTimeout {
 			client.Timeout = ManifestFetchTimeout
 		}
-	} else {
-		client = http.Client{
-			Timeout: ManifestFetchTimeout,
-			Transport: &http.Transport{
-				Proxy:                 nil,
-				DialContext:           safePublicDialContext,
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          4,
-				IdleConnTimeout:       30 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 15 * time.Second,
-				TLSClientConfig: &tls.Config{
-					MinVersion: tls.VersionTLS12,
-				},
-			},
-		}
+		svc.customHTTPClient = &client
 	}
-	client.CheckRedirect = svc.checkRedirect
-	svc.httpClient = &client
 	return svc
+}
+
+// SetNetworkConfig validates and applies a new network acceleration configuration,
+// rotates the cached HTTP transport, and invalidates the in-memory release cache.
+func (s *ManifestService) SetNetworkConfig(cfg selfupdater.NetworkConfig) error {
+	if err := selfupdater.ValidateNetworkConfig(cfg, s.allowInsecureTestHTTP); err != nil {
+		return sanitizeProxyError(err, cfg.ProxyURL)
+	}
+	norm := selfupdater.NormalizeNetworkConfig(cfg)
+
+	var newTr *http.Transport
+	if s.customHTTPClient == nil {
+		tr, err := selfupdater.NewHTTPTransport(norm, s.allowInsecureTestHTTP, 10*time.Second, ManifestFetchTimeout)
+		if err != nil {
+			return sanitizeProxyError(err, norm.ProxyURL)
+		}
+		newTr = tr
+	}
+
+	s.mu.Lock()
+	oldTr := s.netTransport
+	s.netCfg = norm
+	s.netTransport = newTr
+	s.netConfigGen++
+	s.releaseCache = nil
+	s.releaseCachedAt = time.Time{}
+	s.mu.Unlock()
+
+	if oldTr != nil {
+		oldTr.CloseIdleConnections()
+	}
+	return nil
+}
+
+// NetworkConfig returns a normalized copy of the currently active network configuration.
+func (s *ManifestService) NetworkConfig() selfupdater.NetworkConfig {
+	s.mu.Lock()
+	cfg := s.netCfg
+	s.mu.Unlock()
+	return selfupdater.NormalizeNetworkConfig(cfg)
 }
 
 // CheckUpdates fetches the manifest for channel ("release" or "dev") and computes
@@ -271,16 +301,14 @@ func (s *ManifestService) FetchManifest(ctx context.Context, channel string, ref
 
 	switch channel {
 	case "release":
-		if !refresh {
-			now := s.now()
-			s.mu.Lock()
-			if s.releaseCache != nil && now.Sub(s.releaseCachedAt) < s.releaseCacheTTL {
-				cached := cloneManifest(s.releaseCache)
-				s.mu.Unlock()
-				return cached, true, nil
-			}
+		s.mu.Lock()
+		if !refresh && s.releaseCache != nil && s.now().Sub(s.releaseCachedAt) < s.releaseCacheTTL {
+			cached := cloneManifest(s.releaseCache)
 			s.mu.Unlock()
+			return cached, true, nil
 		}
+		gen := s.netConfigGen
+		s.mu.Unlock()
 
 		manifest, available, err := s.fetchReleaseManifest(ctx)
 		if err != nil || !available {
@@ -288,8 +316,10 @@ func (s *ManifestService) FetchManifest(ctx context.Context, channel string, ref
 		}
 
 		s.mu.Lock()
-		s.releaseCache = cloneManifest(manifest)
-		s.releaseCachedAt = s.now()
+		if s.netConfigGen == gen {
+			s.releaseCache = cloneManifest(manifest)
+			s.releaseCachedAt = s.now()
+		}
 		s.mu.Unlock()
 		return manifest, true, nil
 
@@ -591,21 +621,75 @@ func (s *ManifestService) fetchBytes(ctx context.Context, rawURL, accept string)
 		return nil, err
 	}
 
+	s.mu.Lock()
+	rawNetCfg := s.netCfg
+	tr := s.netTransport
+	s.mu.Unlock()
+
+	if err := selfupdater.ValidateNetworkConfig(rawNetCfg, s.allowInsecureTestHTTP); err != nil {
+		return nil, fmt.Errorf("invalid network config: %w", sanitizeProxyError(err, rawNetCfg.ProxyURL))
+	}
+	netCfg := selfupdater.NormalizeNetworkConfig(rawNetCfg)
+
+	requestURL := rawURL
+	extraAllowedHost := ""
+	if netCfg.Mode == selfupdater.NetworkModeMirror {
+		rewritten, err := selfupdater.RewriteMirrorURL(netCfg.MirrorURL, rawURL)
+		if err != nil {
+			return nil, fmt.Errorf("rewrite mirror url: %w", err)
+		}
+		requestURL = rewritten
+		extraAllowedHost = selfupdater.MirrorHost(netCfg.MirrorURL)
+	}
+
+	var client http.Client
+	if s.customHTTPClient != nil {
+		client = *s.customHTTPClient
+	} else {
+		if tr == nil {
+			builtTr, err := selfupdater.NewHTTPTransport(netCfg, s.allowInsecureTestHTTP, 10*time.Second, ManifestFetchTimeout)
+			if err != nil {
+				return nil, fmt.Errorf("build manifest transport: %w", sanitizeProxyError(err, netCfg.ProxyURL))
+			}
+			s.mu.Lock()
+			if s.netTransport == nil && s.netCfg == netCfg {
+				s.netTransport = builtTr
+				tr = builtTr
+				s.mu.Unlock()
+			} else {
+				existing := s.netTransport
+				s.mu.Unlock()
+				if existing != nil {
+					builtTr.CloseIdleConnections()
+					tr = existing
+				} else {
+					defer builtTr.CloseIdleConnections()
+					tr = builtTr
+				}
+			}
+		}
+		client = http.Client{
+			Timeout:   ManifestFetchTimeout,
+			Transport: tr,
+		}
+	}
+	client.CheckRedirect = s.makeCheckRedirect(extraAllowedHost)
+
 	reqCtx, cancel := context.WithTimeout(ctx, ManifestFetchTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, requestURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return nil, fmt.Errorf("build request: %w", sanitizeProxyError(err, netCfg.ProxyURL))
 	}
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
 	req.Header.Set("User-Agent", "actrls-hub/"+s.currentVersion().Version)
 
-	resp, err := s.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeProxyError(err, netCfg.ProxyURL)
 	}
 	defer resp.Body.Close()
 
@@ -623,7 +707,7 @@ func (s *ManifestService) fetchBytes(ctx context.Context, rawURL, accept string)
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxManifestBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read response body: %w", err)
+		return nil, fmt.Errorf("read response body: %w", sanitizeProxyError(err, netCfg.ProxyURL))
 	}
 	if int64(len(body)) > MaxManifestBytes {
 		return nil, fmt.Errorf("response exceeds maximum allowed size (%d bytes)", MaxManifestBytes)
@@ -632,6 +716,10 @@ func (s *ManifestService) fetchBytes(ctx context.Context, rawURL, accept string)
 }
 
 func (s *ManifestService) validateURL(raw string) error {
+	return s.validateURLWithExtraHost(raw, "")
+}
+
+func (s *ManifestService) validateURLWithExtraHost(raw, extraAllowedHost string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return fmt.Errorf("url is empty")
@@ -660,25 +748,30 @@ func (s *ManifestService) validateURL(raw string) error {
 		return fmt.Errorf("url scheme %q not allowed", parsed.Scheme)
 	}
 	host := normalizeHost(parsed.Hostname())
-	if _, ok := s.allowedHosts[host]; !ok {
+	extra := normalizeHost(extraAllowedHost)
+	_, allowed := s.allowedHosts[host]
+	if !allowed && (extra == "" || host != extra) {
 		return fmt.Errorf("host %q is not in allowlist", host)
 	}
 	return nil
 }
 
-func (s *ManifestService) checkRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) > MaxManifestRedirects {
-		return fmt.Errorf("exceeded maximum redirect hops (%d)", MaxManifestRedirects)
+func (s *ManifestService) makeCheckRedirect(extraAllowedHost string) func(req *http.Request, via []*http.Request) error {
+	extra := normalizeHost(extraAllowedHost)
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) > MaxManifestRedirects {
+			return fmt.Errorf("exceeded maximum redirect hops (%d)", MaxManifestRedirects)
+		}
+		if req.URL == nil {
+			return fmt.Errorf("redirect target has empty URL")
+		}
+		if err := s.validateURLWithExtraHost(req.URL.String(), extra); err != nil {
+			return fmt.Errorf("redirect blocked: %w", err)
+		}
+		req.Header.Del("Authorization")
+		req.Header.Del("Cookie")
+		return nil
 	}
-	if req.URL == nil {
-		return fmt.Errorf("redirect target has empty URL")
-	}
-	if err := s.validateURL(req.URL.String()); err != nil {
-		return fmt.Errorf("redirect blocked: %w", err)
-	}
-	req.Header.Del("Authorization")
-	req.Header.Del("Cookie")
-	return nil
 }
 
 func isValidRepoSlug(repo string) bool {
@@ -708,78 +801,48 @@ func hasPathTraversalSegment(p string) bool {
 	return false
 }
 
-func isBlockedIP(ip net.IP) bool {
-	if len(ip) == 0 {
-		return true
+// sanitizeProxyError redacts any proxy credentials that might appear in an error string.
+func sanitizeProxyError(err error, proxyRaw string) error {
+	if err == nil {
+		return nil
 	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
+	proxyTrimmed := strings.TrimSpace(proxyRaw)
+	if proxyTrimmed == "" {
+		return err
 	}
-	addr = addr.Unmap()
-	if !addr.IsValid() {
-		return true
-	}
-	if addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() {
-		return true
-	}
-	if addr.Is4() {
-		if thisNetworkPrefix.Contains(addr) ||
-			cgnatPrefix.Contains(addr) ||
-			ietfProtoPrefix.Contains(addr) ||
-			benchmarkPrefix.Contains(addr) ||
-			reservedV4Prefix.Contains(addr) {
-			return true
-		}
-	}
-	return false
-}
-
-func safePublicDialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, fmt.Errorf("invalid dial address %q: %w", address, err)
+	masked, hasCreds := selfupdater.RedactProxyURL(proxyTrimmed)
+	if !hasCreds {
+		return err
 	}
 
-	var ips []net.IP
-	if parsed := net.ParseIP(host); parsed != nil {
-		ips = []net.IP{parsed}
-	} else {
-		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil {
-			return nil, fmt.Errorf("resolve host %q: %w", host, err)
+	msg := err.Error()
+	replaced := strings.ReplaceAll(msg, proxyTrimmed, masked)
+	if u, parseErr := url.Parse(proxyTrimmed); parseErr == nil && u.User != nil {
+		maskedUser := "***"
+		if username := u.User.Username(); username != "" {
+			if _, hasPass := u.User.Password(); hasPass {
+				maskedUser = url.User(username).String() + ":***"
+			}
+		} else if _, hasPass := u.User.Password(); hasPass {
+			maskedUser = ":***"
 		}
-		if len(resolved) == 0 {
-			return nil, fmt.Errorf("no IP addresses resolved for %q", host)
+		replaced = strings.ReplaceAll(replaced, u.String(), masked)
+		replaced = strings.ReplaceAll(replaced, u.Redacted(), masked)
+		if rawUser := u.User.String(); rawUser != "" {
+			replaced = strings.ReplaceAll(replaced, rawUser+"@", maskedUser+"@")
 		}
-		ips = make([]net.IP, 0, len(resolved))
-		for _, r := range resolved {
-			ips = append(ips, r.IP)
+		if username := u.User.Username(); username != "" {
+			if pass, hasPass := u.User.Password(); hasPass {
+				replaced = strings.ReplaceAll(replaced, username+":"+pass+"@", maskedUser+"@")
+			} else {
+				replaced = strings.ReplaceAll(replaced, username+"@", maskedUser+"@")
+			}
+		} else if pass, hasPass := u.User.Password(); hasPass {
+			replaced = strings.ReplaceAll(replaced, ":"+pass+"@", maskedUser+"@")
 		}
 	}
-
-	for _, ip := range ips {
-		if isBlockedIP(ip) {
-			return nil, fmt.Errorf("refusing connection to non-public IP %s for host %q", ip.String(), host)
-		}
+	if replaced == msg {
+		return err
 	}
-
-	dialer := &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	var lastErr error
-	for _, ip := range ips {
-		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		if dialErr == nil {
-			return conn, nil
-		}
-		lastErr = dialErr
-	}
-	return nil, lastErr
+	return errors.New(replaced)
 }

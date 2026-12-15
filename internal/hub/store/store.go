@@ -129,8 +129,9 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) migrate() error {
-	// Pure Relay Hub invariant: ONLY these 6 minimal tables may exist.
-	// Never store session lists, transcripts, project names, or file contents.
+	// Pure Relay Hub invariant: ONLY these 7 minimal tables may exist.
+	// hub_settings stores ONLY Hub operational configuration (e.g. network_accel),
+	// NEVER session lists, transcripts, project names, or file contents.
 	const schema = `
 CREATE TABLE IF NOT EXISTS owner_auth (
 	id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -178,6 +179,11 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	detail TEXT NOT NULL,
 	ip TEXT NOT NULL,
 	created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hub_settings (
+	key TEXT PRIMARY KEY,
+	value_json TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
 );`
 	_, err := s.db.Exec(schema)
 	return err
@@ -599,6 +605,46 @@ func (s *Store) AppendAudit(actor, event, detail, ip string) error {
 	_, err := s.db.Exec(
 		`INSERT INTO audit_logs (actor, event, detail, ip, created_at) VALUES (?, ?, ?, ?, ?)`,
 		actor, event, detail, ip, time.Now().Unix(),
+	)
+	return err
+}
+
+// GetHubSetting retrieves a Hub operational setting by key from hub_settings.
+// Pure Relay Hub invariant: hub_settings stores ONLY Hub operational configuration
+// (e.g. network_accel), NEVER session lists, transcripts, project names, or file contents.
+func (s *Store) GetHubSetting(key string) (valueJSON string, updatedAt int64, found bool, err error) {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return "", 0, false, nil
+	}
+	err = s.db.QueryRow(
+		`SELECT value_json, updated_at FROM hub_settings WHERE key = ?`, k,
+	).Scan(&valueJSON, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if err != nil {
+		return "", 0, false, err
+	}
+	return valueJSON, updatedAt, true, nil
+}
+
+// SetHubSetting upserts a Hub operational JSON setting in hub_settings.
+// Pure Relay Hub invariant: hub_settings stores ONLY Hub operational configuration
+// (e.g. network_accel), NEVER session lists, transcripts, project names, or file contents.
+func (s *Store) SetHubSetting(key, valueJSON string, updatedAt int64) error {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return fmt.Errorf("hub setting key must not be empty")
+	}
+	v := strings.TrimSpace(valueJSON)
+	if v == "" || !json.Valid([]byte(v)) {
+		return fmt.Errorf("hub setting value must be valid JSON")
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO hub_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+		k, v, updatedAt,
 	)
 	return err
 }
