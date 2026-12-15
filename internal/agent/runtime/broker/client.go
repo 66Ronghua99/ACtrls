@@ -507,8 +507,15 @@ func (c *Client) writeFrameWithTimeout(msg wireMessage, timeout time.Duration) e
 	return err
 }
 
+// RecordAck schedules a batched acknowledgement up to seq for procID.
+// Callers using ClientHandlers.ManualAck must invoke RecordAck (or Ack) once a
+// received stdout frame has actually been dispatched.
+func (c *Client) RecordAck(procID string, seq uint64) {
+	c.recordBatchedAck(procID, seq)
+}
+
 func (c *Client) recordBatchedAck(procID string, seq uint64) {
-	if seq == 0 {
+	if strings.TrimSpace(procID) == "" || seq == 0 {
 		return
 	}
 	c.ackMu.Lock()
@@ -608,7 +615,9 @@ func (c *Client) readLoop() {
 				if c.handlers.OnStdout != nil {
 					c.handlers.OnStdout(ev.ProcID, ev.Seq, append([]byte(nil), ev.Line...), ev.Replayed)
 				}
-				c.recordBatchedAck(ev.ProcID, ev.Seq)
+				if !c.handlers.ManualAck {
+					c.recordBatchedAck(ev.ProcID, ev.Seq)
+				}
 			}
 
 		case msgTypeEventStderr:

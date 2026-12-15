@@ -155,6 +155,9 @@ type BrokerStatus struct {
 
 // ClientHandlers receives asynchronous push events from the broker.
 type ClientHandlers struct {
+	// ManualAck disables automatic batched acknowledgement in Client.readLoop so the
+	// caller can call Client.RecordAck (or Client.Ack) only after dispatching a frame.
+	ManualAck      bool
 	OnStdout       func(procID string, seq uint64, line []byte, replayed bool)
 	OnStderr       func(procID, line string)
 	OnProcExited   func(procID, agentType string, sessionIDs []string, exitErr string)

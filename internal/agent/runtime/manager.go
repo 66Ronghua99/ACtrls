@@ -4,13 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/cory/actrls/internal/agent/config"
 	"github.com/cory/actrls/internal/agent/guard"
+	"github.com/cory/actrls/internal/agent/runtime/broker"
 	"github.com/cory/actrls/internal/agent/store"
 	"github.com/cory/actrls/internal/protocol"
 )
@@ -85,6 +90,25 @@ type catalogCacheEntry struct {
 
 const catalogCacheMaxEntries = 64
 
+type queuedBrokerEventKind int
+
+const (
+	brokerEvStdout queuedBrokerEventKind = iota + 1
+	brokerEvStderr
+	brokerEvExited
+)
+
+type queuedBrokerEvent struct {
+	kind       queuedBrokerEventKind
+	procID     string
+	seq        uint64
+	line       []byte
+	stderrLine string
+	agentType  string
+	sessionIDs []string
+	exitErr    string
+}
+
 // Manager coordinates native interactive Drivers, session pools, idle eviction,
 // pending human interactions, streaming coalescing, and policy enforcement.
 type Manager struct {
@@ -103,6 +127,18 @@ type Manager struct {
 	opening      map[SessionKey]chan struct{}
 	catalogCache map[catalogCacheKey]catalogCacheEntry
 	stopping     bool
+
+	brokerDialMu       sync.Mutex
+	brokerMu           sync.Mutex
+	brokerEnabled      bool
+	brokerOpts         broker.SpawnOptions
+	brokerClient       *broker.Client
+	brokerGen          atomic.Uint64
+	brokerClientGen    uint64
+	brokerConns        map[string]*jsonrpcConn
+	brokerDialHolding  bool
+	brokerHoldingProcs map[string]struct{}
+	brokerQueuedByProc map[string][]queuedBrokerEvent
 
 	listenersMu           sync.RWMutex
 	activityListeners     []func(key SessionKey, act protocol.LiveActivity)
@@ -136,6 +172,7 @@ func NewManager(
 		sessions:        make(map[SessionKey]*managedSession),
 		opening:         make(map[SessionKey]chan struct{}),
 		catalogCache:    make(map[catalogCacheKey]catalogCacheEntry),
+		brokerConns:     make(map[string]*jsonrpcConn),
 		baseCtx:         baseCtx,
 		baseCancel:      baseCancel,
 	}
@@ -226,6 +263,705 @@ func (m *Manager) Shutdown(ctx context.Context) {
 	for _, d := range drivers {
 		_ = d.Shutdown(shutCtx)
 	}
+
+	m.brokerMu.Lock()
+	m.brokerClientGen = m.brokerGen.Add(1)
+	client := m.brokerClient
+	m.brokerClient = nil
+	m.brokerConns = make(map[string]*jsonrpcConn)
+	m.brokerDialHolding = false
+	m.brokerHoldingProcs = nil
+	m.brokerQueuedByProc = nil
+	m.brokerMu.Unlock()
+
+	if client != nil {
+		_ = client.Close()
+	}
+}
+
+// SetBrokerConfig enables detached runtime broker mode and wires broker providers into
+// every registered BrokerAttachableDriver.
+func (m *Manager) SetBrokerConfig(opts broker.SpawnOptions) {
+	m.brokerMu.Lock()
+	m.brokerEnabled = true
+	m.brokerOpts = opts
+	if m.brokerConns == nil {
+		m.brokerConns = make(map[string]*jsonrpcConn)
+	}
+	m.brokerMu.Unlock()
+
+	m.mu.Lock()
+	drivers := make([]Driver, 0, len(m.drivers))
+	for _, d := range m.drivers {
+		drivers = append(drivers, d)
+	}
+	m.mu.Unlock()
+
+	for _, d := range drivers {
+		if bad, ok := d.(BrokerAttachableDriver); ok {
+			bad.SetBrokerProvider(m.ensureBrokerClient, m.registerBrokerConn, m.unregisterBrokerConn)
+		}
+	}
+}
+
+func (m *Manager) registerBrokerConn(procID string, conn *jsonrpcConn) {
+	if procID == "" || conn == nil {
+		return
+	}
+	m.brokerMu.Lock()
+	if m.brokerConns == nil {
+		m.brokerConns = make(map[string]*jsonrpcConn)
+	}
+	m.brokerConns[procID] = conn
+	m.brokerMu.Unlock()
+}
+
+func (m *Manager) unregisterBrokerConn(procID string, conn *jsonrpcConn) {
+	if procID == "" {
+		return
+	}
+	m.brokerMu.Lock()
+	if cur, ok := m.brokerConns[procID]; ok && (conn == nil || cur == conn) {
+		delete(m.brokerConns, procID)
+	}
+	m.brokerMu.Unlock()
+}
+
+func isBrokerUnavailableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
+}
+
+func (m *Manager) brokerSocketPathLocked() string {
+	sockPath := strings.TrimSpace(m.brokerOpts.SocketPath)
+	if sockPath == "" {
+		sockPath = broker.DefaultSocketPath(m.brokerOpts.ConfigDir)
+	}
+	return sockPath
+}
+
+func (m *Manager) isStopping() bool {
+	m.mu.Lock()
+	stopping := m.stopping
+	m.mu.Unlock()
+	return stopping
+}
+
+func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
+	return broker.ClientHandlers{
+		ManualAck: true,
+		OnStdout: func(procID string, seq uint64, line []byte, _ bool) {
+			lineCopy := append([]byte(nil), line...)
+			m.brokerMu.Lock()
+			if m.brokerClientGen != gen {
+				m.brokerMu.Unlock()
+				return
+			}
+			_, holding := m.brokerHoldingProcs[procID]
+			if m.brokerDialHolding || holding {
+				if m.brokerQueuedByProc == nil {
+					m.brokerQueuedByProc = make(map[string][]queuedBrokerEvent)
+				}
+				m.brokerQueuedByProc[procID] = append(m.brokerQueuedByProc[procID], queuedBrokerEvent{
+					kind:   brokerEvStdout,
+					procID: procID,
+					seq:    seq,
+					line:   lineCopy,
+				})
+				var bypassConn *jsonrpcConn
+				if !m.brokerDialHolding && holding {
+					if conn := m.brokerConns[procID]; conn != nil && isPostAttachClientResponse(lineCopy, conn.InitialIDFloor()) {
+						bypassConn = conn
+					}
+				}
+				m.brokerMu.Unlock()
+				if bypassConn != nil {
+					// Immediately unblock post-attach synchronous client RPCs (e.g. CancelTurn/CloseSession
+					// during startup rehydration) without advancing lastSeq or broker Ack past unreplayed frames.
+					bypassConn.InjectIncomingLine(lineCopy)
+				}
+				return
+			}
+			conn := m.brokerConns[procID]
+			m.brokerMu.Unlock()
+			if conn != nil && !m.isStopping() && conn.InjectIncomingLineWithSeq(seq, lineCopy) {
+				if !m.isStopping() {
+					if bc := conn.BrokerClient(); bc != nil {
+						bc.RecordAck(procID, seq)
+					}
+				}
+			}
+		},
+		OnStderr: func(procID, line string) {
+			m.brokerMu.Lock()
+			if m.brokerClientGen != gen {
+				m.brokerMu.Unlock()
+				return
+			}
+			_, holding := m.brokerHoldingProcs[procID]
+			if m.brokerDialHolding || holding {
+				if m.brokerQueuedByProc == nil {
+					m.brokerQueuedByProc = make(map[string][]queuedBrokerEvent)
+				}
+				m.brokerQueuedByProc[procID] = append(m.brokerQueuedByProc[procID], queuedBrokerEvent{
+					kind:       brokerEvStderr,
+					procID:     procID,
+					stderrLine: line,
+				})
+				m.brokerMu.Unlock()
+				return
+			}
+			conn := m.brokerConns[procID]
+			m.brokerMu.Unlock()
+			if conn != nil {
+				conn.AppendStderrLine(line)
+			}
+		},
+		OnProcExited: func(procID, agentType string, sessionIDs []string, exitErr string) {
+			m.brokerMu.Lock()
+			if m.brokerClientGen != gen {
+				m.brokerMu.Unlock()
+				return
+			}
+			_, holding := m.brokerHoldingProcs[procID]
+			if m.brokerDialHolding || holding {
+				if m.brokerQueuedByProc == nil {
+					m.brokerQueuedByProc = make(map[string][]queuedBrokerEvent)
+				}
+				m.brokerQueuedByProc[procID] = append(m.brokerQueuedByProc[procID], queuedBrokerEvent{
+					kind:       brokerEvExited,
+					procID:     procID,
+					agentType:  agentType,
+					sessionIDs: append([]string(nil), sessionIDs...),
+					exitErr:    exitErr,
+				})
+				m.brokerMu.Unlock()
+				return
+			}
+			conn := m.brokerConns[procID]
+			delete(m.brokerConns, procID)
+			m.brokerMu.Unlock()
+			if conn != nil {
+				var err error = io.EOF
+				if msg := strings.TrimSpace(exitErr); msg != "" {
+					err = errors.New(msg)
+				}
+				conn.TriggerRemoteExit(err)
+			}
+		},
+		OnDisconnected: func(err error) {
+			m.brokerMu.Lock()
+			if m.brokerClientGen != gen {
+				m.brokerMu.Unlock()
+				return
+			}
+			// Invalidate gen so a racing Dial/DialOrSpawn cannot cache this already-dead client.
+			m.brokerClientGen = m.brokerGen.Add(1)
+			m.brokerClient = nil
+			m.brokerDialHolding = false
+			m.brokerHoldingProcs = nil
+			m.brokerQueuedByProc = nil
+			conns := make([]*jsonrpcConn, 0, len(m.brokerConns))
+			for procID, conn := range m.brokerConns {
+				if conn != nil {
+					conns = append(conns, conn)
+				}
+				delete(m.brokerConns, procID)
+			}
+			m.brokerMu.Unlock()
+
+			disconnectErr := io.EOF
+			if err != nil {
+				disconnectErr = fmt.Errorf("runtime broker disconnected: %w", err)
+			}
+			for _, conn := range conns {
+				conn.TriggerRemoteExit(disconnectErr)
+			}
+		},
+	}
+}
+
+func (m *Manager) ensureBrokerClient(ctx context.Context) (*broker.Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.brokerMu.Lock()
+	if m.brokerClient != nil {
+		c := m.brokerClient
+		m.brokerMu.Unlock()
+		return c, nil
+	}
+	if !m.brokerEnabled {
+		m.brokerMu.Unlock()
+		return nil, fmt.Errorf("runtime broker is not configured")
+	}
+	opts := m.brokerOpts
+	m.brokerMu.Unlock()
+
+	m.brokerDialMu.Lock()
+	defer m.brokerDialMu.Unlock()
+
+	m.brokerMu.Lock()
+	if m.brokerClient != nil {
+		c := m.brokerClient
+		m.brokerMu.Unlock()
+		return c, nil
+	}
+	if !m.brokerEnabled {
+		m.brokerMu.Unlock()
+		return nil, fmt.Errorf("runtime broker is not configured")
+	}
+	opts = m.brokerOpts
+	m.brokerMu.Unlock()
+
+	m.mu.Lock()
+	stopping := m.stopping
+	m.mu.Unlock()
+	if stopping {
+		return nil, fmt.Errorf("runtime manager is stopping")
+	}
+
+	gen := m.brokerGen.Add(1)
+	m.brokerMu.Lock()
+	m.brokerClientGen = gen
+	m.brokerMu.Unlock()
+
+	client, _, err := broker.DialOrSpawn(ctx, opts, m.brokerClientHandlers(gen))
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	stopping = m.stopping
+	m.mu.Unlock()
+	m.brokerMu.Lock()
+	if stopping || m.brokerClientGen != gen {
+		m.brokerMu.Unlock()
+		_ = client.Close()
+		return nil, fmt.Errorf("runtime broker disconnected during connect")
+	}
+	m.brokerClient = client
+	m.brokerMu.Unlock()
+	return client, nil
+}
+
+// AttachExisting dials an already-running runtime broker WITHOUT spawning a new one,
+// and attaches any live CLI processes and sessions into registered drivers and m.sessions
+// without replaying buffered frames yet.
+func (m *Manager) AttachExisting(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.brokerDialMu.Lock()
+	defer m.brokerDialMu.Unlock()
+
+	m.mu.Lock()
+	stopping := m.stopping
+	m.mu.Unlock()
+	if stopping {
+		return fmt.Errorf("runtime manager is stopping")
+	}
+
+	m.brokerMu.Lock()
+	if !m.brokerEnabled || m.brokerClient != nil {
+		m.brokerMu.Unlock()
+		return nil
+	}
+	sockPath := m.brokerSocketPathLocked()
+	gen := m.brokerGen.Add(1)
+	m.brokerClientGen = gen
+	m.brokerDialHolding = true
+	m.brokerHoldingProcs = make(map[string]struct{})
+	m.brokerQueuedByProc = make(map[string][]queuedBrokerEvent)
+	m.brokerMu.Unlock()
+
+	client, welcome, err := broker.Dial(ctx, sockPath, m.brokerClientHandlers(gen))
+	if err != nil {
+		m.brokerMu.Lock()
+		if m.brokerClientGen == gen {
+			m.brokerDialHolding = false
+			m.brokerHoldingProcs = nil
+			m.brokerQueuedByProc = nil
+		}
+		m.brokerMu.Unlock()
+		if isBrokerUnavailableErr(err) {
+			return nil
+		}
+		return err
+	}
+
+	m.mu.Lock()
+	stopping = m.stopping
+	m.mu.Unlock()
+	m.brokerMu.Lock()
+	if stopping || m.brokerClientGen != gen {
+		if m.brokerClientGen == gen {
+			m.brokerDialHolding = false
+			m.brokerHoldingProcs = nil
+			m.brokerQueuedByProc = nil
+		}
+		m.brokerMu.Unlock()
+		_ = client.Close()
+		return fmt.Errorf("runtime broker disconnected during attach")
+	}
+	m.brokerMu.Unlock()
+
+	m.mu.Lock()
+	drivers := make(map[string]Driver, len(m.drivers))
+	for name, d := range m.drivers {
+		drivers[name] = d
+	}
+	m.mu.Unlock()
+
+	now := m.now()
+	aborted := false
+	var insertedSessions []*managedSession
+	for agentType, d := range drivers {
+		if aborted {
+			break
+		}
+		m.mu.Lock()
+		stopping = m.stopping
+		m.mu.Unlock()
+		m.brokerMu.Lock()
+		genValid := m.brokerClientGen == gen
+		m.brokerMu.Unlock()
+		if stopping || !genValid {
+			aborted = true
+			break
+		}
+		bad, ok := d.(BrokerAttachableDriver)
+		if !ok {
+			continue
+		}
+		reattached := bad.AttachFromBroker(client, welcome.Procs, welcome.ExitedTombstones)
+		policy := m.policyFor(agentType)
+		for _, rs := range reattached {
+			sid := strings.TrimSpace(rs.SessionID)
+			if sid == "" {
+				continue
+			}
+			m.brokerMu.Lock()
+			genValid = m.brokerClientGen == gen
+			m.brokerMu.Unlock()
+			if !genValid {
+				aborted = true
+				break
+			}
+			key := SessionKey{AgentType: agentType, SessionID: sid}
+			cfg := m.normalizeSessionConfig(agentType, rs.Config, policy)
+			cfg.RuntimeActive = true
+			status := "idle"
+			var act *protocol.LiveActivity
+			if rs.Running {
+				status = "running"
+				act = &protocol.LiveActivity{
+					Phase:     "thinking",
+					Label:     "Continuing...",
+					UpdatedAt: now.Unix(),
+				}
+			}
+			ms := &managedSession{
+				key:             key,
+				projectPath:     rs.ProjectPath,
+				appDataDir:      rs.AppDataDir,
+				config:          cfg,
+				commands:        cloneSlashCommands(rs.Commands),
+				status:          status,
+				hasExecutedTurn: rs.Running,
+				activity:        act,
+				activeTurnID:    rs.TurnID,
+				pending:         make(map[string]protocol.PendingInteraction),
+				resolving:       make(map[string]bool),
+				lastActiveAt:    now,
+			}
+			m.mu.Lock()
+			if m.stopping {
+				m.mu.Unlock()
+				aborted = true
+				break
+			}
+			m.sessions[key] = ms
+			insertedSessions = append(insertedSessions, ms)
+			m.mu.Unlock()
+		}
+	}
+
+	m.mu.Lock()
+	stopping = m.stopping
+	m.mu.Unlock()
+	m.brokerMu.Lock()
+	if aborted || stopping || m.brokerClientGen != gen {
+		if m.brokerClientGen == gen {
+			m.brokerDialHolding = false
+			m.brokerHoldingProcs = nil
+			m.brokerQueuedByProc = nil
+		}
+		var orphanConns []*jsonrpcConn
+		for procID, conn := range m.brokerConns {
+			if conn != nil && conn.BrokerClient() == client {
+				orphanConns = append(orphanConns, conn)
+				delete(m.brokerConns, procID)
+			}
+		}
+		m.brokerMu.Unlock()
+
+		m.mu.Lock()
+		stopping = stopping || m.stopping
+		for _, ms := range insertedSessions {
+			if cur, ok := m.sessions[ms.key]; ok && cur == ms {
+				if cur.streamTimer != nil {
+					cur.streamTimer.Stop()
+					cur.streamTimer = nil
+				}
+				delete(m.sessions, ms.key)
+			}
+		}
+		m.mu.Unlock()
+
+		if stopping {
+			for _, conn := range orphanConns {
+				conn.Detach()
+			}
+		} else {
+			disconnectErr := fmt.Errorf("runtime broker disconnected during attach")
+			for _, conn := range orphanConns {
+				conn.TriggerRemoteExit(disconnectErr)
+			}
+		}
+		_ = client.Close()
+		return fmt.Errorf("runtime broker disconnected during attach")
+	}
+	for _, p := range welcome.Procs {
+		if m.brokerConns[p.ProcID] != nil {
+			m.brokerHoldingProcs[p.ProcID] = struct{}{}
+		}
+	}
+	for procID := range m.brokerQueuedByProc {
+		if _, held := m.brokerHoldingProcs[procID]; !held {
+			delete(m.brokerQueuedByProc, procID)
+		}
+	}
+	m.brokerDialHolding = false
+	m.brokerClient = client
+	m.brokerMu.Unlock()
+	return nil
+}
+
+// ReplayBuffered replays buffered stdout frames, pending server requests, and tombstones
+// from the broker after TaskHub and UI listeners are registered, drains any live events
+// queued during attach, and notifies OnSessionUpdated for reattached sessions.
+func (m *Manager) ReplayBuffered(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.brokerMu.Lock()
+	client := m.brokerClient
+	heldProcs := make([]string, 0, len(m.brokerHoldingProcs))
+	for procID := range m.brokerHoldingProcs {
+		heldProcs = append(heldProcs, procID)
+	}
+	m.brokerMu.Unlock()
+
+	if client != nil {
+		m.mu.Lock()
+		drivers := make([]Driver, 0, len(m.drivers))
+		for _, d := range m.drivers {
+			drivers = append(drivers, d)
+		}
+		m.mu.Unlock()
+
+		for _, d := range drivers {
+			if m.isStopping() {
+				return
+			}
+			if bad, ok := d.(BrokerAttachableDriver); ok {
+				_ = bad.ReplayFromBroker(ctx, client)
+			}
+		}
+	}
+
+	// Drain any live events that arrived while held, preserving strict FIFO order per procID.
+	for _, procID := range heldProcs {
+		if m.isStopping() {
+			return
+		}
+		for {
+			if m.isStopping() {
+				return
+			}
+			m.brokerMu.Lock()
+			queued := m.brokerQueuedByProc[procID]
+			if len(queued) == 0 {
+				delete(m.brokerQueuedByProc, procID)
+				delete(m.brokerHoldingProcs, procID)
+				m.brokerMu.Unlock()
+				break
+			}
+			delete(m.brokerQueuedByProc, procID)
+			m.brokerMu.Unlock()
+
+			for _, ev := range queued {
+				if m.isStopping() {
+					return
+				}
+				m.dispatchQueuedBrokerEvent(ev)
+			}
+		}
+	}
+
+	if !m.isStopping() && m.callbacks.OnSessionUpdated != nil {
+		m.mu.Lock()
+		keys := make([]SessionKey, 0, len(m.sessions))
+		for k := range m.sessions {
+			keys = append(keys, k)
+		}
+		m.mu.Unlock()
+		for _, k := range keys {
+			m.callbacks.OnSessionUpdated(ctx, k.AgentType, k.SessionID)
+		}
+	}
+}
+
+func (m *Manager) dispatchQueuedBrokerEvent(ev queuedBrokerEvent) {
+	m.brokerMu.Lock()
+	conn := m.brokerConns[ev.procID]
+	if ev.kind == brokerEvExited {
+		delete(m.brokerConns, ev.procID)
+	}
+	m.brokerMu.Unlock()
+	if conn == nil {
+		return
+	}
+	switch ev.kind {
+	case brokerEvStdout:
+		if !m.isStopping() && conn.InjectIncomingLineWithSeq(ev.seq, ev.line) {
+			if !m.isStopping() {
+				if bc := conn.BrokerClient(); bc != nil {
+					bc.RecordAck(ev.procID, ev.seq)
+				}
+			}
+		}
+	case brokerEvStderr:
+		conn.AppendStderrLine(ev.stderrLine)
+	case brokerEvExited:
+		var err error = io.EOF
+		if msg := strings.TrimSpace(ev.exitErr); msg != "" {
+			err = errors.New(msg)
+		}
+		conn.TriggerRemoteExit(err)
+	}
+}
+
+// HasLiveSession reports whether agentType/sessionID is currently tracked as an active runtime session.
+func (m *Manager) HasLiveSession(agentType, sessionID string) bool {
+	if m == nil {
+		return false
+	}
+	key := SessionKey{AgentType: strings.TrimSpace(agentType), SessionID: strings.TrimSpace(sessionID)}
+	if key.AgentType == "" || key.SessionID == "" {
+		return false
+	}
+	m.mu.Lock()
+	_, ok := m.sessions[key]
+	m.mu.Unlock()
+	return ok
+}
+
+// Detach stops background loops and stream timers, detaches all BrokerAttachableDrivers,
+// and closes the broker UDS client connection WITHOUT killing broker-hosted CLI processes.
+func (m *Manager) Detach() {
+	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return
+	}
+	m.stopping = true
+	for _, ms := range m.sessions {
+		if ms.streamTimer != nil {
+			ms.streamTimer.Stop()
+			ms.streamTimer = nil
+		}
+	}
+	drivers := make([]Driver, 0, len(m.drivers))
+	for _, d := range m.drivers {
+		drivers = append(drivers, d)
+	}
+	m.mu.Unlock()
+
+	m.baseCancel()
+	m.bgWG.Wait()
+
+	for _, d := range drivers {
+		if bad, ok := d.(BrokerAttachableDriver); ok {
+			bad.Detach()
+		}
+	}
+
+	m.brokerMu.Lock()
+	m.brokerClientGen = m.brokerGen.Add(1)
+	client := m.brokerClient
+	m.brokerClient = nil
+	m.brokerConns = make(map[string]*jsonrpcConn)
+	m.brokerDialHolding = false
+	m.brokerHoldingProcs = nil
+	m.brokerQueuedByProc = nil
+	m.brokerMu.Unlock()
+
+	if client != nil {
+		_ = client.Close()
+	}
+}
+
+// KillAll terminates all broker-hosted CLI processes without necessarily spawning a new broker.
+func (m *Manager) KillAll(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.brokerMu.Lock()
+	client := m.brokerClient
+	enabled := m.brokerEnabled
+	sockPath := m.brokerSocketPathLocked()
+	m.brokerMu.Unlock()
+
+	if client != nil {
+		err := client.KillAll(ctx, false)
+		m.brokerMu.Lock()
+		conns := make([]*jsonrpcConn, 0, len(m.brokerConns))
+		for procID, conn := range m.brokerConns {
+			if conn != nil {
+				conns = append(conns, conn)
+			}
+			delete(m.brokerConns, procID)
+		}
+		m.brokerDialHolding = false
+		m.brokerHoldingProcs = nil
+		m.brokerQueuedByProc = nil
+		m.brokerMu.Unlock()
+
+		killNotice := fmt.Errorf("runtime process terminated")
+		for _, conn := range conns {
+			conn.TriggerRemoteExit(killNotice)
+		}
+		return err
+	}
+
+	if !enabled {
+		return nil
+	}
+	tmpClient, _, err := broker.Dial(ctx, sockPath, broker.ClientHandlers{})
+	if err != nil {
+		if isBrokerUnavailableErr(err) {
+			return nil
+		}
+		return err
+	}
+	defer func() {
+		_ = tmpClient.Close()
+	}()
+	return tmpClient.KillAll(ctx, false)
 }
 
 // HasNativeDriver reports whether agentType has an available, policy-enabled native runtime driver.

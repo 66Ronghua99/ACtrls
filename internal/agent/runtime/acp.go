@@ -1,9 +1,12 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/agent/runtime/broker"
 	"github.com/cory/actrls/internal/protocol"
 	"github.com/google/uuid"
 )
@@ -41,6 +45,24 @@ type acpConnEntry struct {
 	inUse      int
 }
 
+type acpPersistedSession struct {
+	SessionID        string                      `json:"session_id"`
+	ProjectPath      string                      `json:"project_path"`
+	AppDataDir       string                      `json:"app_data_dir,omitempty"`
+	PermissionMode   string                      `json:"permission_mode,omitempty"`
+	AllowFull        bool                        `json:"allow_full,omitempty"`
+	AutoApproveTools bool                        `json:"auto_approve_tools,omitempty"`
+	ToolApprovalMode string                      `json:"tool_approval_mode,omitempty"`
+	Config           protocol.SessionConfigState `json:"config"`
+	ConfigIDs        map[string]string           `json:"config_ids,omitempty"`
+	HasConfigOpts    bool                        `json:"has_config_opts,omitempty"`
+	Commands         []protocol.SlashCommand     `json:"commands,omitempty"`
+	ActiveTurn       bool                        `json:"active_turn"`
+	TurnID           string                      `json:"turn_id,omitempty"`
+	PromptRPCID      int64                       `json:"prompt_rpc_id,omitempty"`
+	CancelledTurnID  string                      `json:"cancelled_turn_id,omitempty"`
+}
+
 type acpSessionMeta struct {
 	sessionID        string
 	projectPath      string
@@ -56,6 +78,8 @@ type acpSessionMeta struct {
 	commands         []protocol.SlashCommand
 	activeTurn       bool
 	turnID           string
+	promptRPCID      int64
+	turnCancel       context.CancelFunc
 	cancelledTurnID  string
 	lastRetryEmit    time.Time
 	lastRetryLabel   string
@@ -70,6 +94,7 @@ type ACPDriver struct {
 	opts ACPDriverOptions
 
 	connStartMu     sync.Mutex
+	detachMu        sync.RWMutex
 	mu              sync.Mutex
 	cb              DriverCallbacks
 	conns           map[string]*acpConnEntry // "" = default app-data-dir; non-empty = clean abs isolated app-data-dir
@@ -79,10 +104,16 @@ type ACPDriver struct {
 	cachedCommands  []protocol.SlashCommand
 	pending         map[string]*acpPendingReq
 	catalog         *protocol.CLICatalog
-	promptCaps      *protocol.PromptCapabilities
-	supportsFork    bool
-	baseCtx         context.Context
-	cancel          context.CancelFunc
+	promptCaps         *protocol.PromptCapabilities
+	supportsFork       bool
+	brokerEnsureFn     func(ctx context.Context) (*broker.Client, error)
+	brokerRegisterFn   func(procID string, conn *jsonrpcConn)
+	brokerUnregisterFn func(procID string, conn *jsonrpcConn)
+	attachedProcs      []broker.ProcSnapshot
+	attachedTombstones []broker.ExitedTombstone
+	detached           bool
+	baseCtx            context.Context
+	cancel             context.CancelFunc
 }
 
 func NewACPDriver(opts ACPDriverOptions) *ACPDriver {
@@ -152,6 +183,72 @@ func (d *ACPDriver) SetCallbacks(cb DriverCallbacks) {
 	d.mu.Unlock()
 }
 
+func (d *ACPDriver) SetBrokerProvider(
+	ensureFn func(ctx context.Context) (*broker.Client, error),
+	registerConnFn func(procID string, conn *jsonrpcConn),
+	unregisterConnFn func(procID string, conn *jsonrpcConn),
+) {
+	d.mu.Lock()
+	d.brokerEnsureFn = ensureFn
+	d.brokerRegisterFn = registerConnFn
+	d.brokerUnregisterFn = unregisterConnFn
+	d.mu.Unlock()
+}
+
+func (d *ACPDriver) isDetached() bool {
+	d.mu.Lock()
+	det := d.detached
+	d.mu.Unlock()
+	return det
+}
+
+func (d *ACPDriver) snapshotPersistedSessionLocked(meta *acpSessionMeta) (*broker.Client, string, string, json.RawMessage) {
+	if meta == nil || meta.conn == nil || !meta.conn.IsBrokerBacked() {
+		return nil, "", "", nil
+	}
+	client := meta.conn.BrokerClient()
+	procID := meta.conn.BrokerProcID()
+	if client == nil || procID == "" {
+		return nil, "", "", nil
+	}
+	var cfgIDs map[string]string
+	if len(meta.configIDs) > 0 {
+		cfgIDs = make(map[string]string, len(meta.configIDs))
+		for k, v := range meta.configIDs {
+			cfgIDs[k] = v
+		}
+	}
+	persisted := acpPersistedSession{
+		SessionID:        meta.sessionID,
+		ProjectPath:      meta.projectPath,
+		AppDataDir:       meta.appDataDir,
+		PermissionMode:   meta.permissionMode,
+		AllowFull:        meta.allowFull,
+		AutoApproveTools: meta.autoApproveTools,
+		ToolApprovalMode: meta.toolApprovalMode,
+		Config:           meta.config,
+		ConfigIDs:        cfgIDs,
+		HasConfigOpts:    meta.hasConfigOpts,
+		Commands:         cloneSlashCommands(meta.commands),
+		ActiveTurn:       meta.activeTurn,
+		TurnID:           meta.turnID,
+		PromptRPCID:      meta.promptRPCID,
+		CancelledTurnID:  meta.cancelledTurnID,
+	}
+	raw, err := json.Marshal(persisted)
+	if err != nil {
+		return nil, "", "", nil
+	}
+	return client, procID, meta.sessionID, raw
+}
+
+func syncBrokerUpsert(client *broker.Client, procID, sessionID string, raw json.RawMessage) {
+	if client == nil || procID == "" || sessionID == "" || len(raw) == 0 {
+		return
+	}
+	_ = client.UpsertSession(procID, sessionID, raw)
+}
+
 func (d *ACPDriver) acquireConn(ctx context.Context, policy config.CLIPolicy) (*jsonrpcConn, func(), error) {
 	return d.acquireConnForDir(ctx, policy, "")
 }
@@ -219,6 +316,10 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 	}
 	bin := d.resolveBinary(policy)
 	d.mu.Lock()
+	if d.detached {
+		d.mu.Unlock()
+		return nil, nil, fmt.Errorf("acp driver detached")
+	}
 	if d.baseCtx.Err() != nil {
 		d.mu.Unlock()
 		return nil, nil, d.baseCtx.Err()
@@ -241,6 +342,10 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 	defer d.connStartMu.Unlock()
 
 	d.mu.Lock()
+	if d.detached {
+		d.mu.Unlock()
+		return nil, nil, fmt.Errorf("acp driver detached")
+	}
 	if d.baseCtx.Err() != nil {
 		d.mu.Unlock()
 		return nil, nil, d.baseCtx.Err()
@@ -257,47 +362,113 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 			return c, d.makeReleaseConnFn(entry), nil
 		}
 	}
+	ensureFn := d.brokerEnsureFn
+	registerFn := d.brokerRegisterFn
+	unregisterFn := d.brokerUnregisterFn
 	d.mu.Unlock()
 
-	args, err := d.buildACPArgsForDir(dirKey)
-	if err != nil {
-		return nil, nil, err
-	}
-
 	connDirKey := dirKey
-	conn, err := startJSONRPCProcess(d.baseCtx, bin, args, "", d.spawnEnv(), rpcHandlers{
+	handlers := rpcHandlers{
 		OnRequest:      d.handleServerRequest,
 		OnNotification: d.handleNotification,
 		OnStderrLine:   func(line string) { d.handleStderrLineForDir(connDirKey, line) },
 		OnExit:         d.handleConnExit,
-	})
-	if err != nil {
-		return nil, nil, err
 	}
 
-	initCtx, cancel := context.WithTimeout(ctx, d.opts.InitTimeout)
-	defer cancel()
-	initParams := map[string]any{
-		"protocolVersion":    1,
-		"clientCapabilities": map[string]any{},
-		"clientInfo": map[string]any{
-			"name":    "actrls",
-			"version": "0.2.0",
-		},
-	}
+	var conn *jsonrpcConn
 	var initRes json.RawMessage
-	if err := conn.Call(initCtx, "initialize", initParams, &initRes); err != nil {
-		_ = conn.Close(context.Background())
-		return nil, nil, fmt.Errorf("%s acp initialize: %w", d.opts.AgentType, err)
+	if ensureFn != nil {
+		client, err := ensureFn(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		procID := broker.ProcID(d.opts.AgentType, dirKey)
+		snap, err := client.EnsureProc(ctx, broker.EnsureProcRequest{
+			ProcID:       procID,
+			AgentType:    d.opts.AgentType,
+			AppDataDir:   dirKey,
+			EnvOverrides: d.spawnEnv(),
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s broker ensure proc: %w", d.opts.AgentType, err)
+		}
+		conn = newBrokerJSONRPCConn(d.baseCtx, client, snap.ProcID, snap.StderrTail, snap.NextRPCIDFloor, handlers)
+		if registerFn != nil {
+			registerFn(snap.ProcID, conn)
+		}
+		if len(bytes.TrimSpace(snap.InitResult)) == 0 {
+			initCtx, cancel := context.WithTimeout(ctx, d.opts.InitTimeout)
+			defer cancel()
+			initParams := map[string]any{
+				"protocolVersion":    1,
+				"clientCapabilities": map[string]any{},
+				"clientInfo": map[string]any{
+					"name":    "actrls",
+					"version": "0.2.0",
+				},
+			}
+			if err := conn.Call(initCtx, "initialize", initParams, &initRes); err != nil {
+				if unregisterFn != nil {
+					unregisterFn(snap.ProcID, conn)
+				}
+				_ = conn.Close(context.Background())
+				return nil, nil, fmt.Errorf("%s acp initialize: %w", d.opts.AgentType, err)
+			}
+			if len(bytes.TrimSpace(initRes)) == 0 {
+				initRes = json.RawMessage("{}")
+			}
+			_ = client.SetInitResult(snap.ProcID, initRes)
+		} else {
+			initRes = snap.InitResult
+		}
+	} else {
+		args, err := d.buildACPArgsForDir(dirKey)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		conn, err = startJSONRPCProcess(d.baseCtx, bin, args, "", d.spawnEnv(), handlers)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		initCtx, cancel := context.WithTimeout(ctx, d.opts.InitTimeout)
+		defer cancel()
+		initParams := map[string]any{
+			"protocolVersion":    1,
+			"clientCapabilities": map[string]any{},
+			"clientInfo": map[string]any{
+				"name":    "actrls",
+				"version": "0.2.0",
+			},
+		}
+		if err := conn.Call(initCtx, "initialize", initParams, &initRes); err != nil {
+			_ = conn.Close(context.Background())
+			return nil, nil, fmt.Errorf("%s acp initialize: %w", d.opts.AgentType, err)
+		}
 	}
 	parsedCaps := parseACPInitPromptCapabilities(initRes)
 	supportsFork := parseACPInitSupportsFork(initRes)
 
 	d.mu.Lock()
-	if d.baseCtx.Err() != nil {
+	if d.detached || d.baseCtx.Err() != nil {
+		det := d.detached
+		err := d.baseCtx.Err()
+		if err == nil {
+			err = fmt.Errorf("acp driver detached")
+		}
 		d.mu.Unlock()
-		_ = conn.Close(context.Background())
-		return nil, nil, d.baseCtx.Err()
+		if unregisterFn != nil && conn.IsBrokerBacked() {
+			unregisterFn(conn.BrokerProcID(), conn)
+		}
+		if det && conn.IsBrokerBacked() {
+			conn.Detach()
+		} else {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = conn.Close(closeCtx)
+			cancel()
+		}
+		return nil, nil, err
 	}
 	if d.conns == nil {
 		d.conns = make(map[string]*acpConnEntry)
@@ -453,11 +624,16 @@ func (d *ACPDriver) handleConnExit(exited *jsonrpcConn, err error) {
 	// Always clean up any sessions/pending requests bound to exited, even if d.conns
 	// already dropped the entry concurrently (e.g. during CloseSession/EvictIdleProcess).
 	var sids []string
+	var turnCancels []context.CancelFunc
 	exitedSet := make(map[string]struct{})
 	for sid, meta := range d.sessions {
 		if meta != nil && meta.conn == exited {
 			sids = append(sids, sid)
 			exitedSet[sid] = struct{}{}
+			if meta.turnCancel != nil {
+				turnCancels = append(turnCancels, meta.turnCancel)
+				meta.turnCancel = nil
+			}
 			delete(d.sessions, sid)
 			delete(d.sessionCommands, sid)
 		}
@@ -469,7 +645,16 @@ func (d *ACPDriver) handleConnExit(exited *jsonrpcConn, err error) {
 		}
 	}
 	cb := d.cb
+	unregisterFn := d.brokerUnregisterFn
 	d.mu.Unlock()
+
+	for _, cancel := range turnCancels {
+		cancel()
+	}
+
+	if unregisterFn != nil && exited != nil && exited.IsBrokerBacked() {
+		unregisterFn(exited.BrokerProcID(), exited)
+	}
 
 	if cb.OnProcessExited != nil && len(sids) > 0 {
 		cb.OnProcessExited(d.opts.AgentType, sids, err)
@@ -480,6 +665,7 @@ func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 	var toClose []*jsonrpcConn
 	now := time.Now()
 	d.mu.Lock()
+	unregisterFn := d.brokerUnregisterFn
 	for k, entry := range d.conns {
 		if entry == nil || entry.conn == nil {
 			delete(d.conns, k)
@@ -496,6 +682,9 @@ func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 	}
 	d.mu.Unlock()
 	for _, conn := range toClose {
+		if unregisterFn != nil && conn.IsBrokerBacked() {
+			unregisterFn(conn.BrokerProcID(), conn)
+		}
 		_ = conn.Close(ctx)
 	}
 }
@@ -825,7 +1014,9 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 	if len(cfg.AvailableModels) > 0 {
 		d.catalog = catalogFromSessionConfig(d.opts.AgentType, cfg)
 	}
+	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(meta)
 	d.mu.Unlock()
+	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
 
 	if !req.Patch.IsEmpty() {
 		updated, err := d.UpdateConfig(ctx, sid, req.Patch, req.Policy)
@@ -888,7 +1079,7 @@ func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ s
 	cfg, configIDs, hasConfigOpts := parseACPSessionConfig(res, srcPerm, policy.AllowFullAccess)
 	cfg.PromptCapabilities = d.promptCapabilitiesCopy()
 	d.mu.Lock()
-	d.sessions[newID] = &acpSessionMeta{
+	forkMeta := &acpSessionMeta{
 		sessionID:      newID,
 		projectPath:    projectPath,
 		appDataDir:     "",
@@ -900,7 +1091,10 @@ func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ s
 		hasConfigOpts:  hasConfigOpts,
 		commands:       cloneSlashCommands(d.cachedCommands),
 	}
+	d.sessions[newID] = forkMeta
+	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(forkMeta)
 	d.mu.Unlock()
+	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
 	return newID, nil
 }
 
@@ -1023,7 +1217,9 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		meta.config.CurrentAgentMode = desiredAgentMode
 	}
 	outCfg := meta.config
+	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(meta)
 	d.mu.Unlock()
+	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
 	return &outCfg, nil
 }
 
@@ -1051,8 +1247,10 @@ func (d *ACPDriver) applyConfigOptionsUpdate(sessionID string, opts []acpConfigO
 	meta.config = cfg
 	meta.configIDs = ids
 	meta.hasConfigOpts = has
+	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(meta)
 	cb := d.cb
 	d.mu.Unlock()
+	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
 
 	if cb.OnConfigChanged != nil {
 		cb.OnConfigChanged(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, cfg)
@@ -1064,8 +1262,17 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 		return fmt.Errorf("prompt text or attachments required")
 	}
 
+	// Serialize UpsertSession + session/prompt write against Detach() so we never
+	// persist a phantom ActiveTurn=true without writing session/prompt to stdin.
+	d.detachMu.RLock()
+	defer d.detachMu.RUnlock()
+
 	turnID := uuid.NewString()
 	d.mu.Lock()
+	if d.detached {
+		d.mu.Unlock()
+		return fmt.Errorf("acp driver detached")
+	}
 	meta, ok := d.sessions[sessionID]
 	if !ok {
 		d.mu.Unlock()
@@ -1075,6 +1282,10 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 	if conn == nil {
 		d.mu.Unlock()
 		return fmt.Errorf("acp session %q has no active connection", sessionID)
+	}
+	if conn.IsDetached() {
+		d.mu.Unlock()
+		return fmt.Errorf("acp connection for session %q detached", sessionID)
 	}
 	select {
 	case <-conn.Done():
@@ -1094,48 +1305,133 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 		d.mu.Unlock()
 		return fmt.Errorf("%s acp does not support image attachments", d.opts.AgentType)
 	}
+	rpcID := conn.NextID()
+	if meta.turnCancel != nil {
+		meta.turnCancel()
+	}
+	turnCtx, turnCancel := context.WithCancel(d.baseCtx)
 	meta.activeTurn = true
 	meta.turnID = turnID
+	meta.promptRPCID = rpcID
+	meta.turnCancel = turnCancel
 	meta.cancelledTurnID = ""
 	meta.lastRetryLabel = ""
+	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(meta)
 	d.mu.Unlock()
 
+	// Persist activeTurn + promptRPCID BEFORE writing session/prompt to broker stdin so
+	// a mid-turn restart can always re-register the pending JSON-RPC call.
+	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
+
 	promptBlocks := buildACPPromptBlocks(input, caps)
-
-	// ACP session/prompt blocks until the turn finishes; run asynchronously so SendPrompt RPC returns immediately.
-	go func() {
-		params := map[string]any{
-			"sessionId": sessionID,
-			"prompt":    promptBlocks,
-		}
-		var promptRes json.RawMessage
-		callErr := conn.Call(d.baseCtx, "session/prompt", params, &promptRes)
-
+	params := map[string]any{
+		"sessionId": sessionID,
+		"prompt":    promptBlocks,
+	}
+	ch, cleanup, err := conn.sendRequestWithID(rpcID, "session/prompt", params)
+	if err != nil {
+		turnCancel()
 		d.mu.Lock()
-		isCurrent := false
-		wasCancelled := false
+		var rbClient *broker.Client
+		var rbProcID, rbSID string
+		var rbMeta json.RawMessage
 		if cur, exists := d.sessions[sessionID]; exists && cur.turnID == turnID {
 			cur.activeTurn = false
-			isCurrent = true
-			wasCancelled = cur.cancelledTurnID == turnID
+			cur.promptRPCID = 0
+			cur.turnCancel = nil
+			rbClient, rbProcID, rbSID, rbMeta = d.snapshotPersistedSessionLocked(cur)
 		}
-		cb := d.cb
 		d.mu.Unlock()
-
-		var turnErr error
-		if !wasCancelled {
-			if callErr != nil {
-				turnErr = enrichACPJSONRPCError(callErr)
-			} else if resErr := parseACPPromptResultError(promptRes); resErr != nil {
-				turnErr = resErr
-			}
+		if !conn.IsDetached() && !d.isDetached() {
+			syncBrokerUpsert(rbClient, rbProcID, rbSID, rbMeta)
 		}
+		return err
+	}
 
-		if isCurrent && cb.OnTurnFinished != nil {
-			cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, turnID, turnErr)
-		}
-	}()
+	// ACP session/prompt blocks until the turn finishes; wait asynchronously so SendPrompt RPC returns immediately.
+	go d.waitPromptResponse(turnCtx, conn, sessionID, turnID, ch, cleanup)
 	return nil
+}
+
+func (d *ACPDriver) finishACPTurn(sessionID, turnID string, promptRes json.RawMessage, callErr error) {
+	d.mu.Lock()
+	if d.detached {
+		d.mu.Unlock()
+		return
+	}
+	isCurrent := false
+	wasCancelled := false
+	var bClient *broker.Client
+	var bProcID, bSID string
+	var bMeta json.RawMessage
+	if cur, exists := d.sessions[sessionID]; exists && cur.turnID == turnID {
+		cur.activeTurn = false
+		cur.promptRPCID = 0
+		if cur.turnCancel != nil {
+			cur.turnCancel()
+			cur.turnCancel = nil
+		}
+		isCurrent = true
+		wasCancelled = cur.cancelledTurnID == turnID
+		bClient, bProcID, bSID, bMeta = d.snapshotPersistedSessionLocked(cur)
+	}
+	cb := d.cb
+	d.mu.Unlock()
+
+	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
+
+	var turnErr error
+	if !wasCancelled {
+		if callErr != nil {
+			turnErr = enrichACPJSONRPCError(callErr)
+		} else if resErr := parseACPPromptResultError(promptRes); resErr != nil {
+			turnErr = resErr
+		}
+	}
+
+	if isCurrent && cb.OnTurnFinished != nil {
+		cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, turnID, turnErr)
+	}
+}
+
+func (d *ACPDriver) waitPromptResponse(turnCtx context.Context, conn *jsonrpcConn, sessionID, turnID string, ch <-chan rpcEnvelope, cleanup func()) {
+	defer cleanup()
+	var promptRes json.RawMessage
+	var callErr error
+	select {
+	case env, ok := <-ch:
+		if !ok {
+			if conn.IsDetached() || d.isDetached() {
+				return
+			}
+			if tail := conn.StderrTail(); tail != "" {
+				callErr = fmt.Errorf("session/prompt failed: process exited (%s)", tail)
+			} else {
+				callErr = fmt.Errorf("session/prompt failed: process exited")
+			}
+		} else if env.Error != nil {
+			callErr = env.Error
+		} else {
+			promptRes = env.Result
+		}
+	case <-conn.Done():
+		if conn.IsDetached() || d.isDetached() {
+			return
+		}
+		if tail := conn.StderrTail(); tail != "" {
+			callErr = fmt.Errorf("session/prompt failed: process exited (%s)", tail)
+		} else {
+			callErr = fmt.Errorf("session/prompt failed: process exited")
+		}
+	case <-turnCtx.Done():
+		return
+	case <-d.baseCtx.Done():
+		return
+	}
+	if conn.IsDetached() || d.isDetached() {
+		return
+	}
+	d.finishACPTurn(sessionID, turnID, promptRes, callErr)
 }
 
 func buildACPPromptBlocks(input PromptInput, caps *protocol.PromptCapabilities) []map[string]any {
@@ -1207,8 +1503,12 @@ func (d *ACPDriver) CancelTurn(ctx context.Context, sessionID string) error {
 		}
 	}
 	hasActiveTurn := meta != nil && meta.activeTurn
+	var bClient *broker.Client
+	var bProcID, bSID string
+	var bMeta json.RawMessage
 	if hasActiveTurn {
 		meta.cancelledTurnID = meta.turnID
+		bClient, bProcID, bSID, bMeta = d.snapshotPersistedSessionLocked(meta)
 	}
 	for id, pr := range d.pending {
 		if pr.sessionID == sessionID {
@@ -1218,6 +1518,7 @@ func (d *ACPDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	}
 	cb := d.cb
 	d.mu.Unlock()
+	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
 	if conn == nil || !hasActiveTurn {
 		if cb.OnTurnFinished != nil {
 			cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, "", nil)
@@ -1233,9 +1534,11 @@ func (d *ACPDriver) CloseSession(ctx context.Context, sessionID string) error {
 	meta := d.sessions[sessionID]
 	var conn *jsonrpcConn
 	var dirKey string
+	var turnCancel context.CancelFunc
 	if meta != nil {
 		conn = meta.conn
 		dirKey = meta.appDataDir
+		turnCancel = meta.turnCancel
 	}
 	delete(d.sessions, sessionID)
 	delete(d.sessionCommands, sessionID)
@@ -1245,9 +1548,18 @@ func (d *ACPDriver) CloseSession(ctx context.Context, sessionID string) error {
 			close(pr.ch)
 		}
 	}
+	unregisterFn := d.brokerUnregisterFn
 	d.mu.Unlock()
+	if turnCancel != nil {
+		turnCancel()
+	}
 
 	if conn != nil {
+		if conn.IsBrokerBacked() {
+			if bc := conn.BrokerClient(); bc != nil {
+				_ = bc.DeleteSession(conn.BrokerProcID(), sessionID)
+			}
+		}
 		cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		_ = conn.Call(cCtx, "session/close", map[string]any{"sessionId": sessionID}, nil)
 		cancel()
@@ -1260,6 +1572,9 @@ func (d *ACPDriver) CloseSession(ctx context.Context, sessionID string) error {
 		}
 		d.mu.Unlock()
 		if shouldClose {
+			if unregisterFn != nil && conn.IsBrokerBacked() {
+				unregisterFn(conn.BrokerProcID(), conn)
+			}
 			_ = conn.Close(ctx)
 		}
 	}
@@ -1280,16 +1595,431 @@ func (d *ACPDriver) Shutdown(ctx context.Context) error {
 		delete(d.pending, id)
 		close(pr.ch)
 	}
+	var turnCancels []context.CancelFunc
+	for _, meta := range d.sessions {
+		if meta != nil && meta.turnCancel != nil {
+			turnCancels = append(turnCancels, meta.turnCancel)
+			meta.turnCancel = nil
+		}
+	}
 	d.sessions = make(map[string]*acpSessionMeta)
 	d.sessionCommands = make(map[string][]protocol.SlashCommand)
+	d.attachedProcs = nil
+	d.attachedTombstones = nil
+	unregisterFn := d.brokerUnregisterFn
 	d.mu.Unlock()
+	for _, cancel := range turnCancels {
+		cancel()
+	}
 	var firstErr error
 	for _, conn := range conns {
+		if unregisterFn != nil && conn.IsBrokerBacked() {
+			unregisterFn(conn.BrokerProcID(), conn)
+		}
 		if err := conn.Close(ctx); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
+}
+
+// AttachFromBroker reconstructs live ACP connections and session metadata from a running broker
+// without replaying buffered frames yet.
+func (d *ACPDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession {
+	if client == nil {
+		return nil
+	}
+
+	var matchedProcs []broker.ProcSnapshot
+	for _, p := range procs {
+		if p.AgentType != d.opts.AgentType {
+			continue
+		}
+		if len(bytes.TrimSpace(p.InitResult)) == 0 && len(p.Sessions) == 0 {
+			continue
+		}
+		matchedProcs = append(matchedProcs, p)
+	}
+	var matchedTombstones []broker.ExitedTombstone
+	for _, ts := range tombstones {
+		if ts.AgentType == d.opts.AgentType {
+			matchedTombstones = append(matchedTombstones, ts)
+		}
+	}
+
+	type connReg struct {
+		procID string
+		conn   *jsonrpcConn
+	}
+	type pendingPromptWait struct {
+		turnCtx   context.Context
+		conn      *jsonrpcConn
+		sessionID string
+		turnID    string
+		ch        <-chan rpcEnvelope
+		cleanup   func()
+	}
+
+	var regs []connReg
+	var oldConns []*jsonrpcConn
+	var waits []pendingPromptWait
+	var reattached []ReattachedSession
+
+	d.mu.Lock()
+	if d.detached || d.baseCtx.Err() != nil {
+		d.mu.Unlock()
+		return nil
+	}
+	registerFn := d.brokerRegisterFn
+	unregisterFn := d.brokerUnregisterFn
+	if d.conns == nil {
+		d.conns = make(map[string]*acpConnEntry)
+	}
+	d.attachedProcs = append([]broker.ProcSnapshot(nil), matchedProcs...)
+	d.attachedTombstones = append([]broker.ExitedTombstone(nil), matchedTombstones...)
+
+	now := time.Now()
+	for _, snap := range matchedProcs {
+		dirKey := strings.TrimSpace(snap.AppDataDir)
+		if dirKey != "" {
+			dirKey = filepath.Clean(dirKey)
+		}
+		connDirKey := dirKey
+		conn := newBrokerJSONRPCConn(d.baseCtx, client, snap.ProcID, snap.StderrTail, snap.NextRPCIDFloor, rpcHandlers{
+			OnRequest:      d.handleServerRequest,
+			OnNotification: d.handleNotification,
+			OnStderrLine:   func(line string) { d.handleStderrLineForDir(connDirKey, line) },
+			OnExit:         d.handleConnExit,
+		})
+		if prev := d.conns[dirKey]; prev != nil && prev.conn != nil {
+			oldConns = append(oldConns, prev.conn)
+		}
+		d.conns[dirKey] = &acpConnEntry{
+			conn:       conn,
+			appDataDir: dirKey,
+			lastUsedAt: now,
+		}
+		regs = append(regs, connReg{procID: snap.ProcID, conn: conn})
+
+		if len(bytes.TrimSpace(snap.InitResult)) > 0 {
+			parsedCaps := parseACPInitPromptCapabilities(snap.InitResult)
+			supportsFork := parseACPInitSupportsFork(snap.InitResult)
+			if parsedCaps != nil || d.promptCaps == nil {
+				d.promptCaps = parsedCaps
+			}
+			if supportsFork {
+				d.supportsFork = true
+			} else if dirKey == "" {
+				d.supportsFork = false
+			}
+		}
+
+		for sid, rawMeta := range snap.Sessions {
+			var ps acpPersistedSession
+			if len(rawMeta) > 0 && json.Unmarshal(rawMeta, &ps) != nil {
+				continue
+			}
+			if strings.TrimSpace(ps.SessionID) == "" {
+				ps.SessionID = sid
+			}
+			if strings.TrimSpace(ps.SessionID) == "" {
+				continue
+			}
+			cfg := ps.Config
+			cfg.RuntimeActive = true
+			if cfg.PromptCapabilities == nil && d.promptCaps != nil {
+				cp := *d.promptCaps
+				cfg.PromptCapabilities = &cp
+			}
+			cfgIDs := ps.ConfigIDs
+			if cfgIDs == nil {
+				cfgIDs = make(map[string]string)
+			}
+			cmds := cloneSlashCommands(ps.Commands)
+			meta := &acpSessionMeta{
+				sessionID:        ps.SessionID,
+				projectPath:      ps.ProjectPath,
+				appDataDir:       dirKey,
+				conn:             conn,
+				permissionMode:   ps.PermissionMode,
+				allowFull:        ps.AllowFull,
+				autoApproveTools: ps.AutoApproveTools,
+				toolApprovalMode: ps.ToolApprovalMode,
+				config:           cfg,
+				configIDs:        cfgIDs,
+				hasConfigOpts:    ps.HasConfigOpts,
+				commands:         cmds,
+				activeTurn:       ps.ActiveTurn,
+				turnID:           ps.TurnID,
+				promptRPCID:      ps.PromptRPCID,
+				cancelledTurnID:  ps.CancelledTurnID,
+			}
+			d.sessions[meta.sessionID] = meta
+			if len(cmds) > 0 {
+				d.sessionCommands[meta.sessionID] = cloneSlashCommands(cmds)
+				d.cachedCommands = cloneSlashCommands(cmds)
+			}
+			if len(cfg.AvailableModels) > 0 {
+				d.catalog = catalogFromSessionConfig(d.opts.AgentType, cfg)
+			}
+			if meta.activeTurn && meta.promptRPCID > 0 {
+				turnCtx, turnCancel := context.WithCancel(d.baseCtx)
+				meta.turnCancel = turnCancel
+				ch, cleanup := conn.RegisterPendingCall(meta.promptRPCID)
+				waits = append(waits, pendingPromptWait{
+					turnCtx:   turnCtx,
+					conn:      conn,
+					sessionID: meta.sessionID,
+					turnID:    meta.turnID,
+					ch:        ch,
+					cleanup:   cleanup,
+				})
+			}
+			reattached = append(reattached, ReattachedSession{
+				SessionID:   meta.sessionID,
+				ProjectPath: meta.projectPath,
+				AppDataDir:  meta.appDataDir,
+				Config:      meta.config,
+				Commands:    cloneSlashCommands(meta.commands),
+				Running:     meta.activeTurn,
+				TurnID:      meta.turnID,
+			})
+		}
+	}
+	d.mu.Unlock()
+
+	for _, oldConn := range oldConns {
+		if oldConn.IsBrokerBacked() {
+			if unregisterFn != nil {
+				unregisterFn(oldConn.BrokerProcID(), oldConn)
+			}
+			oldConn.Detach()
+		} else {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = oldConn.Close(closeCtx)
+			cancel()
+		}
+	}
+	for _, w := range waits {
+		go d.waitPromptResponse(w.turnCtx, w.conn, w.sessionID, w.turnID, w.ch, w.cleanup)
+	}
+	if registerFn != nil {
+		for _, r := range regs {
+			registerFn(r.procID, r.conn)
+		}
+	}
+	return reattached
+}
+
+// ReplayFromBroker replays buffered stdout frames, unanswered server requests, and exited
+// process tombstones after all runtime Manager / TaskHub listeners are registered.
+func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client) error {
+	if client == nil {
+		return nil
+	}
+	d.mu.Lock()
+	procs := d.attachedProcs
+	tombstones := d.attachedTombstones
+	d.attachedProcs = nil
+	d.attachedTombstones = nil
+	cb := d.cb
+	d.mu.Unlock()
+
+	var firstErr error
+	for _, snap := range procs {
+		if d.isDetached() {
+			break
+		}
+		dirKey := strings.TrimSpace(snap.AppDataDir)
+		if dirKey != "" {
+			dirKey = filepath.Clean(dirKey)
+		}
+		d.mu.Lock()
+		var conn *jsonrpcConn
+		if entry := d.conns[dirKey]; entry != nil && entry.conn != nil && entry.conn.BrokerProcID() == snap.ProcID {
+			conn = entry.conn
+		}
+		d.mu.Unlock()
+		if conn == nil || conn.IsDetached() || d.isDetached() || conn.isDone() {
+			continue
+		}
+
+		res, err := client.Replay(ctx, snap.ProcID, 0)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if conn.IsDetached() || d.isDetached() || conn.isDone() {
+			break
+		}
+
+		pendingReqIDs := make(map[string]struct{}, len(res.PendingServerRequests))
+		for _, req := range res.PendingServerRequests {
+			if key := canonicalJSONID(req.RawID); key != "" {
+				pendingReqIDs[key] = struct{}{}
+			}
+		}
+
+		seenReqIDs := make(map[string]struct{})
+		var ackedSeq uint64
+		for _, f := range res.Frames {
+			if conn.IsDetached() || d.isDetached() || conn.isDone() {
+				break
+			}
+			if key := serverRequestIDKeyFromLine(f.Line); key != "" {
+				if _, stillPending := pendingReqIDs[key]; !stillPending {
+					if !conn.IsDetached() && !d.isDetached() && !conn.isDone() && conn.noteSeq(f.Seq) {
+						if f.Seq > ackedSeq {
+							ackedSeq = f.Seq
+						}
+					}
+					continue
+				}
+				seenReqIDs[key] = struct{}{}
+			}
+			if conn.InjectIncomingLineWithSeq(f.Seq, f.Line) && !conn.IsDetached() && !d.isDetached() && !conn.isDone() {
+				if f.Seq > ackedSeq {
+					ackedSeq = f.Seq
+				}
+			}
+		}
+		for _, req := range res.PendingServerRequests {
+			if conn.IsDetached() || d.isDetached() || conn.isDone() {
+				break
+			}
+			key := canonicalJSONID(req.RawID)
+			if key != "" {
+				if _, seen := seenReqIDs[key]; seen {
+					continue
+				}
+			}
+			rawLine := pendingServerRequestRawLine(req)
+			if len(rawLine) > 0 {
+				conn.InjectIncomingLine(rawLine)
+			}
+		}
+		if ackedSeq > 0 && !conn.IsDetached() && !d.isDetached() && !conn.isDone() {
+			_ = client.Ack(snap.ProcID, ackedSeq)
+		}
+	}
+
+	if !d.isDetached() && cb.OnProcessExited != nil {
+		for _, ts := range tombstones {
+			if d.isDetached() {
+				break
+			}
+			if len(ts.SessionIDs) == 0 {
+				continue
+			}
+			var exitErr error = io.EOF
+			if msg := strings.TrimSpace(ts.ExitErr); msg != "" {
+				exitErr = errors.New(msg)
+			}
+			cb.OnProcessExited(d.opts.AgentType, ts.SessionIDs, exitErr)
+		}
+	}
+	return firstErr
+}
+
+// Detach disconnects all broker-backed ACP connections without terminating the detached CLI processes.
+func (d *ACPDriver) Detach() {
+	// Wait for any in-flight SendPrompt (UpsertSession + stdin write) to complete
+	// before flipping detached so no phantom active turn can be persisted.
+	d.detachMu.Lock()
+	d.mu.Lock()
+	d.detached = true
+	var conns []*jsonrpcConn
+	for _, entry := range d.conns {
+		if entry != nil && entry.conn != nil {
+			if entry.conn.IsBrokerBacked() {
+				entry.conn.detached.Store(true)
+			}
+			conns = append(conns, entry.conn)
+		}
+	}
+	d.conns = make(map[string]*acpConnEntry)
+	var turnCancels []context.CancelFunc
+	for _, meta := range d.sessions {
+		if meta != nil && meta.turnCancel != nil {
+			turnCancels = append(turnCancels, meta.turnCancel)
+			meta.turnCancel = nil
+		}
+	}
+	d.sessions = make(map[string]*acpSessionMeta)
+	d.sessionCommands = make(map[string][]protocol.SlashCommand)
+	d.attachedProcs = nil
+	d.attachedTombstones = nil
+	unregisterFn := d.brokerUnregisterFn
+	d.mu.Unlock()
+	d.detachMu.Unlock()
+
+	// Detach broker-backed connections FIRST so blocked OnRequest goroutines see conn.IsDetached()==true
+	// and exit without sending a spurious cancellation response to broker stdin. Non-broker local child
+	// processes must still be closed so they are never leaked on Detach.
+	for _, conn := range conns {
+		if conn.IsBrokerBacked() {
+			if unregisterFn != nil {
+				unregisterFn(conn.BrokerProcID(), conn)
+			}
+			conn.Detach()
+		} else {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = conn.Close(closeCtx)
+			cancel()
+		}
+	}
+	for _, cancel := range turnCancels {
+		cancel()
+	}
+	d.cancel()
+
+	d.mu.Lock()
+	for id, pr := range d.pending {
+		delete(d.pending, id)
+		close(pr.ch)
+	}
+	d.mu.Unlock()
+}
+
+func serverRequestIDKeyFromLine(line []byte) string {
+	var hdr struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	if json.Unmarshal(line, &hdr) != nil {
+		return ""
+	}
+	if !hasNonNullID(hdr.ID) || strings.TrimSpace(hdr.Method) == "" {
+		return ""
+	}
+	return canonicalJSONID(hdr.ID)
+}
+
+func pendingServerRequestRawLine(req broker.PendingServerRequest) []byte {
+	trimmed := bytes.TrimSpace(req.RawLine)
+	if len(trimmed) > 0 {
+		return trimmed
+	}
+	if !hasNonNullID(req.RawID) || strings.TrimSpace(req.Method) == "" {
+		return nil
+	}
+	b, err := json.Marshal(struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Method  string          `json:"method"`
+		Params  json.RawMessage `json:"params,omitempty"`
+	}{
+		JSONRPC: "2.0",
+		ID:      req.RawID,
+		Method:  req.Method,
+		Params:  req.Params,
+	})
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 type acpAvailableCommand struct {
@@ -1605,7 +2335,9 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 			if m, exists := d.sessions[payload.SessionID]; exists {
 				m.config.CurrentAgentMode = payload.Update.CurrentModeID
 				cfgCopy := m.config
+				bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(m)
 				d.mu.Unlock()
+				syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
 				if cb.OnConfigChanged != nil {
 					cb.OnConfigChanged(key, cfgCopy)
 				}
@@ -1628,11 +2360,16 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 			d.cachedCommands = cmds
 		}
 		shouldEmit := false
+		var bClient *broker.Client
+		var bProcID, bSID string
+		var bMeta json.RawMessage
 		if m, exists := d.sessions[payload.SessionID]; exists {
 			m.commands = cmds
 			shouldEmit = true
+			bClient, bProcID, bSID, bMeta = d.snapshotPersistedSessionLocked(m)
 		}
 		d.mu.Unlock()
+		syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
 		if shouldEmit && cb.OnCommandsChanged != nil {
 			cb.OnCommandsChanged(key, cloneSlashCommands(cmds))
 		}
