@@ -23,21 +23,21 @@ export interface FleetRolloutProgressCardProps {
 function rolloutStatusPillClass(status: string): string {
   switch (status) {
     case "completed":
-      return "border-emerald-500/30 bg-emerald-500/15 text-emerald-300";
+      return "border-success-line bg-success-subtle text-success";
     case "downloading":
     case "updating":
     case "verifying":
     case "restarting":
     case "restarting_hub":
     case "running":
-      return "border-indigo-500/35 bg-indigo-500/15 text-indigo-200";
+      return "border-accent-line bg-accent-subtle text-accent-text";
     case "skipped":
     case "aborted":
-      return "border-amber-500/30 bg-amber-500/15 text-amber-300";
+      return "border-warning-line bg-warning-subtle text-warning";
     case "failed":
-      return "border-rose-500/30 bg-rose-500/15 text-rose-300";
+      return "border-danger-line bg-danger-subtle text-danger";
     default:
-      return "border-white/[0.1] bg-white/[0.04] text-zinc-400";
+      return "border-line bg-hover text-fg-muted";
   }
 }
 
@@ -87,18 +87,18 @@ function FleetProgressRow({ node }: { node: FleetNodeProgress }) {
     <div className="px-3.5 py-2.5 flex items-start justify-between gap-3">
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-xs font-semibold text-zinc-100">{node.name}</span>
-          <span className="rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] text-zinc-400 uppercase">
+          <span className="text-xs font-semibold text-fg">{node.name}</span>
+          <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-muted uppercase">
             {node.role}
           </span>
           {(node.previous_version || node.target_version) && (
-            <span className="text-[11px] font-mono text-zinc-400">
+            <span className="text-[11px] font-mono text-fg-muted">
               {node.previous_version || "?"} → {node.target_version || "?"}
             </span>
           )}
         </div>
         {node.error && (
-          <div className="mt-1 text-[11px] font-mono text-rose-300 break-words">{node.error}</div>
+          <div className="mt-1 text-[11px] font-mono text-danger break-words">{node.error}</div>
         )}
       </div>
 
@@ -126,21 +126,21 @@ export function FleetRolloutProgressCard({
   return (
     <div
       data-testid="fleet-rollout-progress"
-      className="rounded-xl border border-indigo-500/30 bg-indigo-950/15 overflow-hidden"
+      className="rounded-xl border border-accent-line bg-surface-subtle overflow-hidden"
     >
-      <div className="px-3.5 py-2.5 border-b border-white/[0.07] bg-[#0D0F14]/80 flex flex-wrap items-center justify-between gap-2">
+      <div className="px-3.5 py-2.5 border-b border-line-subtle bg-accent-subtle flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           {isRolloutInProgress(rollout) || reconnectState.phase === "polling" ? (
-            <Loader2 className="h-3.5 w-3.5 text-indigo-400 animate-spin shrink-0" />
+            <Loader2 className="h-3.5 w-3.5 text-accent-text animate-spin shrink-0" />
           ) : rollout.status === "completed" ? (
-            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+            <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />
           ) : (
-            <ShieldAlert className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+            <ShieldAlert className="h-3.5 w-3.5 text-warning shrink-0" />
           )}
-          <span className="text-xs font-semibold text-zinc-100">
+          <span className="text-xs font-semibold text-fg">
             Fleet Rollout · <code className="font-mono">{rollout.version}</code>
           </span>
-          <span className="rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] text-zinc-300">
+          <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
             {rollout.channel}
           </span>
         </div>
@@ -157,7 +157,7 @@ export function FleetRolloutProgressCard({
             <button
               type="button"
               onClick={onDismiss}
-              className="text-[11px] text-zinc-400 hover:text-zinc-200 transition"
+              className="text-[11px] text-fg-muted hover:text-fg transition"
             >
               Dismiss
             </button>
@@ -165,7 +165,7 @@ export function FleetRolloutProgressCard({
         </div>
       </div>
 
-      <div className="divide-y divide-white/[0.05] bg-[#0D0F14]/50">
+      <div className="divide-y divide-line-subtle bg-surface-subtle">
         {rollout.machines.map((m) => (
           <FleetProgressRow key={m.machine_id || m.name} node={m} />
         ))}
@@ -174,7 +174,7 @@ export function FleetRolloutProgressCard({
 
       {/* Hub Reconnect / Reload Banner */}
       {reconnectState.phase === "polling" && (
-        <div className="px-3.5 py-2.5 border-t border-white/[0.07] bg-indigo-950/30 flex items-center gap-2 text-xs text-indigo-200">
+        <div className="px-3.5 py-2.5 border-t border-line-subtle bg-accent-subtle flex items-center gap-2 text-xs text-accent-text">
           <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
           <span>
             {reconnectState.sawDisconnect
@@ -185,9 +185,9 @@ export function FleetRolloutProgressCard({
       )}
 
       {reconnectState.phase === "verified" && (
-        <div className="px-3.5 py-2.5 border-t border-emerald-500/25 bg-emerald-950/35 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-200">
+        <div className="px-3.5 py-2.5 border-t border-success-line bg-success-subtle flex flex-wrap items-center justify-between gap-2 text-xs text-success">
           <div className="flex items-center gap-2 min-w-0">
-            <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+            <CheckCircle2 className="h-4 w-4 text-success shrink-0" />
             <span>
               Hub reconnected on{" "}
               <code className="font-mono font-semibold">{reconnectState.version.version}</code>
@@ -200,7 +200,7 @@ export function FleetRolloutProgressCard({
           <button
             type="button"
             onClick={() => window.location.reload()}
-            className="h-7 inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3 text-xs font-semibold text-zinc-950 transition shrink-0"
+            className="h-7 inline-flex items-center gap-1.5 rounded-lg bg-success-solid hover:opacity-90 px-3 text-xs font-semibold text-fg dark:text-canvas transition shrink-0"
           >
             <RotateCw className="h-3.5 w-3.5" />
             <span>Reload Web UI</span>
@@ -209,9 +209,9 @@ export function FleetRolloutProgressCard({
       )}
 
       {reconnectState.phase === "rollback_suspected" && (
-        <div className="px-3.5 py-2.5 border-t border-amber-500/30 bg-amber-950/35 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+        <div className="px-3.5 py-2.5 border-t border-warning-line bg-warning-subtle flex flex-wrap items-center justify-between gap-2 text-xs text-warning">
           <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+            <AlertTriangle className="h-4 w-4 text-warning shrink-0" />
             <span>
               Hub reconnected on{" "}
               <code className="font-mono">{reconnectState.version.version}</code> (expected{" "}
@@ -222,7 +222,7 @@ export function FleetRolloutProgressCard({
           <button
             type="button"
             onClick={() => window.location.reload()}
-            className="h-7 inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 px-2.5 text-xs font-medium text-amber-100 transition shrink-0"
+            className="h-7 inline-flex items-center gap-1.5 rounded-lg border border-warning-line bg-surface hover:bg-hover px-2.5 text-xs font-medium text-warning transition shrink-0"
           >
             <RotateCw className="h-3.5 w-3.5" />
             <span>Reload Web UI</span>
@@ -231,13 +231,13 @@ export function FleetRolloutProgressCard({
       )}
 
       {reconnectState.phase === "timeout" && (
-        <div className="px-3.5 py-2.5 border-t border-rose-500/30 bg-rose-950/35 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200">
+        <div className="px-3.5 py-2.5 border-t border-danger-line bg-danger-subtle flex flex-wrap items-center justify-between gap-2 text-xs text-danger">
           <span>Timed out waiting for Hub to reconnect after restart.</span>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onRetryReconnect}
-              className="h-7 inline-flex items-center gap-1 rounded-lg border border-white/15 px-2.5 text-xs text-zinc-200 hover:bg-white/[0.06] transition"
+              className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 text-xs text-fg-secondary hover:bg-hover hover:text-fg transition"
             >
               <RefreshCw className="h-3 w-3" />
               <span>Retry Connection</span>
@@ -245,7 +245,7 @@ export function FleetRolloutProgressCard({
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="h-7 inline-flex items-center gap-1 rounded-lg bg-zinc-100 hover:bg-white px-2.5 text-xs font-semibold text-zinc-950 transition"
+              className="h-7 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover px-2.5 text-xs font-semibold text-accent-fg transition"
             >
               <RotateCw className="h-3 w-3" />
               <span>Reload Web UI</span>

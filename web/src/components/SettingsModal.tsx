@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ArrowUpCircle, Server, Settings, X } from "lucide-react";
+import { ArrowUpCircle, Palette, Server, Settings, X } from "lucide-react";
 import type {
   ACtrlsClient,
   FleetUpdateSnapshot,
@@ -10,10 +10,11 @@ import type {
   SystemUpdatesResponse,
   VaultKeyManager,
 } from "@actrls/protocol";
+import { AppearanceSection } from "./AppearanceSection.js";
 import { MachineSkillsSection } from "./MachineSkillsSection.js";
 import { SystemUpdatesSection, type UpdateTab } from "./SystemUpdatesSection.js";
 
-export type SettingsSection = "machine_skills" | "system_updates";
+export type SettingsSection = "appearance" | "machine_skills" | "system_updates";
 
 export interface SettingsModalProps {
   client: ACtrlsClient;
@@ -86,6 +87,12 @@ export function SettingsModal({
     hasDot: boolean;
   }> = [
     {
+      id: "appearance",
+      label: "Appearance",
+      icon: <Palette className="h-3.5 w-3.5 shrink-0" />,
+      hasDot: false,
+    },
+    {
       id: "machine_skills",
       label: "Machine & Skills",
       icon: <Server className="h-3.5 w-3.5 shrink-0" />,
@@ -99,9 +106,18 @@ export function SettingsModal({
     },
   ];
 
+  const sectionSubtitle =
+    section === "appearance"
+      ? "Theme & Display Preferences"
+      : section === "machine_skills"
+      ? activeMachine
+        ? `Machine & Skills — ${activeMachine.name}`
+        : "Machine & Platform Skills"
+      : "System Updates & Fleet Rollout";
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-xs p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Settings"
@@ -109,22 +125,16 @@ export function SettingsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full sm:max-w-4xl h-[90dvh] sm:h-[82dvh] max-h-[760px] flex flex-col rounded-t-2xl sm:rounded-2xl border border-white/[0.09] bg-[#111318] text-zinc-100 shadow-2xl overflow-hidden safe-pb">
+      <div className="w-full sm:max-w-4xl h-[90dvh] sm:h-[82dvh] max-h-[760px] flex flex-col rounded-t-2xl sm:rounded-2xl border border-line bg-surface text-fg shadow-2xl overflow-hidden safe-pb">
         {/* Top Modal Header */}
-        <div className="shrink-0 flex items-center justify-between gap-3 border-b border-white/[0.07] px-5 py-3.5 bg-[#0D0F14]">
+        <div className="shrink-0 flex items-center justify-between gap-3 border-b border-line-subtle px-5 py-3.5 bg-surface-subtle">
           <div className="flex items-center gap-2.5 min-w-0">
-            <Settings className="h-4 w-4 text-indigo-400 shrink-0" />
+            <Settings className="h-4 w-4 text-accent-text shrink-0" />
             <div className="min-w-0">
-              <h2 className="text-sm font-semibold tracking-tight text-zinc-100 truncate">
+              <h2 className="text-sm font-semibold tracking-tight text-fg truncate">
                 Settings
               </h2>
-              <p className="text-[11px] text-zinc-500 truncate">
-                {section === "machine_skills"
-                  ? activeMachine
-                    ? `Machine & Skills — ${activeMachine.name}`
-                    : "Machine & Platform Skills"
-                  : "System Updates & Fleet Rollout"}
-              </p>
+              <p className="text-[11px] text-fg-muted truncate">{sectionSubtitle}</p>
             </div>
           </div>
 
@@ -132,7 +142,7 @@ export function SettingsModal({
             type="button"
             onClick={onClose}
             aria-label="Close settings"
-            className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-white/[0.08] text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100 transition shrink-0"
+            className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
           >
             <X className="h-4 w-4" />
           </button>
@@ -142,7 +152,7 @@ export function SettingsModal({
         <div
           role="tablist"
           aria-label="Settings sections"
-          className="md:hidden shrink-0 flex items-center gap-1.5 border-b border-white/[0.07] bg-[#0D0F14] px-4 py-2"
+          className="md:hidden shrink-0 flex items-center gap-1.5 border-b border-line-subtle bg-surface-subtle px-4 py-2 overflow-x-auto no-scrollbar"
         >
           {navItems.map((item) => {
             const active = section === item.id;
@@ -153,10 +163,10 @@ export function SettingsModal({
                 role="tab"
                 aria-selected={active}
                 onClick={() => setSection(item.id)}
-                className={`relative flex-1 h-8 inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition ${
+                className={`relative flex-1 min-w-fit h-8 inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition ${
                   active
-                    ? "border-indigo-500/40 bg-indigo-500/15 text-zinc-100"
-                    : "border-white/[0.07] bg-white/[0.02] text-zinc-400 hover:text-zinc-200"
+                    ? "border-accent-line bg-accent-subtle text-fg"
+                    : "border-line-subtle bg-surface text-fg-muted hover:text-fg-secondary"
                 }`}
               >
                 {item.icon}
@@ -164,7 +174,7 @@ export function SettingsModal({
                 {item.hasDot && (
                   <span
                     aria-hidden="true"
-                    className="h-1.5 w-1.5 rounded-full bg-amber-400 shrink-0"
+                    className="h-1.5 w-1.5 rounded-full bg-warning-solid shrink-0"
                   />
                 )}
               </button>
@@ -176,7 +186,7 @@ export function SettingsModal({
         <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
           <nav
             aria-label="Settings navigation"
-            className="hidden md:flex md:flex-col w-52 shrink-0 border-r border-white/[0.07] bg-[#0D0F14] p-2.5 gap-1"
+            className="hidden md:flex md:flex-col w-52 shrink-0 border-r border-line-subtle bg-surface-subtle p-2.5 gap-1"
           >
             {navItems.map((item) => {
               const active = section === item.id;
@@ -188,8 +198,8 @@ export function SettingsModal({
                   onClick={() => setSection(item.id)}
                   className={`w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs font-medium transition text-left ${
                     active
-                      ? "bg-white/[0.09] text-zinc-100"
-                      : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                      ? "bg-active text-fg"
+                      : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
                   }`}
                 >
                   <span className="flex items-center gap-2 min-w-0">
@@ -199,7 +209,7 @@ export function SettingsModal({
                   {item.hasDot && (
                     <span
                       aria-hidden="true"
-                      className="h-2 w-2 rounded-full bg-amber-400 shrink-0"
+                      className="h-2 w-2 rounded-full bg-warning-solid shrink-0"
                     />
                   )}
                 </button>
@@ -208,7 +218,9 @@ export function SettingsModal({
           </nav>
 
           <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
-            {section === "machine_skills" ? (
+            {section === "appearance" ? (
+              <AppearanceSection />
+            ) : section === "machine_skills" ? (
               <MachineSkillsSection
                 client={client}
                 vault={vault}
