@@ -22,7 +22,10 @@ import {
   Terminal,
 } from "lucide-react";
 import {
+  ActionCancelQueuedPrompt,
   ActionDismissError,
+  ActionInsertQueuedPrompt,
+  EventSessionQueueUpdated,
   type ACtrlsClient,
   type ContentMessage,
   type FileTreeEntry,
@@ -30,6 +33,7 @@ import {
   type InteractionRequestedEvent,
   type InteractionResolvedEvent,
   type LiveActivity,
+  type MachineInfo,
   type ParsedFileLink,
   type PendingInteraction,
   type RewindSessionResponse,
@@ -37,6 +41,7 @@ import {
   type SessionConfigState,
   type SessionLiveState,
   type SessionLiveUpdateEvent,
+  type SessionQueueUpdatedEvent,
   type SessionSummary,
   type SlashCommand,
   type VaultKeyManager,
@@ -111,6 +116,26 @@ import {
   type OptimisticUserMessage,
 } from "../utils/optimisticMessages.js";
 import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
+import { QueuedPromptsDock } from "../components/QueuedPromptsDock.js";
+import {
+  EMPTY_PROMPT_QUEUE_STATE,
+  applyQueueActionResponse,
+  applyQueueFromLiveState,
+  applyQueueUpdatedEvent,
+  applySendPromptQueueResponse,
+  beginLiveStateQueueSync,
+  beginMutationQueueSync,
+  commitLiveStateQueueSync,
+  commitMutationQueueSync,
+  createPromptQueueSyncCursor,
+  executeSignedQueuedPromptAction,
+  getComposerQueuePresentation,
+  matchesQueueEventSession,
+  recordQueueEventSync,
+  resetPromptQueueSync,
+  type PromptQueueState,
+  type PromptQueueSyncCursor,
+} from "../utils/promptQueue.js";
 
 const TMUX_QUICK_KEYS = ["y", "n", "Enter", "C-c"] as const;
 const BOTTOM_STICKY_PX = 100;
@@ -126,6 +151,7 @@ interface Props {
   client: ACtrlsClient;
   vault: VaultKeyManager;
   session: SessionSummary;
+  machine?: MachineInfo | null;
   pinnedSessions: SessionSummary[];
   embeddedInTab?: boolean;
   onBack: () => void;
@@ -234,6 +260,7 @@ export function SessionChatView({
   client,
   vault,
   session,
+  machine = null,
   pinnedSessions,
   embeddedInTab = false,
   onBack,
@@ -337,6 +364,10 @@ export function SessionChatView({
     [session, effectiveStatus]
   );
   const [pendingInteractions, setPendingInteractions] = useState<PendingInteraction[]>([]);
+  const [promptQueue, setPromptQueue] = useState<PromptQueueState>(EMPTY_PROMPT_QUEUE_STATE);
+  const [queueBusyIds, setQueueBusyIds] = useState<Set<string>>(() => new Set());
+  const queueBusyIdsRef = useRef<Set<string>>(new Set());
+  const queueSyncRef = useRef<PromptQueueSyncCursor>(createPromptQueueSyncCursor());
   const [liveActivity, setLiveActivity] = useState<LiveActivity | null>(null);
   const [liveError, setLiveError] = useState<{ message: string; at?: number } | null>(null);
   const [dismissedErrorKey, setDismissedErrorKey] = useState("");
@@ -639,6 +670,8 @@ export function SessionChatView({
 
   const loadLiveState = useCallback(async () => {
     const reqId = ++liveReqSeqRef.current;
+    const liveQueueSync = beginLiveStateQueueSync(queueSyncRef.current);
+    queueSyncRef.current = liveQueueSync.cursor;
     try {
       const resp = await client.rpc<SessionLiveState>(
         session.machine_id,
@@ -654,6 +687,11 @@ export function SessionChatView({
         const payloadStatus = resp.payload.status;
         const isTerminalPayload = payloadStatus === "idle" || payloadStatus === "error";
         setLiveConfig(resp.payload.config);
+        const queueCommit = commitLiveStateQueueSync(queueSyncRef.current, liveQueueSync.token);
+        queueSyncRef.current = queueCommit.cursor;
+        if (queueCommit.applied) {
+          setPromptQueue(applyQueueFromLiveState(resp.payload));
+        }
         if (payloadStatus) {
           setLiveStatusOverride({ key: sessionKey, status: payloadStatus });
         }
@@ -739,6 +777,10 @@ export function SessionChatView({
     prevPropStatusRef.current = { key: sessionKey, status: session.status };
     prevEffectiveStatusRef.current = { key: sessionKey, status: session.status };
     setPendingInteractions([]);
+    queueSyncRef.current = resetPromptQueueSync(queueSyncRef.current);
+    setPromptQueue(EMPTY_PROMPT_QUEUE_STATE);
+    queueBusyIdsRef.current = new Set();
+    setQueueBusyIds(new Set());
     setLiveActivity(null);
     setLiveError(null);
     setDismissedErrorKey("");
@@ -926,6 +968,13 @@ export function SessionChatView({
         if (Array.isArray(ev.available_commands)) {
           setAvailableCommands(ev.available_commands);
         }
+      } else if (frame.action === EventSessionQueueUpdated) {
+        const ev = frame.payload as Partial<SessionQueueUpdatedEvent> | undefined;
+        if (!matchesQueueEventSession(frame.machine_id, ev, session)) {
+          return;
+        }
+        queueSyncRef.current = recordQueueEventSync(queueSyncRef.current);
+        setPromptQueue(applyQueueUpdatedEvent(ev));
       }
     });
   }, [client, session.agent_type, session.machine_id, session.session_id, sessionKey]);
@@ -1514,6 +1563,15 @@ export function SessionChatView({
     });
   }, [input, supportsFileContext]);
 
+  const machineReadOnly = machine?.mode === "readonly";
+  const machineOffline = Boolean(machine && !machine.online);
+  const queueActionsDisabled = machineReadOnly || machineOffline;
+  const queueDisabledReason = machineOffline
+    ? "Machine is offline"
+    : machineReadOnly
+      ? "Machine is in read-only mode"
+      : undefined;
+
   const hasSendableContent =
     input.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
 
@@ -1523,11 +1581,14 @@ export function SessionChatView({
     const sentFiles = attachedFilesRef.current;
     const attachments = toProtocolAttachments(sentImages, sentFiles);
     if (!trimmed && attachments.length === 0) return;
+    if (queueActionsDisabled) return;
     if (!vault.isUnlocked()) {
       onRequestUnlock();
       return;
     }
     const sentSessionKey = sessionKey;
+    const mutationSync = beginMutationQueueSync(queueSyncRef.current);
+    queueSyncRef.current = mutationSync.cursor;
     const baseUserCount = countUserMessages(messagesRef.current);
     const baseLastSeq = maxMessageSeq(messagesRef.current);
     const optimisticMarkdown = formatOptimisticUserMarkdown(trimmed, sentImages.length, sentFiles);
@@ -1536,9 +1597,6 @@ export function SessionChatView({
 
     setSending(true);
     setErr("");
-    if (isAbortingSession(abortStateRef.current, sentSessionKey)) {
-      clearAbortState();
-    }
     try {
       const payload: Record<string, unknown> = {
         agent: session.agent_type,
@@ -1557,7 +1615,9 @@ export function SessionChatView({
       const signed = await vault.signWriteEnvelope(session.machine_id, "send_prompt", payload);
       const resp = await client.rpc<SendPromptResponse>(session.machine_id, "send_prompt", signed);
       if (unmountedRef.current || activeSessionKeyRef.current !== sentSessionKey) {
-        onSessionChanged();
+        if (!resp.payload?.queued) {
+          onSessionChanged();
+        }
         return;
       }
       if (resp.error) {
@@ -1581,6 +1641,28 @@ export function SessionChatView({
 
         setActiveMention(null);
         setActiveSlash(null);
+
+        if (resp.payload?.queued === true) {
+          const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
+          queueSyncRef.current = queueCommit.cursor;
+          if (queueCommit.applied) {
+            const queuedPayload = resp.payload;
+            setPromptQueue((prev) => applySendPromptQueueResponse(prev, queuedPayload));
+          }
+          return;
+        }
+
+        if (isAbortingSession(abortStateRef.current, sentSessionKey)) {
+          clearAbortState();
+        }
+        if (resp.payload && Array.isArray(resp.payload.queued_prompts)) {
+          const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
+          queueSyncRef.current = queueCommit.cursor;
+          if (queueCommit.applied) {
+            const immediatePayload = resp.payload;
+            setPromptQueue((prev) => applySendPromptQueueResponse(prev, immediatePayload));
+          }
+        }
         setPendingRewind(null);
         setUndoRestoreCheckpointId(null);
         setLiveError(null);
@@ -1625,6 +1707,83 @@ export function SessionChatView({
       }
     }
   };
+
+  const runQueuedPromptAction = async (
+    action: typeof ActionInsertQueuedPrompt | typeof ActionCancelQueuedPrompt,
+    queueId: string,
+    fallbackError: string
+  ) => {
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+    if (queueActionsDisabled || queueBusyIdsRef.current.has(queueId)) {
+      return;
+    }
+    const startedSessionKey = sessionKey;
+    const mutationSync = beginMutationQueueSync(queueSyncRef.current);
+    queueSyncRef.current = mutationSync.cursor;
+    const nextBusy = new Set(queueBusyIdsRef.current);
+    nextBusy.add(queueId);
+    queueBusyIdsRef.current = nextBusy;
+    setQueueBusyIds(nextBusy);
+    setErr("");
+    try {
+      const resp = await executeSignedQueuedPromptAction({
+        client,
+        vault,
+        machineId: session.machine_id,
+        agent: session.agent_type,
+        sessionId: session.session_id,
+        queueId,
+        action,
+      });
+      if (unmountedRef.current || activeSessionKeyRef.current !== startedSessionKey) {
+        return;
+      }
+      if (resp.error) {
+        setErr(`${resp.error.code}: ${resp.error.message}`);
+      } else if (resp.payload) {
+        const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
+        queueSyncRef.current = queueCommit.cursor;
+        if (queueCommit.applied) {
+          setPromptQueue(applyQueueActionResponse(resp.payload));
+        }
+        if (action === ActionInsertQueuedPrompt) {
+          if (isAbortingSession(abortStateRef.current, startedSessionKey)) {
+            clearAbortState();
+          }
+          setLiveError(null);
+          setDismissedErrorKey("");
+        }
+      }
+    } catch (e) {
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setErr(e instanceof Error ? e.message : fallbackError);
+      }
+    } finally {
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        const cleared = new Set(queueBusyIdsRef.current);
+        cleared.delete(queueId);
+        queueBusyIdsRef.current = cleared;
+        setQueueBusyIds(cleared);
+      }
+    }
+  };
+
+  const insertQueuedPrompt = (queueId: string) =>
+    runQueuedPromptAction(
+      ActionInsertQueuedPrompt,
+      queueId,
+      "Failed to insert queued message"
+    );
+
+  const cancelQueuedPrompt = (queueId: string) =>
+    runQueuedPromptAction(
+      ActionCancelQueuedPrompt,
+      queueId,
+      "Failed to cancel queued message"
+    );
 
   const confirmRewind = async (opts: RewindConfirmOptions) => {
     if (!rewindTarget) return;
@@ -1860,6 +2019,16 @@ export function SessionChatView({
     effectiveStatus === "running" ||
     effectiveStatus === "waiting_input" ||
     pendingInteractions.length > 0;
+
+  const composerQueue = getComposerQueuePresentation({
+    isActiveTurn,
+    hasPendingInteractions: pendingInteractions.length > 0,
+    controlMode: session.control_mode,
+    supportsSlashCommands,
+    allowDollarSkill,
+    supportsFileContext,
+    queuePaused: promptQueue.paused,
+  });
 
   useEffect(() => {
     const next = reconcileAbortState(abortState, {
@@ -2650,6 +2819,18 @@ export function SessionChatView({
             />
           )}
 
+          <QueuedPromptsDock
+            items={promptQueue.items}
+            paused={promptQueue.paused}
+            pauseReason={promptQueue.pauseReason}
+            isActiveTurn={isActiveTurn}
+            busyIds={queueBusyIds}
+            disabled={queueActionsDisabled}
+            disabledReason={queueDisabledReason}
+            onInsert={(queueId) => void insertQueuedPrompt(queueId)}
+            onCancel={(queueId) => void cancelQueuedPrompt(queueId)}
+          />
+
           {/* Direct Permission / Model / Effort / Mode strip (Desktop & Mobile unified) */}
           <ComposerControlStrip
             controlMode={session.control_mode}
@@ -2815,38 +2996,37 @@ export function SessionChatView({
                   hasSendableContent &&
                   !sending &&
                   !processingImages &&
+                  !queueActionsDisabled &&
                   pendingInteractions.length === 0
                 ) {
                   e.preventDefault();
                   void sendPrompt(input);
                 }
               }}
-              placeholder={
-                pendingInteractions.length > 0
-                  ? "请先在上方卡片中确认或回答问题..."
-                  : supportsSlashCommands
-                    ? allowDollarSkill
-                      ? "Send instruction... (/ commands & skills, $ skills, @ files, paste images)"
-                      : "Send instruction... (/ commands & skills, @ files, paste images)"
-                    : supportsFileContext
-                      ? "Send instruction... (@ for project files, paste or drop images)"
-                      : "Send next instruction..."
-              }
-              className="flex-1 resize-none rounded-xl border border-white/[0.08] bg-[#111318] px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 disabled:opacity-50 focus:border-white/25 focus:outline-none leading-snug"
+              placeholder={composerQueue.placeholder}
+              className="flex-1 min-w-0 resize-none rounded-xl border border-white/[0.08] bg-[#111318] px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 disabled:opacity-50 focus:border-white/25 focus:outline-none leading-snug"
             />
             <button
               type="button"
+              data-testid="composer-submit-button"
               disabled={
                 sending ||
                 processingImages ||
                 !hasSendableContent ||
+                queueActionsDisabled ||
                 pendingInteractions.length > 0
               }
               onClick={() => void sendPrompt(input)}
-              aria-label="Send"
-              className="h-11 w-11 shrink-0 inline-flex items-center justify-center rounded-xl bg-zinc-100 hover:bg-white disabled:bg-white/[0.06] disabled:text-zinc-500 text-zinc-950 transition"
+              aria-label={composerQueue.submitLabel}
+              title={queueDisabledReason ?? composerQueue.submitTitle}
+              className={`h-11 shrink-0 inline-flex items-center justify-center gap-1 rounded-xl font-medium transition ${
+                composerQueue.willQueue
+                  ? "px-3 bg-sky-500/90 hover:bg-sky-400 disabled:bg-white/[0.06] disabled:text-zinc-500 text-zinc-950 text-xs"
+                  : "w-11 bg-zinc-100 hover:bg-white disabled:bg-white/[0.06] disabled:text-zinc-500 text-zinc-950"
+              }`}
             >
-              <ArrowUp className="h-4 w-4 stroke-[2.25]" />
+              <ArrowUp className="h-4 w-4 stroke-[2.25] shrink-0" />
+              {composerQueue.willQueue && <span>Queue</span>}
             </button>
           </div>
         </div>

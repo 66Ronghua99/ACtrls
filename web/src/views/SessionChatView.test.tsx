@@ -1,9 +1,15 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { ACtrlsClient, SessionSummary, VaultKeyManager } from "@actrls/protocol";
+import type {
+  ACtrlsClient,
+  QueuedPromptView,
+  SessionSummary,
+  VaultKeyManager,
+} from "@actrls/protocol";
 import { OptimisticUserMessageBubble, SessionChatView } from "./SessionChatView.js";
 import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
+import { QueuedPromptsDock } from "../components/QueuedPromptsDock.js";
 
 const mockClient = {
   rpc: async () => ({ type: "rpc_response", payload: {} }),
@@ -298,5 +304,184 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
     expect(nonNativeHtml).toContain(">Back<");
     expect(nonNativeHtml).not.toContain(">Fork<");
     expect((nonNativeHtml.match(/disabled=""/g) ?? []).length).toBe(1);
+  });
+});
+
+describe("QueuedPromptsDock and SessionChatView busy composer UX", () => {
+  const sampleQueue: QueuedPromptView[] = [
+    {
+      queue_id: "q-1",
+      text: "Fix lint warnings and run the full test suite",
+      preview: "Fix lint warnings and run the full test suite",
+      image_count: 2,
+      file_paths: ["web/src/App.tsx", "internal/protocol/types.go"],
+      attachment_count: 4,
+      created_at: 1796220400,
+      state: "queued",
+    },
+    {
+      queue_id: "q-2",
+      text: "Update README documentation with screenshots",
+      preview: "Update README documentation...",
+      created_at: 1796220405,
+      state: "queued",
+    },
+  ];
+
+  it("hides QueuedPromptsDock completely when queue is empty", () => {
+    const html = renderToStaticMarkup(
+      <QueuedPromptsDock
+        items={[]}
+        paused={false}
+        pauseReason=""
+        isActiveTurn={true}
+        onInsert={() => {}}
+        onCancel={() => {}}
+      />
+    );
+    expect(html).toBe("");
+  });
+
+  it("renders FIFO queued items, attachment badges, and active Insert/Cancel controls", () => {
+    const html = renderToStaticMarkup(
+      <QueuedPromptsDock
+        items={sampleQueue}
+        paused={false}
+        pauseReason=""
+        isActiveTurn={true}
+        onInsert={() => {}}
+        onCancel={() => {}}
+      />
+    );
+    expect(html).toContain('data-testid="queued-prompts-dock"');
+    expect(html).toContain("Queued (2)");
+    expect(html).not.toContain('data-testid="queued-prompts-paused-banner"');
+    expect(html).toContain("#1");
+    expect(html).toContain("#2");
+    expect(html).toContain("Fix lint warnings and run the full test suite");
+    expect(html).toContain('title="Update README documentation with screenshots"');
+    expect(html).toContain("2 images");
+    expect(html).toContain("@web/src/App.tsx");
+    expect(html).toContain("@internal/protocol/types.go");
+    expect(html).toContain('data-testid="queued-prompt-insert-q-1"');
+    expect(html).toContain('data-testid="queued-prompt-cancel-q-1"');
+    expect(html).toContain('data-testid="queued-prompt-insert-q-2"');
+    expect(html).toContain('data-testid="queued-prompt-cancel-q-2"');
+    expect(html).toContain("Stop current turn and send this message immediately");
+    expect(html).toContain('aria-label="Cancel queued message"');
+    expect(html).toContain(">Insert<");
+    expect(html).not.toContain('disabled=""');
+  });
+
+  it("renders amber paused banner with reason and Send now label when idle and paused", () => {
+    const html = renderToStaticMarkup(
+      <QueuedPromptsDock
+        items={[{ ...sampleQueue[0], state: "paused" }]}
+        paused={true}
+        pauseReason="turn_aborted"
+        isActiveTurn={false}
+        onInsert={() => {}}
+        onCancel={() => {}}
+      />
+    );
+    expect(html).toContain('data-testid="queued-prompts-paused-banner"');
+    expect(html).toContain("border-amber-500/35");
+    expect(html).toContain("Queue paused: Previous turn stopped");
+    expect(html).toContain(">Send now<");
+    expect(html).not.toContain(">Insert<");
+  });
+
+  it("shows Sending... and disables actions for dispatching items, busyIds, and read-only/offline machines", () => {
+    const dispatchingHtml = renderToStaticMarkup(
+      <QueuedPromptsDock
+        items={[
+          { ...sampleQueue[0], state: "dispatching" },
+          sampleQueue[1],
+        ]}
+        paused={false}
+        isActiveTurn={true}
+        busyIds={new Set(["q-2"])}
+        onInsert={() => {}}
+        onCancel={() => {}}
+      />
+    );
+    expect(dispatchingHtml).toContain('data-testid="queued-prompt-dispatching-q-1"');
+    expect(dispatchingHtml).toContain("Sending...");
+    // Both q-1 (dispatching) and q-2 (in busyIds) have Insert & Cancel disabled -> 4 disabled buttons.
+    expect((dispatchingHtml.match(/disabled=""/g) ?? []).length).toBe(4);
+
+    const readonlyHtml = renderToStaticMarkup(
+      <QueuedPromptsDock
+        items={[sampleQueue[0]]}
+        paused={false}
+        isActiveTurn={true}
+        disabled={true}
+        disabledReason="Machine is in read-only mode"
+        onInsert={() => {}}
+        onCancel={() => {}}
+      />
+    );
+    expect((readonlyHtml.match(/disabled=""/g) ?? []).length).toBe(2);
+    expect(readonlyHtml).toContain("Machine is in read-only mode");
+  });
+
+  it("renders queue follow-up composer hint while busy on native sessions, and keeps Send on local_tmux", () => {
+    const busyNativeHtml = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({ status: "running", control_mode: "native" })}
+        pinnedSessions={[]}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(busyNativeHtml).toContain('placeholder="Queue a follow-up message..."');
+    expect(busyNativeHtml).toContain('aria-label="Queue"');
+    expect(busyNativeHtml).toContain('title="Queue message (auto-sends after current turn)"');
+    expect(busyNativeHtml).toContain(">Queue<");
+
+    const busyTmuxHtml = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({ status: "running", control_mode: "local_tmux", pane_id: "%1" })}
+        pinnedSessions={[]}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(busyTmuxHtml).toContain('aria-label="Send"');
+    expect(busyTmuxHtml).not.toContain('placeholder="Queue a follow-up message..."');
+
+    const readonlyMachineHtml = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({ status: "running", control_mode: "native" })}
+        machine={{
+          machine_id: "m-1",
+          name: "devbox",
+          os: "linux",
+          mode: "readonly",
+          online: true,
+          last_seen_at: Math.floor(Date.now() / 1000),
+        }}
+        pinnedSessions={[]}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(readonlyMachineHtml).toContain('title="Machine is in read-only mode"');
+    expect(readonlyMachineHtml).toContain("min-w-0");
   });
 });

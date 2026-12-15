@@ -32,7 +32,7 @@ func TestSPAFallbackAndAPIIsolation(t *testing.T) {
 	reqDir := httptest.NewRequest(http.MethodGet, "/assets/", nil)
 	recDir := httptest.NewRecorder()
 	h.ServeHTTP(recDir, reqDir)
-	if recDir.Code != http.StatusOK || !strings.Contains(recDir.Body.String(), "ACtrls") {
+	if recDir.Code != http.StatusOK || !strings.Contains(recDir.Body.String(), "Hydra") {
 		t.Fatalf("GET /assets/ expected SPA index.html, got status=%d", recDir.Code)
 	}
 
@@ -40,7 +40,7 @@ func TestSPAFallbackAndAPIIsolation(t *testing.T) {
 	reqSPA := httptest.NewRequest(http.MethodGet, "/m/m1/s/s1", nil)
 	recSPA := httptest.NewRecorder()
 	h.ServeHTTP(recSPA, reqSPA)
-	if recSPA.Code != http.StatusOK || !strings.Contains(recSPA.Body.String(), "ACtrls") {
+	if recSPA.Code != http.StatusOK || !strings.Contains(recSPA.Body.String(), "Hydra") {
 		t.Fatalf("expected 200 index.html for SPA route, got %d", recSPA.Code)
 	}
 	if recSPA.Header().Get("X-Frame-Options") != "DENY" || recSPA.Header().Get("X-Content-Type-Options") != "nosniff" {

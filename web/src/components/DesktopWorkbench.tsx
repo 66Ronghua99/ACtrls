@@ -641,6 +641,7 @@ export function DesktopWorkbench({
             client={client}
             vault={vault}
             session={live}
+            machine={machines.find((m) => m.machine_id === live.machine_id) ?? null}
             pinnedSessions={pinnedSessions}
             embeddedInTab
             onBack={() => setWb((prev) => closeWorkbenchTab(prev, pane.id, tab.id))}
@@ -753,7 +754,7 @@ export function DesktopWorkbench({
               }`}
             />
             <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
-              ACtrls
+              Hydra
             </span>
           </div>
 

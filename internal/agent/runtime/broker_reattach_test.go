@@ -54,6 +54,8 @@ func TestHelperBrokerACP(t *testing.T) {
 	var seenMu sync.Mutex
 	seenReqIDs := make(map[string]bool)
 	permRespCh := make(chan json.RawMessage, 4)
+	var initParamsMu sync.Mutex
+	var lastInitParams json.RawMessage
 
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -99,6 +101,9 @@ func TestHelperBrokerACP(t *testing.T) {
 
 		switch env.Method {
 		case "initialize":
+			initParamsMu.Lock()
+			lastInitParams = append(json.RawMessage(nil), env.Params...)
+			initParamsMu.Unlock()
 			writeJSON(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      json.RawMessage(env.ID),
@@ -294,6 +299,77 @@ func TestHelperBrokerACP(t *testing.T) {
 							},
 						},
 					})
+					writeJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+
+				case strings.HasPrefix(text, "elicit:"):
+					// Format: elicit:<decisionLogFile>
+					decisionLog := strings.TrimPrefix(text, "elicit:")
+					initParamsMu.Lock()
+					initRaw := append(json.RawMessage(nil), lastInitParams...)
+					initParamsMu.Unlock()
+					var initParsed struct {
+						ClientCapabilities struct {
+							Elicitation struct {
+								Form map[string]any `json:"form"`
+							} `json:"elicitation"`
+						} `json:"clientCapabilities"`
+					}
+					if err := json.Unmarshal(initRaw, &initParsed); err != nil || initParsed.ClientCapabilities.Elicitation.Form == nil {
+						writeJSON(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      reqID,
+							"error": map[string]any{
+								"code":    -32003,
+								"message": "initialize missing clientCapabilities.elicitation.form: " + string(initRaw),
+							},
+						})
+						return
+					}
+					writeJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "acp-elicit-req-1",
+						"method":  "elicitation/create",
+						"params": map[string]any{
+							"sessionId": sid,
+							"mode":      "form",
+							"message":   "Choose deployment target",
+							"requestedSchema": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"target": map[string]any{
+										"type":  "string",
+										"title": "Deployment target",
+										"enum":  []string{"staging", "prod"},
+									},
+								},
+								"required": []string{"target"},
+							},
+						},
+					})
+					respRaw := <-permRespCh
+					if decisionLog != "" {
+						_ = os.WriteFile(decisionLog, respRaw, 0o600)
+					}
+					var elicitResp struct {
+						Action  string         `json:"action"`
+						Content map[string]any `json:"content"`
+					}
+					_ = json.Unmarshal(respRaw, &elicitResp)
+					if elicitResp.Action != "accept" || elicitResp.Content["target"] != "staging" {
+						writeJSON(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      reqID,
+							"error": map[string]any{
+								"code":    -32004,
+								"message": "unexpected elicitation response: " + string(respRaw),
+							},
+						})
+						return
+					}
 					writeJSON(map[string]any{
 						"jsonrpc": "2.0",
 						"id":      reqID,
@@ -2072,9 +2148,9 @@ type blockingAttachDriver struct {
 	detached  atomic.Bool
 }
 
-func (b *blockingAttachDriver) AgentType() string                           { return b.agentType }
-func (b *blockingAttachDriver) Available(config.CLIPolicy) bool             { return true }
-func (b *blockingAttachDriver) SetCallbacks(DriverCallbacks)                {}
+func (b *blockingAttachDriver) AgentType() string               { return b.agentType }
+func (b *blockingAttachDriver) Available(config.CLIPolicy) bool { return true }
+func (b *blockingAttachDriver) SetCallbacks(DriverCallbacks)    {}
 func (b *blockingAttachDriver) ListCatalog(context.Context, config.CLIPolicy, string) (*protocol.CLICatalog, error) {
 	return nil, nil
 }
@@ -2090,10 +2166,10 @@ func (b *blockingAttachDriver) SendPrompt(context.Context, string, PromptInput, 
 func (b *blockingAttachDriver) RespondInteraction(context.Context, string, InteractionResponse) error {
 	return fmt.Errorf("not implemented")
 }
-func (b *blockingAttachDriver) CancelTurn(context.Context, string) error   { return nil }
-func (b *blockingAttachDriver) CloseSession(context.Context, string) error { return nil }
+func (b *blockingAttachDriver) CancelTurn(context.Context, string) error        { return nil }
+func (b *blockingAttachDriver) CloseSession(context.Context, string) error      { return nil }
 func (b *blockingAttachDriver) EvictIdleProcess(context.Context, time.Duration) {}
-func (b *blockingAttachDriver) Shutdown(context.Context) error             { return nil }
+func (b *blockingAttachDriver) Shutdown(context.Context) error                  { return nil }
 func (b *blockingAttachDriver) SetBrokerProvider(func(context.Context) (*broker.Client, error), func(string, *jsonrpcConn), func(string, *jsonrpcConn)) {
 }
 func (b *blockingAttachDriver) AttachFromBroker(_ *broker.Client, _ []broker.ProcSnapshot, _ []broker.ExitedTombstone) []ReattachedSession {
@@ -2985,6 +3061,101 @@ func TestBrokerLifecycleAndPolishRegressions(t *testing.T) {
 			t.Fatalf("expected advancing noteSeq(43) to return true")
 		}
 	})
+}
+
+func TestACPPendingElicitationSurvivesRestart(t *testing.T) {
+	env := startBrokerTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	req1Ch := make(chan protocol.PendingInteraction, 2)
+	resolvedOnDetachCh := make(chan protocol.InteractionResolvedEvent, 2)
+	mgr1 := env.newManager(ManagerCallbacks{
+		OnInteractionResolved: func(_ context.Context, ev protocol.InteractionResolvedEvent) {
+			resolvedOnDetachCh <- ev
+		},
+	})
+	mgr1.AddInteractionRequestedListener(func(_ SessionKey, item protocol.PendingInteraction) {
+		req1Ch <- item
+	})
+
+	decisionLog := filepath.Join(env.cfgDir, "acp-elicit-decision.json")
+	sid, _, rpcErr := mgr1.CreateSession(ctx, "agy", env.projDir, PromptInput{Text: "elicit:" + decisionLog}, ConfigPatch{})
+	if rpcErr != nil {
+		t.Fatalf("CreateSession: %v", rpcErr)
+	}
+
+	var firstItem protocol.PendingInteraction
+	select {
+	case firstItem = <-req1Ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for elicitation request on mgr1")
+	}
+	if firstItem.Kind != "question" || len(firstItem.Questions) != 1 {
+		t.Fatalf("unexpected elicitation item: %+v", firstItem)
+	}
+
+	// Detach WITHOUT answering the pending elicitation request.
+	// Must NOT cancel CLI stdin and must NOT emit spurious OnInteractionResolved.
+	mgr1.Detach()
+	if _, err := os.Stat(decisionLog); err == nil {
+		t.Fatalf("Detach() must not send an elicitation cancel response to CLI stdin")
+	}
+	select {
+	case ev := <-resolvedOnDetachCh:
+		t.Fatalf("Detach() emitted unexpected OnInteractionResolved: %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	mgr2 := env.newManager(ManagerCallbacks{})
+	defer mgr2.Shutdown(context.Background())
+
+	if err := mgr2.AttachExisting(ctx); err != nil {
+		t.Fatalf("mgr2.AttachExisting: %v", err)
+	}
+
+	req2Ch := make(chan protocol.PendingInteraction, 4)
+	turnDoneCh := make(chan error, 2)
+	mgr2.AddInteractionRequestedListener(func(key SessionKey, item protocol.PendingInteraction) {
+		if key.AgentType == "agy" && key.SessionID == sid {
+			req2Ch <- item
+		}
+	})
+	mgr2.AddTurnFinishedListener(func(key SessionKey, err error) {
+		if key.AgentType == "agy" && key.SessionID == sid {
+			turnDoneCh <- err
+		}
+	})
+
+	mgr2.ReplayBuffered(ctx)
+
+	var replayed protocol.PendingInteraction
+	select {
+	case replayed = <-req2Ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for replayed ACP elicitation request on mgr2")
+	}
+	if replayed.Kind != "question" || len(replayed.Questions) != 1 {
+		t.Fatalf("unexpected replayed elicitation item: %+v", replayed)
+	}
+
+	if rpcErr := mgr2.RespondInteraction(ctx, "agy", sid, InteractionResponse{
+		InteractionID: replayed.InteractionID,
+		Answers: map[string][]string{
+			replayed.Questions[0].ID: {"staging"},
+		},
+	}); rpcErr != nil {
+		t.Fatalf("mgr2.RespondInteraction: %v", rpcErr)
+	}
+
+	select {
+	case err := <-turnDoneCh:
+		if err != nil {
+			t.Fatalf("ACP turn failed after answering replayed elicitation: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for ACP turn completion after elicitation response")
+	}
 }
 
 func waitCondition(t *testing.T, timeout time.Duration, pred func() bool, desc string) {
