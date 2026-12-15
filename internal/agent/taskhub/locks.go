@@ -296,7 +296,11 @@ func ResolveTaskLocks(bot BotSpec, task Task, groupCtx map[string]any) ([]Resolv
 		mergeLock(key, spec.EffectiveLimit())
 	}
 
-	switch bot.Workspace.Mode {
+	wsMode := bot.Workspace.Mode
+	if task.PermissionGrant != nil && strings.TrimSpace(task.PermissionGrant.WorkspaceMode) != "" {
+		wsMode = strings.TrimSpace(task.PermissionGrant.WorkspaceMode)
+	}
+	switch wsMode {
 	case WorkspaceBranchWorktree:
 		targetBranch, _ := ResolveTargetBranch(bot, task, groupCtx)
 		if targetBranch == "" {

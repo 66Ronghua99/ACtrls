@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrConflict = errors.New("conflict")
+	ErrNotFound  = errors.New("not found")
+	ErrConflict  = errors.New("conflict")
+	ErrGroupBusy = errors.New("task group has active running tasks")
 )
 
 type Store struct {
@@ -322,20 +323,57 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (*Task, error) {
 	if strings.TrimSpace(t.DependsMode) == "" {
 		t.DependsMode = DependsModeTask
 	}
-	_, err = s.db.ExecContext(ctx, `
+	const insertTaskSQL = `
 		INSERT INTO tasks (
 			id, root_id, parent_id, hop_count, type, title, project_root, group_id, task_group_id,
 			target_bot_id, assigned_bot_id, assigned_cli, status,
 			fields_json, body_md, permission_grant_json, runtime_override_json,
 			depends_on_json, depends_mode, next_attempt_mode, resume_note, superseded, result_summary, deliverables_json,
 			active_run_id, active_session_id, branch_name, created_by, archived, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	insertArgs := []any{
 		t.ID, t.RootID, t.ParentID, t.HopCount, t.Type, t.Title, t.ProjectRoot, t.GroupID, t.TaskGroupID,
 		t.TargetBotID, t.AssignedBotID, t.AssignedCLI, t.Status,
 		fieldsJSON, t.BodyMD, grantJSON, overrideJSON,
 		depsJSON, t.DependsMode, t.NextAttemptMode, t.ResumeNote, boolToInt(t.Superseded), t.ResultSummary, delivJSON,
 		t.ActiveRunID, t.ActiveSessionID, t.BranchName, t.CreatedBy, boolToInt(t.Archived), t.CreatedAt, t.UpdatedAt,
-	)
+	}
+
+	if strings.TrimSpace(t.TaskGroupID) != "" {
+		tx, txErr := s.db.BeginTx(ctx, nil)
+		if txErr != nil {
+			return nil, txErr
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		var tgStatus, tgProjRoot string
+		qErr := tx.QueryRowContext(ctx, `SELECT status, project_root FROM task_groups WHERE id = ?`, t.TaskGroupID).Scan(&tgStatus, &tgProjRoot)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if qErr != nil {
+			return nil, qErr
+		}
+		if tgStatus == TaskGroupStatusArchived {
+			return nil, fmt.Errorf("task group %q is archived: %w", t.TaskGroupID, ErrConflict)
+		}
+		if tgProjRoot != t.ProjectRoot {
+			return nil, fmt.Errorf("task project_root %q does not match task group %q project_root %q: %w", t.ProjectRoot, t.TaskGroupID, tgProjRoot, ErrConflict)
+		}
+		if t.ParentID == "" && t.Status == TaskStatusStaged && tgStatus != TaskGroupStatusDraft {
+			return nil, fmt.Errorf("root staged task requires task group %q in draft status (got %q): %w", t.TaskGroupID, tgStatus, ErrConflict)
+		}
+		if _, err = tx.ExecContext(ctx, insertTaskSQL, insertArgs...); err != nil {
+			return nil, fmt.Errorf("insert task: %w", err)
+		}
+		if err = tx.Commit(); err != nil {
+			return nil, err
+		}
+		out := t
+		return &out, nil
+	}
+
+	_, err = s.db.ExecContext(ctx, insertTaskSQL, insertArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("insert task: %w", err)
 	}
@@ -519,6 +557,88 @@ func (s *Store) ListTasksByRoot(ctx context.Context, rootID string) ([]Task, err
 	return out, rows.Err()
 }
 
+// ListTasksByGroup returns all tasks belonging to groupID without an artificial row limit.
+func (s *Store) ListTasksByGroup(ctx context.Context, groupID string, includeArchived bool) ([]Task, error) {
+	query := `SELECT ` + taskSelectCols + ` FROM tasks WHERE task_group_id = ?`
+	if !includeArchived {
+		query += ` AND archived = 0`
+	}
+	query += ` ORDER BY created_at DESC, id DESC`
+	rows, err := s.db.QueryContext(ctx, query, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ListRootStagedGroupTasks returns all root staged tasks (parent_id = '' AND status = 'staged')
+// belonging to groupID without an artificial row limit.
+func (s *Store) ListRootStagedGroupTasks(ctx context.Context, groupID string) ([]Task, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+taskSelectCols+` FROM tasks
+		WHERE task_group_id = ? AND parent_id = '' AND status = ?
+		ORDER BY created_at ASC, id ASC`,
+		groupID, TaskStatusStaged,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// CancelTaskIfNonTerminal atomically cancels taskID only if its current status is not already
+// terminal (completed, failed, cancelled). It returns the pre-cancellation task snapshot
+// (carrying the exact ActiveRunID/ActiveSessionID at the atomic instant), whether a transition
+// occurred, and ErrNotFound if the task does not exist.
+func (s *Store) CancelTaskIfNonTerminal(ctx context.Context, taskID string) (*Task, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT `+taskSelectCols+` FROM tasks WHERE id = ?`, taskID)
+	t, err := scanTask(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if IsTerminalTaskStatus(t.Status) {
+		return &t, false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET status = ?, active_run_id = '', updated_at = ?
+		WHERE id = ? AND status NOT IN (?, ?, ?)`,
+		TaskStatusCancelled, time.Now().Unix(), taskID, TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled,
+	); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return &t, true, nil
+}
+
 func (s *Store) UpdateTaskStatus(ctx context.Context, taskID, status string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?`, status, time.Now().Unix(), taskID)
 	if err != nil {
@@ -624,6 +744,17 @@ func (s *Store) CountActiveRunsForBot(ctx context.Context, botID, scopeRoot stri
 		JOIN tasks t ON t.id = r.task_id
 		WHERE r.bot_id = ? AND r.status = ? AND (? = '' OR t.project_root = ?)`,
 		botID, RunStatusRunning, scopeRoot, scopeRoot,
+	).Scan(&count)
+	return count, err
+}
+
+func (s *Store) CountActiveRunsForBotInGroup(ctx context.Context, botID, taskGroupID string) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM task_runs r
+		JOIN tasks t ON t.id = r.task_id
+		WHERE r.bot_id = ? AND r.status = ? AND t.task_group_id = ?`,
+		botID, RunStatusRunning, taskGroupID,
 	).Scan(&count)
 	return count, err
 }
@@ -1133,6 +1264,275 @@ func (s *Store) UpdateTaskGroup(ctx context.Context, g TaskGroup) (*TaskGroup, e
 	return &existing, nil
 }
 
+type TaskGroupUpdate struct {
+	Title       string
+	Description string
+	Status      string
+	Context     map[string]any
+	BotLimits   map[string]int
+}
+
+func statusInList(status string, allowed []string) bool {
+	for _, a := range allowed {
+		if status == a {
+			return true
+		}
+	}
+	return false
+}
+
+// TransitionTaskGroupStatus atomically verifies the task group's current status is in allowedFrom
+// (if non-empty) and applies the requested fields inside a single SQLite transaction.
+func (s *Store) TransitionTaskGroupStatus(
+	ctx context.Context,
+	groupID string,
+	allowedFrom []string,
+	patch TaskGroupUpdate,
+) (*TaskGroup, error) {
+	if strings.TrimSpace(groupID) == "" {
+		return nil, fmt.Errorf("task group id is required")
+	}
+	if patch.Status != "" && !IsValidTaskGroupStatus(patch.Status) {
+		return nil, fmt.Errorf("invalid task group status %q", patch.Status)
+	}
+	if patch.BotLimits != nil {
+		if err := validateBotLimits(patch.BotLimits); err != nil {
+			return nil, err
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT `+taskGroupSelectCols+` FROM task_groups WHERE id = ?`, groupID)
+	existing, err := scanTaskGroup(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(allowedFrom) > 0 && !statusInList(existing.Status, allowedFrom) {
+		return nil, fmt.Errorf("task group %q is in status %q: %w", existing.ID, existing.Status, ErrConflict)
+	}
+
+	if strings.TrimSpace(patch.Title) != "" {
+		existing.Title = patch.Title
+	}
+	if patch.Description != "" {
+		existing.Description = patch.Description
+	}
+	if patch.Status != "" {
+		existing.Status = patch.Status
+	}
+	if patch.Context != nil {
+		existing.Context = patch.Context
+	}
+	if patch.BotLimits != nil {
+		existing.BotLimits = patch.BotLimits
+	}
+	existing.UpdatedAt = time.Now().Unix()
+
+	ctxJSON, err := marshalJSONString(existing.Context, "{}")
+	if err != nil {
+		return nil, err
+	}
+	limitsJSON, err := marshalJSONString(existing.BotLimits, "{}")
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE task_groups
+		SET title = ?, description = ?, status = ?, context_json = ?, bot_limits_json = ?, updated_at = ?
+		WHERE id = ?`,
+		existing.Title, existing.Description, existing.Status, ctxJSON, limitsJSON, existing.UpdatedAt, existing.ID,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &existing, nil
+}
+
+// ActivateTaskGroupAndPromote atomically verifies the task group is in allowedFrom, verifies the
+// exact set of root staged task IDs (when expectedTaskIDs != nil), transitions the group to active
+// (optionally updating botLimits), and promotes those root staged tasks to ready in a single tx.
+func (s *Store) ActivateTaskGroupAndPromote(
+	ctx context.Context,
+	groupID string,
+	allowedFrom []string,
+	botLimits map[string]int,
+	expectedTaskIDs []string,
+	requireNonEmpty bool,
+) (*TaskGroup, []Task, error) {
+	if strings.TrimSpace(groupID) == "" {
+		return nil, nil, fmt.Errorf("task group id is required")
+	}
+	if botLimits != nil {
+		if err := validateBotLimits(botLimits); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT `+taskGroupSelectCols+` FROM task_groups WHERE id = ?`, groupID)
+	existing, err := scanTaskGroup(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(allowedFrom) > 0 && !statusInList(existing.Status, allowedFrom) {
+		return nil, nil, fmt.Errorf("task group %q is in status %q: %w", existing.ID, existing.Status, ErrConflict)
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT `+taskSelectCols+` FROM tasks
+		WHERE task_group_id = ? AND parent_id = '' AND status = ?
+		ORDER BY created_at ASC, id ASC`,
+		groupID, TaskStatusStaged,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	staged := make([]Task, 0)
+	for rows.Next() {
+		t, sErr := scanTask(rows)
+		if sErr != nil {
+			_ = rows.Close()
+			return nil, nil, sErr
+		}
+		staged = append(staged, t)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	if requireNonEmpty && len(staged) == 0 {
+		return nil, nil, fmt.Errorf("task group %q has no staged tasks to promote: %w", existing.ID, ErrConflict)
+	}
+	if expectedTaskIDs != nil {
+		expectedSet := make(map[string]bool, len(expectedTaskIDs))
+		for _, id := range expectedTaskIDs {
+			expectedSet[id] = true
+		}
+		if len(staged) != len(expectedSet) {
+			return nil, nil, fmt.Errorf("task group %q staged task set changed concurrently (expected %d, found %d): %w", existing.ID, len(expectedSet), len(staged), ErrConflict)
+		}
+		for _, t := range staged {
+			if !expectedSet[t.ID] {
+				return nil, nil, fmt.Errorf("task group %q contains uninspected staged task %q: %w", existing.ID, t.ID, ErrConflict)
+			}
+		}
+	}
+
+	now := time.Now().Unix()
+	existing.Status = TaskGroupStatusActive
+	if botLimits != nil {
+		existing.BotLimits = botLimits
+	}
+	existing.UpdatedAt = now
+	limitsJSON, err := marshalJSONString(existing.BotLimits, "{}")
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE task_groups SET status = ?, bot_limits_json = ?, updated_at = ?
+		WHERE id = ?`,
+		existing.Status, limitsJSON, existing.UpdatedAt, existing.ID,
+	); err != nil {
+		return nil, nil, err
+	}
+
+	if len(staged) > 0 {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE tasks SET status = ?, updated_at = ?
+			WHERE task_group_id = ? AND parent_id = '' AND status = ?`,
+			TaskStatusReady, now, groupID, TaskStatusStaged,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		if affected, _ := res.RowsAffected(); affected != int64(len(staged)) {
+			return nil, nil, fmt.Errorf("task group %q promoted %d of %d expected tasks: %w", existing.ID, affected, len(staged), ErrConflict)
+		}
+		for i := range staged {
+			staged[i].Status = TaskStatusReady
+			staged[i].UpdatedAt = now
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return &existing, staged, nil
+}
+
+// ArchiveTaskGroup atomically verifies the task group exists, matches allowedFrom (if non-empty),
+// has zero tasks in running or gate_checking status, and transitions the group to archived.
+func (s *Store) ArchiveTaskGroup(ctx context.Context, groupID string, allowedFrom []string) (*TaskGroup, error) {
+	if strings.TrimSpace(groupID) == "" {
+		return nil, fmt.Errorf("task group id is required")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT `+taskGroupSelectCols+` FROM task_groups WHERE id = ?`, groupID)
+	existing, err := scanTaskGroup(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(allowedFrom) > 0 && !statusInList(existing.Status, allowedFrom) {
+		return nil, fmt.Errorf("task group %q is in status %q: %w", existing.ID, existing.Status, ErrConflict)
+	}
+
+	var activeCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM tasks
+		WHERE task_group_id = ? AND status IN (?, ?)`,
+		groupID, TaskStatusRunning, TaskStatusGateChecking,
+	).Scan(&activeCount); err != nil {
+		return nil, err
+	}
+	if activeCount > 0 {
+		return nil, ErrGroupBusy
+	}
+
+	existing.Status = TaskGroupStatusArchived
+	existing.UpdatedAt = time.Now().Unix()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE task_groups SET status = ?, updated_at = ?
+		WHERE id = ?`,
+		existing.Status, existing.UpdatedAt, existing.ID,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &existing, nil
+}
+
 // PromoteDraftGroupTasks atomically promotes only root staged tasks belonging to groupID
 // (WHERE task_group_id = ? AND parent_id = '' AND status = 'staged') to ready, strictly
 // isolating them from bot-emitted staged child tasks (parent_id != '').
@@ -1529,7 +1929,22 @@ func (s *Store) QueueTaskForResume(ctx context.Context, taskID, botID, note stri
 	return &t, nil
 }
 
+type sqlQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// AreDependenciesCompleted reports whether all dependencies for a task are satisfied
+// under the given dependsMode ("task" or "chain").
+func (s *Store) AreDependenciesCompleted(ctx context.Context, deps []string, dependsMode string) (bool, error) {
+	return depsAllCompletedQuery(ctx, s.db, deps, dependsMode)
+}
+
 func depsAllCompletedTx(ctx context.Context, tx *sql.Tx, deps []string, dependsMode string) (bool, error) {
+	return depsAllCompletedQuery(ctx, tx, deps, dependsMode)
+}
+
+func depsAllCompletedQuery(ctx context.Context, q sqlQueryer, deps []string, dependsMode string) (bool, error) {
 	if len(deps) == 0 {
 		return true, nil
 	}
@@ -1537,7 +1952,7 @@ func depsAllCompletedTx(ctx context.Context, tx *sql.Tx, deps []string, dependsM
 	for _, depID := range deps {
 		if !chainMode {
 			var status string
-			err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = ?`, depID).Scan(&status)
+			err := q.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = ?`, depID).Scan(&status)
 			if errors.Is(err, sql.ErrNoRows) {
 				return false, nil
 			}
@@ -1554,7 +1969,7 @@ func depsAllCompletedTx(ctx context.Context, tx *sql.Tx, deps []string, dependsM
 		// reaches successful terminal completion. Superseded staged children cancelled during a
 		// prior retry attempt are ignored, while any active, failed, or non-superseded cancelled
 		// descendant blocks unlocking.
-		rows, err := tx.QueryContext(ctx, `
+		rows, err := q.QueryContext(ctx, `
 			WITH RECURSIVE subtree(id, status, superseded) AS (
 				SELECT id, status, superseded FROM tasks WHERE id = ?
 				UNION ALL

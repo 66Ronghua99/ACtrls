@@ -917,3 +917,179 @@ func TestStoreTaskGroupsCRUDLimitsPromotionAndMigration(t *testing.T) {
 		t.Fatalf("expected 7 tasks in group %s, got %d err=%v", grp.ID, len(groupTasks), err)
 	}
 }
+
+func TestStoreTaskGroupAtomicChecksAndCAS(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	// 1. CreateTask rejects archived group and rejects root staged task on non-draft group,
+	//    while allowing bot-emitted staged children (parent_id != '') on active group.
+	draftGrp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: "/repo/cas",
+		Title:       "CAS Draft",
+		Status:      TaskGroupStatusDraft,
+	})
+	if err != nil {
+		t.Fatalf("CreateTaskGroup: %v", err)
+	}
+	root1, err := st.CreateTask(ctx, Task{
+		Type:        "general.task",
+		Title:       "RO Task 1",
+		ProjectRoot: "/repo/cas",
+		TaskGroupID: draftGrp.ID,
+		Status:      TaskStatusStaged,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask(root1): %v", err)
+	}
+	// Simulate concurrent insertion of a second staged task not in expectedTaskIDs.
+	root2, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Uninspected Write Task",
+		ProjectRoot: "/repo/cas",
+		TaskGroupID: draftGrp.ID,
+		Status:      TaskStatusStaged,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask(root2): %v", err)
+	}
+
+	// ActivateTaskGroupAndPromote with expectedTaskIDs=[root1.ID] MUST fail with ErrConflict
+	// and leave BOTH the group (draft) and both tasks (staged) untouched.
+	if _, _, err := st.ActivateTaskGroupAndPromote(
+		ctx,
+		draftGrp.ID,
+		[]string{TaskGroupStatusDraft},
+		nil,
+		[]string{root1.ID},
+		true,
+	); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict when staged task set differs from expectedTaskIDs, got %v", err)
+	}
+	if curGrp, _ := st.GetTaskGroup(ctx, draftGrp.ID); curGrp == nil || curGrp.Status != TaskGroupStatusDraft {
+		t.Fatalf("expected group still draft after failed CAS promote, got %+v", curGrp)
+	}
+	for _, id := range []string{root1.ID, root2.ID} {
+		if cur, _ := st.GetTask(ctx, id); cur == nil || cur.Status != TaskStatusStaged {
+			t.Fatalf("expected task %s still staged after failed CAS promote, got %+v", id, cur)
+		}
+	}
+
+	// Transition draft -> pending_approval via CAS.
+	if _, err := st.TransitionTaskGroupStatus(
+		ctx,
+		draftGrp.ID,
+		[]string{TaskGroupStatusDraft},
+		TaskGroupUpdate{Status: TaskGroupStatusPendingApproval},
+	); err != nil {
+		t.Fatalf("TransitionTaskGroupStatus(pending_approval): %v", err)
+	}
+	// Root staged task on pending_approval group MUST be rejected atomically by Store.CreateTask.
+	if _, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Smuggled Staged Task",
+		ProjectRoot: "/repo/cas",
+		TaskGroupID: draftGrp.ID,
+		Status:      TaskStatusStaged,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict smuggling root staged task into pending_approval group, got %v", err)
+	}
+
+	// ActivateTaskGroupAndPromote with allowedFrom=[draft] MUST fail now that status is pending_approval.
+	if _, _, err := st.ActivateTaskGroupAndPromote(
+		ctx,
+		draftGrp.ID,
+		[]string{TaskGroupStatusDraft},
+		nil,
+		nil,
+		false,
+	); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for mismatched allowedFrom, got %v", err)
+	}
+
+	// Activate from pending_approval succeeds and promotes both root staged tasks atomically.
+	actGrp, promoted, err := st.ActivateTaskGroupAndPromote(
+		ctx,
+		draftGrp.ID,
+		[]string{TaskGroupStatusDraft, TaskGroupStatusPendingApproval},
+		map[string]int{"dev-bot": 1},
+		nil,
+		false,
+	)
+	if err != nil || actGrp.Status != TaskGroupStatusActive || len(promoted) != 2 {
+		t.Fatalf("ActivateTaskGroupAndPromote failed: grp=%+v promoted=%d err=%v", actGrp, len(promoted), err)
+	}
+
+	// Bot-emitted staged child (parent_id != '') IS allowed on active group.
+	if _, err := st.CreateTask(ctx, Task{
+		RootID:      root1.ID,
+		ParentID:    root1.ID,
+		HopCount:    1,
+		Type:        "code.review",
+		Title:       "Child staged task",
+		ProjectRoot: "/repo/cas",
+		TaskGroupID: draftGrp.ID,
+		Status:      TaskStatusStaged,
+	}); err != nil {
+		t.Fatalf("expected bot-emitted staged child allowed on active group, got %v", err)
+	}
+
+	// Atomic ArchiveTaskGroup MUST fail with ErrGroupBusy when any member task is running or gate_checking.
+	if err := st.UpdateTaskStatus(ctx, root1.ID, TaskStatusRunning); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ArchiveTaskGroup(ctx, draftGrp.ID, nil); !errors.Is(err, ErrGroupBusy) {
+		t.Fatalf("expected ErrGroupBusy archiving group with running task, got %v", err)
+	}
+	if err := st.UpdateTaskStatus(ctx, root1.ID, TaskStatusGateChecking); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ArchiveTaskGroup(ctx, draftGrp.ID, nil); !errors.Is(err, ErrGroupBusy) {
+		t.Fatalf("expected ErrGroupBusy archiving group with gate_checking task, got %v", err)
+	}
+	if err := st.UpdateTaskStatus(ctx, root1.ID, TaskStatusCompleted); err != nil {
+		t.Fatal(err)
+	}
+
+	// Archive succeeds once no task is running/gate_checking.
+	archGrp, err := st.ArchiveTaskGroup(ctx, draftGrp.ID, nil)
+	if err != nil || archGrp.Status != TaskGroupStatusArchived {
+		t.Fatalf("ArchiveTaskGroup failed: %+v err=%v", archGrp, err)
+	}
+
+	// TransitionTaskGroupStatus with non-archived allowedFrom MUST NOT resurrect archived group.
+	if _, err := st.TransitionTaskGroupStatus(
+		ctx,
+		draftGrp.ID,
+		[]string{TaskGroupStatusActive, TaskGroupStatusPaused},
+		TaskGroupUpdate{Status: TaskGroupStatusActive},
+	); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict resurrecting archived group, got %v", err)
+	}
+	// CreateTask into archived group MUST fail atomically with ErrConflict.
+	if _, err := st.CreateTask(ctx, Task{
+		Type:        "general.task",
+		Title:       "Into archived",
+		ProjectRoot: "/repo/cas",
+		TaskGroupID: draftGrp.ID,
+		Status:      TaskStatusReady,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict creating task in archived group, got %v", err)
+	}
+
+	// CancelTaskIfNonTerminal MUST NOT overwrite completed task and returns ErrNotFound for missing task.
+	if _, _, err := st.CancelTaskIfNonTerminal(ctx, "tsk-does-not-exist"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing task, got %v", err)
+	}
+	prev, cancelled, err := st.CancelTaskIfNonTerminal(ctx, root1.ID)
+	if err != nil || cancelled || prev == nil || prev.Status != TaskStatusCompleted {
+		t.Fatalf("expected completed task untouched by CancelTaskIfNonTerminal, got prev=%+v cancelled=%v err=%v", prev, cancelled, err)
+	}
+	if cur, _ := st.GetTask(ctx, root1.ID); cur == nil || cur.Status != TaskStatusCompleted {
+		t.Fatalf("expected root1 still completed in DB, got %+v", cur)
+	}
+}
