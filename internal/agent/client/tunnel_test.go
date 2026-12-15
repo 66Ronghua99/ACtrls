@@ -73,16 +73,25 @@ type mockTakeoverCall struct {
 	SessionID string
 }
 
+type mockQueueActionCall struct {
+	AgentType string
+	SessionID string
+	QueueID   string
+}
+
 type mockSessionProvider struct {
-	mu        sync.Mutex
-	sessions  []protocol.SessionSummary
-	messages  map[string][]protocol.ContentMessage
-	prompts   []mockPromptCall
-	creates   []mockCreateCall
-	aborts    []mockAbortCall
-	configs   []mockConfigCall
-	responds  []mockRespondCall
-	takeovers []mockTakeoverCall
+	mu           sync.Mutex
+	sessions     []protocol.SessionSummary
+	messages     map[string][]protocol.ContentMessage
+	prompts      []mockPromptCall
+	creates      []mockCreateCall
+	aborts       []mockAbortCall
+	configs      []mockConfigCall
+	responds     []mockRespondCall
+	takeovers    []mockTakeoverCall
+	cancels      []mockQueueActionCall
+	inserts      []mockQueueActionCall
+	pauseReasons []string
 }
 
 func (m *mockSessionProvider) ListSessions(_ context.Context) ([]protocol.SessionSummary, error) {
@@ -256,6 +265,40 @@ func (m *mockSessionProvider) AbortSession(_ context.Context, agentType, session
 		SessionID: sessionID,
 	})
 	return nil
+}
+
+func (m *mockSessionProvider) CancelQueuedPrompt(_ context.Context, agentType, sessionID, queueID string) (*protocol.QueuedPromptActionResponse, *protocol.RPCError) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cancels = append(m.cancels, mockQueueActionCall{
+		AgentType: agentType,
+		SessionID: sessionID,
+		QueueID:   queueID,
+	})
+	return &protocol.QueuedPromptActionResponse{
+		OK:            true,
+		QueuedPrompts: []protocol.QueuedPromptView{},
+	}, nil
+}
+
+func (m *mockSessionProvider) InsertQueuedPrompt(_ context.Context, agentType, sessionID, queueID string) (*protocol.QueuedPromptActionResponse, *protocol.RPCError) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.inserts = append(m.inserts, mockQueueActionCall{
+		AgentType: agentType,
+		SessionID: sessionID,
+		QueueID:   queueID,
+	})
+	return &protocol.QueuedPromptActionResponse{
+		OK:            true,
+		QueuedPrompts: []protocol.QueuedPromptView{},
+	}, nil
+}
+
+func (m *mockSessionProvider) PauseAllPromptQueues(_ context.Context, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pauseReasons = append(m.pauseReasons, reason)
 }
 
 func signEnvelope(t *testing.T, ownerPriv ed25519.PrivateKey, machineID, reqID, action, nonce string, payload any) protocol.SignedWriteEnvelope {
