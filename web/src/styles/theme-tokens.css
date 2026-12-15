@@ -1,0 +1,219 @@
+/* Semantic design tokens for the ACtrls Interactive Workflow / Task DAG canvas.
+ *
+ * Every workflow graph surface, card, edge, port, HUD control, and minimap
+ * reads from these `--wf-*` custom properties so themes (dark, light, or
+ * future custom themes via `[data-theme="..."]`) re-skin the graph with
+ * zero hardcoded component colors.
+ */
+
+:root,
+[data-theme="dark"] {
+  /* Surfaces */
+  --wf-canvas-bg: #0b0d13;
+  --wf-canvas-dot: rgba(148, 163, 184, 0.16);
+  --wf-canvas-ambient: radial-gradient(
+    ellipse 70% 55% at 50% 0%,
+    rgba(99, 102, 241, 0.1),
+    transparent 70%
+  );
+  --wf-group-bg: rgba(16, 19, 28, 0.82);
+  --wf-group-header-bg: rgba(20, 24, 36, 0.92);
+  --wf-group-border: rgba(255, 255, 255, 0.09);
+  --wf-group-standalone-border: rgba(148, 163, 184, 0.22);
+  --wf-node-bg: #131722;
+  --wf-node-bg-hover: #181d2b;
+  --wf-node-border: rgba(255, 255, 255, 0.1);
+  --wf-node-shadow: 0 8px 24px -8px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+  --wf-hud-bg: rgba(15, 18, 27, 0.88);
+  --wf-hud-border: rgba(255, 255, 255, 0.1);
+  --wf-chip-bg: rgba(255, 255, 255, 0.05);
+  --wf-chip-border: rgba(255, 255, 255, 0.1);
+
+  /* Typography & pills */
+  --wf-text-primary: #f4f4f6;
+  --wf-text-secondary: #a1a1aa;
+  --wf-text-muted: #71717a;
+  --wf-type-pill-bg: rgba(99, 102, 241, 0.14);
+  --wf-type-pill-text: #a5b4fc;
+  --wf-branch-text: #7dd3fc;
+
+  /* Status palette: running / gate_checking */
+  --wf-running-accent: #38bdf8;
+  --wf-running-surface: rgba(56, 189, 248, 0.12);
+  --wf-running-border: rgba(56, 189, 248, 0.42);
+  --wf-running-glow: rgba(56, 189, 248, 0.36);
+
+  /* Status palette: needs_you / pending_approval */
+  --wf-attention-accent: #fbbf24;
+  --wf-attention-surface: rgba(245, 158, 11, 0.14);
+  --wf-attention-border: rgba(251, 191, 36, 0.45);
+  --wf-attention-glow: rgba(245, 158, 11, 0.34);
+
+  /* Status palette: completed */
+  --wf-done-accent: #34d399;
+  --wf-done-surface: rgba(16, 185, 129, 0.12);
+  --wf-done-border: rgba(52, 211, 153, 0.34);
+  --wf-done-glow: rgba(16, 185, 129, 0.24);
+
+  /* Status palette: ready */
+  --wf-ready-accent: #818cf8;
+  --wf-ready-surface: rgba(129, 140, 248, 0.13);
+  --wf-ready-border: rgba(129, 140, 248, 0.35);
+  --wf-ready-glow: rgba(129, 140, 248, 0.22);
+
+  /* Status palette: failed */
+  --wf-failed-accent: #fb7185;
+  --wf-failed-surface: rgba(244, 63, 94, 0.14);
+  --wf-failed-border: rgba(251, 113, 133, 0.42);
+  --wf-failed-glow: rgba(244, 63, 94, 0.3);
+
+  /* Status palette: staged / cancelled */
+  --wf-muted-accent: #71717a;
+  --wf-muted-surface: rgba(113, 113, 122, 0.14);
+  --wf-muted-border: rgba(113, 113, 122, 0.3);
+  --wf-muted-glow: rgba(113, 113, 122, 0.18);
+
+  /* Edges, ports & minimap */
+  --wf-edge-causal: rgba(148, 163, 184, 0.45);
+  --wf-edge-causal-active: #38bdf8;
+  --wf-edge-causal-done: rgba(52, 211, 153, 0.68);
+  --wf-edge-dep: rgba(167, 139, 250, 0.58);
+  --wf-edge-dep-satisfied: rgba(52, 211, 153, 0.62);
+  --wf-edge-rework: #fbbf24;
+  --wf-edge-label-bg: #141824;
+  --wf-port-fill: #1b2030;
+  --wf-port-stroke: rgba(148, 163, 184, 0.55);
+  --wf-minimap-viewport: rgba(56, 189, 248, 0.12);
+  --wf-minimap-viewport-border: rgba(56, 189, 248, 0.6);
+  --wf-glow-opacity: 0.72;
+}
+
+[data-theme="light"] {
+  /* Surfaces */
+  --wf-canvas-bg: #f6f7fb;
+  --wf-canvas-dot: rgba(100, 116, 139, 0.24);
+  --wf-canvas-ambient: radial-gradient(
+    ellipse 70% 55% at 50% 0%,
+    rgba(79, 70, 229, 0.07),
+    transparent 70%
+  );
+  --wf-group-bg: rgba(255, 255, 255, 0.84);
+  --wf-group-header-bg: rgba(248, 250, 252, 0.96);
+  --wf-group-border: rgba(15, 23, 42, 0.1);
+  --wf-group-standalone-border: rgba(100, 116, 139, 0.34);
+  --wf-node-bg: #ffffff;
+  --wf-node-bg-hover: #f8fafc;
+  --wf-node-border: rgba(15, 23, 42, 0.12);
+  --wf-node-shadow: 0 6px 18px -6px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.06);
+  --wf-hud-bg: rgba(255, 255, 255, 0.92);
+  --wf-hud-border: rgba(15, 23, 42, 0.12);
+  --wf-chip-bg: rgba(15, 23, 42, 0.04);
+  --wf-chip-border: rgba(15, 23, 42, 0.1);
+
+  /* Typography & pills */
+  --wf-text-primary: #0f172a;
+  --wf-text-secondary: #475569;
+  --wf-text-muted: #64748b;
+  --wf-type-pill-bg: rgba(79, 70, 229, 0.1);
+  --wf-type-pill-text: #4338ca;
+  --wf-branch-text: #0369a1;
+
+  /* Status palette: running / gate_checking */
+  --wf-running-accent: #0284c7;
+  --wf-running-surface: rgba(2, 132, 199, 0.1);
+  --wf-running-border: rgba(2, 132, 199, 0.38);
+  --wf-running-glow: rgba(2, 132, 199, 0.24);
+
+  /* Status palette: needs_you / pending_approval */
+  --wf-attention-accent: #d97706;
+  --wf-attention-surface: rgba(217, 119, 6, 0.11);
+  --wf-attention-border: rgba(217, 119, 6, 0.42);
+  --wf-attention-glow: rgba(217, 119, 6, 0.24);
+
+  /* Status palette: completed */
+  --wf-done-accent: #059669;
+  --wf-done-surface: rgba(5, 150, 105, 0.1);
+  --wf-done-border: rgba(5, 150, 105, 0.32);
+  --wf-done-glow: rgba(5, 150, 105, 0.18);
+
+  /* Status palette: ready */
+  --wf-ready-accent: #4f46e5;
+  --wf-ready-surface: rgba(79, 70, 229, 0.1);
+  --wf-ready-border: rgba(79, 70, 229, 0.34);
+  --wf-ready-glow: rgba(79, 70, 229, 0.18);
+
+  /* Status palette: failed */
+  --wf-failed-accent: #e11d48;
+  --wf-failed-surface: rgba(225, 29, 72, 0.1);
+  --wf-failed-border: rgba(225, 29, 72, 0.38);
+  --wf-failed-glow: rgba(225, 29, 72, 0.22);
+
+  /* Status palette: staged / cancelled */
+  --wf-muted-accent: #64748b;
+  --wf-muted-surface: rgba(100, 116, 139, 0.11);
+  --wf-muted-border: rgba(100, 116, 139, 0.28);
+  --wf-muted-glow: rgba(100, 116, 139, 0.14);
+
+  /* Edges, ports & minimap */
+  --wf-edge-causal: rgba(100, 116, 139, 0.52);
+  --wf-edge-causal-active: #0284c7;
+  --wf-edge-causal-done: rgba(5, 150, 105, 0.72);
+  --wf-edge-dep: rgba(124, 58, 237, 0.62);
+  --wf-edge-dep-satisfied: rgba(5, 150, 105, 0.66);
+  --wf-edge-rework: #d97706;
+  --wf-edge-label-bg: #ffffff;
+  --wf-port-fill: #ffffff;
+  --wf-port-stroke: rgba(100, 116, 139, 0.62);
+  --wf-minimap-viewport: rgba(2, 132, 199, 0.12);
+  --wf-minimap-viewport-border: rgba(2, 132, 199, 0.65);
+  --wf-glow-opacity: 0.45;
+}
+
+@keyframes wf-flow-dash {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes wf-pulse-halo {
+  0%,
+  100% {
+    opacity: var(--wf-glow-opacity);
+  }
+  50% {
+    opacity: calc(var(--wf-glow-opacity) * 0.42);
+  }
+}
+
+.wf-edge-flow {
+  animation: wf-flow-dash 1.2s linear infinite;
+}
+
+.wf-node-halo {
+  animation: wf-pulse-halo 2.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  @keyframes wf-flow-dash {
+    from,
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  @keyframes wf-pulse-halo {
+    0%,
+    50%,
+    100% {
+      opacity: var(--wf-glow-opacity);
+    }
+  }
+
+  .wf-edge-flow,
+  .wf-node-halo {
+    animation: none !important;
+  }
+}
