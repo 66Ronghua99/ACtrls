@@ -23,6 +23,7 @@ import (
 	"github.com/cory/actrls/internal/agent/files"
 	"github.com/cory/actrls/internal/agent/guard"
 	"github.com/cory/actrls/internal/agent/runtime"
+	"github.com/cory/actrls/internal/agent/runtime/broker"
 	"github.com/cory/actrls/internal/agent/skillsmgr"
 	"github.com/cory/actrls/internal/agent/store"
 	"github.com/cory/actrls/internal/agent/taskhub"
@@ -35,7 +36,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatalf("usage: agent-server <enroll|serve|mode|bot-trust|skills|version> [flags]")
+		log.Fatalf("usage: agent-server <enroll|serve|mode|bot-trust|skills|runtime-broker|runtime|version> [flags]")
 	}
 	switch os.Args[1] {
 	case "enroll":
@@ -48,10 +49,14 @@ func main() {
 		runBotTrust(os.Args[2:])
 	case "skills":
 		runSkills(os.Args[2:])
+	case "runtime-broker":
+		runRuntimeBroker(os.Args[2:])
+	case "runtime":
+		runRuntime(os.Args[2:])
 	case "version", "--version", "-version":
 		fmt.Println(version.Current().String())
 	default:
-		log.Fatalf("unknown subcommand %q (expected enroll, serve, mode, bot-trust, skills, or version)", os.Args[1])
+		log.Fatalf("unknown subcommand %q (expected enroll, serve, mode, bot-trust, skills, runtime-broker, runtime, or version)", os.Args[1])
 	}
 }
 
@@ -361,6 +366,11 @@ func runServe(args []string) {
 		LookupSessionMeta:       mgr.LookupSessionMeta,
 		LookupSessionAppDataDir: mgr.LookupSessionAppDataDir,
 	})
+	rtMgr.SetBrokerConfig(broker.SpawnOptions{
+		ConfigDir:  *dir,
+		SocketPath: broker.DefaultSocketPath(*dir),
+		LockPath:   broker.DefaultLockPath(*dir),
+	})
 	mgr.SetRuntime(rtMgr)
 	tc.SetSessionProvider(mgr)
 
@@ -396,7 +406,8 @@ func runServe(args []string) {
 	ctx, cancel := context.WithCancel(sigCtx)
 	defer cancel()
 
-	// Complete initial baseline scan before accepting RPCs over the tunnel.
+	// Strict race-free startup sequence:
+	// 1. Baseline scan + register known projects on TaskHub.
 	mgr.InitBaseline(ctx)
 	if existing, err := mgr.ListSessions(ctx); err == nil {
 		seenProj := make(map[string]struct{})
@@ -415,15 +426,29 @@ func runServe(args []string) {
 			thMgr.RegisterProject(p)
 		}
 	}
+	// 2. Attach to any existing detached runtime broker WITHOUT spawning a new one
+	//    and WITHOUT replaying buffered frames yet.
+	if err := rtMgr.AttachExisting(ctx); err != nil {
+		log.Printf("warning: runtime broker attach: %v", err)
+	}
+	// 3. Start runtime background idle-eviction loop.
 	rtMgr.Start(ctx)
+	// 4. Start TaskHub: rehydrates surviving Bot runs, tokens, active worktrees,
+	//    and resource locks (or aborts live Bot runs if ModeReadOnly).
+	thMgr.Start(ctx)
+	// 5. Replay buffered broker frames & pending interactions now that TaskHub
+	//    and watcher listeners are active.
+	rtMgr.ReplayBuffered(ctx)
+	// 6. Open UDS servers ONLY AFTER rehydration so retrying actrl calls never
+	//    hit unhydrated run tokens.
 	if err := udsSrv.Start(ctx); err != nil {
 		log.Printf("warning: taskhub control UDS server failed to start (%s): %v", sockPath, err)
 	}
 	if err := runUdsSrv.Start(ctx); err != nil {
 		log.Printf("warning: taskhub run UDS server failed to start (%s): %v", runSockPath, err)
 	}
-	thMgr.Start(ctx)
 
+	// 7. Start watcher & Hub tunnel client.
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -438,8 +463,13 @@ func runServe(args []string) {
 	cancel()
 	_ = runUdsSrv.Close()
 	_ = udsSrv.Close()
-	thMgr.Shutdown()
-	rtMgr.Shutdown(context.Background())
+	if g.Mode() == config.ModeReadOnly {
+		thMgr.Shutdown()
+		rtMgr.Shutdown(context.Background())
+	} else {
+		thMgr.DetachShutdown()
+		rtMgr.Detach()
+	}
 	wg.Wait()
 	if runErr != nil && sigCtx.Err() == nil {
 		log.Fatalf("tunnel stopped: %v", runErr)

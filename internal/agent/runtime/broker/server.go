@@ -572,6 +572,26 @@ func (s *Server) handleConn(raw net.Conn) {
 		return
 	}
 
+	// Read-only status probes return a point-in-time BrokerStatus snapshot without
+	// displacing the active controller connection or draining exited tombstones.
+	if hello.ReadOnly {
+		s.mu.Lock()
+		if s.stopped {
+			s.mu.Unlock()
+			_ = sc.writeResp(firstMsg.ReqID, nil, fmt.Errorf("broker shutting down"))
+			return
+		}
+		status := BrokerStatus{
+			ProtocolVersion: ProtocolVersion,
+			BrokerPID:       os.Getpid(),
+			StartedAt:       s.startedAt,
+			Procs:           s.snapshotProcsLocked(),
+		}
+		s.mu.Unlock()
+		_ = sc.writeResp(firstMsg.ReqID, status, nil)
+		return
+	}
+
 	// Atomically promote this connection to the single active controller.
 	var oldConn *serverConn
 	var tombstones []ExitedTombstone
@@ -1292,6 +1312,7 @@ func (p *managedProc) snapshot() ProcSnapshot {
 		BufferEndSeq:          st.endSeq,
 		DroppedFrames:         st.droppedFrames,
 		BufferedBytes:         st.bufferedBytes,
+		BufferedFrames:        st.bufferedFrames,
 	}
 }
 

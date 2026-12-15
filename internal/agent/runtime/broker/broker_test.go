@@ -1762,3 +1762,95 @@ func TestClientManualAckDefersEvictionUntilRecordAck(t *testing.T) {
 	}
 	t.Fatalf("expected RecordAck(%d) to flush and evict buffered frames", maxSeq)
 }
+
+func TestQueryStatusDoesNotDisplaceActiveController(t *testing.T) {
+	root := makeShortTempDir(t)
+	cfgDir := filepath.Join(root, "cfg")
+	fakeBin := writeFakeCLIWrapper(t, root, "fake.sh")
+	writeTestBrokerConfig(t, cfgDir, fakeBin, nil)
+
+	srv, sockPath, _, _ := startTestServer(t, Options{
+		ConfigDir:      cfgDir,
+		IdleExitTTL:    time.Minute,
+		OrphanEvictTTL: time.Minute,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	disconnected := make(chan error, 1)
+	client, _, err := Dial(ctx, sockPath, ClientHandlers{
+		ManualAck: true,
+		OnDisconnected: func(err error) {
+			select {
+			case disconnected <- err:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	snap, err := client.EnsureProc(ctx, EnsureProcRequest{AgentType: "agy"})
+	if err != nil {
+		t.Fatalf("EnsureProc: %v", err)
+	}
+	if err := client.UpsertSession(snap.ProcID, "sess-1", json.RawMessage(`{"active_turn":true}`)); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	if err := client.SendStdin(snap.ProcID, []byte(`{"jsonrpc":"2.0","id":1,"method":"echo","params":{"msg":"hi"}}`)); err != nil {
+		t.Fatalf("SendStdin: %v", err)
+	}
+
+	// Inject a tombstone to verify QueryStatus never drains queued tombstones.
+	srv.mu.Lock()
+	srv.tombstones = append(srv.tombstones, ExitedTombstone{
+		ProcID:    "codex:",
+		AgentType: "codex",
+		ExitErr:   "exited",
+		ExitedAt:  time.Now().Unix(),
+	})
+	srv.mu.Unlock()
+
+	var st *BrokerStatus
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err = QueryStatus(ctx, sockPath)
+		if err != nil {
+			t.Fatalf("QueryStatus: %v", err)
+		}
+		if len(st.Procs) == 1 && st.Procs[0].BufferedFrames >= 1 && len(st.Procs[0].Sessions) == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if st == nil || len(st.Procs) != 1 {
+		t.Fatalf("expected 1 proc in QueryStatus, got %+v", st)
+	}
+	if st.Procs[0].PID != snap.PID {
+		t.Fatalf("expected PID %d, got %d", snap.PID, st.Procs[0].PID)
+	}
+	if st.Procs[0].BufferedFrames < 1 {
+		t.Fatalf("expected BufferedFrames >= 1, got %d", st.Procs[0].BufferedFrames)
+	}
+
+	// Active controller must remain connected and healthy.
+	select {
+	case err := <-disconnected:
+		t.Fatalf("QueryStatus displaced active controller: %v", err)
+	default:
+	}
+	if _, err := client.Status(ctx); err != nil {
+		t.Fatalf("active controller Status failed after QueryStatus: %v", err)
+	}
+
+	// Queued tombstones must remain intact.
+	srv.mu.Lock()
+	tombCount := len(srv.tombstones)
+	srv.mu.Unlock()
+	if tombCount != 1 {
+		t.Fatalf("expected tombstone preserved across QueryStatus, got %d", tombCount)
+	}
+}

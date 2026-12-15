@@ -52,6 +52,73 @@ type Client struct {
 	disconnectOnce sync.Once
 }
 
+// IsUnavailableErr reports whether err indicates that no runtime broker is currently listening.
+func IsUnavailableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// QueryStatus connects to a running broker in read-only mode (without displacing
+// the active controller connection or draining exited tombstones) and returns a
+// point-in-time BrokerStatus snapshot.
+func QueryStatus(ctx context.Context, sockPath string) (*BrokerStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sockPath = strings.TrimSpace(sockPath)
+	if sockPath == "" {
+		return nil, fmt.Errorf("broker socket path is required")
+	}
+
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "unix", sockPath)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(helloReadTimeout))
+	}
+
+	helloRaw, err := json.Marshal(helloPayload{
+		ProtocolVersion: ProtocolVersion,
+		ClientPID:       os.Getpid(),
+		ReadOnly:        true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := writeWireFrame(conn, wireMessage{
+		Type:    msgTypeHello,
+		ReqID:   1,
+		Payload: helloRaw,
+	}); err != nil {
+		return nil, fmt.Errorf("broker status hello write: %w", err)
+	}
+
+	resp, err := readWireFrame(conn)
+	if err != nil {
+		return nil, fmt.Errorf("broker status read: %w", err)
+	}
+	if resp.Type != msgTypeResp || resp.ReqID != 1 {
+		return nil, fmt.Errorf("unexpected broker status frame type=%q req_id=%d", resp.Type, resp.ReqID)
+	}
+	if resp.Error != "" {
+		return nil, fmt.Errorf("broker status rejected: %s", resp.Error)
+	}
+
+	var status BrokerStatus
+	if err := json.Unmarshal(resp.Payload, &status); err != nil {
+		return nil, fmt.Errorf("decode broker status: %w", err)
+	}
+	return &status, nil
+}
+
 // Dial connects to an existing runtime broker over sockPath, completes the
 // hello/welcome handshake, and starts asynchronous event dispatch and ack batching.
 func Dial(ctx context.Context, sockPath string, handlers ClientHandlers) (*Client, *WelcomePayload, error) {

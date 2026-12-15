@@ -118,6 +118,7 @@ type ProcSnapshot struct {
 	BufferEndSeq          uint64                     `json:"buffer_end_seq"`
 	DroppedFrames         uint64                     `json:"dropped_frames"`
 	BufferedBytes         int                        `json:"buffered_bytes"`
+	BufferedFrames        int                        `json:"buffered_frames"`
 }
 
 // ExitedTombstone records a CLI process that exited while no controller was attached.
@@ -192,8 +193,9 @@ type wireMessage struct {
 }
 
 type helloPayload struct {
-	ProtocolVersion int `json:"protocol_version"`
-	ClientPID       int `json:"client_pid"`
+	ProtocolVersion int  `json:"protocol_version"`
+	ClientPID       int  `json:"client_pid"`
+	ReadOnly        bool `json:"read_only,omitempty"`
 }
 
 type setInitResultPayload struct {
