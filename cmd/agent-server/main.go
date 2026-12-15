@@ -319,6 +319,7 @@ func runServe(args []string) {
 	}
 	mgr := watcher.NewManager(cfg, st, tb, adapterList, tc.EmitEvent)
 	mgr.SetAuditFunc(g.RecordAudit)
+	mgr.SetPolicyChecker(g)
 	mgr.SetFileResolver(fileSvc)
 	cpMgr := checkpoint.NewManager(filepath.Join(*dir, "checkpoints"), cfg.EffectiveCheckpoints(), g, cfg.SecretDenyGlobs)
 	mgr.SetCheckpoints(cpMgr)
@@ -356,6 +357,7 @@ func runServe(args []string) {
 			if rtMgr == nil || !rtMgr.IsSessionBusy(agentType, sessionID) {
 				mgr.ClearPendingUserMessages(agentType, sessionID)
 			}
+			mgr.OnNativeTurnFinished(evCtx, agentType, sessionID, turnErr)
 		},
 		Audit:                   g.RecordAudit,
 		LookupSessionMeta:       mgr.LookupSessionMeta,
@@ -439,6 +441,7 @@ func runServe(args []string) {
 	_ = runUdsSrv.Close()
 	_ = udsSrv.Close()
 	thMgr.Shutdown()
+	mgr.Stop()
 	rtMgr.Shutdown(context.Background())
 	wg.Wait()
 	if runErr != nil && sigCtx.Err() == nil {
