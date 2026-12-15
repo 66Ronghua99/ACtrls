@@ -804,3 +804,103 @@ func TestACPDriverIsolatedAppDataDirRoutingAndLifecycle(t *testing.T) {
 		t.Fatalf("expected default conn alive and orca conn closed, hasDefault=%v hasOrca=%v", hasDefault, hasOrca)
 	}
 }
+
+func TestACPDriverSuppressesTrailingUpdatesWhenInactiveOrCancelled(t *testing.T) {
+	drv := NewACPDriver(ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy"})
+	defer drv.Shutdown(context.Background())
+
+	var mu sync.Mutex
+	var deltas []string
+	var activities []protocol.LiveActivity
+	var commands []protocol.SlashCommand
+	drv.SetCallbacks(DriverCallbacks{
+		OnContentDelta: func(_ SessionKey, _ string, delta string) {
+			mu.Lock()
+			deltas = append(deltas, delta)
+			mu.Unlock()
+		},
+		OnActivity: func(_ SessionKey, act protocol.LiveActivity) {
+			mu.Lock()
+			activities = append(activities, act)
+			mu.Unlock()
+		},
+		OnCommandsChanged: func(_ SessionKey, cmds []protocol.SlashCommand) {
+			mu.Lock()
+			commands = append(commands, cmds...)
+			mu.Unlock()
+		},
+	})
+
+	drv.mu.Lock()
+	drv.sessions["s-cancel"] = &acpSessionMeta{
+		sessionID:       "s-cancel",
+		activeTurn:      true,
+		turnID:          "turn-1",
+		cancelledTurnID: "turn-1",
+	}
+	drv.sessions["s-idle"] = &acpSessionMeta{
+		sessionID:  "s-idle",
+		activeTurn: false,
+		turnID:     "turn-0",
+	}
+	drv.mu.Unlock()
+
+	for _, sid := range []string{"s-cancel", "s-idle"} {
+		drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"`+sid+`","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stale"}}}`))
+		drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"`+sid+`","update":{"sessionUpdate":"agent_thought_chunk"}}`))
+		drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"`+sid+`","update":{"sessionUpdate":"tool_call","title":"stale tool"}}`))
+		drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"`+sid+`","update":{"sessionUpdate":"retrying","message":"EOF"}}`))
+		drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"`+sid+`","update":{"sessionUpdate":"error","message":"stale error"}}`))
+		drv.handleNotification("session/error", json.RawMessage(`{"sessionId":"`+sid+`","message":"stale session error"}`))
+	}
+	// Stderr retry signal must also skip cancelled turns.
+	drv.handleStderrLine("API error (attempt 2/8): unexpected EOF; retrying in 4s")
+
+	// Session metadata updates (available_commands_update) must still be processed while idle/cancelled.
+	drv.handleNotification("session/update", json.RawMessage(`{
+		"sessionId": "s-cancel",
+		"update": {
+			"sessionUpdate": "available_commands_update",
+			"availableCommands": [{"name": "plan", "description": "Plan work"}]
+		}
+	}`))
+
+	// Trailing permission request on cancelled, idle, or closed sessions must immediately return cancelled without blocking.
+	for _, sid := range []string{"s-cancel", "s-idle", "s-closed"} {
+		permRes, permErr := drv.handleServerRequest(context.Background(), "session/request_permission", json.RawMessage(`{
+			"sessionId": "`+sid+`",
+			"toolCall": {"toolCallId": "tc-1", "title": "Run shell"},
+			"options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]
+		}`))
+		if permErr != nil {
+			t.Fatalf("handleServerRequest(%s): %v", sid, permErr)
+		}
+		outcomeMap, _ := permRes.(map[string]any)["outcome"].(map[string]any)
+		if outcomeMap["outcome"] != "cancelled" {
+			t.Fatalf("expected cancelled permission outcome for %s, got %+v", sid, permRes)
+		}
+	}
+
+	mu.Lock()
+	if len(deltas) != 0 || len(activities) != 0 {
+		t.Fatalf("expected all trailing deltas/activities suppressed, got deltas=%+v activities=%+v", deltas, activities)
+	}
+	if len(commands) != 1 || commands[0].Name != "plan" {
+		t.Fatalf("expected available_commands_update to still apply, got %+v", commands)
+	}
+	mu.Unlock()
+
+	// Starting a fresh turn on s-cancel clears cancelledTurnID and allows deltas again.
+	drv.mu.Lock()
+	drv.sessions["s-cancel"].activeTurn = true
+	drv.sessions["s-cancel"].turnID = "turn-2"
+	drv.sessions["s-cancel"].cancelledTurnID = ""
+	drv.mu.Unlock()
+
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-cancel","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fresh"}}}`))
+	mu.Lock()
+	if len(deltas) != 1 || deltas[0] != "fresh" {
+		t.Fatalf("expected fresh turn delta delivered, got %+v", deltas)
+	}
+	mu.Unlock()
+}

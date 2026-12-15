@@ -42,6 +42,9 @@ type codexThreadMeta struct {
 	toolApprovalMode string
 	config           protocol.SessionConfigState
 	activeTurnID     string
+	turnActive       bool
+	pendingCancel    bool
+	cancelledTurnID  string
 }
 
 type codexSkillEntry struct {
@@ -914,7 +917,9 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 					Message: "/compact does not accept arguments or attachments in Codex",
 				}
 			}
+			d.markTurnStarting(sessionID)
 			if err := conn.Call(callCtx, "thread/compact/start", map[string]any{"threadId": sessionID}, nil); err != nil {
+				d.clearTurnStartingOnError(sessionID)
 				return fmt.Errorf("codex thread/compact/start: %w", err)
 			}
 			return nil
@@ -937,19 +942,17 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 					ID string `json:"id"`
 				} `json:"turn"`
 			}
+			d.markTurnStarting(sessionID)
 			if err := conn.Call(callCtx, "review/start", map[string]any{
 				"threadId": sessionID,
 				"delivery": "inline",
 				"target":   target,
 			}, &revRes); err != nil {
+				d.clearTurnStartingOnError(sessionID)
 				return fmt.Errorf("codex review/start: %w", err)
 			}
 			if revRes.Turn.ID != "" {
-				d.mu.Lock()
-				if cur, exists := d.threads[sessionID]; exists {
-					cur.activeTurnID = revRes.Turn.ID
-				}
-				d.mu.Unlock()
+				d.setActiveTurnID(sessionID, revRes.Turn.ID)
 			}
 			return nil
 		}
@@ -982,16 +985,105 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
+	d.markTurnStarting(sessionID)
 	if err := conn.Call(callCtx, "turn/start", params, &res); err != nil {
+		d.clearTurnStartingOnError(sessionID)
 		return fmt.Errorf("codex turn/start: %w", err)
 	}
 
+	if res.Turn.ID != "" {
+		d.setActiveTurnID(sessionID, res.Turn.ID)
+	}
+	return nil
+}
+
+func (d *CodexDriver) markTurnStarting(threadID string) {
 	d.mu.Lock()
-	if cur, exists := d.threads[sessionID]; exists {
-		cur.activeTurnID = res.Turn.ID
+	if cur, exists := d.threads[threadID]; exists {
+		cur.turnActive = true
+		cur.activeTurnID = ""
+		cur.pendingCancel = false
+		cur.cancelledTurnID = ""
 	}
 	d.mu.Unlock()
-	return nil
+}
+
+func (d *CodexDriver) clearTurnStartingOnError(threadID string) {
+	var finishPending bool
+	var cb DriverCallbacks
+	d.mu.Lock()
+	if cur, exists := d.threads[threadID]; exists && cur.activeTurnID == "" {
+		cur.turnActive = false
+		if cur.pendingCancel {
+			cur.pendingCancel = false
+			finishPending = true
+			cb = d.cb
+		}
+	}
+	d.mu.Unlock()
+	if finishPending && cb.OnTurnFinished != nil {
+		cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, "", nil)
+	}
+}
+
+func (d *CodexDriver) setActiveTurnID(threadID, turnID string) {
+	var interruptConn *jsonrpcConn
+	d.mu.Lock()
+	if cur, exists := d.threads[threadID]; exists {
+		if cur.pendingCancel {
+			cur.pendingCancel = false
+			cur.cancelledTurnID = turnID
+			cur.activeTurnID = ""
+			cur.turnActive = false
+			interruptConn = d.conn
+		} else if cur.turnActive && (cur.cancelledTurnID == "" || cur.cancelledTurnID != turnID) {
+			cur.activeTurnID = turnID
+		}
+	}
+	d.mu.Unlock()
+	if interruptConn != nil {
+		go d.sendTurnInterrupt(interruptConn, threadID, turnID)
+	}
+}
+
+func (d *CodexDriver) sendTurnInterrupt(conn *jsonrpcConn, threadID, turnID string) {
+	cCtx, cancel := context.WithTimeout(d.baseCtx, 5*time.Second)
+	defer cancel()
+	if err := conn.Call(cCtx, "turn/interrupt", map[string]any{
+		"threadId": threadID,
+		"turnId":   turnID,
+	}, nil); err != nil {
+		d.mu.Lock()
+		cb := d.cb
+		stillCancelled := false
+		if cur, ok := d.threads[threadID]; ok && cur.cancelledTurnID == turnID && !cur.turnActive {
+			cur.cancelledTurnID = ""
+			stillCancelled = true
+		}
+		d.mu.Unlock()
+		if stillCancelled && cb.OnTurnFinished != nil {
+			cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, turnID, nil)
+		}
+	}
+}
+
+func (d *CodexDriver) shouldSuppressTurnNotification(threadID, turnID string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	meta, ok := d.threads[threadID]
+	if !ok {
+		return false
+	}
+	if meta.pendingCancel || (!meta.turnActive && meta.activeTurnID == "") {
+		return true
+	}
+	if meta.cancelledTurnID != "" && (turnID == "" || meta.cancelledTurnID == turnID) {
+		return true
+	}
+	if turnID != "" && meta.activeTurnID != "" && meta.activeTurnID != turnID {
+		return true
+	}
+	return false
 }
 
 func parseLeadingSlashCommand(text string) (name string, args string, ok bool) {
@@ -1169,9 +1261,18 @@ func (d *CodexDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	d.mu.Lock()
 	conn := d.conn
 	turnID := ""
+	pendingStartCancel := false
 	if meta, ok := d.threads[sessionID]; ok {
 		turnID = meta.activeTurnID
+		if turnID == "" && meta.turnActive && conn != nil {
+			meta.pendingCancel = true
+			pendingStartCancel = true
+		}
 		meta.activeTurnID = ""
+		meta.turnActive = false
+		if turnID != "" {
+			meta.cancelledTurnID = turnID
+		}
 	}
 	for id, pr := range d.pending {
 		if pr.threadID == sessionID {
@@ -1181,10 +1282,15 @@ func (d *CodexDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	}
 	cb := d.cb
 	d.mu.Unlock()
-	if conn == nil || turnID == "" {
+	if conn == nil || (turnID == "" && !pendingStartCancel) {
 		if cb.OnTurnFinished != nil {
 			cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: sessionID}, "", nil)
 		}
+		return nil
+	}
+	if pendingStartCancel {
+		// turn/start (or review/start) is still in flight; turn/interrupt will be issued
+		// as soon as setActiveTurnID or turn/started receives the turn ID.
 		return nil
 	}
 	cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1271,6 +1377,9 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 			Delta    string `json:"delta"`
 		}
 		if json.Unmarshal(params, &p) == nil && p.ThreadID != "" && p.Delta != "" {
+			if d.shouldSuppressTurnNotification(p.ThreadID, p.TurnID) {
+				return
+			}
 			if cb.OnContentDelta != nil {
 				cb.OnContentDelta(SessionKey{AgentType: "codex", SessionID: p.ThreadID}, p.TurnID, p.Delta)
 			}
@@ -1279,12 +1388,16 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 	case "item/started":
 		var p struct {
 			ThreadID string `json:"threadId"`
+			TurnID   string `json:"turnId"`
 			Item     struct {
 				Type    string `json:"type"`
 				Command string `json:"command"`
 			} `json:"item"`
 		}
 		if json.Unmarshal(params, &p) == nil && p.ThreadID != "" && cb.OnActivity != nil {
+			if d.shouldSuppressTurnNotification(p.ThreadID, p.TurnID) {
+				return
+			}
 			key := SessionKey{AgentType: "codex", SessionID: p.ThreadID}
 			switch p.Item.Type {
 			case "commandExecution":
@@ -1317,17 +1430,33 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 			} `json:"turn"`
 		}
 		if json.Unmarshal(params, &p) == nil && p.ThreadID != "" {
+			var interruptConn *jsonrpcConn
 			d.mu.Lock()
 			if cur, ok := d.threads[p.ThreadID]; ok && p.Turn.ID != "" {
-				cur.activeTurnID = p.Turn.ID
+				if cur.pendingCancel {
+					cur.pendingCancel = false
+					cur.cancelledTurnID = p.Turn.ID
+					cur.activeTurnID = ""
+					cur.turnActive = false
+					interruptConn = d.conn
+				} else if cur.cancelledTurnID != p.Turn.ID {
+					cur.turnActive = true
+					cur.activeTurnID = p.Turn.ID
+					cur.cancelledTurnID = ""
+				}
 			}
 			d.mu.Unlock()
+			if interruptConn != nil {
+				go d.sendTurnInterrupt(interruptConn, p.ThreadID, p.Turn.ID)
+			}
 		}
 
 	case "error":
 		var p struct {
 			ThreadID       string          `json:"threadId"`
 			ThreadIDSnake  string          `json:"thread_id"`
+			TurnID         string          `json:"turnId"`
+			TurnIDSnake    string          `json:"turn_id"`
 			WillRetry      *bool           `json:"willRetry"`
 			WillRetrySnake *bool           `json:"will_retry"`
 			Message        string          `json:"message"`
@@ -1336,6 +1465,9 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 		if json.Unmarshal(params, &p) == nil && cb.OnActivity != nil {
 			tid := strings.TrimSpace(firstNonEmpty(p.ThreadID, p.ThreadIDSnake))
 			if tid == "" {
+				return
+			}
+			if d.shouldSuppressTurnNotification(tid, strings.TrimSpace(firstNonEmpty(p.TurnID, p.TurnIDSnake))) {
 				return
 			}
 			willRetry := false
@@ -1373,12 +1505,24 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 		}
 		if json.Unmarshal(params, &p) == nil && p.ThreadID != "" {
 			d.mu.Lock()
+			wasCancelled := false
 			if cur, ok := d.threads[p.ThreadID]; ok {
-				cur.activeTurnID = ""
+				if cur.pendingCancel {
+					wasCancelled = true
+					cur.pendingCancel = false
+					cur.cancelledTurnID = ""
+				} else if cur.cancelledTurnID != "" && (p.Turn.ID == "" || cur.cancelledTurnID == p.Turn.ID) {
+					wasCancelled = true
+					cur.cancelledTurnID = ""
+				}
+				if cur.activeTurnID == "" || cur.activeTurnID == p.Turn.ID {
+					cur.activeTurnID = ""
+					cur.turnActive = false
+				}
 			}
 			d.mu.Unlock()
 			var turnErr error
-			if p.Turn.Status == "failed" || p.Turn.Status == "error" {
+			if !wasCancelled && (p.Turn.Status == "failed" || p.Turn.Status == "error") {
 				msg := "turn failed"
 				if p.Turn.Error != nil {
 					if m := strings.TrimSpace(p.Turn.Error.Message); m != "" {
@@ -1423,6 +1567,10 @@ func (d *CodexDriver) waitInteraction(ctx context.Context, threadID, method stri
 
 	ch := make(chan InteractionResponse, 1)
 	d.mu.Lock()
+	if meta, ok := d.threads[threadID]; !ok || meta.pendingCancel || (!meta.turnActive && meta.activeTurnID == "") {
+		d.mu.Unlock()
+		return InteractionResponse{}, false
+	}
 	d.pending[interactionID] = &codexPendingReq{
 		threadID: threadID,
 		method:   method,

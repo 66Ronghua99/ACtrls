@@ -683,3 +683,111 @@ func TestCodexDriverRevertAndFork(t *testing.T) {
 		t.Fatalf("mid ForkSession: id=%q err=%v", midForkID, err)
 	}
 }
+
+func TestCodexDriverSuppressesTrailingUpdatesAfterCancelOrIdle(t *testing.T) {
+	drv := NewCodexDriver(CodexDriverOptions{})
+	defer drv.Shutdown(context.Background())
+
+	var mu sync.Mutex
+	var deltas []string
+	var activities []protocol.LiveActivity
+	var finished []error
+	drv.SetCallbacks(DriverCallbacks{
+		OnContentDelta: func(_ SessionKey, _ string, delta string) {
+			mu.Lock()
+			deltas = append(deltas, delta)
+			mu.Unlock()
+		},
+		OnActivity: func(_ SessionKey, act protocol.LiveActivity) {
+			mu.Lock()
+			activities = append(activities, act)
+			mu.Unlock()
+		},
+		OnTurnFinished: func(_ SessionKey, _ string, err error) {
+			mu.Lock()
+			finished = append(finished, err)
+			mu.Unlock()
+		},
+	})
+
+	drv.mu.Lock()
+	drv.threads["thr-cancel"] = &codexThreadMeta{
+		threadID:     "thr-cancel",
+		turnActive:   true,
+		activeTurnID: "turn-1",
+	}
+	drv.threads["thr-idle"] = &codexThreadMeta{
+		threadID: "thr-idle",
+	}
+	drv.mu.Unlock()
+
+	// Active turn forwards delta and activity normally.
+	drv.handleNotification("item/agentMessage/delta", json.RawMessage(`{"threadId":"thr-cancel","turnId":"turn-1","delta":"ok"}`))
+	drv.handleNotification("item/started", json.RawMessage(`{"threadId":"thr-cancel","turnId":"turn-1","item":{"type":"reasoning"}}`))
+
+	// Simulate CancelTurn state transition (clears activeTurnID/turnActive, records cancelledTurnID).
+	drv.mu.Lock()
+	drv.threads["thr-cancel"].activeTurnID = ""
+	drv.threads["thr-cancel"].turnActive = false
+	drv.threads["thr-cancel"].cancelledTurnID = "turn-1"
+	drv.mu.Unlock()
+
+	// Trailing notifications for cancelled or idle threads must be suppressed.
+	for _, tid := range []string{"thr-cancel", "thr-idle"} {
+		drv.handleNotification("item/agentMessage/delta", json.RawMessage(`{"threadId":"`+tid+`","turnId":"turn-1","delta":"stale"}`))
+		drv.handleNotification("item/started", json.RawMessage(`{"threadId":"`+tid+`","turnId":"turn-1","item":{"type":"commandExecution","command":"ls"}}`))
+		drv.handleNotification("error", json.RawMessage(`{"threadId":"`+tid+`","turnId":"turn-1","willRetry":true,"message":"EOF"}`))
+	}
+
+	// Trailing interaction request on an inactive/cancelled or closed thread returns immediately without blocking.
+	if _, ok := drv.waitInteraction(context.Background(), "thr-cancel", "item/commandExecution/requestApproval", nil, protocol.PendingInteraction{}); ok {
+		t.Fatalf("expected waitInteraction to reject trailing interaction on cancelled thread")
+	}
+	if _, ok := drv.waitInteraction(context.Background(), "thr-closed", "item/commandExecution/requestApproval", nil, protocol.PendingInteraction{}); ok {
+		t.Fatalf("expected waitInteraction to reject trailing interaction on closed thread")
+	}
+
+	// turn/completed for the cancelled turn must finish with nil error even if status=failed.
+	drv.handleNotification("turn/completed", json.RawMessage(`{"threadId":"thr-cancel","turn":{"id":"turn-1","status":"failed","error":{"message":"interrupted"}}}`))
+
+	// Cancelling while turn/start is in flight (turnActive=true, activeTurnID="") records pendingCancel
+	// so late turn/started does NOT reactivate the turn and trailing deltas remain suppressed.
+	drv.markTurnStarting("thr-cancel")
+	drv.mu.Lock()
+	drv.threads["thr-cancel"].pendingCancel = true
+	drv.threads["thr-cancel"].turnActive = false
+	drv.mu.Unlock()
+
+	drv.handleNotification("turn/started", json.RawMessage(`{"threadId":"thr-cancel","turn":{"id":"turn-pending"}}`))
+	drv.handleNotification("item/agentMessage/delta", json.RawMessage(`{"threadId":"thr-cancel","turnId":"turn-pending","delta":"should-not-emit"}`))
+	drv.mu.Lock()
+	metaAfterPending := *drv.threads["thr-cancel"]
+	drv.mu.Unlock()
+	if metaAfterPending.turnActive || metaAfterPending.activeTurnID != "" || metaAfterPending.cancelledTurnID != "turn-pending" {
+		t.Fatalf("expected pendingCancel to keep late turn inactive and recorded as cancelled, got %+v", metaAfterPending)
+	}
+	drv.handleNotification("turn/completed", json.RawMessage(`{"threadId":"thr-cancel","turn":{"id":"turn-pending","status":"interrupted"}}`))
+
+	mu.Lock()
+	if len(deltas) != 1 || deltas[0] != "ok" {
+		t.Fatalf("expected only pre-cancel delta 'ok', got %+v", deltas)
+	}
+	if len(activities) != 1 || activities[0].Phase != "thinking" {
+		t.Fatalf("expected only pre-cancel thinking activity, got %+v", activities)
+	}
+	if len(finished) != 2 || finished[0] != nil || finished[1] != nil {
+		t.Fatalf("expected clean nil finishes for cancelled turns, got %+v", finished)
+	}
+	mu.Unlock()
+
+	// Starting a new turn resumes forwarding deltas, while stale turn-1 deltas stay suppressed.
+	drv.handleNotification("turn/started", json.RawMessage(`{"threadId":"thr-cancel","turn":{"id":"turn-2"}}`))
+	drv.handleNotification("item/agentMessage/delta", json.RawMessage(`{"threadId":"thr-cancel","turnId":"turn-1","delta":"late-turn-1"}`))
+	drv.handleNotification("item/agentMessage/delta", json.RawMessage(`{"threadId":"thr-cancel","turnId":"turn-2","delta":"turn-2-ok"}`))
+
+	mu.Lock()
+	if len(deltas) != 2 || deltas[1] != "turn-2-ok" {
+		t.Fatalf("expected turn-2 delta delivered and late turn-1 delta suppressed, got %+v", deltas)
+	}
+	mu.Unlock()
+}

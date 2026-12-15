@@ -57,6 +57,7 @@ type managedSession struct {
 	config          protocol.SessionConfigState
 	commands        []protocol.SlashCommand
 	status          string // "idle" | "running" | "waiting_input" | "error"
+	cancelling      bool
 	hasExecutedTurn bool
 	activity        *protocol.LiveActivity
 	lastError       string
@@ -906,6 +907,7 @@ func (m *Manager) RevertSession(ctx context.Context, agentType, sessionID, proje
 	m.mu.Lock()
 	if cur, exists := m.sessions[key]; exists {
 		cur.status = "idle"
+		cur.cancelling = false
 		cur.activity = nil
 		cur.lastError = ""
 		cur.lastErrorAt = 0
@@ -1003,9 +1005,15 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectP
 		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
 	}
 	ms.status = "running"
+	ms.cancelling = false
 	ms.hasExecutedTurn = true
 	ms.lastError = ""
 	ms.lastErrorAt = 0
+	if ms.streamTimer != nil {
+		ms.streamTimer.Stop()
+		ms.streamTimer = nil
+	}
+	ms.streamDirty = false
 	ms.streamingBuf.Reset()
 	ms.lastActiveAt = m.now()
 	ms.activity = &protocol.LiveActivity{
@@ -1035,6 +1043,7 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectP
 			ms.lastError = errMsg
 			ms.lastErrorAt = errAt
 		}
+		ms.cancelling = false
 		ms.activity = nil
 		m.mu.Unlock()
 		if !isBadReq {
@@ -1170,9 +1179,17 @@ func (m *Manager) CancelTurn(ctx context.Context, agentType, sessionID string) *
 	ms.activity = nil
 	ms.lastError = ""
 	ms.lastErrorAt = 0
+	if ms.streamTimer != nil {
+		ms.streamTimer.Stop()
+		ms.streamTimer = nil
+	}
+	ms.streamDirty = false
 	ms.streamingBuf.Reset()
 	if ms.status == "waiting_input" {
 		ms.status = "idle"
+		ms.cancelling = false
+	} else if ms.status == "running" {
+		ms.cancelling = true
 	}
 	ms.lastActiveAt = m.now()
 	m.mu.Unlock()
@@ -1192,6 +1209,7 @@ func (m *Manager) CancelTurn(ctx context.Context, agentType, sessionID string) *
 		m.mu.Lock()
 		if cur, exists := m.sessions[key]; exists {
 			cur.status = "idle"
+			cur.cancelling = false
 		}
 		m.mu.Unlock()
 		if m.callbacks.OnSessionUpdated != nil {
@@ -1411,6 +1429,10 @@ func (m *Manager) handleCommandsChanged(key SessionKey, commands []protocol.Slas
 	}
 }
 
+func (ms *managedSession) suppressLiveUpdates() bool {
+	return ms == nil || ms.cancelling || ms.status == "idle" || ms.status == "" || ms.status == "error"
+}
+
 func (m *Manager) handleActivity(key SessionKey, act protocol.LiveActivity) {
 	if act.UpdatedAt == 0 {
 		act.UpdatedAt = m.now().Unix()
@@ -1419,6 +1441,10 @@ func (m *Manager) handleActivity(key SessionKey, act protocol.LiveActivity) {
 	var streamText string
 	m.mu.Lock()
 	if ms, ok := m.sessions[key]; ok {
+		if ms.suppressLiveUpdates() {
+			m.mu.Unlock()
+			return
+		}
 		cp := act
 		ms.activity = &cp
 		ms.lastActiveAt = m.now()
@@ -1485,7 +1511,7 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, delta string) {
 
 	m.mu.Lock()
 	ms, ok := m.sessions[key]
-	if !ok {
+	if !ok || ms.suppressLiveUpdates() {
 		m.mu.Unlock()
 		return
 	}
@@ -1549,7 +1575,7 @@ func (m *Manager) flushStreamingDelta(key SessionKey) {
 	ms, ok := m.sessions[key]
 	if ok {
 		ms.streamTimer = nil
-		if ms.streamDirty && !m.stopping {
+		if ms.streamDirty && !m.stopping && !ms.suppressLiveUpdates() {
 			ms.streamDirty = false
 			ms.lastStreamEmit = m.now()
 			var act *protocol.LiveActivity
@@ -1565,6 +1591,8 @@ func (m *Manager) flushStreamingDelta(key SessionKey) {
 				StreamingMarkdown: ms.streamingBuf.String(),
 			}
 			emitNow = true
+		} else {
+			ms.streamDirty = false
 		}
 	}
 	m.mu.Unlock()
@@ -1584,13 +1612,9 @@ func (m *Manager) handleInteractionRequested(key SessionKey, item protocol.Pendi
 
 	m.mu.Lock()
 	ms, ok := m.sessions[key]
-	if !ok {
-		ms = &managedSession{
-			key:       key,
-			pending:   make(map[string]protocol.PendingInteraction),
-			resolving: make(map[string]bool),
-		}
-		m.sessions[key] = ms
+	if !ok || ms.cancelling {
+		m.mu.Unlock()
+		return
 	}
 	if _, dup := ms.pending[item.InteractionID]; !dup {
 		ms.pendingOrder = append(ms.pendingOrder, item.InteractionID)
@@ -1708,7 +1732,9 @@ func (m *Manager) handleTurnFinished(key SessionKey, _ string, err error) {
 		ms.streamingBuf.Reset()
 		ms.activeTurnID = ""
 		ms.hasExecutedTurn = true
-		if err != nil {
+		wasCancelling := ms.cancelling
+		ms.cancelling = false
+		if err != nil && !wasCancelling {
 			errMsg := protocol.SanitizeErrorSummary(err.Error())
 			if errMsg == "" {
 				errMsg = "Agent turn failed"

@@ -92,6 +92,15 @@ import {
 } from "../utils/imageAttachment.js";
 import { formatRelativeTime, sessionCompositeKey } from "./sorting.js";
 import { computeStallState } from "../utils/stallDetection.js";
+import {
+  ABORT_SAFETY_TIMEOUT_MS,
+  IDLE_ABORT_STATE,
+  beginAbortState,
+  isAbortingSession,
+  reconcileAbortState,
+  shouldSuppressLiveUpdateWhileAborting,
+  type AbortState,
+} from "../utils/abortControl.js";
 import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
 
 const TMUX_QUICK_KEYS = ["y", "n", "Enter", "C-c"] as const;
@@ -169,7 +178,12 @@ export function SessionChatView({
   const [configBusy, setConfigBusy] = useState(false);
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [watchBusy, setWatchBusy] = useState(false);
-  const [abortBusy, setAbortBusy] = useState(false);
+  const [abortState, setAbortState] = useState<AbortState>(IDLE_ABORT_STATE);
+  const abortStateRef = useRef<AbortState>(IDLE_ABORT_STATE);
+  abortStateRef.current = abortState;
+  const abortTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const abortReqSeqRef = useRef(0);
+  const abortBusy = isAbortingSession(abortState, sessionKey);
   const [submittingInteractionId, setSubmittingInteractionId] = useState<string | null>(null);
   const [err, setErr] = useState("");
   const [fileModal, setFileModal] = useState<ParsedFileLink | { path?: string } | null>(null);
@@ -432,12 +446,27 @@ export function SessionChatView({
     }
   }, []);
 
+  const clearAbortTimer = useCallback(() => {
+    if (abortTimerRef.current !== null) {
+      clearTimeout(abortTimerRef.current);
+      abortTimerRef.current = null;
+    }
+  }, []);
+
+  const clearAbortState = useCallback(() => {
+    abortReqSeqRef.current += 1;
+    clearAbortTimer();
+    abortStateRef.current = IDLE_ABORT_STATE;
+    setAbortState(IDLE_ABORT_STATE);
+  }, [clearAbortTimer]);
+
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
       attachmentGenRef.current += 1;
       clearRetryTimer();
+      clearAbortTimer();
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -448,7 +477,7 @@ export function SessionChatView({
       }
       revokeImageDrafts(attachedImagesRef.current);
     };
-  }, [clearRetryTimer]);
+  }, [clearAbortTimer, clearRetryTimer]);
 
   const loadMessages = useCallback(
     async (isRetry = false) => {
@@ -517,33 +546,38 @@ export function SessionChatView({
       );
       if (unmountedRef.current || reqId !== liveReqSeqRef.current) return;
       if (!resp.error && resp.payload) {
+        const aborting = isAbortingSession(abortStateRef.current, sessionKey);
+        const payloadStatus = resp.payload.status;
+        const isTerminalPayload = payloadStatus === "idle" || payloadStatus === "error";
         setLiveConfig(resp.payload.config);
-        if (resp.payload.status) {
-          setLiveStatusOverride({ key: sessionKey, status: resp.payload.status });
+        if (payloadStatus) {
+          setLiveStatusOverride({ key: sessionKey, status: payloadStatus });
         }
-        setPendingInteractions(resp.payload.pending_interactions ?? []);
-        const act = resp.payload.activity ?? null;
-        if (act?.phase === "error") {
-          setLiveActivity(null);
-          setLiveError({
-            message: resp.payload.last_error || act.label || "Agent turn failed",
-            at: resp.payload.last_error_at || act.updated_at,
-          });
-        } else {
-          setLiveActivity(act && act.phase !== "idle" ? act : null);
-          if (resp.payload.last_error) {
+        if (!aborting || isTerminalPayload) {
+          setPendingInteractions(resp.payload.pending_interactions ?? []);
+          const act = resp.payload.activity ?? null;
+          if (act?.phase === "error") {
+            setLiveActivity(null);
             setLiveError({
-              message: resp.payload.last_error,
-              at: resp.payload.last_error_at,
+              message: resp.payload.last_error || act.label || "Agent turn failed",
+              at: resp.payload.last_error_at || act.updated_at,
             });
-          } else if (resp.payload.status !== "error") {
-            setLiveError(null);
+          } else {
+            setLiveActivity(act && act.phase !== "idle" ? act : null);
+            if (resp.payload.last_error) {
+              setLiveError({
+                message: resp.payload.last_error,
+                at: resp.payload.last_error_at,
+              });
+            } else if (payloadStatus !== "error") {
+              setLiveError(null);
+            }
           }
+          if (act?.updated_at && act.updated_at > 0) {
+            setLastSignalAtSec((prev) => Math.max(prev, act.updated_at));
+          }
+          setStreamingMarkdown(resp.payload.streaming_markdown ?? "");
         }
-        if (act?.updated_at && act.updated_at > 0) {
-          setLastSignalAtSec((prev) => Math.max(prev, act.updated_at));
-        }
-        setStreamingMarkdown(resp.payload.streaming_markdown ?? "");
         if (Array.isArray(resp.payload.available_commands)) {
           setAvailableCommands(resp.payload.available_commands);
         }
@@ -568,6 +602,7 @@ export function SessionChatView({
   // Reset per-session state when switching sessions.
   useEffect(() => {
     clearRetryTimer();
+    clearAbortState();
     setMessageState({ key: sessionKey, list: [] });
     setLoadingMessages(true);
     setErr("");
@@ -628,7 +663,7 @@ export function SessionChatView({
     return () => {
       clearRetryTimer();
     };
-  }, [clearRetryTimer, sessionKey]);
+  }, [clearAbortState, clearRetryTimer, sessionKey]);
 
   // Warm re-attach on open, reconnect (syncGeneration), or control_mode transition.
   // Deliberately exclude pending_interaction_count so in-flight RPCs never race/overwrite newer WS events.
@@ -696,6 +731,9 @@ export function SessionChatView({
         ) {
           return;
         }
+        if (isAbortingSession(abortStateRef.current, sessionKey)) {
+          return;
+        }
         setPendingInteractions((prev) =>
           prev.some((x) => x.interaction_id === ev.interaction_id) ? prev : [...prev, ev]
         );
@@ -725,6 +763,12 @@ export function SessionChatView({
           ev?.agent_type !== session.agent_type ||
           ev?.session_id !== session.session_id
         ) {
+          return;
+        }
+        if (shouldSuppressLiveUpdateWhileAborting(abortStateRef.current, sessionKey, ev)) {
+          if (Array.isArray(ev.available_commands)) {
+            setAvailableCommands(ev.available_commands);
+          }
           return;
         }
         if (ev.activity) {
@@ -1356,6 +1400,9 @@ export function SessionChatView({
 
     setSending(true);
     setErr("");
+    if (isAbortingSession(abortStateRef.current, sentSessionKey)) {
+      clearAbortState();
+    }
     try {
       const payload: Record<string, unknown> = {
         agent: session.agent_type,
@@ -1595,7 +1642,27 @@ export function SessionChatView({
       onRequestUnlock();
       return;
     }
-    setAbortBusy(true);
+    if (isAbortingSession(abortStateRef.current, sessionKey)) {
+      return;
+    }
+    const startedSessionKey = sessionKey;
+    const abortReqId = ++abortReqSeqRef.current;
+    const nextAbortState = beginAbortState(startedSessionKey, session.last_user_seq);
+    clearAbortTimer();
+    abortStateRef.current = nextAbortState;
+    setAbortState(nextAbortState);
+    abortTimerRef.current = setTimeout(() => {
+      abortTimerRef.current = null;
+      if (
+        !unmountedRef.current &&
+        abortReqSeqRef.current === abortReqId &&
+        isAbortingSession(abortStateRef.current, startedSessionKey)
+      ) {
+        abortStateRef.current = IDLE_ABORT_STATE;
+        setAbortState(IDLE_ABORT_STATE);
+        onSessionChangedRef.current();
+      }
+    }, ABORT_SAFETY_TIMEOUT_MS);
     setErr("");
     try {
       const signed = await vault.signWriteEnvelope(session.machine_id, "abort_session", {
@@ -1603,18 +1670,30 @@ export function SessionChatView({
         session_id: session.session_id,
       });
       const resp = await client.rpc(session.machine_id, "abort_session", signed);
+      if (
+        unmountedRef.current ||
+        activeSessionKeyRef.current !== startedSessionKey ||
+        abortReqSeqRef.current !== abortReqId
+      ) {
+        return;
+      }
       if (resp.error) {
+        clearAbortState();
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {
         setPendingInteractions([]);
         setLiveActivity(null);
         setStreamingMarkdown("");
-        onSessionChanged();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to abort session");
-    } finally {
-      setAbortBusy(false);
+      if (
+        !unmountedRef.current &&
+        activeSessionKeyRef.current === startedSessionKey &&
+        abortReqSeqRef.current === abortReqId
+      ) {
+        clearAbortState();
+        setErr(e instanceof Error ? e.message : "Failed to abort session");
+      }
     }
   };
 
@@ -1622,6 +1701,21 @@ export function SessionChatView({
     effectiveStatus === "running" ||
     effectiveStatus === "waiting_input" ||
     pendingInteractions.length > 0;
+
+  useEffect(() => {
+    const next = reconcileAbortState(abortState, {
+      sessionKey,
+      isActiveTurn,
+      sessionStatus: session.status,
+      lastUserSeq: session.last_user_seq,
+    });
+    if (next !== abortState) {
+      abortReqSeqRef.current += 1;
+      clearAbortTimer();
+      abortStateRef.current = next;
+      setAbortState(next);
+    }
+  }, [abortState, clearAbortTimer, isActiveTurn, session.last_user_seq, session.status, sessionKey]);
 
   const effectiveErrorMsg =
     effectiveStatus === "error"
@@ -1820,11 +1914,12 @@ export function SessionChatView({
           {isActiveTurn && (
             <button
               type="button"
+              data-testid="session-stop-button"
               disabled={abortBusy}
               onClick={() => void abortRun()}
-              className="h-8 inline-flex items-center gap-1 rounded-lg bg-rose-600/90 hover:bg-rose-500 disabled:opacity-50 px-2.5 text-[11px] font-medium text-white transition"
+              className="h-8 min-w-[64px] inline-flex items-center justify-center gap-1 rounded-lg bg-rose-600/90 hover:bg-rose-500 disabled:opacity-50 px-2.5 text-[11px] font-medium text-white transition"
             >
-              <Square className="h-3 w-3 fill-current" />
+              <Square className="h-3 w-3 shrink-0 fill-current" />
               <span>{abortBusy ? "..." : "Stop"}</span>
             </button>
           )}

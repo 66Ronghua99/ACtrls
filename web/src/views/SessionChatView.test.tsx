@@ -160,4 +160,72 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
     expect(html).toContain('aria-label="Send"');
     expect(html).not.toContain('data-testid="readonly-fork-banner"');
   });
+
+  it("renders width-stabilized header Stop button during active turns and hides it when idle", () => {
+    const runningHtml = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({ status: "running" })}
+        pinnedSessions={[]}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(runningHtml).toContain('data-testid="session-stop-button"');
+    expect(runningHtml).toContain("min-w-[64px]");
+    expect(runningHtml).toContain("justify-center");
+    expect(runningHtml).toContain(">Stop<");
+
+    const idleHtml = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({ status: "idle" })}
+        pinnedSessions={[]}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(idleHtml).not.toContain('data-testid="session-stop-button"');
+
+    // Retrying banner Stop button keeps a fixed minimum width across normal and abortBusy states.
+    const bannerIdleHtml = renderToStaticMarkup(
+      <SessionAlertBanners
+        showTerminalError={false}
+        errorMessage=""
+        onContinue={() => {}}
+        onDismissError={() => {}}
+        hasPendingInteractions={false}
+        liveActivity={{ phase: "retrying", label: "Retrying...", updated_at: 1700000000 }}
+        stallState={{ level: "none", silentSec: 0 }}
+        abortBusy={false}
+        onAbort={() => {}}
+      />
+    );
+    const bannerBusyHtml = renderToStaticMarkup(
+      <SessionAlertBanners
+        showTerminalError={false}
+        errorMessage=""
+        onContinue={() => {}}
+        onDismissError={() => {}}
+        hasPendingInteractions={false}
+        liveActivity={{ phase: "retrying", label: "Retrying...", updated_at: 1700000000 }}
+        stallState={{ level: "none", silentSec: 0 }}
+        abortBusy={true}
+        onAbort={() => {}}
+      />
+    );
+    expect(bannerIdleHtml).toContain("min-w-[58px]");
+    expect(bannerIdleHtml).toContain(">Stop<");
+    expect(bannerBusyHtml).toContain("min-w-[58px]");
+    expect(bannerBusyHtml).toContain("disabled");
+    expect(bannerBusyHtml).toContain(">...<");
+  });
 });

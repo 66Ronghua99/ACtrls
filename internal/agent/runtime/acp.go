@@ -60,6 +60,10 @@ type acpSessionMeta struct {
 	lastRetryLabel   string
 }
 
+func (m *acpSessionMeta) turnUpdateSuppressed() bool {
+	return m == nil || !m.activeTurn || (m.cancelledTurnID != "" && m.cancelledTurnID == m.turnID)
+}
+
 // ACPDriver implements Driver for any ACP v1 stdio JSON-RPC CLI (agy, omp, kimi-code).
 type ACPDriver struct {
 	opts ACPDriverOptions
@@ -1419,9 +1423,11 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 			return
 		}
 		d.mu.Lock()
+		meta := d.sessions[sid]
+		suppress := meta.turnUpdateSuppressed()
 		cb := d.cb
 		d.mu.Unlock()
-		if cb.OnActivity == nil {
+		if suppress || cb.OnActivity == nil {
 			return
 		}
 		willRetry := false
@@ -1478,6 +1484,7 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 	d.mu.Lock()
 	meta, ok := d.sessions[payload.SessionID]
 	turnID := ""
+	suppressTurnUpdates := meta.turnUpdateSuppressed()
 	if ok {
 		turnID = meta.turnID
 	}
@@ -1488,17 +1495,26 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 
 	switch payload.Update.SessionUpdate {
 	case "agent_message_chunk":
+		if suppressTurnUpdates {
+			return
+		}
 		if payload.Update.Content != nil && payload.Update.Content.Type == "text" && payload.Update.Content.Text != "" {
 			if cb.OnContentDelta != nil {
 				cb.OnContentDelta(key, turnID, payload.Update.Content.Text)
 			}
 		}
 	case "agent_thought_chunk":
+		if suppressTurnUpdates {
+			return
+		}
 		// Strictly omit reasoning text (Content-Only Sync); emit lightweight status only.
 		if cb.OnActivity != nil {
 			cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Thinking..."})
 		}
 	case "tool_call", "tool_call_update":
+		if suppressTurnUpdates {
+			return
+		}
 		if cb.OnActivity != nil {
 			label := strings.TrimSpace(payload.Update.Title)
 			if label == "" {
@@ -1509,6 +1525,9 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 			cb.OnActivity(key, protocol.LiveActivity{Phase: "tool", Label: label})
 		}
 	case "retry", "retrying":
+		if suppressTurnUpdates {
+			return
+		}
 		if cb.OnActivity != nil {
 			detail := protocol.ExtractSanitizedError(payload.Update.Error, payload.Update.Message, payload.Update.Reason, payload.Update.Title)
 			if payload.Update.Attempt > 0 {
@@ -1528,6 +1547,9 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 			})
 		}
 	case "error", "turn_error", "agent_error", "status_update":
+		if suppressTurnUpdates {
+			return
+		}
 		if cb.OnActivity != nil {
 			willRetry := false
 			if payload.Update.WillRetry != nil {
@@ -1627,6 +1649,10 @@ func (d *ACPDriver) handleServerRequest(ctx context.Context, method string, para
 
 	d.mu.Lock()
 	meta := d.sessions[req.SessionID]
+	if meta != nil && meta.cancelledTurnID != "" && meta.cancelledTurnID == meta.turnID {
+		d.mu.Unlock()
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+	}
 	autoApproveAll := !isQuestion && meta != nil && (meta.autoApproveTools || meta.toolApprovalMode == ToolApprovalAll || (meta.permissionMode == "full-access" && meta.allowFull))
 	autoApproveReadOnly := !isQuestion && !autoApproveAll && meta != nil && meta.toolApprovalMode == ToolApprovalReadOnly
 	cb := d.cb
@@ -1676,6 +1702,10 @@ func (d *ACPDriver) handleServerRequest(ctx context.Context, method string, para
 	ch := make(chan InteractionResponse, 1)
 
 	d.mu.Lock()
+	if cur := d.sessions[req.SessionID]; cur == nil || (cur.cancelledTurnID != "" && cur.cancelledTurnID == cur.turnID) || (!cur.activeTurn && cur.turnID != "") {
+		d.mu.Unlock()
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+	}
 	d.pending[interactionID] = &acpPendingReq{sessionID: req.SessionID, ch: ch}
 	d.mu.Unlock()
 
