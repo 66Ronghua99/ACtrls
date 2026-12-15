@@ -103,6 +103,11 @@ type drainingSession struct {
 	ephDir    string
 }
 
+type groupLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 func (d *drainingSession) signal() {
 	d.sigOnce.Do(func() { close(d.doneCh) })
 }
@@ -118,17 +123,19 @@ type Manager struct {
 
 	wakeCh chan struct{}
 
-	mu               sync.Mutex
-	tokens           map[string]*RunTokenContext
-	runsByID         map[string]*RunTokenContext
-	runsBySession    map[runtime.SessionKey]*RunTokenContext
-	activeWorktrees  map[string]string // canonical worktreePath -> runID (prevents concurrent inherit/retry/cleanup TOCTOU)
-	drainingSessions map[runtime.SessionKey]*drainingSession
-	resumingTasks    map[string]bool // serializes concurrent ResumeTask calls on the same taskID
-	untrustedAlert   map[string]string // scope|botID -> alerted hash
-	knownProjects    map[string]bool
-	started          bool
-	shuttingDown     bool
+	mu                 sync.Mutex
+	tokens             map[string]*RunTokenContext
+	runsByID           map[string]*RunTokenContext
+	runsBySession      map[runtime.SessionKey]*RunTokenContext
+	activeWorktrees    map[string]string // canonical worktreePath -> runID (prevents concurrent inherit/retry/cleanup TOCTOU)
+	releasingWorktrees map[string]bool   // canonical worktreePath -> in-flight clean branch_worktree release
+	groupLocks         map[string]*groupLockEntry
+	drainingSessions   map[runtime.SessionKey]*drainingSession
+	resumingTasks      map[string]bool   // serializes concurrent ResumeTask calls on the same taskID
+	untrustedAlert     map[string]string // scope|botID -> alerted hash
+	knownProjects      map[string]bool
+	started            bool
+	shuttingDown       bool
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -180,14 +187,16 @@ func NewManager(
 		opts:             opts,
 		nowFunc:          nowFn,
 		wakeCh:           make(chan struct{}, 1),
-		tokens:           make(map[string]*RunTokenContext),
-		runsByID:         make(map[string]*RunTokenContext),
-		runsBySession:    make(map[runtime.SessionKey]*RunTokenContext),
-		activeWorktrees:  make(map[string]string),
-		drainingSessions: make(map[runtime.SessionKey]*drainingSession),
-		resumingTasks:    make(map[string]bool),
-		untrustedAlert:   make(map[string]string),
-		knownProjects:    make(map[string]bool),
+		tokens:             make(map[string]*RunTokenContext),
+		runsByID:           make(map[string]*RunTokenContext),
+		runsBySession:      make(map[runtime.SessionKey]*RunTokenContext),
+		activeWorktrees:    make(map[string]string),
+		releasingWorktrees: make(map[string]bool),
+		groupLocks:         make(map[string]*groupLockEntry),
+		drainingSessions:   make(map[runtime.SessionKey]*drainingSession),
+		resumingTasks:      make(map[string]bool),
+		untrustedAlert:     make(map[string]string),
+		knownProjects:      make(map[string]bool),
 		baseCtx:          baseCtx,
 		baseCancel:       baseCancel,
 	}
@@ -234,6 +243,34 @@ func (m *Manager) triggerSchedule() {
 	select {
 	case m.wakeCh <- struct{}{}:
 	default:
+	}
+}
+
+// lockTaskGroup serializes mutating TaskGroup lifecycle operations and group-attached CreateTask
+// calls per groupID without blocking unrelated groups or tasks.
+func (m *Manager) lockTaskGroup(groupID string) func() {
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		return func() {}
+	}
+	m.mu.Lock()
+	entry := m.groupLocks[groupID]
+	if entry == nil {
+		entry = &groupLockEntry{}
+		m.groupLocks[groupID] = entry
+	}
+	entry.refs++
+	m.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		m.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 && m.groupLocks[groupID] == entry {
+			delete(m.groupLocks, groupID)
+		}
+		m.mu.Unlock()
 	}
 }
 
@@ -996,6 +1033,10 @@ func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest
 	}
 
 	taskGroupID := strings.TrimSpace(req.TaskGroupID)
+	if taskGroupID != "" {
+		unlockGroup := m.lockTaskGroup(taskGroupID)
+		defer unlockGroup()
+	}
 	var taskGroup *TaskGroup
 	if taskGroupID != "" {
 		tg, gErr := m.store.GetTaskGroup(ctx, taskGroupID)
@@ -1094,7 +1135,7 @@ func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest
 		CreatedBy:       createdBy,
 	})
 	if err != nil {
-		return nil, err
+		return nil, mapStoreErr(err)
 	}
 
 	_, _ = m.store.AppendEvent(ctx, TaskEvent{
@@ -1127,21 +1168,25 @@ func (m *Manager) CancelTask(ctx context.Context, taskID, reason string) (*Task,
 	if err := m.checkWritable(); err != nil {
 		return nil, err
 	}
-	task, err := m.store.GetTask(ctx, taskID)
+	task, cancelled, err := m.store.CancelTaskIfNonTerminal(ctx, taskID)
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
+	if !cancelled {
+		// Task was already terminal (completed/failed/cancelled); never overwrite it.
+		return task, nil
+	}
 	if task.ActiveRunID != "" {
 		m.abortActiveRun(ctx, task.ActiveRunID, RunStatusCancelled, reason)
-	} else if task.ActiveSessionID != "" && task.AssignedCLI != "" && m.rt != nil {
-		// Close any warm session retained for auto-resume while the task sat queued in ready.
-		m.rt.CloseSession(ctx, task.AssignedCLI, task.ActiveSessionID)
+	} else {
+		if task.ActiveSessionID != "" && task.AssignedCLI != "" && m.rt != nil {
+			// Close any warm session retained for auto-resume while the task sat queued in ready.
+			m.rt.CloseSession(ctx, task.AssignedCLI, task.ActiveSessionID)
+		}
+		m.releaseLatestBranchWorktreeIfClean(ctx, task.ID)
 	}
 	_ = m.store.CancelStagedChildren(ctx, task.ID)
 	_ = m.store.ExpireOpenAsksForTask(ctx, task.ID)
-	if err := m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusCancelled); err != nil {
-		return nil, err
-	}
 	summary := "Task cancelled"
 	if strings.TrimSpace(reason) != "" {
 		summary += ": " + strings.TrimSpace(reason)
@@ -1171,8 +1216,11 @@ func (m *Manager) RetryTask(ctx context.Context, taskID string) (*Task, error) {
 	}
 	if task.ActiveRunID != "" {
 		m.abortActiveRun(ctx, task.ActiveRunID, RunStatusCancelled, "superseded by manual retry")
-	} else if task.ActiveSessionID != "" && task.AssignedCLI != "" && m.rt != nil {
-		m.rt.CloseSession(ctx, task.AssignedCLI, task.ActiveSessionID)
+	} else {
+		if task.ActiveSessionID != "" && task.AssignedCLI != "" && m.rt != nil {
+			m.rt.CloseSession(ctx, task.AssignedCLI, task.ActiveSessionID)
+		}
+		m.releaseLatestBranchWorktreeIfClean(ctx, task.ID)
 	}
 	_ = m.store.CancelStagedChildren(ctx, task.ID)
 	_ = m.store.ExpireOpenAsksForTask(ctx, task.ID)
@@ -1880,6 +1928,8 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		}
 		_ = m.tryReserveWorktree(runCtx, wtPath, run.ID)
 		workDir = wtPath
+		// Persist worktree_path immediately so a racing abortActiveRun can release it before FinishRun.
+		_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, "", wtPath, branchName, wtInherited)
 		_, _ = m.store.AppendEvent(ctx, TaskEvent{
 			TaskID:  task.ID,
 			RunID:   run.ID,
@@ -1960,6 +2010,9 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 	if !stillActive || m.isReadOnly() {
 		if wtPath != "" {
 			m.releaseWorktree(wtPath, run.ID)
+			if eff.WorkspaceMode == WorkspaceBranchWorktree {
+				m.releaseBranchWorktreeIfClean(context.WithoutCancel(m.baseCtx), task.ID, run.ID)
+			}
 		}
 		if ephemeralDir != "" {
 			_ = os.RemoveAll(ephemeralDir)
@@ -2715,8 +2768,8 @@ func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protoc
 	taskGroupID := ""
 	var groupCtx map[string]any
 	if parentTask != nil && parentTask.TaskGroupID != "" {
-		taskGroupID = parentTask.TaskGroupID
-		if tg, gErr := m.store.GetTaskGroup(ctx, taskGroupID); gErr == nil && tg != nil {
+		if tg, gErr := m.store.GetTaskGroup(ctx, parentTask.TaskGroupID); gErr == nil && tg != nil && tg.ProjectRoot == projRoot {
+			taskGroupID = parentTask.TaskGroupID
 			groupCtx = tg.Context
 		}
 	}
@@ -2918,6 +2971,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 		lastGate := gateResults[len(gateResults)-1]
 		reason := fmt.Sprintf("command gate %q failed (exit=%d): %s", lastGate.Name, lastGate.ExitCode, truncateUTF8(lastGate.OutputTail, 300))
 		m.revokeRun(rc.RunID, true)
+		m.releaseBranchWorktreeIfClean(m.baseCtx, task.ID, rc.RunID)
 		_ = m.store.FinishRun(m.baseCtx, rc.RunID, RunStatusFailed, reason)
 		_ = m.store.CancelStagedChildren(m.baseCtx, task.ID)
 
@@ -2968,6 +3022,9 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 
 	if rc.ApprovalOnComplete {
 		m.revokeRunGraceful(rc.RunID)
+		// Release clean branch_worktree BEFORE FinishRun frees the git-branch lock so queued
+		// follow-ups or Reject/Cancel resolutions never hit ErrBranchCheckedOut.
+		m.releaseBranchWorktreeIfClean(m.baseCtx, task.ID, rc.RunID)
 		_ = m.store.FinishRun(m.baseCtx, rc.RunID, RunStatusCompleted, "")
 		ok, _ := m.store.UpdateTaskResultIfStatus(m.baseCtx, task.ID, TaskStatusGateChecking, TaskStatusNeedsYou, summary, deliverables)
 		if ok {
@@ -3046,6 +3103,22 @@ func (m *Manager) handleBranchCheckedOut(ctx context.Context, task Task, run Tas
 	m.triggerSchedule()
 }
 
+func (m *Manager) releaseLatestBranchWorktreeIfClean(ctx context.Context, taskID string) {
+	if m.wt == nil || strings.TrimSpace(taskID) == "" {
+		return
+	}
+	runs, err := m.store.ListRuns(ctx, taskID)
+	if err != nil || len(runs) == 0 {
+		return
+	}
+	for i := len(runs) - 1; i >= 0; i-- {
+		if strings.TrimSpace(runs[i].WorktreePath) != "" {
+			m.releaseBranchWorktreeIfClean(ctx, taskID, runs[i].ID)
+			return
+		}
+	}
+}
+
 func (m *Manager) releaseBranchWorktreeIfClean(ctx context.Context, taskID, runID string) {
 	if m.wt == nil || strings.TrimSpace(runID) == "" {
 		return
@@ -3053,6 +3126,9 @@ func (m *Manager) releaseBranchWorktreeIfClean(ctx context.Context, taskID, runI
 	run, err := m.store.GetRun(ctx, runID)
 	if err != nil || run == nil || strings.TrimSpace(run.WorktreePath) == "" {
 		return
+	}
+	if strings.TrimSpace(taskID) == "" {
+		taskID = run.TaskID
 	}
 	if _, statErr := os.Stat(run.WorktreePath); os.IsNotExist(statErr) {
 		return
@@ -3070,6 +3146,29 @@ func (m *Manager) releaseBranchWorktreeIfClean(ctx context.Context, taskID, runI
 		wsMode = eff.WorkspaceMode
 	}
 	if wsMode != WorkspaceBranchWorktree {
+		return
+	}
+
+	key := normalizeWorktreeKey(run.WorktreePath)
+	if key != "" {
+		m.mu.Lock()
+		if holder := m.activeWorktrees[key]; holder != "" && holder != runID {
+			m.mu.Unlock()
+			return
+		}
+		if m.releasingWorktrees[key] {
+			m.mu.Unlock()
+			return
+		}
+		m.releasingWorktrees[key] = true
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			delete(m.releasingWorktrees, key)
+			m.mu.Unlock()
+		}()
+	}
+	if _, statErr := os.Stat(run.WorktreePath); os.IsNotExist(statErr) {
 		return
 	}
 
@@ -3281,6 +3380,13 @@ func (m *Manager) failRunAndMaybeRetryWithStatus(ctx context.Context, task Task,
 		closeSession = true
 	}
 	m.revokeRun(run.ID, closeSession)
+	if closeSession {
+		// Release clean branch_worktree BEFORE FinishRun frees the git-branch lock on any
+		// non-resumable failure (CreateSession error, retry_strategy=fresh, exhausted retries, etc.).
+		if curRun, rErr := m.store.GetRun(ctx, run.ID); rErr == nil && curRun != nil && curRun.Status == RunStatusRunning {
+			m.releaseBranchWorktreeIfClean(ctx, task.ID, run.ID)
+		}
+	}
 	_ = m.store.FinishRun(ctx, run.ID, runStatus, reason)
 	_ = m.store.CancelStagedChildren(ctx, task.ID)
 	_, _ = m.store.AppendEvent(ctx, TaskEvent{
@@ -3318,7 +3424,12 @@ func (m *Manager) abortActiveRun(ctx context.Context, runID, runStatus, reason s
 		_ = m.rt.CancelTurn(ctx, cli, sessID)
 		m.rt.CloseSession(ctx, cli, sessID)
 	}
-	_ = m.store.FinishRun(ctx, runID, runStatus, reason)
+	// Use a non-cancelled context so a mid-RPC caller cancellation cannot leak a clean
+	// branch_worktree or leave task_runs stuck in running state.
+	cleanupCtx := context.WithoutCancel(ctx)
+	// Release clean branch_worktree BEFORE FinishRun frees the git-branch lock.
+	m.releaseBranchWorktreeIfClean(cleanupCtx, "", runID)
+	_ = m.store.FinishRun(cleanupCtx, runID, runStatus, reason)
 }
 
 func (m *Manager) revokeRun(runID string, closeSession bool) {
@@ -3804,11 +3915,7 @@ func toProtocolTaskGroupSummary(tg TaskGroup, tasks []Task) protocol.TaskGroupSu
 }
 
 func (m *Manager) buildTaskGroupSummary(ctx context.Context, tg TaskGroup) protocol.TaskGroupSummary {
-	tasks, _ := m.store.ListTasks(ctx, TaskFilter{
-		TaskGroupID:     tg.ID,
-		IncludeArchived: true,
-		Limit:           2000,
-	})
+	tasks, _ := m.store.ListTasksByGroup(ctx, tg.ID, true)
 	return toProtocolTaskGroupSummary(tg, tasks)
 }
 
@@ -3871,6 +3978,9 @@ func (m *Manager) SubmitTaskGroup(ctx context.Context, groupID string) (*protoco
 	if groupID == "" {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
 	}
+	unlockGroup := m.lockTaskGroup(groupID)
+	defer unlockGroup()
+
 	tg, err := m.store.GetTaskGroup(ctx, groupID)
 	if err != nil {
 		return nil, mapStoreErr(err)
@@ -3879,60 +3989,55 @@ func (m *Manager) SubmitTaskGroup(ctx context.Context, groupID string) (*protoco
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("task group %q is in status %q, expected draft", tg.ID, tg.Status)}
 	}
 
-	tasks, err := m.store.ListTasks(ctx, TaskFilter{
-		TaskGroupID: tg.ID,
-		Limit:       2000,
-	})
+	rootStaged, err := m.store.ListRootStagedGroupTasks(ctx, tg.ID)
 	if err != nil {
 		return nil, err
-	}
-	rootStaged := make([]Task, 0, len(tasks))
-	for _, t := range tasks {
-		if t.ParentID == "" && t.Status == TaskStatusStaged {
-			rootStaged = append(rootStaged, t)
-		}
 	}
 	if len(rootStaged) == 0 {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("task group %q has no staged tasks to submit", tg.ID)}
 	}
 
+	expectedIDs := make([]string, 0, len(rootStaged))
 	allReadOnly := true
 	for _, t := range rootStaged {
+		expectedIDs = append(expectedIDs, t.ID)
+		if !allReadOnly {
+			continue
+		}
 		_, bot, _, bErr := m.resolveBotForTask(ctx, t.ProjectRoot, t.Type, t.TargetBotID)
 		if bErr != nil || bot == nil {
 			allReadOnly = false
-			break
+			continue
 		}
 		trustStatus, enabled := m.trustStateForBot(ctx, *bot)
 		if trustStatus != TrustStatusTrusted || !enabled {
 			allReadOnly = false
-			break
+			continue
 		}
 		eff, pErr := ResolveEffectivePolicy(m.cfg, *bot, t.PermissionGrant, t.RuntimeOverride)
 		if pErr != nil {
 			allReadOnly = false
-			break
+			continue
 		}
 		strictlyReadOnly := (eff.WorkspaceMode == WorkspaceNone || eff.WorkspaceMode == WorkspaceReadOnly) &&
 			eff.CLIPermission == CLIPermDefault &&
 			!eff.ApprovalOnStart
 		if !strictlyReadOnly {
 			allReadOnly = false
-			break
 		}
 	}
 
 	if allReadOnly {
-		updatedTG, uErr := m.store.UpdateTaskGroup(ctx, TaskGroup{
-			ID:     tg.ID,
-			Status: TaskGroupStatusActive,
-		})
-		if uErr != nil {
-			return nil, mapStoreErr(uErr)
-		}
-		promoted, pErr := m.store.PromoteDraftGroupTasks(ctx, tg.ID)
-		if pErr != nil {
-			return nil, pErr
+		updatedTG, promoted, aErr := m.store.ActivateTaskGroupAndPromote(
+			ctx,
+			tg.ID,
+			[]string{TaskGroupStatusDraft},
+			nil,
+			expectedIDs,
+			true,
+		)
+		if aErr != nil {
+			return nil, mapStoreErr(aErr)
 		}
 		for _, pt := range promoted {
 			_, _ = m.store.AppendEvent(ctx, TaskEvent{
@@ -3948,10 +4053,12 @@ func (m *Manager) SubmitTaskGroup(ctx context.Context, groupID string) (*protoco
 		return &summary, nil
 	}
 
-	updatedTG, uErr := m.store.UpdateTaskGroup(ctx, TaskGroup{
-		ID:     tg.ID,
-		Status: TaskGroupStatusPendingApproval,
-	})
+	updatedTG, uErr := m.store.TransitionTaskGroupStatus(
+		ctx,
+		tg.ID,
+		[]string{TaskGroupStatusDraft},
+		TaskGroupUpdate{Status: TaskGroupStatusPendingApproval},
+	)
 	if uErr != nil {
 		return nil, mapStoreErr(uErr)
 	}
@@ -3977,6 +4084,8 @@ func (m *Manager) ApproveTaskGroup(ctx context.Context, req protocol.ApproveTask
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 		}
 	}
+	unlockGroup := m.lockTaskGroup(groupID)
+	defer unlockGroup()
 
 	tg, err := m.store.GetTaskGroup(ctx, groupID)
 	if err != nil {
@@ -3990,17 +4099,16 @@ func (m *Manager) ApproveTaskGroup(ctx context.Context, req protocol.ApproveTask
 	}
 
 	if decision == "approve" {
-		updatedTG, uErr := m.store.UpdateTaskGroup(ctx, TaskGroup{
-			ID:        tg.ID,
-			Status:    TaskGroupStatusActive,
-			BotLimits: req.BotLimits,
-		})
-		if uErr != nil {
-			return nil, mapStoreErr(uErr)
-		}
-		promoted, pErr := m.store.PromoteDraftGroupTasks(ctx, tg.ID)
-		if pErr != nil {
-			return nil, pErr
+		updatedTG, promoted, aErr := m.store.ActivateTaskGroupAndPromote(
+			ctx,
+			tg.ID,
+			[]string{TaskGroupStatusDraft, TaskGroupStatusPendingApproval},
+			req.BotLimits,
+			nil,
+			false,
+		)
+		if aErr != nil {
+			return nil, mapStoreErr(aErr)
 		}
 		for _, pt := range promoted {
 			var detail map[string]any
@@ -4026,19 +4134,22 @@ func (m *Manager) ApproveTaskGroup(ctx context.Context, req protocol.ApproveTask
 	if note := strings.TrimSpace(req.Note); note != "" {
 		reason += ": " + note
 	}
-	tasks, _ := m.store.ListTasks(ctx, TaskFilter{
-		TaskGroupID: tg.ID,
-		Limit:       2000,
-	})
+	tasks, err := m.store.ListTasksByGroup(ctx, tg.ID, false)
+	if err != nil {
+		return nil, err
+	}
 	for _, t := range tasks {
 		if !IsTerminalTaskStatus(t.Status) {
-			_, _ = m.CancelTask(ctx, t.ID, reason)
+			if _, cErr := m.CancelTask(ctx, t.ID, reason); cErr != nil && !isNotFoundErr(cErr) {
+				return nil, cErr
+			}
 		}
 	}
-	updatedTG, uErr := m.store.UpdateTaskGroup(ctx, TaskGroup{
-		ID:     tg.ID,
-		Status: TaskGroupStatusArchived,
-	})
+	updatedTG, uErr := m.store.ArchiveTaskGroup(
+		ctx,
+		tg.ID,
+		[]string{TaskGroupStatusDraft, TaskGroupStatusPendingApproval},
+	)
 	if uErr != nil {
 		return nil, mapStoreErr(uErr)
 	}
@@ -4055,6 +4166,9 @@ func (m *Manager) UpdateTaskGroup(ctx context.Context, req protocol.UpdateTaskGr
 	if groupID == "" {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
 	}
+	unlockGroup := m.lockTaskGroup(groupID)
+	defer unlockGroup()
+
 	tg, err := m.store.GetTaskGroup(ctx, groupID)
 	if err != nil {
 		return nil, mapStoreErr(err)
@@ -4063,6 +4177,7 @@ func (m *Manager) UpdateTaskGroup(ctx context.Context, req protocol.UpdateTaskGr
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("task group %q is archived", tg.ID)}
 	}
 	nextStatus := strings.TrimSpace(req.Status)
+	allowedFrom := []string{TaskGroupStatusDraft, TaskGroupStatusPendingApproval, TaskGroupStatusActive, TaskGroupStatusPaused}
 	if nextStatus != "" {
 		if nextStatus != TaskGroupStatusActive && nextStatus != TaskGroupStatusPaused {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("invalid status %q for update_task_group (expected active | paused)", nextStatus)}
@@ -4070,6 +4185,7 @@ func (m *Manager) UpdateTaskGroup(ctx context.Context, req protocol.UpdateTaskGr
 		if tg.Status == TaskGroupStatusDraft || tg.Status == TaskGroupStatusPendingApproval {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("task group %q is %s; use approve_task_group to activate", tg.ID, tg.Status)}
 		}
+		allowedFrom = []string{TaskGroupStatusActive, TaskGroupStatusPaused}
 	}
 	if req.BotLimits != nil {
 		if err := validateBotLimits(req.BotLimits); err != nil {
@@ -4077,8 +4193,7 @@ func (m *Manager) UpdateTaskGroup(ctx context.Context, req protocol.UpdateTaskGr
 		}
 	}
 
-	updatedTG, err := m.store.UpdateTaskGroup(ctx, TaskGroup{
-		ID:          tg.ID,
+	updatedTG, err := m.store.TransitionTaskGroupStatus(ctx, tg.ID, allowedFrom, TaskGroupUpdate{
 		Title:       strings.TrimSpace(req.Title),
 		Description: req.Description,
 		Status:      nextStatus,
@@ -4103,15 +4218,45 @@ func (m *Manager) CancelTaskGroup(ctx context.Context, req protocol.CancelTaskGr
 	if groupID == "" {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
 	}
+	unlockGroup := m.lockTaskGroup(groupID)
+	defer unlockGroup()
+
 	tg, err := m.store.GetTaskGroup(ctx, groupID)
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
 	origStatus := tg.Status
+	pausedTemporarily := false
 	// Temporarily pause active groups so the scheduler cannot claim ready member tasks mid-cancellation.
 	if origStatus == TaskGroupStatusActive {
-		if _, err := m.store.UpdateTaskGroup(ctx, TaskGroup{ID: tg.ID, Status: TaskGroupStatusPaused}); err != nil {
+		if _, err := m.store.TransitionTaskGroupStatus(
+			ctx,
+			tg.ID,
+			[]string{TaskGroupStatusActive},
+			TaskGroupUpdate{Status: TaskGroupStatusPaused},
+		); err != nil {
 			return nil, mapStoreErr(err)
+		}
+		pausedTemporarily = true
+	}
+
+	restorePausedOnErr := func() {
+		if !pausedTemporarily {
+			return
+		}
+		rCtx := context.WithoutCancel(ctx)
+		if restored, rErr := m.store.TransitionTaskGroupStatus(
+			rCtx,
+			tg.ID,
+			[]string{TaskGroupStatusPaused},
+			TaskGroupUpdate{Status: TaskGroupStatusActive},
+		); rErr == nil && restored != nil {
+			m.emitTaskGroupUpdated(m.buildTaskGroupSummary(rCtx, *restored))
+			m.triggerSchedule()
+			return
+		}
+		if cur, gErr := m.store.GetTaskGroup(rCtx, tg.ID); gErr == nil && cur != nil {
+			m.emitTaskGroupUpdated(m.buildTaskGroupSummary(rCtx, *cur))
 		}
 	}
 
@@ -4119,46 +4264,70 @@ func (m *Manager) CancelTaskGroup(ctx context.Context, req protocol.CancelTaskGr
 	if r := strings.TrimSpace(req.Reason); r != "" {
 		reason += ": " + r
 	}
-	tasks, err := m.store.ListTasks(ctx, TaskFilter{
-		TaskGroupID: tg.ID,
-		Limit:       2000,
-	})
-	if err != nil {
-		return nil, err
-	}
-	// Cancel queued/staged tasks first, then abort running/gate_checking tasks.
-	var runningTasks []Task
+
 	var firstErr error
-	for _, t := range tasks {
-		if IsTerminalTaskStatus(t.Status) {
-			continue
+	for pass := 0; pass < 5; pass++ {
+		tasks, listErr := m.store.ListTasksByGroup(ctx, tg.ID, false)
+		if listErr != nil {
+			restorePausedOnErr()
+			return nil, mapStoreErr(listErr)
 		}
-		if t.Status == TaskStatusRunning || t.Status == TaskStatusGateChecking {
-			runningTasks = append(runningTasks, t)
-			continue
+		// Cancel queued/staged tasks first, then abort running/gate_checking tasks.
+		var nonRunning []Task
+		var runningTasks []Task
+		for _, t := range tasks {
+			if IsTerminalTaskStatus(t.Status) {
+				continue
+			}
+			if t.Status == TaskStatusRunning || t.Status == TaskStatusGateChecking {
+				runningTasks = append(runningTasks, t)
+			} else {
+				nonRunning = append(nonRunning, t)
+			}
 		}
-		if _, cErr := m.CancelTask(ctx, t.ID, reason); cErr != nil && !errors.Is(cErr, ErrNotFound) && firstErr == nil {
-			firstErr = cErr
+		if len(nonRunning) == 0 && len(runningTasks) == 0 {
+			break
 		}
-	}
-	for _, t := range runningTasks {
-		if _, cErr := m.CancelTask(ctx, t.ID, reason); cErr != nil && !errors.Is(cErr, ErrNotFound) && firstErr == nil {
-			firstErr = cErr
+		for _, t := range nonRunning {
+			if _, cErr := m.CancelTask(ctx, t.ID, reason); cErr != nil && !isNotFoundErr(cErr) && firstErr == nil {
+				firstErr = cErr
+			}
 		}
-	}
-	if firstErr != nil {
-		return nil, firstErr
+		for _, t := range runningTasks {
+			if _, cErr := m.CancelTask(ctx, t.ID, reason); cErr != nil && !isNotFoundErr(cErr) && firstErr == nil {
+				firstErr = cErr
+			}
+		}
+		if firstErr != nil {
+			restorePausedOnErr()
+			return nil, firstErr
+		}
 	}
 
-	finalStatus := origStatus
-	if origStatus == TaskGroupStatusDraft || origStatus == TaskGroupStatusPendingApproval {
-		finalStatus = TaskGroupStatusArchived
+	var (
+		updatedTG *TaskGroup
+		uErr      error
+	)
+	switch origStatus {
+	case TaskGroupStatusDraft, TaskGroupStatusPendingApproval:
+		updatedTG, uErr = m.store.ArchiveTaskGroup(ctx, tg.ID, []string{origStatus})
+	case TaskGroupStatusActive:
+		updatedTG, uErr = m.store.TransitionTaskGroupStatus(
+			ctx,
+			tg.ID,
+			[]string{TaskGroupStatusPaused},
+			TaskGroupUpdate{Status: TaskGroupStatusActive},
+		)
+	default:
+		updatedTG, uErr = m.store.TransitionTaskGroupStatus(
+			ctx,
+			tg.ID,
+			[]string{origStatus},
+			TaskGroupUpdate{Status: origStatus},
+		)
 	}
-	updatedTG, uErr := m.store.UpdateTaskGroup(ctx, TaskGroup{
-		ID:     tg.ID,
-		Status: finalStatus,
-	})
 	if uErr != nil {
+		restorePausedOnErr()
 		return nil, mapStoreErr(uErr)
 	}
 	summary := m.buildTaskGroupSummary(ctx, *updatedTG)
@@ -4175,31 +4344,14 @@ func (m *Manager) ArchiveTaskGroup(ctx context.Context, req protocol.ArchiveTask
 	if groupID == "" {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
 	}
-	tg, err := m.store.GetTaskGroup(ctx, groupID)
+	unlockGroup := m.lockTaskGroup(groupID)
+	defer unlockGroup()
+
+	updatedTG, err := m.store.ArchiveTaskGroup(ctx, groupID, nil)
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
-	tasks, err := m.store.ListTasks(ctx, TaskFilter{
-		TaskGroupID:     tg.ID,
-		IncludeArchived: true,
-		Limit:           2000,
-	})
-	if err != nil {
-		return nil, err
-	}
-	for _, t := range tasks {
-		if t.Status == TaskStatusRunning || t.Status == TaskStatusGateChecking {
-			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "cannot archive task group with active running tasks; cancel it first"}
-		}
-	}
-	updatedTG, uErr := m.store.UpdateTaskGroup(ctx, TaskGroup{
-		ID:     tg.ID,
-		Status: TaskGroupStatusArchived,
-	})
-	if uErr != nil {
-		return nil, mapStoreErr(uErr)
-	}
-	summary := toProtocolTaskGroupSummary(*updatedTG, tasks)
+	summary := m.buildTaskGroupSummary(ctx, *updatedTG)
 	m.emitTaskGroupUpdated(summary)
 	return &summary, nil
 }
@@ -4239,11 +4391,7 @@ func (m *Manager) GetTaskGroupDetail(ctx context.Context, groupID string) (*prot
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
-	tasks, err := m.store.ListTasks(ctx, TaskFilter{
-		TaskGroupID:     tg.ID,
-		IncludeArchived: true,
-		Limit:           2000,
-	})
+	tasks, err := m.store.ListTasksByGroup(ctx, tg.ID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -4351,6 +4499,16 @@ func (r *waitingReasonResolver) getGroupBotRunning(ctx context.Context, groupID,
 }
 
 func (r *waitingReasonResolver) resolve(ctx context.Context, t Task) string {
+	if t.Status == TaskStatusStaged {
+		if t.ParentID == "" && t.TaskGroupID != "" {
+			if tg := r.getGroup(ctx, t.TaskGroupID); tg != nil {
+				if tg.Status == TaskGroupStatusDraft || tg.Status == TaskGroupStatusPendingApproval {
+					return "waiting_group_approval"
+				}
+			}
+		}
+		return ""
+	}
 	if t.Status != TaskStatusReady {
 		return ""
 	}
@@ -4730,7 +4888,24 @@ func mapStoreErr(err error) error {
 	if errors.Is(err, ErrNotFound) {
 		return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "resource not found"}
 	}
+	if errors.Is(err, ErrGroupBusy) {
+		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "cannot archive task group with active running tasks; cancel it first"}
+	}
+	if errors.Is(err, ErrConflict) {
+		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+	}
 	return err
+}
+
+func isNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNotFound) {
+		return true
+	}
+	var rpcErr *protocol.RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Code == protocol.ErrNotFound
 }
 
 func mintRunToken() string {

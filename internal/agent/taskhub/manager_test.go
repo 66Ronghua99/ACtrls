@@ -30,6 +30,7 @@ type fakeRuntime struct {
 	turnListeners        []func(runtime.SessionKey, error)
 	interactionListeners []func(runtime.SessionKey, protocol.PendingInteraction)
 	onCreate             func(sessionID, agentType, projectPath, prompt string, patch runtime.ConfigPatch)
+	onCreateErr          func(agentType, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
 	onSendPrompt         func(agentType, sessionID, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
 	onCloseSession       func(agentType, sessionID string)
 	onCancelTurn         func(agentType, sessionID string)
@@ -37,8 +38,16 @@ type fakeRuntime struct {
 
 func (f *fakeRuntime) CreateSession(_ context.Context, agentType, projectPath string, input runtime.PromptInput, patch runtime.ConfigPatch) (string, *protocol.SessionConfigState, *protocol.RPCError) {
 	f.mu.Lock()
+	errCb := f.onCreateErr
+	f.mu.Unlock()
+	if errCb != nil {
+		if rpcErr := errCb(agentType, projectPath, input.Text, patch); rpcErr != nil {
+			return "", nil, rpcErr
+		}
+	}
+	f.mu.Lock()
 	f.nextSeq++
-	sid := "sess-" + string(rune('a'+f.nextSeq-1))
+	sid := fmt.Sprintf("sess-%d", f.nextSeq)
 	if f.sessions == nil {
 		f.sessions = make(map[string]string)
 	}
@@ -3144,5 +3153,606 @@ budget:
 	}
 	if cur2, _ := st.GetTask(ctx, lt2.ID); cur2 == nil || cur2.Status != TaskStatusCancelled {
 		t.Fatalf("expected lt2 cancelled, got %+v", cur2)
+	}
+}
+
+func TestBranchWorktreeCleanReleaseOnApprovalCancelAndNonResumableFailures(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	actrlDir := filepath.Join(repo, ".actrl")
+	for _, bid := range []string{"approval-branch-bot", "cancel-branch-bot", "fail-branch-bot"} {
+		if err := os.MkdirAll(filepath.Join(actrlDir, "bots", bid), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(actrlDir, "task-types.yaml"), []byte(`version: 1
+types:
+  branch.approve:
+    description: "Branch work with approval on complete"
+    fields:
+      target_branch: { type: string, required: true }
+      create_from: { type: string }
+  branch.cancel:
+    description: "Branch work cancelled mid-run"
+    fields:
+      target_branch: { type: string, required: true }
+      create_from: { type: string }
+  branch.fail:
+    description: "Branch work failing CreateSession / fresh retry"
+    fields:
+      target_branch: { type: string, required: true }
+      create_from: { type: string }
+`), 0o600)
+	_ = os.WriteFile(filepath.Join(actrlDir, "bots", "approval-branch-bot", "bot.yaml"), []byte(`id: approval-branch-bot
+name: "Approval Branch Bot"
+enabled: true
+accepts: ["branch.approve"]
+runtime: { cli: "agy", timeout_sec: 120 }
+workspace:
+  mode: "branch_worktree"
+  branch_field: "target_branch"
+  create_from_field: "create_from"
+permissions:
+  cli_permission: "workspace-write"
+  approval: { on_start: false, on_complete: true }
+budget: { max_concurrency: 2, max_retries: 0 }
+`), 0o600)
+	_ = os.WriteFile(filepath.Join(actrlDir, "bots", "cancel-branch-bot", "bot.yaml"), []byte(`id: cancel-branch-bot
+name: "Cancel Branch Bot"
+enabled: true
+accepts: ["branch.cancel"]
+runtime: { cli: "agy", timeout_sec: 120 }
+workspace:
+  mode: "branch_worktree"
+  branch_field: "target_branch"
+  create_from_field: "create_from"
+permissions:
+  cli_permission: "workspace-write"
+budget: { max_concurrency: 2, max_retries: 0 }
+`), 0o600)
+	_ = os.WriteFile(filepath.Join(actrlDir, "bots", "fail-branch-bot", "bot.yaml"), []byte(`id: fail-branch-bot
+name: "Fail Branch Bot"
+enabled: true
+accepts: ["branch.fail"]
+runtime: { cli: "agy", timeout_sec: 120 }
+workspace:
+  mode: "branch_worktree"
+  branch_field: "target_branch"
+  create_from_field: "create_from"
+permissions:
+  cli_permission: "workspace-write"
+budget: { max_concurrency: 2, max_retries: 1, retry_strategy: "fresh" }
+`), 0o600)
+
+	var (
+		mu             sync.Mutex
+		wtPaths        = make(map[string][]string)
+		failFirstCount = 0
+		cancel1Started = make(chan string, 2)
+		cancel1TaskID  string
+	)
+	var mgr *Manager
+	frt := &fakeRuntime{}
+	frt.onCreateErr = func(_, projectPath, prompt string, _ runtime.ConfigPatch) *protocol.RPCError {
+		if strings.Contains(prompt, "Fail Once Task") {
+			mu.Lock()
+			failFirstCount++
+			n := failFirstCount
+			wtPaths["fail-once"] = append(wtPaths["fail-once"], projectPath)
+			mu.Unlock()
+			if n == 1 {
+				return &protocol.RPCError{Code: protocol.ErrInternal, Message: "simulated CreateSession failure"}
+			}
+		}
+		return nil
+	}
+	frt.onCreate = func(_, _, projectPath, prompt string, _ runtime.ConfigPatch) {
+		m := tokenFileExtractRe.FindStringSubmatch(prompt)
+		if len(m) != 2 {
+			return
+		}
+		tokBytes, err := os.ReadFile(m[1])
+		if err != nil {
+			return
+		}
+		rc, ok := mgr.LookupRunToken(strings.TrimSpace(string(tokBytes)))
+		if !ok {
+			return
+		}
+		mu.Lock()
+		wtPaths[rc.TaskID] = append(wtPaths[rc.TaskID], projectPath)
+		c1ID := cancel1TaskID
+		mu.Unlock()
+
+		switch rc.BotID {
+		case "approval-branch-bot":
+			fname := rc.RunID + ".txt"
+			_ = os.WriteFile(filepath.Join(projectPath, fname), []byte("ok\n"), 0o644)
+			runGitTest(t, projectPath, "add", fname)
+			runGitTest(t, projectPath, "commit", "-m", "commit "+rc.RunID)
+			_, _, _ = mgr.CompleteRun(ctx, rc, "ready for approval", nil)
+		case "cancel-branch-bot":
+			if rc.TaskID == c1ID {
+				// Stay running with a clean worktree until cancelled.
+				cancel1Started <- projectPath
+				return
+			}
+			fname := rc.RunID + ".txt"
+			_ = os.WriteFile(filepath.Join(projectPath, fname), []byte("after cancel\n"), 0o644)
+			runGitTest(t, projectPath, "add", fname)
+			runGitTest(t, projectPath, "commit", "-m", "commit "+rc.RunID)
+			_, _, _ = mgr.CompleteRun(ctx, rc, "completed after cancel", nil)
+		case "fail-branch-bot":
+			fname := rc.RunID + ".txt"
+			_ = os.WriteFile(filepath.Join(projectPath, fname), []byte("retry ok\n"), 0o644)
+			runGitTest(t, projectPath, "add", fname)
+			runGitTest(t, projectPath, "commit", "-m", "commit "+rc.RunID)
+			_, _, _ = mgr.CompleteRun(ctx, rc, "succeeded on fresh retry", nil)
+		}
+	}
+
+	mgr = NewManager(cfg, g, st, frt, ManagerOptions{
+		GlobalDir:           globalDir,
+		SchedTick:           30 * time.Millisecond,
+		CronTick:            1 * time.Hour,
+		SessionDrainTimeout: -1,
+	})
+	mgr.RegisterProject(repo)
+	for _, bid := range []string{"approval-branch-bot", "cancel-branch-bot", "fail-branch-bot"} {
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: bid}, "owner"); err != nil {
+			t.Fatalf("TrustBot(%s): %v", bid, err)
+		}
+	}
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	// 1. approval.on_complete=true: Task 1 releases clean branch_worktree BEFORE FinishRun,
+	//    so Task 2 queued on the same branch immediately runs without ErrBranchCheckedOut,
+	//    AND rejecting Task 1 re-runs cleanly on the same branch!
+	ap1, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.approve",
+		Title:       "Approval Task 1",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"target_branch": "feat/approval-release", "create_from": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap2, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.approve",
+		Title:       "Approval Task 2",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"target_branch": "feat/approval-release", "create_from": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		d1, _ := mgr.GetTaskDetail(ctx, ap1.ID)
+		d2, _ := mgr.GetTaskDetail(ctx, ap2.ID)
+		if d1 != nil && d2 != nil && d1.Task.Status == TaskStatusNeedsYou && d2.Task.Status == TaskStatusNeedsYou {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	d1, _ := mgr.GetTaskDetail(ctx, ap1.ID)
+	d2, _ := mgr.GetTaskDetail(ctx, ap2.ID)
+	if d1.Task.Status != TaskStatusNeedsYou || len(d1.Asks) == 0 || d1.Asks[0].Kind != AskKindApprovalComplete {
+		t.Fatalf("expected ap1 in needs_you with approval_complete ask, got status=%s asks=%+v", d1.Task.Status, d1.Asks)
+	}
+	if d2.Task.Status != TaskStatusNeedsYou || len(d2.Asks) == 0 || d2.Asks[0].Kind != AskKindApprovalComplete {
+		t.Fatalf("expected ap2 in needs_you with approval_complete ask (no ErrBranchCheckedOut!), got status=%s asks=%+v", d2.Task.Status, d2.Asks)
+	}
+	mu.Lock()
+	ap1WT := wtPaths[ap1.ID][0]
+	ap2WT := wtPaths[ap2.ID][0]
+	mu.Unlock()
+	if _, err := os.Stat(ap1WT); !os.IsNotExist(err) {
+		t.Fatalf("expected ap1 clean branch_worktree %s removed before FinishRun", ap1WT)
+	}
+	if _, err := os.Stat(ap2WT); !os.IsNotExist(err) {
+		t.Fatalf("expected ap2 clean branch_worktree %s removed before FinishRun", ap2WT)
+	}
+	// Reject ap1 -> re-queues ready and runs attempt 2 cleanly without ErrBranchCheckedOut!
+	if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+		AskID:    d1.Asks[0].ID,
+		Decision: "reject",
+		Note:     "re-run please",
+	}, "owner"); err != nil {
+		t.Fatalf("ResolveAsk(reject): %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		d1Retry, _ := mgr.GetTaskDetail(ctx, ap1.ID)
+		if d1Retry != nil && len(d1Retry.Runs) >= 2 && d1Retry.Task.Status == TaskStatusNeedsYou {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	d1Retry, _ := mgr.GetTaskDetail(ctx, ap1.ID)
+	if len(d1Retry.Runs) < 2 || d1Retry.Asks[len(d1Retry.Asks)-1].Kind != AskKindApprovalComplete {
+		t.Fatalf("expected rejected ap1 to re-run cleanly without ErrBranchCheckedOut, got runs=%d asks=%+v", len(d1Retry.Runs), d1Retry.Asks)
+	}
+
+	// 2. CancelTask aborts active run and releases clean branch_worktree BEFORE FinishRun,
+	//    so the next queued task on the same branch immediately succeeds without ErrBranchCheckedOut!
+	c1, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.cancel",
+		Title:       "Cancel Task 1",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"target_branch": "feat/cancel-release", "create_from": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	cancel1TaskID = c1.ID
+	mu.Unlock()
+	c2, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.cancel",
+		Title:       "Cancel Task 2",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"target_branch": "feat/cancel-release", "create_from": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c1WT string
+	select {
+	case c1WT = <-cancel1Started:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for cancel task 1 to start")
+	}
+	if _, err := mgr.CancelTask(ctx, c1.ID, "cancel to unblock c2"); err != nil {
+		t.Fatalf("CancelTask(c1): %v", err)
+	}
+	if _, err := os.Stat(c1WT); !os.IsNotExist(err) {
+		t.Fatalf("expected cancelled task's clean branch_worktree %s removed before FinishRun", c1WT)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetTask(ctx, c2.ID)
+		if cur != nil && cur.Status == TaskStatusCompleted {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if cur, _ := st.GetTask(ctx, c2.ID); cur == nil || cur.Status != TaskStatusCompleted {
+		t.Fatalf("expected c2 to complete cleanly after c1 cancel without ErrBranchCheckedOut, got %+v", cur)
+	}
+
+	// 3. Non-resumable failure (CreateSession error + retry_strategy=fresh):
+	//    attempt 1 fails CreateSession -> clean branch_worktree released before FinishRun -> attempt 2 succeeds!
+	f1, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.fail",
+		Title:       "Fail Once Task",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"target_branch": "feat/fail-release", "create_from": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetTask(ctx, f1.ID)
+		if cur != nil && (cur.Status == TaskStatusCompleted || cur.Status == TaskStatusFailed || cur.Status == TaskStatusNeedsYou) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	fDet, _ := mgr.GetTaskDetail(ctx, f1.ID)
+	if fDet.Task.Status != TaskStatusCompleted || len(fDet.Runs) != 2 {
+		t.Fatalf("expected Fail Once Task to recover on fresh attempt 2 without ErrBranchCheckedOut, got status=%s runs=%d asks=%+v",
+			fDet.Task.Status, len(fDet.Runs), fDet.Asks)
+	}
+	mu.Lock()
+	failWTs := append([]string(nil), wtPaths["fail-once"]...)
+	mu.Unlock()
+	if len(failWTs) < 1 {
+		t.Fatalf("expected attempt 1 worktree path recorded")
+	}
+	if _, err := os.Stat(failWTs[0]); !os.IsNotExist(err) {
+		t.Fatalf("expected attempt 1 clean branch_worktree %s removed on CreateSession failure", failWTs[0])
+	}
+
+	// 4. Exhausted retries (max_retries=0) on CreateSession failure -> clean branch_worktree released
+	//    before FinishRun so a follow-up task on the same branch succeeds without ErrBranchCheckedOut.
+	frt.mu.Lock()
+	frt.onCreateErr = func(_, projectPath, prompt string, _ runtime.ConfigPatch) *protocol.RPCError {
+		if strings.Contains(prompt, "Exhausted Fail Task") {
+			mu.Lock()
+			wtPaths["exhausted-fail"] = append(wtPaths["exhausted-fail"], projectPath)
+			mu.Unlock()
+			return &protocol.RPCError{Code: protocol.ErrInternal, Message: "fatal CreateSession error"}
+		}
+		return nil
+	}
+	frt.mu.Unlock()
+
+	ex1, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.cancel", // max_retries: 0
+		Title:       "Exhausted Fail Task",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"target_branch": "feat/exhausted-release", "create_from": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex2, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.cancel",
+		Title:       "Follow-up After Exhausted",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"target_branch": "feat/exhausted-release", "create_from": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		c1, _ := st.GetTask(ctx, ex1.ID)
+		c2, _ := st.GetTask(ctx, ex2.ID)
+		if c1 != nil && c2 != nil && c1.Status == TaskStatusFailed && c2.Status == TaskStatusCompleted {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if c1, _ := st.GetTask(ctx, ex1.ID); c1 == nil || c1.Status != TaskStatusFailed {
+		t.Fatalf("expected ex1 failed, got %+v", c1)
+	}
+	if c2, _ := st.GetTask(ctx, ex2.ID); c2 == nil || c2.Status != TaskStatusCompleted {
+		t.Fatalf("expected ex2 completed after ex1 exhausted failure without ErrBranchCheckedOut, got %+v", c2)
+	}
+	mu.Lock()
+	exWTs := append([]string(nil), wtPaths["exhausted-fail"]...)
+	mu.Unlock()
+	if len(exWTs) == 0 {
+		t.Fatalf("expected exhausted failure worktree path recorded")
+	}
+	if _, err := os.Stat(exWTs[0]); !os.IsNotExist(err) {
+		t.Fatalf("expected exhausted failure clean branch_worktree %s removed before FinishRun", exWTs[0])
+	}
+}
+
+func TestCancelTaskGroupNotFoundErrorRecoveryPreservesCompletedAndStagedWaitingReason(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		evMu        sync.Mutex
+		groupEvents []protocol.TaskGroupSummary
+	)
+	mgr := NewManager(cfg, g, st, nil, ManagerOptions{
+		GlobalDir: globalDir,
+		OnEvent: func(action string, payload any) {
+			if action == protocol.EventTaskGroupUpdated {
+				if s, ok := payload.(protocol.TaskGroupSummary); ok {
+					evMu.Lock()
+					groupEvents = append(groupEvents, s)
+					evMu.Unlock()
+				}
+			}
+		},
+	})
+	mgr.RegisterProject(repo)
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify isNotFoundErr recognizes RPCError{Code: ErrNotFound} from CancelTask.
+	_, nfErr := mgr.CancelTask(ctx, "tsk-missing-1234", "gone")
+	if nfErr == nil || !isNotFoundErr(nfErr) {
+		t.Fatalf("expected isNotFoundErr(CancelTask(missing)) == true, got err=%v", nfErr)
+	}
+
+	// 2. Verify waitingReasonResolver reports waiting_group_approval for root staged tasks in
+	//    both draft and pending_approval groups, while NOT reporting it for bot-emitted staged children.
+	draftTG, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Draft Waiting Reason Group",
+		Draft:       true,
+	}, "local-cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootStaged, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Root staged task",
+		ProjectRoot: repo,
+		TaskGroupID: draftTG.ID,
+		Fields:      map[string]any{"acceptance": []string{"ok"}},
+	}, "local-cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rootStaged.Status != TaskStatusStaged {
+		t.Fatalf("expected staged status, got %s", rootStaged.Status)
+	}
+	// Check draft group detail, ListTasks, and GetTaskDetail.
+	detDraft, err := mgr.GetTaskGroupDetail(ctx, draftTG.ID)
+	if err != nil || len(detDraft.Tasks) != 1 || detDraft.Tasks[0].WaitingReason != "waiting_group_approval" {
+		t.Fatalf("expected draft root staged task waiting_group_approval in GetTaskGroupDetail, got %+v err=%v", detDraft, err)
+	}
+	listDraft, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{TaskGroupID: draftTG.ID})
+	if err != nil || len(listDraft.Tasks) != 1 || listDraft.Tasks[0].WaitingReason != "waiting_group_approval" {
+		t.Fatalf("expected draft root staged task waiting_group_approval in ListTasks, got %+v err=%v", listDraft, err)
+	}
+	taskDetDraft, err := mgr.GetTaskDetail(ctx, rootStaged.ID)
+	if err != nil || taskDetDraft.Task.WaitingReason != "waiting_group_approval" {
+		t.Fatalf("expected draft root staged task waiting_group_approval in GetTaskDetail, got %+v err=%v", taskDetDraft, err)
+	}
+
+	// Submit draft -> pending_approval -> root staged task STILL reports waiting_group_approval.
+	if _, err := mgr.SubmitTaskGroup(ctx, draftTG.ID); err != nil {
+		t.Fatal(err)
+	}
+	detPending, err := mgr.GetTaskGroupDetail(ctx, draftTG.ID)
+	if err != nil || len(detPending.Tasks) != 1 || detPending.Tasks[0].WaitingReason != "waiting_group_approval" {
+		t.Fatalf("expected pending_approval root staged task waiting_group_approval, got %+v err=%v", detPending, err)
+	}
+
+	// Bot-emitted staged child (parent_id != '') MUST NOT report waiting_group_approval.
+	stagedChild, err := st.CreateTask(ctx, Task{
+		RootID:      rootStaged.ID,
+		ParentID:    rootStaged.ID,
+		HopCount:    1,
+		Type:        "code.review",
+		Title:       "Bot staged child",
+		ProjectRoot: repo,
+		TaskGroupID: draftTG.ID,
+		Status:      TaskStatusStaged,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childDet, err := mgr.GetTaskDetail(ctx, stagedChild.ID)
+	if err != nil || childDet.Task.WaitingReason != "" {
+		t.Fatalf("expected bot-emitted staged child waiting_reason empty, got %q err=%v", childDet.Task.WaitingReason, err)
+	}
+
+	// 3. CancelTask and CancelTaskGroup MUST NOT overwrite already-completed tasks.
+	actTG, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Preserve Completed Group",
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Already completed",
+		ProjectRoot: repo,
+		TaskGroupID: actTG.ID,
+		Fields:      map[string]any{"acceptance": []string{"done"}},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, doneTask.ID, TaskStatusCompleted); err != nil {
+		t.Fatal(err)
+	}
+	queuedTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Still ready",
+		ProjectRoot: repo,
+		TaskGroupID: actTG.ID,
+		Fields:      map[string]any{"acceptance": []string{"cancel me"}},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Direct CancelTask on completed task preserves completed.
+	afterDirectCancel, err := mgr.CancelTask(ctx, doneTask.ID, "too late")
+	if err != nil || afterDirectCancel.Status != TaskStatusCompleted {
+		t.Fatalf("expected direct CancelTask to preserve completed status, got %+v err=%v", afterDirectCancel, err)
+	}
+	// CancelTaskGroup cancels ready task and preserves completed task.
+	cancelSummary, err := mgr.CancelTaskGroup(ctx, protocol.CancelTaskGroupRequest{
+		TaskGroupID: actTG.ID,
+		Reason:      "abort remaining",
+	})
+	if err != nil {
+		t.Fatalf("CancelTaskGroup: %v", err)
+	}
+	if cancelSummary.Status != TaskGroupStatusActive || cancelSummary.Counts.Completed != 1 || cancelSummary.Counts.Cancelled != 1 {
+		t.Fatalf("expected active group with 1 completed + 1 cancelled, got %+v", cancelSummary)
+	}
+	if curDone, _ := st.GetTask(ctx, doneTask.ID); curDone == nil || curDone.Status != TaskStatusCompleted {
+		t.Fatalf("expected doneTask still completed after CancelTaskGroup, got %+v", curDone)
+	}
+	if curQueued, _ := st.GetTask(ctx, queuedTask.ID); curQueued == nil || curQueued.Status != TaskStatusCancelled {
+		t.Fatalf("expected queuedTask cancelled after CancelTaskGroup, got %+v", curQueued)
+	}
+
+	// 4. Error recovery: if CancelTaskGroup fails after temporarily pausing an active group,
+	//    the active group MUST NOT be left stuck paused and MUST emit EventTaskGroupUpdated with restored active status.
+	errGroup, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Error Recovery Group",
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Flip guard to read-only after cancelling the first task so the second task fails mid-CancelTaskGroup.
+	tA, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Task A triggers readonly",
+		ProjectRoot: repo,
+		TaskGroupID: errGroup.ID,
+		Fields:      map[string]any{"acceptance": []string{"a"}},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Task B hits readonly",
+		ProjectRoot: repo,
+		TaskGroupID: errGroup.ID,
+		Fields:      map[string]any{"acceptance": []string{"b"}},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	evMu.Lock()
+	evBefore := len(groupEvents)
+	evMu.Unlock()
+	origOnEvent := mgr.opts.OnEvent
+	mgr.opts.OnEvent = func(action string, payload any) {
+		if origOnEvent != nil {
+			origOnEvent(action, payload)
+		}
+		if action == protocol.EventTaskUpdated {
+			if ts, ok := payload.(protocol.TaskSummary); ok && (ts.ID == tA.ID || ts.TaskGroupID == errGroup.ID) && ts.Status == TaskStatusCancelled {
+				g.SetMode(config.ModeReadOnly)
+			}
+		}
+	}
+	_, cErr := mgr.CancelTaskGroup(ctx, protocol.CancelTaskGroupRequest{
+		TaskGroupID: errGroup.ID,
+		Reason:      "hit error mid-way",
+	})
+	g.SetMode(config.ModeControl)
+	if cErr == nil {
+		t.Fatalf("expected CancelTaskGroup to fail when machine flips read-only mid-cancel")
+	}
+	persistedErrGrp, err := st.GetTaskGroup(ctx, errGroup.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persistedErrGrp.Status != TaskGroupStatusActive {
+		t.Fatalf("expected active group restored from temporary pause on CancelTaskGroup error, got %s", persistedErrGrp.Status)
+	}
+	evMu.Lock()
+	foundRestoredEvent := false
+	for _, ev := range groupEvents[evBefore:] {
+		if ev.ID == errGroup.ID && ev.Status == TaskGroupStatusActive {
+			foundRestoredEvent = true
+		}
+	}
+	evMu.Unlock()
+	if !foundRestoredEvent {
+		t.Fatalf("expected EventTaskGroupUpdated emitted when restoring paused group after CancelTaskGroup error")
 	}
 }
