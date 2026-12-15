@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -139,6 +140,9 @@ func runServe(args []string) {
 	tlsCert := fs.String("tls-cert", "", "Optional TLS certificate PEM path (for direct HTTPS)")
 	tlsKey := fs.String("tls-key", "", "Optional TLS private key PEM path")
 	updateRepo := fs.String("update-repo", updater.DefaultRepo, "GitHub owner/repo for release and dev self-updates")
+	updateMode := fs.String("update-mode", "", "Update network acceleration mode (direct|proxy|mirror; falls back to ACTRLS_HUB_UPDATE_MODE)")
+	updateProxy := fs.String("update-proxy", "", "Update HTTP/HTTPS/SOCKS5 proxy URL (falls back to ACTRLS_HUB_UPDATE_PROXY)")
+	updateMirror := fs.String("update-mirror", "", "Update HTTPS mirror base URL (falls back to ACTRLS_HUB_UPDATE_MIRROR)")
 	hubServiceLabel := fs.String("hub-service-label", updater.DefaultHubLabel, "macOS launchd service label for Hub self-updates")
 	hubServiceName := fs.String("hub-service-name", updater.DefaultHubService, "Linux systemd unit name for Hub self-updates")
 	hubSystemdSystem := fs.Bool("hub-systemd-system", false, "Use system-wide systemd unit instead of user unit for Hub self-updates")
@@ -155,6 +159,15 @@ func runServe(args []string) {
 		log.Fatalf("open db: %v", err)
 	}
 	defer st.Close()
+
+	netCfg, netSource, netUpdatedAt, err := resolveInitialNetworkConfig(st, *updateMode, *updateProxy, *updateMirror, os.Getenv)
+	if err != nil {
+		log.Fatalf("invalid hub update network config: %v", err)
+	}
+	if netCfg.Mode != updater.NetworkModeDirect {
+		maskedProxy, _ := updater.RedactProxyURL(netCfg.ProxyURL)
+		log.Printf("Hub update network acceleration active: mode=%s source=%s proxy=%q mirror=%q", netCfg.Mode, netSource, maskedProxy, netCfg.MirrorURL)
+	}
 
 	disp := notify.NewDispatcher(st, nil)
 	authSvc := auth.NewService(st, *secureCookies, func(title, body string) {
@@ -173,6 +186,7 @@ func runServe(args []string) {
 		ServiceName:   *hubServiceName,
 		SystemdSystem: *hubSystemdSystem,
 		HealthURL:     deriveLocalHealthURL(*addr, *tlsCert != ""),
+		NetworkConfig: netCfg,
 	})
 	rolloutCoord := hubupdater.NewCoordinator(hubupdater.CoordinatorOptions{
 		Repo:       *updateRepo,
@@ -181,17 +195,22 @@ func runServe(args []string) {
 		HubUpdater: hubSelfUpdater,
 	})
 	manifestSvc := hubupdater.NewManifestService(hubupdater.ManifestOptions{
-		Repo:       *updateRepo,
-		Store:      st,
-		Router:     router,
-		HubUpdater: hubSelfUpdater,
-		Rollouts:   rolloutCoord,
+		Repo:          *updateRepo,
+		Store:         st,
+		Router:        router,
+		HubUpdater:    hubSelfUpdater,
+		Rollouts:      rolloutCoord,
+		NetworkConfig: netCfg,
 	})
 	updateHandler := hubupdater.NewHandler(hubupdater.HandlerOptions{
-		Auth:        authSvc,
-		Manifests:   manifestSvc,
-		Coordinator: rolloutCoord,
-		HubUpdater:  hubSelfUpdater,
+		Auth:                   authSvc,
+		Store:                  st,
+		Manifests:              manifestSvc,
+		Coordinator:            rolloutCoord,
+		HubUpdater:             hubSelfUpdater,
+		InitialNetworkConfig:   netCfg,
+		NetworkConfigSource:    netSource,
+		NetworkConfigUpdatedAt: netUpdatedAt,
 	})
 
 	mux := http.NewServeMux()
@@ -272,4 +291,92 @@ func deriveLocalHealthURL(addr string, tlsEnabled bool) string {
 		host = parsed.Unmap().String()
 	}
 	return "http://" + net.JoinHostPort(host, port) + "/healthz"
+}
+
+// resolveInitialNetworkConfig resolves Hub's initial update network acceleration config
+// with strict precedence: persisted hub_settings ("store") > CLI flags ("flag") >
+// env vars ("env") > default ("direct").
+func resolveInitialNetworkConfig(
+	st *store.Store,
+	flagMode, flagProxy, flagMirror string,
+	getenv func(string) string,
+) (updater.NetworkConfig, string, int64, error) {
+	if st != nil {
+		raw, updatedAt, found, err := st.GetHubSetting(hubupdater.HubSettingNetworkAccel)
+		if err != nil {
+			return updater.NetworkConfig{}, "", 0, fmt.Errorf("read hub_settings[%s]: %w", hubupdater.HubSettingNetworkAccel, err)
+		}
+		if found {
+			var cfg updater.NetworkConfig
+			if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+				return updater.NetworkConfig{}, "", 0, fmt.Errorf("decode hub_settings[%s]: %w", hubupdater.HubSettingNetworkAccel, err)
+			}
+			if err := updater.ValidateNetworkConfig(cfg, false); err != nil {
+				return updater.NetworkConfig{}, "", 0, fmt.Errorf("source=store: %w", err)
+			}
+			return updater.NormalizeNetworkConfig(cfg), "store", updatedAt, nil
+		}
+	}
+
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	fMode := strings.TrimSpace(flagMode)
+	fProxy := strings.TrimSpace(flagProxy)
+	fMirror := strings.TrimSpace(flagMirror)
+	eMode := strings.TrimSpace(getenv("ACTRLS_HUB_UPDATE_MODE"))
+	eProxy := strings.TrimSpace(getenv("ACTRLS_HUB_UPDATE_PROXY"))
+	eMirror := strings.TrimSpace(getenv("ACTRLS_HUB_UPDATE_MIRROR"))
+
+	hasFlag := fMode != "" || fProxy != "" || fMirror != ""
+	hasEnv := eMode != "" || eProxy != "" || eMirror != ""
+
+	var cfg updater.NetworkConfig
+	source := "default"
+	switch {
+	case hasFlag:
+		source = "flag"
+		mode := fMode
+		if mode == "" {
+			mode = eMode
+		}
+		proxyURL := fProxy
+		mirrorURL := fMirror
+		switch updater.NetworkMode(mode) {
+		case updater.NetworkModeProxy:
+			if proxyURL == "" {
+				proxyURL = eProxy
+			}
+		case updater.NetworkModeMirror:
+			if mirrorURL == "" {
+				mirrorURL = eMirror
+			}
+		case "":
+			if proxyURL == "" {
+				proxyURL = eProxy
+			}
+			if mirrorURL == "" {
+				mirrorURL = eMirror
+			}
+		}
+		cfg = updater.NetworkConfig{
+			Mode:      updater.NetworkMode(mode),
+			ProxyURL:  proxyURL,
+			MirrorURL: mirrorURL,
+		}
+	case hasEnv:
+		source = "env"
+		cfg = updater.NetworkConfig{
+			Mode:      updater.NetworkMode(eMode),
+			ProxyURL:  eProxy,
+			MirrorURL: eMirror,
+		}
+	default:
+		cfg = updater.NetworkConfig{Mode: updater.NetworkModeDirect}
+	}
+
+	if err := updater.ValidateNetworkConfig(cfg, false); err != nil {
+		return updater.NetworkConfig{}, "", 0, fmt.Errorf("source=%s: %w", source, err)
+	}
+	return updater.NormalizeNetworkConfig(cfg), source, 0, nil
 }

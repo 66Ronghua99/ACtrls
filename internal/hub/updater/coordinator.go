@@ -16,6 +16,7 @@ import (
 
 	"github.com/cory/actrls/internal/crypto"
 	"github.com/cory/actrls/internal/hub/relay"
+	"github.com/cory/actrls/internal/hub/store"
 	"github.com/cory/actrls/internal/protocol"
 	selfupdater "github.com/cory/actrls/internal/updater"
 	"github.com/cory/actrls/internal/version"
@@ -27,8 +28,8 @@ const (
 	NonceTTL          = 2 * time.Minute
 	MaxNonceEntries   = 10000
 	MaxFleetMachines  = 512
-	PerMachineTimeout = 120 * time.Second
-	HubApplyTimeout   = 120 * time.Second
+	PerMachineTimeout = 6 * time.Minute
+	HubApplyTimeout   = 6 * time.Minute
 	HubRestartHold    = 35 * time.Second
 )
 
@@ -37,10 +38,15 @@ type nonceEntry struct {
 	issuedAt int64
 }
 
+// OwnerPubKeyStore provides read-only access to the Hub Owner's Ed25519 public key.
+type OwnerPubKeyStore interface {
+	GetOwner() (*store.OwnerAuth, error)
+}
+
 // OwnerWriteVerifier independently verifies Owner Ed25519 SignedWriteEnvelopes on Hub
 // using OwnerPubKey from hub.db (read-only) and a bounded in-memory replay nonce cache.
 type OwnerWriteVerifier struct {
-	store     Store
+	store     OwnerPubKeyStore
 	maxNonces int
 
 	mu     sync.Mutex
@@ -48,7 +54,7 @@ type OwnerWriteVerifier struct {
 }
 
 // NewOwnerWriteVerifier constructs an in-memory Hub OwnerWriteVerifier.
-func NewOwnerWriteVerifier(st Store) *OwnerWriteVerifier {
+func NewOwnerWriteVerifier(st OwnerPubKeyStore) *OwnerWriteVerifier {
 	return &OwnerWriteVerifier{
 		store:     st,
 		maxNonces: MaxNonceEntries,
@@ -267,6 +273,15 @@ func NewCoordinator(opts CoordinatorOptions) *Coordinator {
 		currentVersion:        curVerFn,
 		now:                   nowFn,
 	}
+}
+
+// Verifier returns the Coordinator's replay-protected OwnerWriteVerifier so sibling
+// Hub handlers can share a single Ed25519 replay cache.
+func (c *Coordinator) Verifier() *OwnerWriteVerifier {
+	if c == nil {
+		return nil
+	}
+	return c.verifier
 }
 
 type preparedMachineCmd struct {

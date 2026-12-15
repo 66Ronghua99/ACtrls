@@ -667,8 +667,10 @@ func TestManifestServiceSSRFAndNotFound(t *testing.T) {
 	if err := prodSvc.validateURL("https://127.0.0.1/manifest.json"); err == nil {
 		t.Fatalf("expected loopback host to be rejected in production mode")
 	}
-	if !isBlockedIP([]byte{0, 0, 0, 1}) || !isBlockedIP([]byte{127, 0, 0, 1}) || !isBlockedIP([]byte{10, 0, 0, 1}) || !isBlockedIP([]byte{169, 254, 169, 254}) {
-		t.Fatalf("expected 0.0.0.0/8, loopback, private, and link-local IPs to be blocked")
+	for _, blockedAddr := range []string{"0.0.0.1:443", "127.0.0.1:443", "10.0.0.1:443", "169.254.169.254:443"} {
+		if _, err := selfupdater.SafePublicDialContext(context.Background(), "tcp", blockedAddr); err == nil {
+			t.Fatalf("expected SafePublicDialContext to block %s", blockedAddr)
+		}
 	}
 
 	// 4. Redirect to untrusted host is blocked.
@@ -1388,4 +1390,32 @@ func TestFleetRolloutConcurrentConflictAndDetachedContext(t *testing.T) {
 
 func ptrEnv(e protocol.SignedWriteEnvelope) *protocol.SignedWriteEnvelope {
 	return &e
+}
+
+func TestCoordinatorRolloutTimeoutsAndVerifier(t *testing.T) {
+	if PerMachineTimeout != 6*time.Minute {
+		t.Fatalf("PerMachineTimeout = %v, want 6m", PerMachineTimeout)
+	}
+	if HubApplyTimeout != 6*time.Minute {
+		t.Fatalf("HubApplyTimeout = %v, want 6m", HubApplyTimeout)
+	}
+
+	env := newTestEnv(t)
+	coord := NewCoordinator(CoordinatorOptions{
+		Store:          env.st,
+		Router:         env.router,
+		HubUpdater:     env.hubApplier,
+		CurrentVersion: env.versionInfo,
+		Now:            env.now,
+	})
+	if coord.perMachineTimeout != 6*time.Minute {
+		t.Fatalf("default Coordinator.perMachineTimeout = %v, want 6m", coord.perMachineTimeout)
+	}
+	if coord.Verifier() == nil {
+		t.Fatalf("expected Coordinator.Verifier() to return non-nil OwnerWriteVerifier")
+	}
+	var nilCoord *Coordinator
+	if nilCoord.Verifier() != nil {
+		t.Fatalf("expected nil Coordinator.Verifier() to return nil")
+	}
 }

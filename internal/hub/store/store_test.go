@@ -61,7 +61,7 @@ func TestOpenPermissionsAndPureRelaySchema(t *testing.T) {
 		t.Fatalf("expected db file mode 0600, got %04o", perm)
 	}
 
-	// Pure Relay Hub invariant: ONLY the 6 minimal tables may exist.
+	// Pure Relay Hub invariant: ONLY the 7 minimal tables may exist.
 	rows, err := s.db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC`)
 	if err != nil {
 		t.Fatalf("query sqlite_master: %v", err)
@@ -83,6 +83,7 @@ func TestOpenPermissionsAndPureRelaySchema(t *testing.T) {
 	want := []string{
 		"audit_logs",
 		"client_devices",
+		"hub_settings",
 		"machines",
 		"notifiers",
 		"owner_auth",
@@ -648,5 +649,60 @@ func TestAppendAudit(t *testing.T) {
 	}
 	if got[1].id != 2 || got[1].actor != "machine:m1" || got[1].event != "machine_enrolled" || got[1].detail != "name=box" || got[1].ip != "10.0.0.6" || got[1].createdAt <= 0 {
 		t.Fatalf("unexpected second audit row: %+v", got[1])
+	}
+}
+
+func TestHubSettingsRoundTripOverwriteAndValidation(t *testing.T) {
+	s := openTestStore(t)
+
+	// Missing and empty keys return found=false without error.
+	if val, ts, found, err := s.GetHubSetting("network_accel"); err != nil || found || val != "" || ts != 0 {
+		t.Fatalf("GetHubSetting missing: got (%q, %d, %v, %v), want (\"\", 0, false, nil)", val, ts, found, err)
+	}
+	if val, ts, found, err := s.GetHubSetting("   "); err != nil || found || val != "" || ts != 0 {
+		t.Fatalf("GetHubSetting empty: got (%q, %d, %v, %v), want (\"\", 0, false, nil)", val, ts, found, err)
+	}
+
+	// Reject empty key and empty/invalid JSON.
+	if err := s.SetHubSetting("", `{"mode":"direct"}`, 100); err == nil {
+		t.Fatalf("expected error for empty hub setting key")
+	}
+	if err := s.SetHubSetting("   ", `{"mode":"direct"}`, 100); err == nil {
+		t.Fatalf("expected error for whitespace hub setting key")
+	}
+	if err := s.SetHubSetting("network_accel", "", 100); err == nil {
+		t.Fatalf("expected error for empty hub setting JSON")
+	}
+	if err := s.SetHubSetting("network_accel", "{not-json", 100); err == nil {
+		t.Fatalf("expected error for invalid hub setting JSON")
+	}
+	if err := s.SetHubSetting("network_accel", `{"mode":"direct"} trailing`, 100); err == nil {
+		t.Fatalf("expected error for trailing non-JSON data")
+	}
+
+	// Round-trip insert and read.
+	firstVal := `{"mode":"proxy","proxy_url":"http://127.0.0.1:17890"}`
+	if err := s.SetHubSetting("network_accel", firstVal, 1700000100); err != nil {
+		t.Fatalf("SetHubSetting initial: %v", err)
+	}
+	gotVal, gotTS, found, err := s.GetHubSetting("network_accel")
+	if err != nil || !found {
+		t.Fatalf("GetHubSetting after insert: got (%q, %d, %v, %v)", gotVal, gotTS, found, err)
+	}
+	if gotVal != firstVal || gotTS != 1700000100 {
+		t.Fatalf("GetHubSetting mismatch: got (%q, %d), want (%q, %d)", gotVal, gotTS, firstVal, 1700000100)
+	}
+
+	// Overwrite updates value_json and updated_at cleanly.
+	secondVal := `{"mode":"mirror","mirror_url":"https://ghproxy.example.com"}`
+	if err := s.SetHubSetting("network_accel", secondVal, 1700000200); err != nil {
+		t.Fatalf("SetHubSetting overwrite: %v", err)
+	}
+	gotVal, gotTS, found, err = s.GetHubSetting("network_accel")
+	if err != nil || !found {
+		t.Fatalf("GetHubSetting after overwrite: got (%q, %d, %v, %v)", gotVal, gotTS, found, err)
+	}
+	if gotVal != secondVal || gotTS != 1700000200 {
+		t.Fatalf("GetHubSetting overwrite mismatch: got (%q, %d), want (%q, %d)", gotVal, gotTS, secondVal, 1700000200)
 	}
 }
