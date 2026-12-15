@@ -326,7 +326,7 @@ export function MachineSkillsSection({
           <div className="rounded-xl border border-white/[0.07] bg-[#0D0F14] p-3 min-w-0">
             <div className="flex items-center gap-1.5 text-[10.5px] font-medium uppercase tracking-wider text-zinc-500">
               <Terminal className="h-3 w-3" />
-              <span>Local actrl CLI</span>
+              <span>Local hydra CLI</span>
             </div>
             {!machine.online ? (
               <div className="text-xs text-zinc-500 mt-0.5">Machine is offline</div>
@@ -344,7 +344,7 @@ export function MachineSkillsSection({
             ) : (
               <div className="flex items-center gap-1.5 text-xs text-amber-300 mt-0.5">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span>`actrl` binary not found in PATH</span>
+                <span>`hydra` binary not found in PATH</span>
               </div>
             )}
           </div>
@@ -442,7 +442,7 @@ export function MachineSkillsSection({
                   Agent Skills Directories (Per-Skill Symlinks)
                 </div>
                 <span className="text-[11px] text-zinc-500">
-                  Links into <code className="font-mono text-zinc-300">~/.actrl/skills/</code>
+                  Links into <code className="font-mono text-zinc-300">~/.hydra/skills/</code>
                 </span>
               </div>
 

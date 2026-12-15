@@ -789,7 +789,7 @@ describe("TaskList (empty, flat mode, and causal-tree mode)", () => {
       <TaskList tasks={[]} causalMode onSelectTask={() => {}} />
     );
     expect(html).toContain("No tasks match this filter yet.");
-    expect(html).toContain("actrl task create");
+    expect(html).toContain("hydra task create");
   });
 
   it("renders flat TaskRows when causalMode is false and forwards selection clicks", () => {
@@ -908,7 +908,7 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, BotGroupCard)", () => {
       />
     );
     expect(repoHtml).toContain("Initialize Bots (hydra)");
-    expect(repoHtml).toContain("Copy actrl-bot-init Prompt");
+    expect(repoHtml).toContain("Copy hydra-bot-init Prompt");
     expect(repoHtml).toContain("Initialize &amp; Trust dev-pr-flow");
 
     const copiedHtml = renderToStaticMarkup(
@@ -930,7 +930,7 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, BotGroupCard)", () => {
       onCopyInitPrompt,
       onSignedAction,
     });
-    findButtonsByText(tree, "Copy actrl-bot-init Prompt")[0]!.props.onClick?.();
+    findButtonsByText(tree, "Copy hydra-bot-init Prompt")[0]!.props.onClick?.();
     expect(onCopyInitPrompt).toHaveBeenCalledTimes(1);
 
     await findButtonsByText(tree, "Initialize & Trust dev-pr-flow")[0]!.props.onClick?.();

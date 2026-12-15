@@ -39,7 +39,7 @@ export function ColdStartCard({
             No bots configured in this scope yet. Pick a Starter Pack (defaults to{" "}
             <code className="font-mono text-zinc-200">agy · gemini-4-neon · high</code>) or let any
             coding session generate custom bots via{" "}
-            <code className="font-mono text-zinc-200">actrl-bot-init</code>.
+            <code className="font-mono text-zinc-200">hydra-bot-init</code>.
           </p>
         </div>
         <button
@@ -47,7 +47,7 @@ export function ColdStartCard({
           onClick={onCopyInitPrompt}
           className="h-7 shrink-0 rounded-lg border border-indigo-400/30 bg-indigo-500/15 hover:bg-indigo-500/25 px-2.5 text-[11px] font-medium text-indigo-200"
         >
-          {copiedPrompt ? "Copied Skill Prompt!" : "Copy actrl-bot-init Prompt"}
+          {copiedPrompt ? "Copied Skill Prompt!" : "Copy hydra-bot-init Prompt"}
         </button>
       </div>
 

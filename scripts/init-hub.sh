@@ -6,7 +6,7 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 HUB_BIN="${HUB_BIN:-${ROOT_DIR}/bin/hub}"
 DB_PATH="${1:-${DB_PATH:-${ROOT_DIR}/hub.db}}"
-TMUX_SESSION="${TMUX_SESSION:-actrls-hub}"
+TMUX_SESSION="${TMUX_SESSION:-hydra-hub}"
 
 if [[ ! -x "${HUB_BIN}" ]]; then
   echo "Error: executable Hub binary not found at: ${HUB_BIN}" >&2
@@ -15,7 +15,7 @@ if [[ ! -x "${HUB_BIN}" ]]; then
 fi
 
 echo "=============================================="
-echo "  ACtrls Hub Interactive Initialization"
+echo "  Hydra Hub Interactive Initialization"
 echo "=============================================="
 echo "Hub binary: ${HUB_BIN}"
 echo "Database:   ${DB_PATH}"
@@ -80,7 +80,7 @@ fi
 mkdir -p "$(dirname "${DB_PATH}")"
 echo "Initializing ${DB_PATH} (passing secrets via environment variables, not CLI args)..."
 echo
-ACTRLS_PASSWORD="${OWNER_PASS}" ACTRLS_VAULT_PASSPHRASE="${VAULT_PASS}" \
+HYDRA_PASSWORD="${OWNER_PASS}" HYDRA_VAULT_PASSPHRASE="${VAULT_PASS}" \
   "${HUB_BIN}" init --db "${DB_PATH}"
 
 unset OWNER_PASS VAULT_PASS

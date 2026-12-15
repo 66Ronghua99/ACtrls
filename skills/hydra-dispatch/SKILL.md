@@ -1,11 +1,11 @@
 ---
-name: actrl-dispatch
-description: Dispatch a discussed feature, bugfix, refactor, or standalone task from any coding session into the local ACtrls Typed Task Hub via `actrl` so autonomous background Bots claim and execute it. Use when the Owner asks to hand off work to Bots, create a Bot task or Task Group, run tasks in parallel worktrees, or delegate a finalized plan.
+name: hydra-dispatch
+description: Dispatch a discussed feature, bugfix, refactor, or standalone task from any coding session into the local Hydra Typed Task Hub via `hydra` so autonomous background Bots claim and execute it. Use when the Owner asks to hand off work to Bots, create a Bot task or Task Group, run tasks in parallel worktrees, or delegate a finalized plan.
 ---
 
-# Dispatching Tasks to ACtrls Bots (`actrl-dispatch`)
+# Dispatching Tasks to Hydra Bots (`hydra-dispatch`)
 
-Use this skill when the Owner wants to delegate scoped work from the current interactive session into ACtrls's local Typed Task Hub so autonomous Bots execute it in the background.
+Use this skill when the Owner wants to delegate scoped work from the current interactive session into Hydra's local Typed Task Hub so autonomous Bots execute it in the background.
 
 ## When to Dispatch vs. Do Directly
 
@@ -16,18 +16,18 @@ Use this skill when the Owner wants to delegate scoped work from the current int
 - **Keep in the current session**:
   - Rapid interactive exploration where requirements are still changing turn by turn.
   - One-line edits the Owner wants applied immediately to the current checkout.
-- If the Owner finishes discussing a concrete plan that fits background execution, proactively offer to dispatch it via `actrl-dispatch` (never dispatch silently without Owner intent).
+- If the Owner finishes discussing a concrete plan that fits background execution, proactively offer to dispatch it via `hydra-dispatch` (never dispatch silently without Owner intent).
 
 ## Procedure
 
 ### 1. Discover Live Task Types and Bots (Never Guess)
 
 ```bash
-actrl --json task-type list --project "$(pwd)"
-actrl --json bot list --project "$(pwd)"
+hydra --json task-type list --project "$(pwd)"
+hydra --json bot list --project "$(pwd)"
 ```
 
-- If zero trusted, enabled Bots exist in this project or global scope, tell the Owner and offer to run `actrl-bot-init` (for example `actrl bot init --pack feature-branch-flow --project "$(pwd)"` or `--pack dev-pr-flow` for Git repos, `--pack solo` for standalone/non-Git workspaces) first.
+- If zero trusted, enabled Bots exist in this project or global scope, tell the Owner and offer to run `hydra-bot-init` (for example `hydra bot init --pack feature-branch-flow --project "$(pwd)"` or `--pack dev-pr-flow` for Git repos, `--pack solo` for standalone/non-Git workspaces) first.
 - If matching Bots exist but are `untrusted` or `modified`, inform the Owner they must activate trust in the Web **`Tasks`** tab (Ed25519) or via `agent-server bot-trust` before tasks will be claimed.
 - Check each Bot's `accepts -> emits` chain and every `required: true` field in the target Task Type schema (`string[]` fields accept JSON arrays like `--field 'acceptance=["go test -race ./... passes"]'`).
 
@@ -42,7 +42,7 @@ Use a **Task Group** (`task-group create` -> `task create --task-group` -> `task
 
 2. **Create a draft Task Group with shared `--context`**:
    ```bash
-   actrl --json task-group create \
+   hydra --json task-group create \
      --title "<feature or milestone title>" \
      --project "$(pwd)" \
      --description "<concise goal>" \
@@ -57,7 +57,7 @@ Use a **Task Group** (`task-group create` -> `task create --task-group` -> `task
    - Summarize the agreed goal, constraints, relevant file paths, and verifiable acceptance criteria (never dump raw conversation logs; use `--body-file <path>` for multi-line specs).
    - Use `--depends-on <task-id>` (repeatable) for intra-feature ordering.
    ```bash
-   actrl --json task create \
+   hydra --json task create \
      --task-group "<tg-id>" \
      --type "dev.code" \
      --title "<subtask title>" \
@@ -71,7 +71,7 @@ Use a **Task Group** (`task-group create` -> `task create --task-group` -> `task
    - Use `--depends-mode chain --depends-on <subtask-id>` (repeatable, or shorthand `--depends-on-chain <subtask-id>`) so the fan-in waits until **every upstream subtask's entire causal chain** (`dev.code -> code.review -> branch.merge`) has completed.
    - **Important**: Pass `--field branch=feat/<slug> --field target_branch=dev` explicitly on `feature.merge` so `target_branch` overrides the group context's `feat/<slug>` and merges `feat/<slug>` into `dev`.
    ```bash
-   actrl --json task create \
+   hydra --json task create \
      --task-group "<tg-id>" \
      --type "feature.merge" \
      --title "Merge feat/<slug> into dev" \
@@ -86,16 +86,16 @@ Use a **Task Group** (`task-group create` -> `task create --task-group` -> `task
 
 5. **Submit the Task Group for 1-click Owner approval**:
    ```bash
-   actrl --json task-group submit "<tg-id>"
+   hydra --json task-group submit "<tg-id>"
    ```
    - Submitting transitions the group to `pending_approval` so the Owner can review and approve the entire feature in **one click** in the Web **`Tasks`** tab (Ed25519 sign-off).
 
 #### Path B — Single Standalone Task (Quick & Direct)
 
-For a single standalone task (`general.task` or a one-off scoped task with no shared branch/fan-in), dispatch directly via `actrl task create` (note: if the workspace uses `feature-branch-flow`, wrap even a single `dev.code` task in a Task Group with `--context target_branch=feat/<slug> --context base_branch=<base>` so downstream `branch.merge` automatically inherits `target_branch`):
+For a single standalone task (`general.task` or a one-off scoped task with no shared branch/fan-in), dispatch directly via `hydra task create` (note: if the workspace uses `feature-branch-flow`, wrap even a single `dev.code` task in a Task Group with `--context target_branch=feat/<slug> --context base_branch=<base>` so downstream `branch.merge` automatically inherits `target_branch`):
 
 ```bash
-actrl --json task create \
+hydra --json task create \
   --type "<task-type>" \
   --title "<concise title>" \
   --project "$(pwd)" \
@@ -103,7 +103,7 @@ actrl --json task create \
   --body "<markdown spec>"
 ```
 
-Useful optional flags on `actrl task create`:
+Useful optional flags on `hydra task create`:
 - `--body-file <path>` for structured multi-line Markdown specs
 - `--bot <bot-id>` to pin a specific Bot
 - `--depends-on <task-id>` (repeatable) and `--depends-mode <task|chain>` (or `--depends-on-chain <task-id>`) for DAG / subtree ordering
@@ -113,4 +113,4 @@ Useful optional flags on `actrl task create`:
 ### 3. Confirm Handoff Clearly
 
 - Report the created `task_group_id` (if using a Task Group), each `task_id`, `status` (`pending_approval` / `ready` / `staged`), target Bot / expected downstream flow, and any branch/context settings.
-- Tell the Owner they can approve in one click and monitor progress in the Web **`Tasks`** tab, or inspect live state anytime via `actrl-task-ops` (`actrl task-group status <tg-id>` or `actrl task trace <task-id>`).
+- Tell the Owner they can approve in one click and monitor progress in the Web **`Tasks`** tab, or inspect live state anytime via `hydra-task-ops` (`hydra task-group status <tg-id>` or `hydra task trace <task-id>`).

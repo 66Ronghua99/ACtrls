@@ -23,7 +23,7 @@ Most remote coding tools force you into a proprietary desktop wrapper that break
 Stop wiring fragile pipelines or hand-editing boilerplate YAML. In Hydra, **everything revolves around natural conversation with your native CLI session**:
 
 1. **Describe the Bot Army You Want**: Open any native session and say what you need—e.g. *"Set up parallel dev Bots on isolated worktrees, an independent read-only Codex reviewer, a serial feature-branch merger, and a release Bot that asks for my sign-off before touching `dev`."*
-2. **Self-Configuring via Bundled Skills**: Synced automatically into your CLIs (`actrl-bot-init`, `actrl-dispatch`, `actrl-task-ops`), your agent queries the live engine schema (`actrl bot schema`), scaffolds `.actrl/` (`task-types.yaml`, `bot.yaml`, `SOUL.md`, `MEMORY.md`), validates the graph (`actrl bot validate`), and dispatches structured **Task Groups** for you.
+2. **Self-Configuring via Bundled Skills**: Synced automatically into your CLIs (`hydra-bot-init`, `hydra-dispatch`, `hydra-task-ops`), your agent queries the live engine schema (`hydra bot schema`), scaffolds `.hydra/` (`task-types.yaml`, `bot.yaml`, `SOUL.md`, `MEMORY.md`), validates the graph (`hydra bot validate`), and dispatches structured **Task Groups** for you.
 3. **Highly Parallel, Worktree-Isolated Execution**: Every Bot runs in its own managed `git worktree` (`worktree`, `inherit_worktree`, `branch_worktree`) or scoped non-Git workspace (`direct`, `readonly`, `none`), so multiple Bots code, test, and review in parallel without colliding.
 4. **Deterministic Guardrails & 1-Click Human Sign-Off**:
    - **Cross-bot resource locks** (`budget.locks`) serialize shared branches, deploys, or GPUs across different Bots automatically.
@@ -47,7 +47,7 @@ Stop wiring fragile pipelines or hand-editing boilerplate YAML. In Hydra, **ever
 
 ### Step 1 — Deploy the Hub on Your Server (One-Line Install)
 
-Run this on any Linux VPS (Ubuntu/Debian/RHEL/Fedora/Arch) with a domain pointed at it. The installer downloads the prebuilt Hub release binary (with the Web UI embedded and SHA-256 checked—no Go or Node.js required on the server), initializes your Owner credentials & TOTP, automatically installs and configures **Caddy** for HTTPS/WSS, and registers a persistent **`systemd`** service ready for 1-click OTA updates:
+Run this on any Linux VPS (Ubuntu/Debian/RHEL/Fedora/Arch) with a domain pointed at it. The installer downloads the prebuilt Hub release tarball (`hydra-hub-<os>-<arch>.tar.gz`, with the Web UI embedded and SHA-256 checked—no Go or Node.js required on the server), initializes your Owner credentials & TOTP, automatically installs and configures **Caddy** for HTTPS/WSS, and registers a persistent **`systemd`** service ready for 1-click OTA updates:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install-hub.sh | bash -s -- --domain hub.example.com
@@ -65,17 +65,17 @@ Save the **TOTP Secret**, **Owner Public Key Fingerprint**, and **8 Recovery Cod
 
 ### Step 2 — Connect Any Dev Machine (Copy-Paste to Your Coding Agent)
 
-Already using `codex`, `agy`, `omp`, or `kimi-code` on your Mac or Linux machine? Just paste this prompt into your agent—it will install `agent-server` + `actrl`, enroll your machine, sync the bundled Bot skills, and configure boot-time auto-start (`launchd` / `systemd --user`):
+Already using `codex`, `agy`, `omp`, or `kimi-code` on your Mac or Linux machine? Just paste this prompt into your agent—it will install `agent-server` + `hydra`, enroll your machine, sync the bundled Bot skills, and configure boot-time auto-start (`launchd` / `systemd --user`):
 
 ```text
 Please install and connect Hydra agent-server on this machine (repo: https://github.com/66Ronghua99/Hydra.git).
-1. Ask me for: (a) my Hub URL, (b) a one-time Pairing Token, (c) my Owner Public Key Fingerprint, (d) the allowed project root directories (allowed_roots), and (e) whether to download prebuilt release binaries (agent-server + actrl) or build from source.
+1. Ask me for: (a) my Hub URL, (b) a one-time Pairing Token, (c) my Owner Public Key Fingerprint, (d) the allowed project root directories (allowed_roots), and (e) whether to download prebuilt release binaries (hydra-agent-<os>-<arch>.tar.gz containing agent-server + hydra) or build from source.
 2. Detect my OS/arch and installed coding CLIs (codex, agy, omp, kimi).
-3. Install both `agent-server` and `actrl` (from GitHub Releases with SHA-256 verification, or by building `./cmd/agent-server` and `./cmd/actrl` with Go if requested) and ensure `actrl` is in PATH (e.g. ~/.local/bin/actrl).
+3. Install both `agent-server` and `hydra` (from GitHub Releases with SHA-256 verification of `hydra-agent-<os>-<arch>.tar.gz`, or by building `./cmd/agent-server` and `./cmd/hydra` with Go if requested) and ensure `hydra` is in PATH (e.g. ~/.local/bin/hydra).
 4. Run `agent-server enroll --hub <HUB_URL> --token <TOKEN> --owner-pubkey <FINGERPRINT> --name <HOSTNAME> --allowed-roots <ROOTS>`.
-5. Run `agent-server skills sync` so my local coding CLIs get the bundled Hydra Bot/Workflow skills (actrl-bot-init, actrl-dispatch, actrl-task-ops).
+5. Run `agent-server skills sync` so my local coding CLIs get the bundled Hydra Bot/Workflow skills (hydra-bot-init, hydra-dispatch, hydra-task-ops).
 6. Configure persistent auto-start on boot using `./scripts/install-agent-service.sh` (macOS LaunchAgent or Linux systemd --user with linger enabled) and verify the daemon is running and connected to the Hub.
-7. Never print, log, or commit ~/.actrl/machine.key or any sensitive credentials.
+7. Never print, log, or commit ~/.hydra/machine.key or any sensitive credentials.
 ```
 
 Once connected, open your Hub in a desktop or mobile browser, start a native CLI session, and tell your agent:
@@ -97,11 +97,11 @@ cd Hydra
 pnpm install
 pnpm --dir web build
 
-# Build Hub, Agent Server, and actrl CLI
+# Build Hub, Agent Server, and hydra CLI
 mkdir -p bin
 go build -o bin/hub ./cmd/hub
 go build -o bin/agent-server ./cmd/agent-server
-go build -o bin/actrl ./cmd/actrl
+go build -o bin/hydra ./cmd/hydra
 
 # Initialize & install Hub as a persistent OS service
 ./scripts/init-hub.sh
