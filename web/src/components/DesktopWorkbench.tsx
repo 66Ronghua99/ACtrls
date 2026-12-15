@@ -100,6 +100,11 @@ interface Props {
   syncGeneration?: number;
   externalOpenSession?: SessionSummary | null;
   onConsumeExternalOpenSession?: () => void;
+  tasksNeedsYouCount: number;
+  tasksNeedsYouByMachine: Record<string, number>;
+  onTasksNeedsYouCountChange: (machineId: string, count: number) => void;
+  onTasksVisibleChange?: (visible: boolean) => void;
+  externalOpenTasksSeq?: number;
 }
 
 type DropIndicatorState = TabDropIndicatorState;
@@ -134,6 +139,11 @@ export function DesktopWorkbench({
   syncGeneration = 0,
   externalOpenSession,
   onConsumeExternalOpenSession,
+  tasksNeedsYouCount,
+  tasksNeedsYouByMachine,
+  onTasksNeedsYouCountChange,
+  onTasksVisibleChange,
+  externalOpenTasksSeq = 0,
 }: Props) {
   const [wb, setWb] = useState<WorkbenchState>(() => {
     const base = createInitialWorkbenchState();
@@ -156,8 +166,8 @@ export function DesktopWorkbench({
   const [pendingChatFile, setPendingChatFile] = useState<
     (ExternalFileAttachmentRequest & { sessionKey: string }) | null
   >(null);
-  const [tasksNeedsYouCount, setTasksNeedsYouCount] = useState(0);
   const extFileSeqRef = useRef(0);
+  const prevExternalOpenTasksSeqRef = useRef(externalOpenTasksSeq);
 
   const findVisibleNativeSessionKey = useCallback(
     (machineId: string, projectPath: string): string | null => {
@@ -252,6 +262,14 @@ export function DesktopWorkbench({
     setWb((prev) => openWorkbenchTab(prev, sessionTabFromSummary(externalOpenSession), "active"));
     onConsumeExternalOpenSession?.();
   }, [externalOpenSession, onConsumeExternalOpenSession]);
+
+  // Open or focus Tasks tab when requested externally (e.g. clicking an approval toast).
+  useEffect(() => {
+    if (externalOpenTasksSeq > 0 && externalOpenTasksSeq !== prevExternalOpenTasksSeqRef.current) {
+      prevExternalOpenTasksSeqRef.current = externalOpenTasksSeq;
+      setWb((prev) => openWorkbenchTab(prev, tasksTab(), "active"));
+    }
+  }, [externalOpenTasksSeq]);
 
   // Seamlessly swap any open session tab in place when an ACP session rebinds after rewind.
   useEffect(() => {
@@ -371,10 +389,34 @@ export function DesktopWorkbench({
     );
   }, [activeMachineId]);
 
-  // Reset tasks Needs You badge when switching the global machine so stale counts never leak.
+  const isTasksTabVisible = useMemo(
+    () =>
+      wb.panes.some((pane) => {
+        const currentTab =
+          pane.tabs.find((t) => t.id === pane.activeTabId) ?? pane.tabs[0] ?? null;
+        return currentTab?.kind === "tasks";
+      }),
+    [wb.panes]
+  );
+
   useEffect(() => {
-    setTasksNeedsYouCount(0);
-  }, [activeMachineId]);
+    onTasksVisibleChange?.(isTasksTabVisible);
+  }, [isTasksTabVisible, onTasksVisibleChange]);
+
+  useEffect(() => {
+    return () => {
+      onTasksVisibleChange?.(false);
+    };
+  }, [onTasksVisibleChange]);
+
+  const handleActiveTasksNeedsYouCountChange = useCallback(
+    (count: number) => {
+      if (activeMachineId) {
+        onTasksNeedsYouCountChange(activeMachineId, count);
+      }
+    },
+    [activeMachineId, onTasksNeedsYouCountChange]
+  );
 
   const availableProjects = useMemo<ActiveProjectContext[]>(() => {
     if (!activeMachineId) return [];
@@ -548,7 +590,7 @@ export function DesktopWorkbench({
             machines={machines}
             selectedMachineId={activeMachineId}
             onRequestUnlock={onRequestUnlock}
-            onNeedsYouCountChange={setTasksNeedsYouCount}
+            onNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
             onOpenMachineSettings={
               onOpenSettings ? () => onOpenSettings("machine_skills") : undefined
             }
@@ -763,6 +805,7 @@ export function DesktopWorkbench({
             machines={machines}
             activeMachine={activeMachine}
             unreadByMachine={unreadByMachine}
+            tasksNeedsYouByMachine={tasksNeedsYouByMachine}
             onSelectMachine={onSelectMachine}
             onToggleMode={onToggleMode}
             onOpenAddMachine={onOpenAddMachine}
