@@ -1,8 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeftRight,
   Bot,
-  Columns2,
   FileCode2,
   FileText,
   Folder,
@@ -13,10 +11,7 @@ import {
   LogOut,
   PanelLeftClose,
   PanelLeftOpen,
-  PanelRightClose,
-  PanelRightOpen,
   Plus,
-  X,
 } from "lucide-react";
 import type {
   ACtrlsClient,
@@ -28,6 +23,11 @@ import type {
 import { DesktopSidebar } from "./DesktopSidebar.js";
 import { GlobalMachineSelector } from "./GlobalMachineSelector.js";
 import { RightFileTreeSidebar } from "./RightFileTreeSidebar.js";
+import {
+  TAB_DRAG_MIME,
+  WorkbenchPaneTabBar,
+  type TabDropIndicatorState,
+} from "./WorkbenchPaneTabBar.js";
 import { FileViewerContent } from "./FileViewerContent.js";
 import { GitDiffContent } from "./GitDiffContent.js";
 import { AgentIcon, StatusDot } from "./AgentBadge.js";
@@ -101,13 +101,7 @@ interface Props {
   onConsumeExternalOpenSession?: () => void;
 }
 
-const TAB_DRAG_MIME = "application/x-actrls-tab";
-
-type DropIndicatorState = {
-  paneId: PaneId;
-  index: number;
-  edge?: "split-right";
-};
+type DropIndicatorState = TabDropIndicatorState;
 
 export function DesktopWorkbench({
   client,
@@ -905,257 +899,47 @@ export function DesktopWorkbench({
                   style={style}
                   className="min-w-0 flex flex-col h-full overflow-hidden bg-[#090A0D]"
                 >
-                  {/* 36px VS Code / Orca Tab Bar (supports drag reorder & cross-pane drag-drop) */}
-                  <div
-                    role="tablist"
-                    aria-label={`${pane.id} workbench tabs`}
-                    onDragOver={(e) => {
-                      if (!isTabDragEvent(e)) return;
-                      e.preventDefault();
-                      e.dataTransfer.dropEffect = "move";
-                      updateDropIndicator({ paneId: pane.id, index: pane.tabs.length });
-                    }}
-                    onDragLeave={(e) => {
-                      if (!dragTab) return;
-                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                        updateDropIndicator(null);
-                      }
-                    }}
-                    onDrop={(e) => {
-                      if (!isTabDragEvent(e) || !dragTab) return;
-                      e.preventDefault();
-                      const targetIndex =
-                        dropIndicator && dropIndicator.paneId === pane.id && !dropIndicator.edge
-                          ? dropIndicator.index
-                          : pane.tabs.length;
-                      setWb((prev) =>
-                        reorderOrMoveWorkbenchTab(prev, {
-                          fromPaneId: dragTab.paneId,
-                          tabId: dragTab.tabId,
-                          toPaneId: pane.id,
-                          toIndex: targetIndex,
-                        })
-                      );
+                  {/* 36px VS Code / Orca Tab Bar (supports horizontal scroll, overflow controls, drag reorder & cross-pane drag-drop) */}
+                  <WorkbenchPaneTabBar
+                    pane={pane}
+                    currentTab={currentTab}
+                    sessions={sessions}
+                    isSplit={isSplit}
+                    isFocused={isFocused}
+                    isRightmostPane={isRightmostPane}
+                    rightSidebarOpen={wb.rightSidebarOpen}
+                    dragTab={dragTab}
+                    dropIndicator={dropIndicator}
+                    isTabDragEvent={isTabDragEvent}
+                    renderTabIcon={renderTabIcon}
+                    onStartTabDrag={(paneId, tabId) => setDragTab({ paneId, tabId })}
+                    onUpdateDropIndicator={updateDropIndicator}
+                    onDropTab={(params) =>
+                      setWb((prev) => reorderOrMoveWorkbenchTab(prev, params))
+                    }
+                    onEndTabDrag={() => {
                       setDragTab(null);
                       updateDropIndicator(null);
                     }}
-                    className={`h-9 shrink-0 flex items-center justify-between border-b border-white/[0.06] bg-[#0D0F14] select-none transition ${
-                      isSplit && isFocused ? "shadow-[inset_0_1px_0_rgba(124,138,255,0.35)]" : ""
-                    }`}
-                  >
-                    <div className="flex-1 min-w-0 flex items-stretch h-full overflow-x-auto no-scrollbar">
-                      {pane.tabs.map((tab, tabIdx) => {
-                        const isActiveTab = tab.id === pane.activeTabId;
-                        const isBeingDragged =
-                          dragTab?.paneId === pane.id && dragTab?.tabId === tab.id;
-                        const showDropBefore =
-                          Boolean(dragTab) &&
-                          dropIndicator?.paneId === pane.id &&
-                          !dropIndicator.edge &&
-                          dropIndicator.index === tabIdx;
-                        const showDropAfter =
-                          Boolean(dragTab) &&
-                          dropIndicator?.paneId === pane.id &&
-                          !dropIndicator.edge &&
-                          tabIdx === pane.tabs.length - 1 &&
-                          dropIndicator.index === pane.tabs.length;
-
-                        const displayTitle =
-                          tab.kind === "session"
-                            ? sessions.find(
-                                (s) =>
-                                  s.machine_id === tab.machineId &&
-                                  s.agent_type === tab.agentType &&
-                                  s.session_id === tab.sessionId
-                              )?.title || tab.title
-                            : tab.title;
-
-                        return (
-                          <div
-                            key={tab.id}
-                            role="tab"
-                            aria-selected={isActiveTab}
-                            draggable
-                            onDragStart={(ev) => {
-                              ev.dataTransfer.effectAllowed = "move";
-                              ev.dataTransfer.setData(
-                                TAB_DRAG_MIME,
-                                JSON.stringify({ paneId: pane.id, tabId: tab.id })
-                              );
-                              setDragTab({ paneId: pane.id, tabId: tab.id });
-                            }}
-                            onDragOver={(ev) => {
-                              if (!isTabDragEvent(ev)) return;
-                              ev.preventDefault();
-                              ev.stopPropagation();
-                              ev.dataTransfer.dropEffect = "move";
-                              const rect = ev.currentTarget.getBoundingClientRect();
-                              const insertIdx =
-                                ev.clientX < rect.left + rect.width / 2 ? tabIdx : tabIdx + 1;
-                              updateDropIndicator({ paneId: pane.id, index: insertIdx });
-                            }}
-                            onDrop={(ev) => {
-                              if (!isTabDragEvent(ev) || !dragTab) return;
-                              ev.preventDefault();
-                              ev.stopPropagation();
-                              const rect = ev.currentTarget.getBoundingClientRect();
-                              const insertIdx =
-                                ev.clientX < rect.left + rect.width / 2 ? tabIdx : tabIdx + 1;
-                              setWb((prev) =>
-                                reorderOrMoveWorkbenchTab(prev, {
-                                  fromPaneId: dragTab.paneId,
-                                  tabId: dragTab.tabId,
-                                  toPaneId: pane.id,
-                                  toIndex: insertIdx,
-                                })
-                              );
-                              setDragTab(null);
-                              updateDropIndicator(null);
-                            }}
-                            onDragEnd={() => {
-                              setDragTab(null);
-                              updateDropIndicator(null);
-                            }}
-                            onClick={() =>
-                              setWb((prev) => selectWorkbenchTab(prev, pane.id, tab.id))
-                            }
-                            title={`${displayTitle} (drag to reorder or move between panes)`}
-                            className={`group relative h-full min-w-[88px] max-w-[200px] shrink-0 flex items-center gap-1.5 px-2.5 border-r border-white/[0.05] cursor-grab active:cursor-grabbing transition text-[11.5px] ${
-                              isBeingDragged ? "opacity-45" : ""
-                            } ${
-                              isActiveTab
-                                ? `bg-[#171A21] ${
-                                    isFocused
-                                      ? "text-zinc-100 border-t-2 border-t-[#7C8AFF]"
-                                      : "text-zinc-300 border-t-2 border-t-white/25"
-                                  }`
-                                : `${
-                                    isFocused
-                                      ? "text-zinc-400 hover:text-zinc-200"
-                                      : "text-zinc-500 hover:text-zinc-300"
-                                  } hover:bg-white/[0.03] border-t-2 border-t-transparent`
-                            }`}
-                          >
-                            {showDropBefore && (
-                              <span
-                                aria-hidden="true"
-                                className="pointer-events-none absolute left-0 top-0.5 bottom-0.5 w-0.5 rounded-full bg-[#7C8AFF] shadow-[0_0_6px_rgba(124,138,255,0.85)]"
-                              />
-                            )}
-                            {showDropAfter && (
-                              <span
-                                aria-hidden="true"
-                                className="pointer-events-none absolute right-0 top-0.5 bottom-0.5 w-0.5 rounded-full bg-[#7C8AFF] shadow-[0_0_6px_rgba(124,138,255,0.85)]"
-                              />
-                            )}
-                            {renderTabIcon(tab)}
-                            <span className="truncate font-medium flex-1">{displayTitle}</span>
-                            <button
-                              type="button"
-                              draggable={false}
-                              aria-label={`Close ${displayTitle}`}
-                              onMouseDown={(ev) => ev.preventDefault()}
-                              onDragStart={(ev) => ev.preventDefault()}
-                              onClick={(ev) => {
-                                ev.stopPropagation();
-                                setWb((prev) => closeWorkbenchTab(prev, pane.id, tab.id));
-                              }}
-                              className={`h-4 w-4 inline-flex items-center justify-center rounded hover:bg-white/[0.12] text-zinc-400 hover:text-zinc-100 transition shrink-0 ${
-                                isActiveTab ? "opacity-80" : "opacity-0 group-hover:opacity-100"
-                              }`}
-                            >
-                              <X className="h-3 w-3 pointer-events-none" />
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {/* Pane actions: Split Right (also accepts tab drop to split!), Move Tab, Right File Tree Toggle */}
-                    <div className="flex items-center gap-0.5 px-1.5 shrink-0 border-l border-white/[0.05]">
-                      {currentTab && (
-                        <button
-                          type="button"
-                          onClick={() => setWb((prev) => splitActivePaneTab(prev, pane.id))}
-                          onDragOver={(ev) => {
-                            if (!isTabDragEvent(ev) || isSplit || pane.tabs.length <= 1) return;
-                            ev.preventDefault();
-                            ev.stopPropagation();
-                            ev.dataTransfer.dropEffect = "move";
-                            updateDropIndicator({ paneId: "secondary", index: 0, edge: "split-right" });
-                          }}
-                          onDragLeave={(ev) => {
-                            if (!dragTab) return;
-                            if (!ev.currentTarget.contains(ev.relatedTarget as Node | null)) {
-                              updateDropIndicator(null);
-                            }
-                          }}
-                          onDrop={(ev) => {
-                            if (!isTabDragEvent(ev) || !dragTab || isSplit || pane.tabs.length <= 1) return;
-                            ev.preventDefault();
-                            ev.stopPropagation();
-                            setWb((prev) =>
-                              reorderOrMoveWorkbenchTab(prev, {
-                                fromPaneId: dragTab.paneId,
-                                tabId: dragTab.tabId,
-                                toPaneId: "secondary",
-                              })
-                            );
-                            setDragTab(null);
-                            updateDropIndicator(null);
-                          }}
-                          title="Split pane right (Cmd/Ctrl+\) · or drop a tab here to split"
-                          aria-label="Split pane right"
-                          className={`h-6 w-6 inline-flex items-center justify-center rounded transition ${
-                            dropIndicator?.edge === "split-right"
-                              ? "bg-[#7C8AFF]/25 text-[#9AA6FF]"
-                              : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
-                          }`}
-                        >
-                          <Columns2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                      {isSplit && currentTab && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setWb((prev) => moveTabToOtherPane(prev, pane.id, currentTab.id))
-                          }
-                          title="Move tab to other pane"
-                          aria-label="Move tab to other pane"
-                          className="h-6 w-6 inline-flex items-center justify-center rounded text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition"
-                        >
-                          <ArrowLeftRight className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                      {isRightmostPane && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setWb((prev) => ({
-                              ...prev,
-                              rightSidebarOpen: !prev.rightSidebarOpen,
-                            }))
-                          }
-                          title="Toggle File Tree sidebar (Cmd/Ctrl+Shift+E)"
-                          aria-label="Toggle File Tree sidebar"
-                          aria-pressed={wb.rightSidebarOpen}
-                          className={`h-6 px-1.5 inline-flex items-center gap-1 rounded text-[11px] transition ${
-                            wb.rightSidebarOpen
-                              ? "bg-white/[0.09] text-zinc-100"
-                              : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
-                          }`}
-                        >
-                          {wb.rightSidebarOpen ? (
-                            <PanelRightClose className="h-3.5 w-3.5" />
-                          ) : (
-                            <PanelRightOpen className="h-3.5 w-3.5" />
-                          )}
-                          <span className="hidden lg:inline">Files</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
+                    onSelectTab={(paneId, tabId) =>
+                      setWb((prev) => selectWorkbenchTab(prev, paneId, tabId))
+                    }
+                    onCloseTab={(paneId, tabId) =>
+                      setWb((prev) => closeWorkbenchTab(prev, paneId, tabId))
+                    }
+                    onSplitRight={(paneId) =>
+                      setWb((prev) => splitActivePaneTab(prev, paneId))
+                    }
+                    onMoveTabToOtherPane={(paneId, tabId) =>
+                      setWb((prev) => moveTabToOtherPane(prev, paneId, tabId))
+                    }
+                    onToggleRightSidebar={() =>
+                      setWb((prev) => ({
+                        ...prev,
+                        rightSidebarOpen: !prev.rightSidebarOpen,
+                      }))
+                    }
+                  />
 
                   {/* Active Tab Content (plus right-edge drop overlay when dragging a tab in single-pane mode) */}
                   <div
