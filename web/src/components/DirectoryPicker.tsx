@@ -12,11 +12,11 @@ import {
   Loader2,
   Search,
 } from "lucide-react";
-import type { ACtrlsClient, DirEntry, DirListResponse } from "@actrls/protocol";
+import type { HydraClient, DirEntry, DirListResponse } from "@hydra/protocol";
 import { shortenPath } from "../views/sorting.js";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   machineId: string;
   selectedPath: string;
   recentPaths: string[];

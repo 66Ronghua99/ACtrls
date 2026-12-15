@@ -1,6 +1,6 @@
 import React from "react";
 import { AlertTriangle } from "lucide-react";
-import type { UpdateNodeStatus } from "@actrls/protocol";
+import type { UpdateNodeStatus } from "@hydra/protocol";
 import {
   isNodeSelectable,
   shortCommit,

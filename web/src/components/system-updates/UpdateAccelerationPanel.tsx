@@ -1,15 +1,15 @@
 import React, { useEffect, useId, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Globe, Server } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   MachineInfo,
   NetworkAccelConfigView,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { NetworkAccelCard } from "../NetworkAccelCard.js";
 
 export interface UpdateAccelerationPanelProps {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machines: MachineInfo[];
   onRequestUnlock: () => void;

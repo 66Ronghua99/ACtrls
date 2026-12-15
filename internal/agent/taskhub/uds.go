@@ -14,13 +14,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 const maxUDSBodyBytes = 1 << 20 // 1 MiB
 
 // UDSMode controls which endpoints are exposed on a Unix socket:
-// - "run": strictly /v1/run/* (all ACTRL_RUN_TOKEN authenticated) for Bot subprocesses.
+// - "run": strictly /v1/run/* (all HYDRA_RUN_TOKEN authenticated) for Bot subprocesses.
 // - "control": discovery + untrusted pack init (auto_trust forced false) + trusted-bot task create
 //              (privileged admin operations like trust_bot, save_bot_memory, worktree cleanup, and purge
 //               require Owner Ed25519 signature over Hub or local physical `agent-server bot-trust`).

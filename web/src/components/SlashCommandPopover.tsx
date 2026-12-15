@@ -1,6 +1,6 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Sparkles, Terminal } from "lucide-react";
-import type { SlashCommand } from "@actrls/protocol";
+import type { SlashCommand } from "@hydra/protocol";
 import { filterSlashCommands } from "../utils/slashCommand.js";
 
 export interface SlashCommandPopoverHandle {

@@ -1,11 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, FolderGit2, Loader2, RotateCcw, X } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   CheckpointDiffResponse,
   ContentMessage,
   SessionSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 
 export interface RewindConfirmOptions {
   rewindConversation: boolean;
@@ -13,7 +13,7 @@ export interface RewindConfirmOptions {
 }
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   session: SessionSummary;
   targetMessage: ContentMessage;
   subsequentCount: number;

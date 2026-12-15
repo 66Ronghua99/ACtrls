@@ -18,11 +18,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/hub/auth"
-	"github.com/cory/actrls/internal/hub/notify"
-	"github.com/cory/actrls/internal/hub/store"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/hub/auth"
+	"github.com/66Ronghua99/Hydra/internal/hub/notify"
+	"github.com/66Ronghua99/Hydra/internal/hub/store"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 type testHubEnv struct {

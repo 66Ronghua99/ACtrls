@@ -7,7 +7,7 @@ import {
   ActionCancelTaskGroup,
   ActionUpdateTaskGroup,
   EventTaskGroupUpdated,
-  type ACtrlsClient,
+  type HydraClient,
   type BotGroupSummary,
   type BotSummary,
   type MachineInfo,
@@ -16,7 +16,7 @@ import {
   type TaskGroupSummary,
   type TaskSummary,
   type VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { TasksView } from "./TasksView.js";
 import {
   botTrustBadgeClass,
@@ -57,11 +57,11 @@ import {
   NewTaskModal,
 } from "../components/NewTaskModal.js";
 
-function mockClient(): ACtrlsClient {
+function mockClient(): HydraClient {
   return {
     rpc: vi.fn(async () => ({ type: "rpc_response", payload: {} })),
     subscribeEvent: vi.fn(() => () => {}),
-  } as unknown as ACtrlsClient;
+  } as unknown as HydraClient;
 }
 
 function mockVault(): VaultKeyManager {
@@ -278,8 +278,8 @@ function makeTask(overrides: Partial<TaskSummary>): TaskSummary {
     hop_count: 0,
     type: "dev.code",
     title: "Implement feature",
-    project_root: "/repo/actrls",
-    project_name: "ACtrls",
+    project_root: "/repo/hydra",
+    project_name: "Hydra",
     status: "ready",
     created_by: "owner",
     created_at: 1796220000,
@@ -291,8 +291,8 @@ function makeTask(overrides: Partial<TaskSummary>): TaskSummary {
 function makeGroup(overrides: Partial<TaskGroupSummary>): TaskGroupSummary {
   return {
     id: "tg-1",
-    project_root: "/repo/actrls",
-    project_name: "ACtrls",
+    project_root: "/repo/hydra",
+    project_name: "Hydra",
     title: "Feature Branch Rollout",
     description: "Parallel feature work with serial branch merge",
     status: "active",
@@ -345,7 +345,7 @@ describe("Task Groups: Pending approval in Needs You & 1-click Ed25519 actions",
     const client = {
       rpc: vi.fn(async () => ({ type: "rpc_response", payload: {} })),
       subscribeEvent: vi.fn(() => () => {}),
-    } as unknown as ACtrlsClient;
+    } as unknown as HydraClient;
     const vault = {
       isUnlocked: vi.fn(() => true),
       signWriteEnvelope: vi.fn(async () => signedEnv),
@@ -501,7 +501,7 @@ describe("Task Groups: Active collapsible card, Pause/Resume/Cancel/Archive, and
     const client = {
       rpc: vi.fn(async () => ({ type: "rpc_response", payload: {} })),
       subscribeEvent: vi.fn(() => () => {}),
-    } as unknown as ACtrlsClient;
+    } as unknown as HydraClient;
     const vault = {
       isUnlocked: vi.fn(() => true),
       signWriteEnvelope: vi.fn(async () => signedEnv),
@@ -799,8 +799,8 @@ describe("NewTaskModal Task Group selector & payload", () => {
         needs_you_count: 0,
       },
       {
-        scope_root: "/repo/actrls",
-        name: "ACtrls",
+        scope_root: "/repo/hydra",
+        name: "Hydra",
         is_git_repo: true,
         bot_count: 3,
         running_tasks: 0,
@@ -808,12 +808,12 @@ describe("NewTaskModal Task Group selector & payload", () => {
       },
     ];
     const groups: TaskGroupSummary[] = [
-      makeGroup({ id: "tg-proj-active", title: "ACtrls Sprint", project_root: "/repo/actrls", status: "active" }),
-      makeGroup({ id: "tg-proj-arch", title: "Old Archived", project_root: "/repo/actrls", status: "archived" }),
+      makeGroup({ id: "tg-proj-active", title: "Hydra Sprint", project_root: "/repo/hydra", status: "active" }),
+      makeGroup({ id: "tg-proj-arch", title: "Old Archived", project_root: "/repo/hydra", status: "archived" }),
       makeGroup({ id: "tg-other", title: "Other Repo Group", project_root: "/repo/other", status: "active" }),
     ];
 
-    expect(filterSelectableTaskGroups(groups, "/repo/actrls").map((g) => g.id)).toEqual([
+    expect(filterSelectableTaskGroups(groups, "/repo/hydra").map((g) => g.id)).toEqual([
       "tg-proj-active",
     ]);
 
@@ -823,9 +823,9 @@ describe("NewTaskModal Task Group selector & payload", () => {
         vault={mockVault()}
         machineId="m-1"
         scopes={scopes}
-        taskTypes={[{ name: "dev.code", scope_root: "/repo/actrls" }]}
+        taskTypes={[{ name: "dev.code", scope_root: "/repo/hydra" }]}
         taskGroups={groups}
-        defaultScopeRoot="/repo/actrls"
+        defaultScopeRoot="/repo/hydra"
         defaultTaskGroupId="tg-proj-active"
         onClose={() => {}}
         onCreated={() => {}}
@@ -834,14 +834,14 @@ describe("NewTaskModal Task Group selector & payload", () => {
     );
     expect(html).toContain('aria-label="Task Group"');
     expect(html).toContain("Standalone (None)");
-    expect(html).toContain("ACtrls Sprint (active)");
+    expect(html).toContain("Hydra Sprint (active)");
     expect(html).not.toContain("Old Archived");
     expect(html).not.toContain("Other Repo Group");
 
     const withGroup = buildCreateTaskPayload({
       type: "dev.code",
       title: "  Add UI  ",
-      scopeRoot: "/repo/actrls",
+      scopeRoot: "/repo/hydra",
       taskGroupId: "tg-proj-active",
       fields: {},
       bodyMD: "details",
@@ -851,7 +851,7 @@ describe("NewTaskModal Task Group selector & payload", () => {
     const standalone = buildCreateTaskPayload({
       type: "dev.code",
       title: "Standalone task",
-      scopeRoot: "/repo/actrls",
+      scopeRoot: "/repo/hydra",
       taskGroupId: "",
       fields: {},
       bodyMD: "",
@@ -863,8 +863,8 @@ describe("NewTaskModal Task Group selector & payload", () => {
 function makeBot(overrides: Partial<BotSummary>): BotSummary {
   return {
     id: "dev-bot",
-    scope_root: "/repo/actrls",
-    project_name: "ACtrls",
+    scope_root: "/repo/hydra",
+    project_name: "Hydra",
     name: "Dev Bot",
     description: "Implements scoped features in isolated worktrees",
     enabled: true,
@@ -940,7 +940,7 @@ describe("TaskList (empty, flat mode, and causal-tree mode)", () => {
       <TaskList tasks={[]} causalMode onSelectTask={() => {}} />
     );
     expect(html).toContain("No tasks match this filter yet.");
-    expect(html).toContain("actrl task create");
+    expect(html).toContain("hydra task create");
   });
 
   it("renders compact single-line TaskRows in flat mode without verbose prefixes and forwards selection clicks", () => {
@@ -950,7 +950,7 @@ describe("TaskList (empty, flat mode, and causal-tree mode)", () => {
       status: "running",
       assigned_bot_id: "dev-bot",
       assigned_cli: "agy",
-      branch_name: "actrl/dev-bot/tsk-flat-1",
+      branch_name: "hydra/dev-bot/tsk-flat-1",
     });
     const t2 = makeTask({
       id: "tsk-flat-2",
@@ -967,7 +967,7 @@ describe("TaskList (empty, flat mode, and causal-tree mode)", () => {
     expect(html).toContain("First task");
     expect(html).toContain("Review first task");
     expect(html).toContain("@dev-bot");
-    expect(html).toContain("actrl/dev-bot/tsk-flat-1");
+    expect(html).toContain("hydra/dev-bot/tsk-flat-1");
     expect(html).toContain('title="[tsk-flat-1] First task"');
     expect(html).not.toContain("Bot: dev-bot");
     expect(html).not.toContain("(agy)");
@@ -1099,15 +1099,15 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
 
     const repoHtml = renderToStaticMarkup(
       <ColdStartCard
-        targetScope="/repo/actrls"
+        targetScope="/repo/hydra"
         copiedPrompt={false}
         busyAction={false}
         onCopyInitPrompt={onCopyInitPrompt}
         onSignedAction={onSignedAction}
       />
     );
-    expect(repoHtml).toContain("Initialize Bots (actrls)");
-    expect(repoHtml).toContain("Copy actrl-bot-init Prompt");
+    expect(repoHtml).toContain("Initialize Bots (hydra)");
+    expect(repoHtml).toContain("Copy hydra-bot-init Prompt");
     expect(repoHtml).toContain("Initialize &amp; Trust dev-pr-flow");
 
     const copiedHtml = renderToStaticMarkup(
@@ -1123,18 +1123,18 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
     expect(copiedHtml).toContain("Copied Skill Prompt!");
 
     const tree = ColdStartCard({
-      targetScope: "/repo/actrls",
+      targetScope: "/repo/hydra",
       copiedPrompt: false,
       busyAction: false,
       onCopyInitPrompt,
       onSignedAction,
     });
-    findButtonsByText(tree, "Copy actrl-bot-init Prompt")[0]!.props.onClick?.();
+    findButtonsByText(tree, "Copy hydra-bot-init Prompt")[0]!.props.onClick?.();
     expect(onCopyInitPrompt).toHaveBeenCalledTimes(1);
 
     await findButtonsByText(tree, "Initialize & Trust dev-pr-flow")[0]!.props.onClick?.();
     expect(onSignedAction).toHaveBeenCalledWith("init_bot_pack", {
-      scope_root: "/repo/actrls",
+      scope_root: "/repo/hydra",
       pack: "dev-pr-flow",
       auto_trust: true,
     });
@@ -1173,7 +1173,7 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
     );
     expect(collapsedHtml).toContain('aria-expanded="false"');
     expect(collapsedHtml).toContain("Dev Bot");
-    expect(collapsedHtml).toContain("ACtrls");
+    expect(collapsedHtml).toContain("Hydra");
     expect(collapsedHtml).toContain("1/2");
     expect(collapsedHtml).toContain("Memory");
     expect(collapsedHtml).toContain("Enabled");
@@ -1234,11 +1234,11 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
       onSignedAction,
     });
     findButtonsByText(trustedTree, "Memory")[0]!.props.onClick?.();
-    expect(onOpenMemory).toHaveBeenCalledWith({ scopeRoot: "/repo/actrls", botId: "dev-bot" });
+    expect(onOpenMemory).toHaveBeenCalledWith({ scopeRoot: "/repo/hydra", botId: "dev-bot" });
 
     await findButtonsByText(trustedTree, "Enabled")[0]!.props.onClick?.();
     expect(onSignedAction).toHaveBeenCalledWith("set_bot_enabled", {
-      scope_root: "/repo/actrls",
+      scope_root: "/repo/hydra",
       bot_id: "dev-bot",
       enabled: false,
     });
@@ -1259,7 +1259,7 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
     });
     await findButtonsByText(modifiedTree, "Re-Trust")[0]!.props.onClick?.();
     expect(onSignedAction).toHaveBeenCalledWith("trust_bot", {
-      scope_root: "/repo/actrls",
+      scope_root: "/repo/hydra",
       bot_id: "review-bot",
       config_hash: "sha256-new",
       enabled: true,
@@ -1381,10 +1381,10 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
 
   it("renders BotGroupCard flow graph, cyclic badge, member bots, and dispatches entry task", () => {
     const devBot = makeBot({ id: "dev-bot", name: "Dev Bot" });
-    const botById = new Map<string, BotSummary>([["/repo/actrls|dev-bot", devBot]]);
+    const botById = new Map<string, BotSummary>([["/repo/hydra|dev-bot", devBot]]);
     const group: BotGroupSummary = {
       id: "grp-dev",
-      scope_root: "/repo/actrls",
+      scope_root: "/repo/hydra",
       name: "Dev Pipeline",
       entry_types: ["dev.code"],
       bot_ids: ["dev-bot", "missing-bot"],
@@ -1425,7 +1425,7 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
     });
     findButtonsByText(tree, "Dispatch dev.code")[0]!.props.onClick?.();
     expect(onDispatchEntry).toHaveBeenCalledWith({
-      scopeRoot: "/repo/actrls",
+      scopeRoot: "/repo/hydra",
       taskType: "dev.code",
     });
   });

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowDownToLine, ArrowUpToLine, History, X } from "lucide-react";
-import type { ContentMessage } from "@actrls/protocol";
+import type { ContentMessage } from "@hydra/protocol";
 import { formatRelativeTime } from "../views/sorting.js";
 
 export interface TurnJumpItem {

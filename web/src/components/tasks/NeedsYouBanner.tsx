@@ -5,7 +5,7 @@ import {
   type TaskAskItem,
   type TaskGroupSummary,
   type TaskSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { formatContextChips, statusBadgeClass } from "./tasksUtils.js";
 
 export interface NeedsYouBannerProps {

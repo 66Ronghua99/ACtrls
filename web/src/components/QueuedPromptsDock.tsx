@@ -9,7 +9,7 @@ import {
   PauseCircle,
   X,
 } from "lucide-react";
-import type { QueuedPromptView } from "@actrls/protocol";
+import type { QueuedPromptView } from "@hydra/protocol";
 import { formatQueuePauseReason } from "../utils/promptQueue.js";
 
 export interface QueuedPromptsDockProps {

@@ -131,7 +131,7 @@ jobs:
 
             gh release edit dev-latest \
               --prerelease \
-              --title "Dev Build (${VERSION})" \
+              --title "Hydra Dev Build (${VERSION})" \
               --notes-file "${NOTES_FILE}" \
               --target "${TARGET_SHA}"
           else
@@ -140,7 +140,7 @@ jobs:
               dist/dev/checksums.txt \
               dist/dev/manifest.json \
               --prerelease \
-              --title "Dev Build (${VERSION})" \
+              --title "Hydra Dev Build (${VERSION})" \
               --notes-file "${NOTES_FILE}" \
               --target "${TARGET_SHA}"
           fi

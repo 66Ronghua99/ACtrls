@@ -13,17 +13,17 @@ import {
   Trash2,
 } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   AgentSkillsTargetStatus,
   MachineInfo,
   MachineSkillsStatusResponse,
   NetworkAccelConfigView,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { NetworkAccelCard } from "./NetworkAccelCard.js";
 
 export interface MachineSkillsSectionProps {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machine: MachineInfo | null;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
@@ -223,8 +223,8 @@ export function MachineSkillsSection({
         onStatusUpdatedRef.current?.(machine.machine_id, resp.payload);
         setNotice(
           kind === "sync"
-            ? `Synced ${resp.payload.skills.length} ACtrls skills to ${selectedAgents.join(", ")}.`
-            : `Removed ACtrls-managed skill links from ${selectedAgents.join(", ")}.`
+            ? `Synced ${resp.payload.skills.length} Hydra skills to ${selectedAgents.join(", ")}.`
+            : `Removed Hydra-managed skill links from ${selectedAgents.join(", ")}.`
         );
       }
     } catch (e) {
@@ -243,7 +243,7 @@ export function MachineSkillsSection({
             <div className="text-xs font-semibold text-fg">No Machine Selected</div>
             <p className="text-[11.5px] text-fg-muted leading-relaxed">
               Enroll or select a machine from the top bar to manage its control mode and install
-              ACtrls Platform Skills.
+              Hydra Platform Skills.
             </p>
           </div>
         </div>
@@ -326,7 +326,7 @@ export function MachineSkillsSection({
           <div className="rounded-xl border border-line-subtle bg-surface-subtle p-3 min-w-0">
             <div className="flex items-center gap-1.5 text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
               <Terminal className="h-3 w-3" />
-              <span>Local actrl CLI</span>
+              <span>Local hydra CLI</span>
             </div>
             {!machine.online ? (
               <div className="text-xs text-fg-muted mt-0.5">Machine is offline</div>
@@ -344,7 +344,7 @@ export function MachineSkillsSection({
             ) : (
               <div className="flex items-center gap-1.5 text-xs text-warning mt-0.5">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span>`actrl` binary not found in PATH</span>
+                <span>`hydra` binary not found in PATH</span>
               </div>
             )}
           </div>
@@ -379,7 +379,7 @@ export function MachineSkillsSection({
 
         {!machine.online ? (
           <div className="rounded-xl border border-dashed border-line p-6 text-center text-xs text-fg-muted">
-            Bring <strong>{machine.name}</strong> online to inspect or install ACtrls Platform
+            Bring <strong>{machine.name}</strong> online to inspect or install Hydra Platform
             Skills.
           </div>
         ) : !status ? (
@@ -395,7 +395,7 @@ export function MachineSkillsSection({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
                   <Sparkles className="h-3.5 w-3.5 text-accent-text" />
-                  <span>ACtrls Platform Skills</span>
+                  <span>Hydra Platform Skills</span>
                 </div>
                 <span className="text-[10.5px] font-mono text-fg-muted truncate">
                   {status.managed_dir} · #{status.bundle_hash.slice(0, 8)}
@@ -442,7 +442,7 @@ export function MachineSkillsSection({
                   Agent Skills Directories (Per-Skill Symlinks)
                 </div>
                 <span className="text-[11px] text-fg-muted">
-                  Links into <code className="font-mono text-fg-secondary">~/.actrl/skills/</code>
+                  Links into <code className="font-mono text-fg-secondary">~/.hydra/skills/</code>
                 </span>
               </div>
 

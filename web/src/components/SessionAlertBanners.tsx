@@ -1,6 +1,6 @@
 import React from "react";
 import { AlertTriangle, Loader2, RefreshCw, Square } from "lucide-react";
-import type { LiveActivity } from "@actrls/protocol";
+import type { LiveActivity } from "@hydra/protocol";
 import { formatRelativeTime } from "../views/sorting.js";
 import { formatSilenceDuration, type StallState } from "../utils/stallDetection.js";
 

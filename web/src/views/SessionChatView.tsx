@@ -26,7 +26,7 @@ import {
   ActionDismissError,
   ActionInsertQueuedPrompt,
   EventSessionQueueUpdated,
-  type ACtrlsClient,
+  type HydraClient,
   type ContentMessage,
   type FileTreeEntry,
   type ForkSessionResponse,
@@ -45,7 +45,7 @@ import {
   type SessionSummary,
   type SlashCommand,
   type VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { MarkdownContent } from "../components/MarkdownContent.js";
 import { FileViewerModal } from "../components/FileViewerModal.js";
 import { GitDiffModal } from "../components/GitDiffModal.js";
@@ -148,7 +148,7 @@ export interface ExternalFileAttachmentRequest {
 }
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   session: SessionSummary;
   machine?: MachineInfo | null;

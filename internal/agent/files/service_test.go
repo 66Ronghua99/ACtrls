@@ -12,10 +12,10 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func newTestService(t *testing.T, allowedRoots ...string) *Service {
@@ -551,6 +551,7 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 		"Alpha/.git",
 		".hidden-dir",
 		".ssh",
+		".hydra",
 		".actrl",
 		"credentials",
 		".envdir",
@@ -619,7 +620,7 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 	if !names[".hidden-dir"] {
 		t.Fatalf("expected .hidden-dir visible when showHidden=true, got %+v", respHidden.Entries)
 	}
-	for _, forbidden := range []string{".ssh", ".actrl", ".envdir", "credentials", "escape-link", "ssh-link", "dangling-link", "plain.txt"} {
+	for _, forbidden := range []string{".ssh", ".hydra", ".actrl", ".envdir", "credentials", "escape-link", "ssh-link", "dangling-link", "plain.txt"} {
 		if names[forbidden] {
 			t.Fatalf("expected %q excluded from ListDirs, got %+v", forbidden, respHidden.Entries)
 		}
@@ -638,6 +639,7 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 	for _, forbidden := range []string{
 		outside,
 		filepath.Join(root, ".ssh"),
+		filepath.Join(root, ".hydra"),
 		filepath.Join(root, ".actrl"),
 		filepath.Join(root, "credentials"),
 		filepath.Join(root, ".envdir"),

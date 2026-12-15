@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Cpu, Gauge, Lock, Shield, ShieldAlert, Sparkles, Terminal, X } from "lucide-react";
-import type { SessionConfigState } from "@actrls/protocol";
+import type { SessionConfigState } from "@hydra/protocol";
 
 export interface ConfigUpdatePatch {
   permission_mode?: "default" | "full-access";

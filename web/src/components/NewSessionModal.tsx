@@ -1,14 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AtSign, FolderOpen, ImagePlus, Loader2, Slash, X } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   CLICatalog,
   FileTreeEntry,
   MachineInfo,
   SessionSummary,
   SlashCommand,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { groupProjectsForMachine, splitProjectsByActivity } from "../views/sorting.js";
 import { DirectoryPicker } from "./DirectoryPicker.js";
 import { ComposerAttachmentBar } from "./ComposerAttachmentBar.js";
@@ -47,7 +47,7 @@ import {
 const SUPPORTED_CLIS = ["codex", "agy", "omp", "kimi-code"] as const;
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machines: MachineInfo[];
   sessions: SessionSummary[];
@@ -561,7 +561,7 @@ export function NewSessionModal({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label
-                  htmlFor="actrls-project-path-input"
+                  htmlFor="hydra-project-path-input"
                   className="text-[11px] font-medium text-fg-muted"
                 >
                   Project Folder
@@ -581,16 +581,16 @@ export function NewSessionModal({
                 </button>
               </div>
               <input
-                id="actrls-project-path-input"
+                id="hydra-project-path-input"
                 type="text"
-                list="actrls-known-project-paths"
+                list="hydra-known-project-paths"
                 required
                 value={projectPath}
                 onChange={(e) => setProjectPath(e.target.value)}
                 placeholder="/Users/you/path/to/project"
                 className="w-full rounded-lg bg-input border border-line px-3 py-2 text-xs font-mono text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
               />
-              <datalist id="actrls-known-project-paths">
+              <datalist id="hydra-known-project-paths">
                 {recentPaths.map((p) => (
                   <option key={p} value={p} />
                 ))}

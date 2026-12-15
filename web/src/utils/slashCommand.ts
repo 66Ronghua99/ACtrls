@@ -1,4 +1,4 @@
-import type { SlashCommand } from "@actrls/protocol";
+import type { SlashCommand } from "@hydra/protocol";
 
 export interface ActiveSlashTrigger {
   trigger: "/" | "$";

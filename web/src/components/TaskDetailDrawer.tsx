@@ -18,12 +18,12 @@ import {
   XCircle,
 } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   SessionSummary,
   TaskDetailResponse,
   TaskEventItem,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import {
   statusBadgeClass,
   taskGroupStatusBadgeClass,
@@ -49,7 +49,7 @@ export function deriveBotSessionStatus(
 }
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machineId: string;
   taskId: string;

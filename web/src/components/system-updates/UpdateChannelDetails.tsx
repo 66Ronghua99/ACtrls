@@ -10,7 +10,7 @@ import {
   Sparkles,
   Wrench,
 } from "lucide-react";
-import type { ReleaseCommit, SystemUpdatesResponse } from "@actrls/protocol";
+import type { ReleaseCommit, SystemUpdatesResponse } from "@hydra/protocol";
 import {
   formatIsoTime,
   groupReleaseCommits,

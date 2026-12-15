@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { ArrowUpCircle, Palette, Server, Settings, X } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   FleetUpdateSnapshot,
   MachineInfo,
   MachineSkillsStatusResponse,
@@ -9,7 +9,7 @@ import type {
   SessionSummary,
   SystemUpdatesResponse,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { AppearanceSection } from "./AppearanceSection.js";
 import { MachineSkillsSection } from "./MachineSkillsSection.js";
 import { SystemUpdatesSection, type UpdateTab } from "./SystemUpdatesSection.js";
@@ -17,7 +17,7 @@ import { SystemUpdatesSection, type UpdateTab } from "./SystemUpdatesSection.js"
 export type SettingsSection = "appearance" | "machine_skills" | "system_updates";
 
 export interface SettingsModalProps {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machines: MachineInfo[];
   activeMachine: MachineInfo | null;

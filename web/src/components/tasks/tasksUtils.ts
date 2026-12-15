@@ -1,14 +1,14 @@
 import {
   EventTaskGroupUpdated,
-  type ACtrlsClient,
   type BotSummary,
+  type HydraClient,
   type InitBotPackRequest,
   type ProjectScopeSummary,
   type TaskAskItem,
   type TaskGroupSummary,
   type TaskSummary,
   type VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 
 export const STARTER_PACKS: Array<{
   id: InitBotPackRequest["pack"];
@@ -182,7 +182,7 @@ export function summarizeBotsHealth(bots: ReadonlyArray<BotSummary>): BotsHealth
 }
 
 export async function dispatchSignedTaskAction(opts: {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machineId: string;
   action: string;

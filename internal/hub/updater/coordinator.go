@@ -14,12 +14,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/hub/relay"
-	"github.com/cory/actrls/internal/hub/store"
-	"github.com/cory/actrls/internal/protocol"
-	selfupdater "github.com/cory/actrls/internal/updater"
-	"github.com/cory/actrls/internal/version"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/hub/relay"
+	"github.com/66Ronghua99/Hydra/internal/hub/store"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
+	selfupdater "github.com/66Ronghua99/Hydra/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/version"
 	"github.com/google/uuid"
 )
 

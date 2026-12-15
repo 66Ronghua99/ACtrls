@@ -1,4 +1,4 @@
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 
 export const STALL_WARNING_SEC = 60;
 export const STALL_CRITICAL_SEC = 180;

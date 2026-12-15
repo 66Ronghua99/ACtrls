@@ -1,15 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut } from "lucide-react";
 import {
-  ACtrlsClient,
   EventSessionQueueUpdated,
+  HydraClient,
   VaultKeyManager,
   type MachineInfo,
   type MachineSkillsStatusResponse,
   type SessionQueueUpdatedEvent,
   type SessionReboundEvent,
   type SessionSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { LoginView } from "./components/LoginView.js";
 import { VaultUnlockModal } from "./components/VaultUnlockModal.js";
 import { NewSessionModal } from "./components/NewSessionModal.js";
@@ -85,7 +85,7 @@ function isFullSessionSummary(v: unknown): v is SessionSummary {
 }
 
 export function App() {
-  const client = useMemo(() => new ACtrlsClient(), []);
+  const client = useMemo(() => new HydraClient(), []);
   const vault = useMemo(() => new VaultKeyManager(), []);
   const isDesktop = useIsDesktop();
 

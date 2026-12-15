@@ -1,4 +1,4 @@
-import type { SessionLiveUpdateEvent, SessionSummary } from "@actrls/protocol";
+import type { SessionLiveUpdateEvent, SessionSummary } from "@hydra/protocol";
 
 export const ABORT_SAFETY_TIMEOUT_MS = 15_000;
 

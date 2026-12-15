@@ -1,8 +1,8 @@
 import React, { useState } from "react";
-import type { ACtrlsClient } from "@actrls/protocol";
+import type { HydraClient } from "@hydra/protocol";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   onLoggedIn: (meta: { vault_salt: string; owner_pubkey: string }) => void;
 }
 

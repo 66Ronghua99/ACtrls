@@ -12,12 +12,12 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import type { ACtrlsClient, FileTreeEntry } from "@actrls/protocol";
+import type { HydraClient, FileTreeEntry } from "@hydra/protocol";
 import type { ActiveProjectContext } from "../workbench/types.js";
 import { shortenPath } from "../views/sorting.js";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   project: ActiveProjectContext | null;
   availableProjects: ActiveProjectContext[];
   selectedFilePath: string | null;

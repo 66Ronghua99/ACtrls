@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { ArrowRight, ChevronDown, ChevronRight, Clock, GitBranch, Lock } from "lucide-react";
-import type { TaskSummary } from "@actrls/protocol";
+import type { TaskSummary } from "@hydra/protocol";
 import { formatWaitingReason } from "../TaskDetailDrawer.js";
 import {
   groupTasksByRoot,
@@ -204,7 +204,7 @@ export function TaskList({ tasks, causalMode, onSelectTask }: TaskListProps) {
     return (
       <div className="rounded-xl border border-dashed border-line p-8 text-center text-xs text-fg-muted">
         No tasks match this filter yet. Click <strong>New Task</strong> or dispatch from any
-        coding session via <code className="font-mono text-code-fg bg-code-inline px-1 rounded">actrl task create</code>.
+        coding session via <code className="font-mono text-code-fg bg-code-inline px-1 rounded">hydra task create</code>.
       </div>
     );
   }

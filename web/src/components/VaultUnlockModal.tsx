@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import type { VaultKeyManager } from "@actrls/protocol";
+import type { VaultKeyManager } from "@hydra/protocol";
 
 interface Props {
   vault: VaultKeyManager;

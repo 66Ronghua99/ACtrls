@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Inbox as InboxIcon, Pin, X } from "lucide-react";
-import type { MachineInfo, SessionSummary } from "@actrls/protocol";
+import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import {
   filterActionableInbox,
   formatRelativeTime,

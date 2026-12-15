@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import type { ACtrlsClient, GitDiffResponse } from "@actrls/protocol";
+import type { HydraClient, GitDiffResponse } from "@hydra/protocol";
 import { shortenPath } from "../views/sorting.js";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   machineId: string;
   projectPath: string;
 }

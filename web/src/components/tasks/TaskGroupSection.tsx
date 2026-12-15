@@ -17,7 +17,7 @@ import {
   ActionUpdateTaskGroup,
   type TaskGroupSummary,
   type TaskSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import {
   formatTaskGroupContext,
   hasNonTerminalGroupTasks,

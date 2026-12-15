@@ -12,14 +12,14 @@ import {
   ShieldOff,
 } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   MachineInfo,
   NetworkAccelConfigView,
   NetworkAccelMode,
   SetHubNetworkConfigPayload,
   SetMachineNetworkConfigPayload,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import {
   buildSignedSetHubNetworkConfig,
   buildSignedSetMachineNetworkConfig,
@@ -28,7 +28,7 @@ import {
 
 export interface NetworkAccelCardProps {
   target: "hub" | "machine";
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machine?: MachineInfo | null;
   onRequestUnlock: () => void;

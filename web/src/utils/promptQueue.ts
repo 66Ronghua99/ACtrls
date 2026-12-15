@@ -1,7 +1,7 @@
 import type {
-  ACtrlsClient,
   ActionCancelQueuedPrompt,
   ActionInsertQueuedPrompt,
+  HydraClient,
   QueuedPromptActionRequest,
   QueuedPromptActionResponse,
   QueuedPromptView,
@@ -11,7 +11,7 @@ import type {
   SessionSummary,
   VaultKeyManager,
   WireFrame,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 
 export interface PromptQueueState {
   items: QueuedPromptView[];
@@ -363,7 +363,7 @@ export function matchesQueueEventSession(
 }
 
 export async function executeSignedQueuedPromptAction(params: {
-  client: Pick<ACtrlsClient, "rpc">;
+  client: Pick<HydraClient, "rpc">;
   vault: Pick<VaultKeyManager, "signWriteEnvelope">;
   machineId: string;
   agent: string;

@@ -8,7 +8,7 @@ import {
   Plus,
   Server,
 } from "lucide-react";
-import type { MachineInfo, SessionSummary } from "@actrls/protocol";
+import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import {
   filterPinnedSessions,
   formatRelativeTime,

@@ -2,11 +2,11 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type {
-  ACtrlsClient,
+  HydraClient,
   QueuedPromptView,
   SessionSummary,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { OptimisticUserMessageBubble, SessionChatView } from "./SessionChatView.js";
 import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
 import { QueuedPromptsDock } from "../components/QueuedPromptsDock.js";
@@ -14,7 +14,7 @@ import { QueuedPromptsDock } from "../components/QueuedPromptsDock.js";
 const mockClient = {
   rpc: async () => ({ type: "rpc_response", payload: {} }),
   subscribeEvent: () => () => {},
-} as unknown as ACtrlsClient;
+} as unknown as HydraClient;
 
 const mockVault = {
   isUnlocked: () => true,
@@ -27,8 +27,8 @@ function makeSession(overrides: Partial<SessionSummary>): SessionSummary {
     machine_id: "m-1",
     agent_type: "agy",
     project_id: "p-1",
-    project_name: "ACtrls",
-    project_path: "/tmp/ACtrls",
+    project_name: "Hydra",
+    project_path: "/tmp/Hydra",
     is_git_repo: true,
     session_id: "sess-1",
     title: "Fix network stall",
@@ -264,7 +264,7 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
           timestamp: Math.floor(Date.now() / 1000),
           baseUserCount: 1,
         }}
-        projectPath="/tmp/ACtrls"
+        projectPath="/tmp/Hydra"
         isNativeControl={true}
         isCopied={false}
         onCopy={() => {}}
@@ -292,7 +292,7 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
           timestamp: Math.floor(Date.now() / 1000),
           baseUserCount: 0,
         }}
-        projectPath="/tmp/ACtrls"
+        projectPath="/tmp/Hydra"
         isNativeControl={false}
         isCopied={true}
         onCopy={() => {}}

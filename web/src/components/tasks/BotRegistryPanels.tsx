@@ -11,7 +11,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import type { BotGroupSummary, BotSummary } from "@actrls/protocol";
+import type { BotGroupSummary, BotSummary } from "@hydra/protocol";
 import { botTrustBadgeClass, STARTER_PACKS, summarizeBotsHealth } from "./tasksUtils.js";
 
 export interface ColdStartCardProps {
@@ -41,7 +41,7 @@ export function ColdStartCard({
             No bots configured in this scope yet. Pick a Starter Pack (defaults to{" "}
             <code className="font-mono text-code-fg bg-code-inline px-1 rounded">agy · gemini-4-neon · high</code>) or let any
             coding session generate custom bots via{" "}
-            <code className="font-mono text-code-fg bg-code-inline px-1 rounded">actrl-bot-init</code>.
+            <code className="font-mono text-code-fg bg-code-inline px-1 rounded">hydra-bot-init</code>.
           </p>
         </div>
         <button
@@ -49,7 +49,7 @@ export function ColdStartCard({
           onClick={onCopyInitPrompt}
           className="h-7 shrink-0 rounded-lg border border-accent-line bg-accent-subtle hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-text"
         >
-          {copiedPrompt ? "Copied Skill Prompt!" : "Copy actrl-bot-init Prompt"}
+          {copiedPrompt ? "Copied Skill Prompt!" : "Copy hydra-bot-init Prompt"}
         </button>
       </div>
 

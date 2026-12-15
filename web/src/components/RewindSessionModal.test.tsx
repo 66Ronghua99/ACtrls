@@ -2,11 +2,11 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type {
-  ACtrlsClient,
+  HydraClient,
   CheckpointDiffResponse,
   ContentMessage,
   SessionSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { RewindSessionModal, summarizeCheckpointFiles } from "./RewindSessionModal.js";
 
 const SAMPLE_SESSION: SessionSummary = {
@@ -26,7 +26,7 @@ const SAMPLE_SESSION: SessionSummary = {
   watched: false,
 };
 
-const DUMMY_CLIENT = {} as ACtrlsClient;
+const DUMMY_CLIENT = {} as HydraClient;
 
 describe("RewindSessionModal", () => {
   it("renders both checkboxes and file change summary when checkpoint diff has changes", () => {

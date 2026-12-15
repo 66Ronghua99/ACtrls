@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { ContentMessage } from "@actrls/protocol";
+import type { ContentMessage } from "@hydra/protocol";
 import {
   TurnJumpRail,
   extractTurnJumpItems,

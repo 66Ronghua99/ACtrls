@@ -1,5 +1,5 @@
 import React from "react";
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 
 const AGENT_STYLES: Record<string, { label: string; icon: string; badge: string }> = {
   codex: {

@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import {
   ActionListTaskGroups,
-  type ACtrlsClient,
+  type HydraClient,
   type BotSummary,
   type ListBotsResponse,
   type ListTaskGroupsResponse,
@@ -26,7 +26,7 @@ import {
   type TaskSummary,
   type VaultKeyManager,
   type WorktreeInfo,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { BotMemoryModal } from "../components/BotMemoryModal.js";
 import { NewTaskModal } from "../components/NewTaskModal.js";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer.js";
@@ -49,7 +49,7 @@ import {
 } from "../components/tasks/tasksUtils.js";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machines: MachineInfo[];
   selectedMachineId: string | null;
@@ -394,7 +394,7 @@ export function TasksView({
 
   const copyInitPrompt = () => {
     const text =
-      "Use the actrl-bot-init skill to inspect this repository, ask me 2-3 preferences, and generate .actrl/task-types.yaml and .actrl/bots/*/bot.yaml + SOUL.md validated with `actrl bot validate`.";
+      "Use the hydra-bot-init skill to inspect this repository, ask me 2-3 preferences, and generate .hydra/task-types.yaml and .hydra/bots/*/bot.yaml + SOUL.md validated with `hydra bot validate`.";
     if (typeof navigator !== "undefined" && navigator.clipboard) {
       void navigator.clipboard.writeText(text);
     }
@@ -445,7 +445,7 @@ export function TasksView({
             <button
               type="button"
               onClick={onOpenMachineSettings}
-              title="Install or update ACtrls Platform Skills on this machine"
+              title="Install or update Hydra Platform Skills on this machine"
               className={`h-7 inline-flex items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition ${
                 skillsNeedsUpdate
                   ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"

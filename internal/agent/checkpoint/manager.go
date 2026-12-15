@@ -17,9 +17,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
 )
 
@@ -53,7 +53,7 @@ var builtInExcludeFiles = []string{
 	"*.tmp",
 }
 
-// Manager maintains external Shadow Git repositories under ~/.actrl/checkpoints/
+// Manager maintains external Shadow Git repositories under ~/.hydra/checkpoints/
 // to provide workspace snapshots, diff previews, and reversible restores for both
 // Git repositories and non-Git directories without touching any project .git folder.
 type Manager struct {
@@ -271,7 +271,7 @@ func (m *Manager) writeExcludeFile(shadowDir string, nestedRepoRelDirs []string)
 		return err
 	}
 	var b strings.Builder
-	b.WriteString("# ACtrls Shadow Git excludes\n")
+	b.WriteString("# Hydra Shadow Git excludes\n")
 	b.WriteString(".git\n.git/\n")
 	for _, d := range builtInExcludeDirs {
 		if d == ".git" {
