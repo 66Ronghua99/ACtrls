@@ -29,7 +29,7 @@ func TestManifestServiceProxyModeSucceedsWhileDirectBlocksLoopback(t *testing.T)
 		Artifacts: map[string]protocol.ReleaseArtifact{
 			"hub-linux-amd64": {
 				Filename: "actrls-hub-linux-amd64.tar.gz",
-				URL:      "https://github.com/66Ronghua99/ACtrls/releases/download/dev-latest/actrls-hub-linux-amd64.tar.gz",
+				URL:      "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/actrls-hub-linux-amd64.tar.gz",
 				SHA256:   testSHA256,
 				Size:     1024,
 			},
@@ -37,7 +37,7 @@ func TestManifestServiceProxyModeSucceedsWhileDirectBlocksLoopback(t *testing.T)
 	}
 
 	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/66Ronghua99/ACtrls/releases/download/dev-latest/manifest.json" {
+		if r.URL.Path != "/66Ronghua99/Hydra/releases/download/dev-latest/manifest.json" {
 			http.NotFound(w, r)
 			return
 		}
@@ -130,9 +130,9 @@ func TestManifestServiceProxyModeSucceedsWhileDirectBlocksLoopback(t *testing.T)
 func TestManifestServiceMirrorModeRewritesRejectsBadMirrorsAndInvalidatesCache(t *testing.T) {
 	env := newTestEnv(t)
 
-	officialAPIURL := "https://api.github.com/repos/66Ronghua99/ACtrls/releases/latest"
-	officialReleaseManifestURL := "https://github.com/66Ronghua99/ACtrls/releases/download/v0.5.0/manifest.json"
-	officialDevManifestURL := "https://github.com/66Ronghua99/ACtrls/releases/download/dev-latest/manifest.json"
+	officialAPIURL := "https://api.github.com/repos/66Ronghua99/Hydra/releases/latest"
+	officialReleaseManifestURL := "https://github.com/66Ronghua99/Hydra/releases/download/v0.5.0/manifest.json"
+	officialDevManifestURL := "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/manifest.json"
 
 	var (
 		mu             sync.Mutex
@@ -155,7 +155,7 @@ func TestManifestServiceMirrorModeRewritesRejectsBadMirrorsAndInvalidatesCache(t
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"tag_name": ver,
-				"html_url": "https://github.com/66Ronghua99/ACtrls/releases/tag/" + ver,
+				"html_url": "https://github.com/66Ronghua99/Hydra/releases/tag/" + ver,
 				"assets": []map[string]any{
 					{
 						"name":                 "manifest.json",
@@ -176,7 +176,7 @@ func TestManifestServiceMirrorModeRewritesRejectsBadMirrorsAndInvalidatesCache(t
 				Artifacts: map[string]protocol.ReleaseArtifact{
 					"hub-linux-amd64": {
 						Filename: "actrls-hub-linux-amd64.tar.gz",
-						URL:      "https://github.com/66Ronghua99/ACtrls/releases/download/" + ver + "/actrls-hub-linux-amd64.tar.gz",
+						URL:      "https://github.com/66Ronghua99/Hydra/releases/download/" + ver + "/actrls-hub-linux-amd64.tar.gz",
 						SHA256:   testSHA256,
 						Size:     2048,
 					},

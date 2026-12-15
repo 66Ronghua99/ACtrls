@@ -33,7 +33,8 @@ const (
 	DefaultCheckpointTimeoutSec    = 10
 	DefaultCheckpointMaxPerSession = 50
 
-	DefaultUpdateRepo   = "66Ronghua99/ACtrls"
+	DefaultUpdateRepo   = "66Ronghua99/Hydra"
+	legacyUpdateRepo    = "66Ronghua99/ACtrls"
 	DefaultServiceLabel = "com.actrls.agent"
 	DefaultServiceName  = "actrls-agent"
 
@@ -492,7 +493,7 @@ func validateAndApplyDefaults(cfg *Config) error {
 		}
 	}
 	cfg.UpdateRepo = strings.TrimSpace(cfg.UpdateRepo)
-	if cfg.UpdateRepo == "" {
+	if cfg.UpdateRepo == "" || strings.EqualFold(cfg.UpdateRepo, legacyUpdateRepo) {
 		cfg.UpdateRepo = DefaultUpdateRepo
 	}
 	cfg.ServiceLabel = strings.TrimSpace(cfg.ServiceLabel)

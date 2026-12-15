@@ -726,7 +726,7 @@ func TestUpdaterNonServiceEnvironmentReturnsErrNotSupported(t *testing.T) {
 	_, err := agentUpd.Apply(context.Background(), ApplyParams{
 		Channel:  "release",
 		Version:  "v0.2.0",
-		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent.tar.gz",
 		SHA256:   strings.Repeat("a", 64),
 	})
 	if !errors.Is(err, ErrNotSupported) {
@@ -1542,8 +1542,8 @@ func TestUpdaterMirrorModeRewritesAndVerifiesIntegrity(t *testing.T) {
 	tamperedArchive := append([]byte(nil), archiveBytes...)
 	tamperedArchive[len(tamperedArchive)/2] ^= 0xFF
 
-	officialURL := "https://github.com/66Ronghua99/ACtrls/releases/download/v0.3.0/hub.tar.gz"
-	tamperedURL := "https://github.com/66Ronghua99/ACtrls/releases/download/v0.3.0/hub-tampered.tar.gz"
+	officialURL := "https://github.com/66Ronghua99/Hydra/releases/download/v0.3.0/hub.tar.gz"
+	tamperedURL := "https://github.com/66Ronghua99/Hydra/releases/download/v0.3.0/hub-tampered.tar.gz"
 
 	var sawPath atomic.Value
 	mirrorSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -401,20 +401,20 @@ func TestManifestCachingDevFreshCommitsAndEligibilityMatrix(t *testing.T) {
 	var ghSrv *httptest.Server
 	ghSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/repos/66Ronghua99/ACtrls/releases/latest":
+		case "/repos/66Ronghua99/Hydra/releases/latest":
 			releaseHits.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"tag_name": "v0.2.0",
-				"html_url": "https://github.com/66Ronghua99/ACtrls/releases/tag/v0.2.0",
+				"html_url": "https://github.com/66Ronghua99/Hydra/releases/tag/v0.2.0",
 				"body":     "Release body fallback",
 				"assets": []map[string]string{
 					{
 						"name":                 "manifest.json",
-						"browser_download_url": ghSrv.URL + "/66Ronghua99/ACtrls/releases/download/v0.2.0/manifest.json",
+						"browser_download_url": ghSrv.URL + "/66Ronghua99/Hydra/releases/download/v0.2.0/manifest.json",
 					},
 				},
 			})
-		case "/66Ronghua99/ACtrls/releases/download/v0.2.0/manifest.json":
+		case "/66Ronghua99/Hydra/releases/download/v0.2.0/manifest.json":
 			_ = json.NewEncoder(w).Encode(protocol.UpdateManifest{
 				SchemaVersion: 1,
 				Channel:       "release",
@@ -425,12 +425,12 @@ func TestManifestCachingDevFreshCommitsAndEligibilityMatrix(t *testing.T) {
 				BuiltAt:       "2026-12-14T10:00:00Z",
 				Notes:         "## v0.2.0",
 				Artifacts: map[string]protocol.ReleaseArtifact{
-					"hub-linux-amd64":   {Filename: "actrls-hub-linux-amd64.tar.gz", URL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256, Size: 1000},
-					"agent-linux-amd64": {Filename: "actrls-agent-linux-amd64.tar.gz", URL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz", SHA256: testSHA256, Size: 2000},
-					"agent-darwin-arm64": {Filename: "actrls-agent-darwin-arm64.tar.gz", URL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-darwin-arm64.tar.gz", SHA256: testSHA256, Size: 2100},
+					"hub-linux-amd64":   {Filename: "actrls-hub-linux-amd64.tar.gz", URL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256, Size: 1000},
+					"agent-linux-amd64": {Filename: "actrls-agent-linux-amd64.tar.gz", URL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz", SHA256: testSHA256, Size: 2000},
+					"agent-darwin-arm64": {Filename: "actrls-agent-darwin-arm64.tar.gz", URL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-darwin-arm64.tar.gz", SHA256: testSHA256, Size: 2100},
 				},
 			})
-		case "/66Ronghua99/ACtrls/releases/download/dev-latest/manifest.json":
+		case "/66Ronghua99/Hydra/releases/download/dev-latest/manifest.json":
 			devHits.Add(1)
 			_ = json.NewEncoder(w).Encode(protocol.UpdateManifest{
 				SchemaVersion: 1,
@@ -447,7 +447,7 @@ func TestManifestCachingDevFreshCommitsAndEligibilityMatrix(t *testing.T) {
 					{SHA: "9999000", Type: "chore", Subject: "chore: older", Date: "2026-12-14T08:00:00Z"},
 				},
 				Artifacts: map[string]protocol.ReleaseArtifact{
-					"hub-linux-amd64": {Filename: "actrls-hub-linux-amd64.tar.gz", URL: "https://github.com/66Ronghua99/ACtrls/releases/download/dev-latest/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256, Size: 1000},
+					"hub-linux-amd64": {Filename: "actrls-hub-linux-amd64.tar.gz", URL: "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256, Size: 1000},
 				},
 			})
 		default:
@@ -661,7 +661,7 @@ func TestManifestServiceSSRFAndNotFound(t *testing.T) {
 		HubUpdater:     env.hubApplier,
 		CurrentVersion: env.versionInfo,
 	})
-	if err := prodSvc.validateURL("http://github.com/66Ronghua99/ACtrls/releases/download/dev-latest/manifest.json"); err == nil {
+	if err := prodSvc.validateURL("http://github.com/66Ronghua99/Hydra/releases/download/dev-latest/manifest.json"); err == nil {
 		t.Fatalf("expected HTTP URL to be rejected in production mode")
 	}
 	if err := prodSvc.validateURL("https://127.0.0.1/manifest.json"); err == nil {
@@ -715,14 +715,14 @@ func TestManifestServiceSSRFAndNotFound(t *testing.T) {
 	// 6. Release fallback URL works when releases/latest omits manifest.json asset.
 	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/repos/66Ronghua99/ACtrls/releases/latest":
+		case "/repos/66Ronghua99/Hydra/releases/latest":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"tag_name": "v0.3.0",
-				"html_url": "https://github.com/66Ronghua99/ACtrls/releases/tag/v0.3.0",
+				"html_url": "https://github.com/66Ronghua99/Hydra/releases/tag/v0.3.0",
 				"body":     "Fallback notes",
 				"assets":   []any{},
 			})
-		case "/66Ronghua99/ACtrls/releases/download/v0.3.0/manifest.json":
+		case "/66Ronghua99/Hydra/releases/download/v0.3.0/manifest.json":
 			_ = json.NewEncoder(w).Encode(protocol.UpdateManifest{
 				SchemaVersion: 1,
 				Channel:       "release",
@@ -800,14 +800,14 @@ func TestFleetUpdateSignatureAndValidationGuards(t *testing.T) {
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "2222222",
-		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
 		SHA256:   testSHA256,
 	}
 	agentPayload := protocol.SelfUpdateRequest{
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "2222222",
-		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz",
 		SHA256:   testSHA256,
 	}
 	nowUnix := env.now().Unix()
@@ -1063,14 +1063,14 @@ func TestFleetRolloutHappyPathAgentsFirstThenHubLast(t *testing.T) {
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "2222222",
-		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
 		SHA256:   testSHA256,
 	}
 	agentPayload := protocol.SelfUpdateRequest{
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "2222222",
-		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz",
 		SHA256:   testSHA256,
 	}
 
@@ -1180,10 +1180,10 @@ func TestFleetRolloutPartialFailureAbortAndContinue(t *testing.T) {
 
 		nowUnix := env.now().Unix()
 		hubPayload := protocol.SelfUpdateRequest{
-			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256,
+			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256,
 		}
 		agentPayload := protocol.SelfUpdateRequest{
-			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz", SHA256: testSHA256,
+			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz", SHA256: testSHA256,
 		}
 
 		_, rpcErr := coord.StartRollout(protocol.FleetUpdateRequest{
@@ -1235,10 +1235,10 @@ func TestFleetRolloutPartialFailureAbortAndContinue(t *testing.T) {
 
 		nowUnix := env.now().Unix()
 		hubPayload := protocol.SelfUpdateRequest{
-			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256,
+			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256,
 		}
 		agentPayload := protocol.SelfUpdateRequest{
-			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz", SHA256: testSHA256,
+			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz", SHA256: testSHA256,
 		}
 
 		_, rpcErr := coord.StartRollout(protocol.FleetUpdateRequest{
@@ -1313,10 +1313,10 @@ func TestFleetRolloutConcurrentConflictAndDetachedContext(t *testing.T) {
 	cookies := env.loginOwner(t, srv.URL)
 	nowUnix := env.now().Unix()
 	hubPayload := protocol.SelfUpdateRequest{
-		Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256,
+		Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256,
 	}
 	agentPayload := protocol.SelfUpdateRequest{
-		Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz", SHA256: testSHA256,
+		Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz", SHA256: testSHA256,
 	}
 
 	// Launch rollout #1 with a cancellable HTTP request context.

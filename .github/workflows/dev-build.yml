@@ -60,7 +60,7 @@ jobs:
   publish-dev:
     name: Build & Publish dev-latest Pre-release
     needs: test
-    if: github.repository == '66Ronghua99/ACtrls'
+    if: github.repository == '66Ronghua99/Hydra'
     runs-on: ubuntu-latest
     concurrency:
       group: dev-build-publish

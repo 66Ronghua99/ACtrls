@@ -68,7 +68,7 @@ jobs:
   publish-release:
     name: Build & Publish Immutable GitHub Release
     needs: test
-    if: github.repository == '66Ronghua99/ACtrls'
+    if: github.repository == '66Ronghua99/Hydra'
     runs-on: ubuntu-latest
     permissions:
       contents: write

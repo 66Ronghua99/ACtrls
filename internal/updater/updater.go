@@ -37,7 +37,7 @@ const (
 )
 
 const (
-	DefaultRepo         = "66Ronghua99/ACtrls"
+	DefaultRepo         = "66Ronghua99/Hydra"
 	DefaultHubLabel     = "com.actrls.hub"
 	DefaultAgentLabel   = "com.actrls.agent"
 	DefaultHubService   = "actrls-hub"

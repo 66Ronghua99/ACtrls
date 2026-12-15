@@ -38,7 +38,7 @@ ACtrls 的核心设计目标是：**既能像原生 IDE / 聊天客户端一样�
 如果你平时就是用 Coding Agent（如 `agy`、`codex`、`claude`、`omp`、`kimi-code`）来部署软件，可以直接复制下面这段文本发给你的 Agent：
 
 ```text
-请帮我在当前环境部署 ACtrls（仓库地址：https://github.com/66Ronghua99/ACtrls.git，如果当前已在仓库目录内则直接使用）。先向我确认本次要部署的角色：仅部署本机 agent-server、仅部署公网 Hub、还是两者一起部署。然后严格按照仓库 README.md 和 scripts/ 中的脚本完成操作：1) 检查 Go、Node.js/pnpm 及本机已安装的 CLI Agent（codex/agy/omp/kimi）；2) 编译对应二进制（部署 Hub 时先执行 pnpm install && pnpm --dir web build 再 go build -o bin/hub ./cmd/hub；部署 agent-server 时执行 go build -o bin/agent-server ./cmd/agent-server）；3) 若部署 Hub，引导我通过 ./scripts/init-hub.sh 安全初始化并提醒我离线保存 TOTP 密钥、Owner 公钥指纹与恢复码，再按我的域名或本地开发需求配置 Caddy/启动服务；4) 若部署 agent-server，向我索取 Hub URL、一次性配对 Token、Owner 公钥指纹和允许访问的 allowed_roots，完成 agent-server enroll 后执行 ./scripts/install-agent-service.sh 配置 macOS launchd 或 Linux systemd --user 开机常驻自启，并确认已成功连上 Hub；全程严禁打印或提交 ~/.actrl/machine.key、hub.db 等敏感凭据。
+请帮我在当前环境部署 ACtrls（仓库地址：https://github.com/66Ronghua99/Hydra.git，如果当前已在仓库目录内则直接使用）。先向我确认本次要部署的角色：仅部署本机 agent-server、仅部署公网 Hub、还是两者一起部署。然后严格按照仓库 README.md 和 scripts/ 中的脚本完成操作：1) 检查 Go、Node.js/pnpm 及本机已安装的 CLI Agent（codex/agy/omp/kimi）；2) 编译对应二进制（部署 Hub 时先执行 pnpm install && pnpm --dir web build 再 go build -o bin/hub ./cmd/hub；部署 agent-server 时执行 go build -o bin/agent-server ./cmd/agent-server）；3) 若部署 Hub，引导我通过 ./scripts/init-hub.sh 安全初始化并提醒我离线保存 TOTP 密钥、Owner 公钥指纹与恢复码，再按我的域名或本地开发需求配置 Caddy/启动服务；4) 若部署 agent-server，向我索取 Hub URL、一次性配对 Token、Owner 公钥指纹和允许访问的 allowed_roots，完成 agent-server enroll 后执行 ./scripts/install-agent-service.sh 配置 macOS launchd 或 Linux systemd --user 开机常驻自启，并确认已成功连上 Hub；全程严禁打印或提交 ~/.actrl/machine.key、hub.db 等敏感凭据。
 ```
 
 ---
@@ -81,7 +81,7 @@ agent-server (cmd/agent-server, macOS launchd / Linux systemd --user 常驻)
 ### 1. 克隆并编译
 
 ```bash
-git clone https://github.com/66Ronghua99/ACtrls.git
+git clone https://github.com/66Ronghua99/Hydra.git
 cd ACtrls
 
 # 1) 编译 Web UI（产物写入 internal/hub/webui/dist/ 并通过 go:embed 打入 Hub）

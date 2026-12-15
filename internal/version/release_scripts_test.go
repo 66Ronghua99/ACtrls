@@ -333,7 +333,7 @@ func TestBuildReleaseScriptSmoke(t *testing.T) {
 	if _, err := time.Parse(time.RFC3339, manifest.BuiltAt); err != nil {
 		t.Fatalf("BuiltAt %q is not valid RFC3339: %v", manifest.BuiltAt, err)
 	}
-	wantReleaseURL := "https://github.com/66Ronghua99/ACtrls/releases/tag/dev-latest"
+	wantReleaseURL := "https://github.com/66Ronghua99/Hydra/releases/tag/dev-latest"
 	if manifest.ReleaseURL != wantReleaseURL {
 		t.Fatalf("ReleaseURL = %q, want %q", manifest.ReleaseURL, wantReleaseURL)
 	}
@@ -370,7 +370,7 @@ func TestBuildReleaseScriptSmoke(t *testing.T) {
 		if art.Filename != wantFilename {
 			t.Fatalf("artifact %q filename = %q, want %q", key, art.Filename, wantFilename)
 		}
-		wantURL := "https://github.com/66Ronghua99/ACtrls/releases/download/dev-latest/" + wantFilename
+		wantURL := "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/" + wantFilename
 		if art.URL != wantURL {
 			t.Fatalf("artifact %q URL = %q, want %q", key, art.URL, wantURL)
 		}
@@ -526,7 +526,7 @@ func TestGitHubWorkflowsYAMLAndGuards(t *testing.T) {
 		t.Fatal("dev-build.yml missing 'publish-dev' job")
 	}
 	assertNeedsTest("dev-build.yml", "publish-dev", pubDev.Needs)
-	if !strings.Contains(pubDev.If, "github.repository == '66Ronghua99/ACtrls'") {
+	if !strings.Contains(pubDev.If, "github.repository == '66Ronghua99/Hydra'") {
 		t.Fatalf("dev-build.yml publish-dev missing canonical repo guard, got if=%q", pubDev.If)
 	}
 	if pubDev.Permissions["contents"] != "write" || len(pubDev.Permissions) != 1 {
@@ -570,7 +570,7 @@ func TestGitHubWorkflowsYAMLAndGuards(t *testing.T) {
 		t.Fatal("release.yml missing 'publish-release' job")
 	}
 	assertNeedsTest("release.yml", "publish-release", pubRel.Needs)
-	if !strings.Contains(pubRel.If, "github.repository == '66Ronghua99/ACtrls'") {
+	if !strings.Contains(pubRel.If, "github.repository == '66Ronghua99/Hydra'") {
 		t.Fatalf("release.yml publish-release missing canonical repo guard, got if=%q", pubRel.If)
 	}
 	if pubRel.Permissions["contents"] != "write" || len(pubRel.Permissions) != 1 {
