@@ -74,6 +74,9 @@ const (
 	ActionGetBotMemory           = "get_bot_memory"
 	ActionGetTaskMetrics         = "get_task_metrics"
 	ActionGetMachineSkillsStatus = "get_machine_skills_status"
+	ActionListTaskGroups         = "list_task_groups"
+	ActionGetTaskGroupDetail     = "get_task_group_detail"
+	ActionGetBotSchema           = "get_bot_schema"
 
 	// Task Hub signed write actions
 	ActionCreateTask             = "create_task"
@@ -89,6 +92,11 @@ const (
 	ActionArchiveTasks           = "archive_tasks"
 	ActionSyncMachineSkills      = "sync_machine_skills"
 	ActionUninstallMachineSkills = "uninstall_machine_skills"
+	ActionCreateTaskGroup        = "create_task_group"
+	ActionApproveTaskGroup       = "approve_task_group"
+	ActionUpdateTaskGroup        = "update_task_group"
+	ActionCancelTaskGroup        = "cancel_task_group"
+	ActionArchiveTaskGroup       = "archive_task_group"
 
 	// Task Hub ephemeral live events
 	EventTaskUpdated        = "task.updated"
@@ -96,6 +104,7 @@ const (
 	EventTaskAskOpened      = "task.ask"
 	EventTaskChainCompleted = "task.chain_completed"
 	EventBotRegistryUpdated = "bot.registry"
+	EventTaskGroupUpdated   = "task_group.updated"
 
 	// Self-update & fleet rollout actions and events
 	ActionSelfUpdate         = "self_update"
@@ -491,6 +500,11 @@ func IsControlWriteAction(action string) bool {
 		ActionArchiveTasks,
 		ActionSyncMachineSkills,
 		ActionUninstallMachineSkills,
+		ActionCreateTaskGroup,
+		ActionApproveTaskGroup,
+		ActionUpdateTaskGroup,
+		ActionCancelTaskGroup,
+		ActionArchiveTaskGroup,
 		ActionSelfUpdate,
 		ActionSetMachineNetworkConfig:
 		return true

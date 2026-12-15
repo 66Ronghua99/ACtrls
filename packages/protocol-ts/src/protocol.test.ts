@@ -4,21 +4,39 @@ import { ACtrlsClient } from "./client.js";
 import { parseProjectFileLink } from "./markdownLinks.js";
 import { VaultKeyManager } from "./signer.js";
 import {
+  ActionApproveTaskGroup,
+  ActionArchiveTaskGroup,
+  ActionCancelTaskGroup,
+  ActionCreateTaskGroup,
+  ActionGetBotSchema,
   ActionGetMachineNetworkConfig,
+  ActionGetTaskGroupDetail,
   ActionHubSelfUpdate,
+  ActionListTaskGroups,
   ActionSelfUpdate,
   ActionSetHubNetworkConfig,
   ActionSetMachineNetworkConfig,
+  ActionUpdateTaskGroup,
   ErrUpdateInProgress,
   EventFleetUpdateProgress,
+  EventTaskGroupUpdated,
+  type ApproveTaskGroupRequest,
+  type BotSchemaResponse,
+  type BotSummary,
+  type CreateTaskGroupRequest,
+  type CreateTaskRequest,
   type FleetUpdateRequest,
   type FleetUpdateSnapshot,
+  type InitBotPackRequest,
+  type ListTasksRequest,
   type NetworkAccelConfigView,
   type SelfUpdateRequest,
   type SetHubNetworkConfigPayload,
   type SetMachineNetworkConfigPayload,
   type SystemUpdatesResponse,
   type SystemVersionResponse,
+  type TaskGroupDetailResponse,
+  type TaskGroupSummary,
 } from "./index.js";
 
 // Cross-check vectors generated directly from Go internal/crypto/ed25519.go
@@ -1476,5 +1494,220 @@ describe("network acceleration config protocol & client methods", () => {
       code: "ERR_MACHINE_READONLY",
       message: "machine is in readonly mode",
     });
+  });
+});
+
+describe("Task Groups, Resource Locks, Branch Worktree & Bot Schema contracts", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("exports all 8 Task Group and Bot Schema RPC action constants and live event constant", () => {
+    expect(ActionListTaskGroups).toBe("list_task_groups");
+    expect(ActionGetTaskGroupDetail).toBe("get_task_group_detail");
+    expect(ActionGetBotSchema).toBe("get_bot_schema");
+    expect(ActionCreateTaskGroup).toBe("create_task_group");
+    expect(ActionApproveTaskGroup).toBe("approve_task_group");
+    expect(ActionUpdateTaskGroup).toBe("update_task_group");
+    expect(ActionCancelTaskGroup).toBe("cancel_task_group");
+    expect(ActionArchiveTaskGroup).toBe("archive_task_group");
+    expect(EventTaskGroupUpdated).toBe("task_group.updated");
+  });
+
+  it("matches Go canonical bytes and Ed25519 signing for create_task_group and approve_task_group", async () => {
+    const createPayload: CreateTaskGroupRequest = {
+      title: "Issue #5 Rollout",
+      project_root: "/Users/dev/ACtrls",
+      description: "Task groups & branch worktree",
+      context: { issue: 5, base_branch: "dev" },
+      bot_limits: { "review-bot": 1, "dev-bot": 2 },
+      draft: true,
+    };
+    const createCanonical = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-tg-create",
+        machine_id: "m-01",
+        action: ActionCreateTaskGroup,
+        issued_at: 1796220300,
+        nonce: "nonce-tg-create",
+        payload: createPayload,
+      })
+    );
+    expect(createCanonical).toBe(
+      `{"action":"create_task_group","issued_at":1796220300,"machine_id":"m-01","nonce":"nonce-tg-create","payload":{"bot_limits":{"dev-bot":2,"review-bot":1},"context":{"base_branch":"dev","issue":5},"description":"Task groups & branch worktree","draft":true,"project_root":"/Users/dev/ACtrls","title":"Issue #5 Rollout"},"req_id":"req-tg-create"}`
+    );
+
+    const approvePayload: ApproveTaskGroupRequest = {
+      note: "go ahead",
+      bot_limits: { "dev-bot": 3 },
+      decision: "approve",
+      task_group_id: "tg-123",
+    };
+    const approveCanonical = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-tg-approve",
+        machine_id: "m-01",
+        action: ActionApproveTaskGroup,
+        issued_at: 1796220301,
+        nonce: "nonce-tg-approve",
+        payload: approvePayload,
+      })
+    );
+    expect(approveCanonical).toBe(
+      `{"action":"approve_task_group","issued_at":1796220301,"machine_id":"m-01","nonce":"nonce-tg-approve","payload":{"bot_limits":{"dev-bot":3},"decision":"approve","note":"go ahead","task_group_id":"tg-123"},"req_id":"req-tg-approve"}`
+    );
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const signedCreate = await vm.signWriteEnvelope(
+      "m-01",
+      ActionCreateTaskGroup,
+      createPayload
+    );
+    const signedApprove = await vm.signWriteEnvelope(
+      "m-01",
+      ActionApproveTaskGroup,
+      approvePayload
+    );
+
+    const goPubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    for (const env of [signedCreate, signedApprove]) {
+      const { owner_sig, ...unsigned } = env;
+      const verified = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        goPubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(verified).toBe(true);
+    }
+  });
+
+  it("serializes TaskGroupSummary, BotSchemaResponse, and extended Task/Bot types cleanly", () => {
+    const group: TaskGroupSummary = {
+      id: "tg-123",
+      project_root: "/Users/dev/ACtrls",
+      project_name: "ACtrls",
+      title: "Issue #5 Rollout",
+      description: "Task groups & branch worktree",
+      status: "active",
+      derived_status: "running",
+      context: { base_branch: "dev" },
+      bot_limits: { "dev-bot": 2 },
+      counts: {
+        total: 4,
+        ready: 1,
+        running: 2,
+        completed: 1,
+      },
+      created_by: "owner",
+      created_at: 1796220300,
+      updated_at: 1796220310,
+    };
+
+    const detail: TaskGroupDetailResponse = {
+      machine_id: "m-01",
+      group,
+      tasks: [
+        {
+          id: "tsk-1",
+          root_id: "tsk-1",
+          hop_count: 0,
+          type: "dev.code",
+          title: "Step 1",
+          project_root: "/Users/dev/ACtrls",
+          group_id: "grp-topo-1",
+          task_group_id: "tg-123",
+          status: "ready",
+          waiting_reason: "lock:branch:feat/issue-5",
+          created_by: "owner",
+          created_at: 1796220305,
+          updated_at: 1796220305,
+        },
+      ],
+    };
+    const parsedDetail = JSON.parse(JSON.stringify(detail)) as TaskGroupDetailResponse;
+    expect(parsedDetail).toEqual(detail);
+    expect(parsedDetail.tasks[0]?.group_id).toBe("grp-topo-1");
+    expect(parsedDetail.tasks[0]?.task_group_id).toBe("tg-123");
+    expect(parsedDetail.tasks[0]?.waiting_reason).toBe("lock:branch:feat/issue-5");
+
+    const schema: BotSchemaResponse = {
+      version: "1",
+      workspace_modes: [
+        {
+          name: "branch_worktree",
+          description: "Shared branch worktree",
+          requires_git: true,
+          implicit_lock: "branch:{{field:branch}}",
+        },
+      ],
+      cli_permissions: [{ name: "full-access", description: "Full access" }],
+      lock_placeholders: [{ name: "{{field:<name>}}", description: "Task field value" }],
+      depends_modes: [{ name: "chain", description: "Wait for full downstream chain" }],
+      starter_packs: [
+        {
+          name: "feature-branch-flow",
+          description: "Feature branch flow",
+          requires_git: true,
+        },
+      ],
+    };
+    const parsedSchema = JSON.parse(JSON.stringify(schema)) as BotSchemaResponse;
+    expect(parsedSchema).toEqual(schema);
+
+    const bot: BotSummary = {
+      id: "dev-bot",
+      scope_root: "/Users/dev/ACtrls",
+      name: "Dev Bot",
+      enabled: true,
+      trust_status: "trusted",
+      config_hash: "sha256:abc",
+      accepts: ["dev.code"],
+      emits: ["code.review"],
+      group_id: "grp-topo-1",
+      runtime: { cli: "codex" },
+      workspace: {
+        mode: "branch_worktree",
+        branch_field: "branch",
+        create_from_field: "base_branch",
+      },
+      permissions: {
+        cli_permission: "full-access",
+        emit_tasks: true,
+        network: false,
+        notify_owner: true,
+        approval_on_start: false,
+        approval_on_complete: false,
+      },
+      locks: [{ key: "branch:{{field:branch}}", limit: 1 }],
+      max_concurrency: 2,
+      max_retries: 1,
+      max_hops: 5,
+      active_runs: 0,
+    };
+    const listReq: ListTasksRequest = { task_group_id: "tg-123" };
+    const createReq: CreateTaskRequest = {
+      type: "dev.code",
+      title: "Step 1",
+      task_group_id: "tg-123",
+    };
+    const initPack: InitBotPackRequest = { pack: "feature-branch-flow", auto_trust: true };
+
+    expect(JSON.parse(JSON.stringify(bot))).toEqual(bot);
+    expect(listReq.task_group_id).toBe("tg-123");
+    expect(createReq.task_group_id).toBe("tg-123");
+    expect(initPack.pack).toBe("feature-branch-flow");
   });
 });

@@ -532,6 +532,11 @@ func TestTaskHubActionClassification(t *testing.T) {
 		ActionArchiveTasks,
 		ActionSyncMachineSkills,
 		ActionUninstallMachineSkills,
+		ActionCreateTaskGroup,
+		ActionApproveTaskGroup,
+		ActionUpdateTaskGroup,
+		ActionCancelTaskGroup,
+		ActionArchiveTaskGroup,
 	}
 	for _, a := range writes {
 		if !IsControlWriteAction(a) {
@@ -546,6 +551,9 @@ func TestTaskHubActionClassification(t *testing.T) {
 		ActionGetBotMemory,
 		ActionGetTaskMetrics,
 		ActionGetMachineSkillsStatus,
+		ActionListTaskGroups,
+		ActionGetTaskGroupDetail,
+		ActionGetBotSchema,
 	}
 	for _, a := range reads {
 		if IsControlWriteAction(a) {
@@ -880,5 +888,187 @@ func TestNetworkAccelProtocolClassificationAndCanonicalization(t *testing.T) {
 	wantHub := `{"action":"set_hub_network_config","issued_at":1796220202,"machine_id":"hub","nonce":"nonce-net-hub-1","payload":{"mirror_url":"https://ghproxy.example.com/","mode":"mirror","preserve_proxy_credentials":true,"proxy_url":"socks5://127.0.0.1:1080"},"req_id":"req-net-hub-1"}`
 	if string(canonHub) != wantHub {
 		t.Fatalf("canonical set_hub_network_config mismatch:\ngot:  %s\nwant: %s", string(canonHub), wantHub)
+	}
+}
+
+func TestTaskGroupAndBotSchemaProtocolContracts(t *testing.T) {
+	if EventTaskGroupUpdated != "task_group.updated" {
+		t.Fatalf("EventTaskGroupUpdated = %q, want %q", EventTaskGroupUpdated, "task_group.updated")
+	}
+
+	// Verify canonical bytes for create_task_group and approve_task_group match TS parity vectors.
+	createReq := CreateTaskGroupRequest{
+		ProjectRoot: "/Users/dev/ACtrls",
+		Title:       "Issue #5 Rollout",
+		Description: "Task groups & branch worktree",
+		Context: map[string]any{
+			"issue":       5,
+			"base_branch": "dev",
+		},
+		BotLimits: map[string]int{
+			"dev-bot":    2,
+			"review-bot": 1,
+		},
+		Draft: true,
+	}
+	rawCreate, err := json.Marshal(createReq)
+	if err != nil {
+		t.Fatalf("marshal CreateTaskGroupRequest: %v", err)
+	}
+	canonCreate, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-tg-create",
+		MachineID: "m-01",
+		Action:    ActionCreateTaskGroup,
+		IssuedAt:  1796220300,
+		Nonce:     "nonce-tg-create",
+		Payload:   rawCreate,
+		OwnerSig:  "ignored-sig",
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(create_task_group): %v", err)
+	}
+	wantCreate := `{"action":"create_task_group","issued_at":1796220300,"machine_id":"m-01","nonce":"nonce-tg-create","payload":{"bot_limits":{"dev-bot":2,"review-bot":1},"context":{"base_branch":"dev","issue":5},"description":"Task groups & branch worktree","draft":true,"project_root":"/Users/dev/ACtrls","title":"Issue #5 Rollout"},"req_id":"req-tg-create"}`
+	if string(canonCreate) != wantCreate {
+		t.Fatalf("canonical create_task_group mismatch:\ngot:  %s\nwant: %s", string(canonCreate), wantCreate)
+	}
+
+	approveReq := ApproveTaskGroupRequest{
+		TaskGroupID: "tg-123",
+		Decision:    "approve",
+		BotLimits:   map[string]int{"dev-bot": 3},
+		Note:        "go ahead",
+	}
+	rawApprove, err := json.Marshal(approveReq)
+	if err != nil {
+		t.Fatalf("marshal ApproveTaskGroupRequest: %v", err)
+	}
+	canonApprove, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-tg-approve",
+		MachineID: "m-01",
+		Action:    ActionApproveTaskGroup,
+		IssuedAt:  1796220301,
+		Nonce:     "nonce-tg-approve",
+		Payload:   rawApprove,
+		OwnerSig:  "ignored-sig",
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(approve_task_group): %v", err)
+	}
+	wantApprove := `{"action":"approve_task_group","issued_at":1796220301,"machine_id":"m-01","nonce":"nonce-tg-approve","payload":{"bot_limits":{"dev-bot":3},"decision":"approve","note":"go ahead","task_group_id":"tg-123"},"req_id":"req-tg-approve"}`
+	if string(canonApprove) != wantApprove {
+		t.Fatalf("canonical approve_task_group mismatch:\ngot:  %s\nwant: %s", string(canonApprove), wantApprove)
+	}
+
+	// Verify TaskGroupSummary, TaskGroupDetailResponse, and extended TaskSummary/BotSummary round-trips.
+	group := TaskGroupSummary{
+		ID:            "tg-123",
+		ProjectRoot:   "/Users/dev/ACtrls",
+		ProjectName:   "ACtrls",
+		Title:         "Issue #5 Rollout",
+		Description:   "Task groups & branch worktree",
+		Status:        "active",
+		DerivedStatus: "running",
+		Context:       map[string]any{"base_branch": "dev"},
+		BotLimits:     map[string]int{"dev-bot": 2},
+		Counts: TaskGroupCounts{
+			Total:     4,
+			Ready:     1,
+			Running:   2,
+			Completed: 1,
+		},
+		CreatedBy: "owner",
+		CreatedAt: 1796220300,
+		UpdatedAt: 1796220310,
+	}
+	detail := TaskGroupDetailResponse{
+		MachineID: "m-01",
+		Group:     group,
+		Tasks: []TaskSummary{
+			{
+				ID:            "tsk-1",
+				RootID:        "tsk-1",
+				Type:          "dev.code",
+				Title:         "Step 1",
+				ProjectRoot:   "/Users/dev/ACtrls",
+				GroupID:       "grp-topo-1",
+				TaskGroupID:   "tg-123",
+				Status:        "ready",
+				WaitingReason: "lock:branch:feat/issue-5",
+				CreatedBy:     "owner",
+				CreatedAt:     1796220305,
+				UpdatedAt:     1796220305,
+			},
+		},
+	}
+	detailBytes, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal TaskGroupDetailResponse: %v", err)
+	}
+	var decodedDetail TaskGroupDetailResponse
+	if err := json.Unmarshal(detailBytes, &decodedDetail); err != nil {
+		t.Fatalf("unmarshal TaskGroupDetailResponse: %v", err)
+	}
+	if decodedDetail.Group.ID != "tg-123" || decodedDetail.Group.Counts.Total != 4 || decodedDetail.Group.Counts.Running != 2 {
+		t.Fatalf("unexpected decoded TaskGroupSummary: %+v", decodedDetail.Group)
+	}
+	if len(decodedDetail.Tasks) != 1 || decodedDetail.Tasks[0].GroupID != "grp-topo-1" || decodedDetail.Tasks[0].TaskGroupID != "tg-123" || decodedDetail.Tasks[0].WaitingReason != "lock:branch:feat/issue-5" {
+		t.Fatalf("unexpected decoded TaskSummary: %+v", decodedDetail.Tasks)
+	}
+
+	// Verify BotSchemaResponse round-trip.
+	schema := BotSchemaResponse{
+		Version: "1",
+		WorkspaceModes: []BotSchemaEntry{
+			{Name: "branch_worktree", Description: "Shared branch worktree", RequiresGit: true, ImplicitLock: "branch:{{field:branch}}"},
+		},
+		CLIPermissions: []BotSchemaEntry{
+			{Name: "full-access", Description: "Full access"},
+		},
+		LockPlaceholders: []BotSchemaEntry{
+			{Name: "{{field:<name>}}", Description: "Task field value"},
+		},
+		DependsModes: []BotSchemaEntry{
+			{Name: "chain", Description: "Wait for full downstream chain"},
+		},
+		StarterPacks: []BotSchemaEntry{
+			{Name: "feature-branch-flow", Description: "Feature branch flow", RequiresGit: true},
+		},
+	}
+	schemaBytes, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatalf("marshal BotSchemaResponse: %v", err)
+	}
+	var decodedSchema BotSchemaResponse
+	if err := json.Unmarshal(schemaBytes, &decodedSchema); err != nil {
+		t.Fatalf("unmarshal BotSchemaResponse: %v", err)
+	}
+	if decodedSchema.Version != "1" || len(decodedSchema.WorkspaceModes) != 1 || !decodedSchema.WorkspaceModes[0].RequiresGit || decodedSchema.WorkspaceModes[0].ImplicitLock != "branch:{{field:branch}}" {
+		t.Fatalf("unexpected decoded BotSchemaResponse: %+v", decodedSchema)
+	}
+
+	// Verify BotSummary with locks and branch_worktree workspace fields round-trips cleanly.
+	bot := BotSummary{
+		ID:      "dev-bot",
+		Name:    "Dev Bot",
+		Enabled: true,
+		Workspace: BotWorkspaceSummary{
+			Mode:            "branch_worktree",
+			BranchField:     "branch",
+			CreateFromField: "base_branch",
+		},
+		Locks: []ResourceLockSummary{
+			{Key: "branch:{{field:branch}}", Limit: 1},
+		},
+	}
+	botBytes, err := json.Marshal(bot)
+	if err != nil {
+		t.Fatalf("marshal BotSummary: %v", err)
+	}
+	var decodedBot BotSummary
+	if err := json.Unmarshal(botBytes, &decodedBot); err != nil {
+		t.Fatalf("unmarshal BotSummary: %v", err)
+	}
+	if decodedBot.Workspace.Mode != "branch_worktree" || decodedBot.Workspace.BranchField != "branch" || decodedBot.Workspace.CreateFromField != "base_branch" || len(decodedBot.Locks) != 1 || decodedBot.Locks[0].Key != "branch:{{field:branch}}" || decodedBot.Locks[0].Limit != 1 {
+		t.Fatalf("unexpected decoded BotSummary: %+v", decodedBot)
 	}
 }

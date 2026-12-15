@@ -1197,6 +1197,9 @@ func TestIsKnownActionIncludesTaskHubActions(t *testing.T) {
 		protocol.ActionGetBotMemory,
 		protocol.ActionGetTaskMetrics,
 		protocol.ActionGetMachineSkillsStatus,
+		protocol.ActionListTaskGroups,
+		protocol.ActionGetTaskGroupDetail,
+		protocol.ActionGetBotSchema,
 		protocol.ActionCreateTask,
 		protocol.ActionCancelTask,
 		protocol.ActionRetryTask,
@@ -1210,6 +1213,11 @@ func TestIsKnownActionIncludesTaskHubActions(t *testing.T) {
 		protocol.ActionArchiveTasks,
 		protocol.ActionSyncMachineSkills,
 		protocol.ActionUninstallMachineSkills,
+		protocol.ActionCreateTaskGroup,
+		protocol.ActionApproveTaskGroup,
+		protocol.ActionUpdateTaskGroup,
+		protocol.ActionCancelTaskGroup,
+		protocol.ActionArchiveTaskGroup,
 		protocol.ActionSelfUpdate,
 	}
 	for _, a := range actions {

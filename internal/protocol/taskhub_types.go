@@ -23,10 +23,17 @@ type BotRuntimeSummary struct {
 	TimeoutSec int    `json:"timeout_sec,omitempty"`
 }
 
+type ResourceLockSummary struct {
+	Key   string `json:"key"`
+	Limit int    `json:"limit"`
+}
+
 type BotWorkspaceSummary struct {
-	Mode        string   `json:"mode"` // none | readonly | inherit_worktree | worktree | direct
-	SharedPaths []string `json:"shared_paths,omitempty"`
-	RetainHours int      `json:"retain_hours,omitempty"`
+	Mode            string   `json:"mode"` // none | readonly | inherit_worktree | worktree | branch_worktree | direct
+	BranchField     string   `json:"branch_field,omitempty"`
+	CreateFromField string   `json:"create_from_field,omitempty"`
+	SharedPaths     []string `json:"shared_paths,omitempty"`
+	RetainHours     int      `json:"retain_hours,omitempty"`
 }
 
 type BotPermissionsSummary struct {
@@ -63,6 +70,7 @@ type BotSummary struct {
 	Runtime         BotRuntimeSummary     `json:"runtime"`
 	Workspace       BotWorkspaceSummary   `json:"workspace"`
 	Permissions     BotPermissionsSummary `json:"permissions"`
+	Locks           []ResourceLockSummary `json:"locks,omitempty"`
 	GateCommands    []string              `json:"gate_commands,omitempty"`
 	Triggers        []BotCronSummary      `json:"triggers,omitempty"`
 	MaxConcurrency  int                   `json:"max_concurrency"`
@@ -131,10 +139,12 @@ type TaskSummary struct {
 	ProjectRoot     string               `json:"project_root"`
 	ProjectName     string               `json:"project_name,omitempty"`
 	GroupID         string               `json:"group_id,omitempty"`
+	TaskGroupID     string               `json:"task_group_id,omitempty"`
 	TargetBotID     string               `json:"target_bot_id,omitempty"`
 	AssignedBotID   string               `json:"assigned_bot_id,omitempty"`
 	AssignedCLI     string               `json:"assigned_cli,omitempty"`
 	Status          string               `json:"status"`
+	WaitingReason   string               `json:"waiting_reason,omitempty"`
 	ActiveRunID     string               `json:"active_run_id,omitempty"`
 	ActiveSessionID string               `json:"active_session_id,omitempty"`
 	BranchName      string               `json:"branch_name,omitempty"`
@@ -195,6 +205,7 @@ type ListTasksRequest struct {
 	Scope           string `json:"scope,omitempty"` // all | global | project
 	ProjectRoot     string `json:"project_root,omitempty"`
 	GroupID         string `json:"group_id,omitempty"`
+	TaskGroupID     string `json:"task_group_id,omitempty"`
 	BotID           string `json:"bot_id,omitempty"`
 	Status          string `json:"status,omitempty"`
 	RootID          string `json:"root_id,omitempty"`
@@ -228,6 +239,7 @@ type CreateTaskRequest struct {
 	Type            string               `json:"type"`
 	Title           string               `json:"title"`
 	ProjectRoot     string               `json:"project_root,omitempty"`
+	TaskGroupID     string               `json:"task_group_id,omitempty"`
 	TargetBotID     string               `json:"target_bot_id,omitempty"`
 	Fields          map[string]any       `json:"fields,omitempty"`
 	BodyMD          string               `json:"body_md,omitempty"`
@@ -272,7 +284,7 @@ type SetBotEnabledRequest struct {
 
 type InitBotPackRequest struct {
 	ScopeRoot string `json:"scope_root,omitempty"`
-	Pack      string `json:"pack"` // solo | dev-pr-flow | cron-ops | pr-ci-hardened
+	Pack      string `json:"pack"` // solo | dev-pr-flow | cron-ops | pr-ci-hardened | feature-branch-flow
 	AutoTrust bool   `json:"auto_trust,omitempty"`
 }
 
@@ -379,4 +391,106 @@ type TaskChainCompletedEvent struct {
 	Status      string `json:"status"` // completed | failed
 	TaskCount   int    `json:"task_count"`
 	Notify      bool   `json:"notify,omitempty"`
+}
+
+// ---- Lightweight Task Groups & Bot Capability Schema ----
+
+type TaskGroupCounts struct {
+	Total           int `json:"total"`
+	Staged          int `json:"staged,omitempty"`
+	PendingApproval int `json:"pending_approval,omitempty"`
+	Ready           int `json:"ready,omitempty"`
+	Running         int `json:"running,omitempty"`
+	GateChecking    int `json:"gate_checking,omitempty"`
+	NeedsYou        int `json:"needs_you,omitempty"`
+	Completed       int `json:"completed,omitempty"`
+	Failed          int `json:"failed,omitempty"`
+	Cancelled       int `json:"cancelled,omitempty"`
+}
+
+type TaskGroupSummary struct {
+	ID            string          `json:"id"`
+	ProjectRoot   string          `json:"project_root"`
+	ProjectName   string          `json:"project_name,omitempty"`
+	Title         string          `json:"title"`
+	Description   string          `json:"description,omitempty"`
+	Status        string          `json:"status"` // draft | pending_approval | active | paused | archived
+	DerivedStatus string          `json:"derived_status,omitempty"`
+	Context       map[string]any  `json:"context,omitempty"`
+	BotLimits     map[string]int  `json:"bot_limits,omitempty"`
+	Counts        TaskGroupCounts `json:"counts"`
+	CreatedBy     string          `json:"created_by"`
+	CreatedAt     int64           `json:"created_at"`
+	UpdatedAt     int64           `json:"updated_at"`
+}
+
+type ListTaskGroupsRequest struct {
+	Scope           string `json:"scope,omitempty"` // all | global | project
+	ProjectRoot     string `json:"project_root,omitempty"`
+	Status          string `json:"status,omitempty"`
+	IncludeArchived bool   `json:"include_archived,omitempty"`
+}
+
+type ListTaskGroupsResponse struct {
+	MachineID string             `json:"machine_id"`
+	Groups    []TaskGroupSummary `json:"groups"`
+}
+
+type GetTaskGroupDetailRequest struct {
+	TaskGroupID string `json:"task_group_id"`
+}
+
+type TaskGroupDetailResponse struct {
+	MachineID string           `json:"machine_id"`
+	Group     TaskGroupSummary `json:"group"`
+	Tasks     []TaskSummary    `json:"tasks"`
+}
+
+type CreateTaskGroupRequest struct {
+	ProjectRoot string         `json:"project_root,omitempty"`
+	Title       string         `json:"title"`
+	Description string         `json:"description,omitempty"`
+	Context     map[string]any `json:"context,omitempty"`
+	BotLimits   map[string]int `json:"bot_limits,omitempty"`
+	Draft       bool           `json:"draft,omitempty"`
+}
+
+type ApproveTaskGroupRequest struct {
+	TaskGroupID string         `json:"task_group_id"`
+	Decision    string         `json:"decision"` // approve | cancel
+	BotLimits   map[string]int `json:"bot_limits,omitempty"`
+	Note        string         `json:"note,omitempty"`
+}
+
+type UpdateTaskGroupRequest struct {
+	TaskGroupID string         `json:"task_group_id"`
+	Status      string         `json:"status,omitempty"` // active | paused
+	Title       string         `json:"title,omitempty"`
+	Description string         `json:"description,omitempty"`
+	BotLimits   map[string]int `json:"bot_limits,omitempty"`
+}
+
+type CancelTaskGroupRequest struct {
+	TaskGroupID string `json:"task_group_id"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+type ArchiveTaskGroupRequest struct {
+	TaskGroupID string `json:"task_group_id"`
+}
+
+type BotSchemaEntry struct {
+	Name         string `json:"name"`
+	Description  string `json:"description"`
+	RequiresGit  bool   `json:"requires_git,omitempty"`
+	ImplicitLock string `json:"implicit_lock,omitempty"`
+}
+
+type BotSchemaResponse struct {
+	Version          string           `json:"version"`
+	WorkspaceModes   []BotSchemaEntry `json:"workspace_modes"`
+	CLIPermissions   []BotSchemaEntry `json:"cli_permissions"`
+	LockPlaceholders []BotSchemaEntry `json:"lock_placeholders"`
+	DependsModes     []BotSchemaEntry `json:"depends_modes"`
+	StarterPacks     []BotSchemaEntry `json:"starter_packs"`
 }
