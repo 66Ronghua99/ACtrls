@@ -342,6 +342,13 @@ func (m *Manager) brokerSocketPathLocked() string {
 	return sockPath
 }
 
+func (m *Manager) isStopping() bool {
+	m.mu.Lock()
+	stopping := m.stopping
+	m.mu.Unlock()
+	return stopping
+}
+
 func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 	return broker.ClientHandlers{
 		ManualAck: true,
@@ -379,9 +386,11 @@ func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 			}
 			conn := m.brokerConns[procID]
 			m.brokerMu.Unlock()
-			if conn != nil && conn.InjectIncomingLineWithSeq(seq, lineCopy) {
-				if bc := conn.BrokerClient(); bc != nil {
-					bc.RecordAck(procID, seq)
+			if conn != nil && !m.isStopping() && conn.InjectIncomingLineWithSeq(seq, lineCopy) {
+				if !m.isStopping() {
+					if bc := conn.BrokerClient(); bc != nil {
+						bc.RecordAck(procID, seq)
+					}
 				}
 			}
 		},
@@ -608,8 +617,19 @@ func (m *Manager) AttachExisting(ctx context.Context) error {
 
 	now := m.now()
 	aborted := false
+	var insertedSessions []*managedSession
 	for agentType, d := range drivers {
 		if aborted {
+			break
+		}
+		m.mu.Lock()
+		stopping = m.stopping
+		m.mu.Unlock()
+		m.brokerMu.Lock()
+		genValid := m.brokerClientGen == gen
+		m.brokerMu.Unlock()
+		if stopping || !genValid {
+			aborted = true
 			break
 		}
 		bad, ok := d.(BrokerAttachableDriver)
@@ -622,6 +642,13 @@ func (m *Manager) AttachExisting(ctx context.Context) error {
 			sid := strings.TrimSpace(rs.SessionID)
 			if sid == "" {
 				continue
+			}
+			m.brokerMu.Lock()
+			genValid = m.brokerClientGen == gen
+			m.brokerMu.Unlock()
+			if !genValid {
+				aborted = true
+				break
 			}
 			key := SessionKey{AgentType: agentType, SessionID: sid}
 			cfg := m.normalizeSessionConfig(agentType, rs.Config, policy)
@@ -636,13 +663,7 @@ func (m *Manager) AttachExisting(ctx context.Context) error {
 					UpdatedAt: now.Unix(),
 				}
 			}
-			m.mu.Lock()
-			if m.stopping {
-				m.mu.Unlock()
-				aborted = true
-				break
-			}
-			m.sessions[key] = &managedSession{
+			ms := &managedSession{
 				key:             key,
 				projectPath:     rs.ProjectPath,
 				appDataDir:      rs.AppDataDir,
@@ -656,6 +677,14 @@ func (m *Manager) AttachExisting(ctx context.Context) error {
 				resolving:       make(map[string]bool),
 				lastActiveAt:    now,
 			}
+			m.mu.Lock()
+			if m.stopping {
+				m.mu.Unlock()
+				aborted = true
+				break
+			}
+			m.sessions[key] = ms
+			insertedSessions = append(insertedSessions, ms)
 			m.mu.Unlock()
 		}
 	}
@@ -678,8 +707,29 @@ func (m *Manager) AttachExisting(ctx context.Context) error {
 			}
 		}
 		m.brokerMu.Unlock()
-		for _, conn := range orphanConns {
-			conn.Detach()
+
+		m.mu.Lock()
+		stopping = stopping || m.stopping
+		for _, ms := range insertedSessions {
+			if cur, ok := m.sessions[ms.key]; ok && cur == ms {
+				if cur.streamTimer != nil {
+					cur.streamTimer.Stop()
+					cur.streamTimer = nil
+				}
+				delete(m.sessions, ms.key)
+			}
+		}
+		m.mu.Unlock()
+
+		if stopping {
+			for _, conn := range orphanConns {
+				conn.Detach()
+			}
+		} else {
+			disconnectErr := fmt.Errorf("runtime broker disconnected during attach")
+			for _, conn := range orphanConns {
+				conn.TriggerRemoteExit(disconnectErr)
+			}
 		}
 		_ = client.Close()
 		return fmt.Errorf("runtime broker disconnected during attach")
@@ -724,6 +774,9 @@ func (m *Manager) ReplayBuffered(ctx context.Context) {
 		m.mu.Unlock()
 
 		for _, d := range drivers {
+			if m.isStopping() {
+				return
+			}
 			if bad, ok := d.(BrokerAttachableDriver); ok {
 				_ = bad.ReplayFromBroker(ctx, client)
 			}
@@ -732,7 +785,13 @@ func (m *Manager) ReplayBuffered(ctx context.Context) {
 
 	// Drain any live events that arrived while held, preserving strict FIFO order per procID.
 	for _, procID := range heldProcs {
+		if m.isStopping() {
+			return
+		}
 		for {
+			if m.isStopping() {
+				return
+			}
 			m.brokerMu.Lock()
 			queued := m.brokerQueuedByProc[procID]
 			if len(queued) == 0 {
@@ -745,12 +804,15 @@ func (m *Manager) ReplayBuffered(ctx context.Context) {
 			m.brokerMu.Unlock()
 
 			for _, ev := range queued {
+				if m.isStopping() {
+					return
+				}
 				m.dispatchQueuedBrokerEvent(ev)
 			}
 		}
 	}
 
-	if m.callbacks.OnSessionUpdated != nil {
+	if !m.isStopping() && m.callbacks.OnSessionUpdated != nil {
 		m.mu.Lock()
 		keys := make([]SessionKey, 0, len(m.sessions))
 		for k := range m.sessions {
@@ -775,9 +837,11 @@ func (m *Manager) dispatchQueuedBrokerEvent(ev queuedBrokerEvent) {
 	}
 	switch ev.kind {
 	case brokerEvStdout:
-		if conn.InjectIncomingLineWithSeq(ev.seq, ev.line) {
-			if bc := conn.BrokerClient(); bc != nil {
-				bc.RecordAck(ev.procID, ev.seq)
+		if !m.isStopping() && conn.InjectIncomingLineWithSeq(ev.seq, ev.line) {
+			if !m.isStopping() {
+				if bc := conn.BrokerClient(); bc != nil {
+					bc.RecordAck(ev.procID, ev.seq)
+				}
 			}
 		}
 	case brokerEvStderr:

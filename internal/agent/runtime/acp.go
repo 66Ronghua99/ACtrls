@@ -1827,6 +1827,9 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 
 	var firstErr error
 	for _, snap := range procs {
+		if d.isDetached() {
+			break
+		}
 		dirKey := strings.TrimSpace(snap.AppDataDir)
 		if dirKey != "" {
 			dirKey = filepath.Clean(dirKey)
@@ -1837,7 +1840,7 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 			conn = entry.conn
 		}
 		d.mu.Unlock()
-		if conn == nil {
+		if conn == nil || conn.IsDetached() || d.isDetached() || conn.isDone() {
 			continue
 		}
 
@@ -1848,6 +1851,9 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 			}
 			continue
 		}
+		if conn.IsDetached() || d.isDetached() || conn.isDone() {
+			break
+		}
 
 		pendingReqIDs := make(map[string]struct{}, len(res.PendingServerRequests))
 		for _, req := range res.PendingServerRequests {
@@ -1857,21 +1863,32 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 		}
 
 		seenReqIDs := make(map[string]struct{})
-		var maxSeq uint64
+		var ackedSeq uint64
 		for _, f := range res.Frames {
-			if f.Seq > maxSeq {
-				maxSeq = f.Seq
+			if conn.IsDetached() || d.isDetached() || conn.isDone() {
+				break
 			}
 			if key := serverRequestIDKeyFromLine(f.Line); key != "" {
 				if _, stillPending := pendingReqIDs[key]; !stillPending {
-					conn.noteSeq(f.Seq)
+					if !conn.IsDetached() && !d.isDetached() && !conn.isDone() && conn.noteSeq(f.Seq) {
+						if f.Seq > ackedSeq {
+							ackedSeq = f.Seq
+						}
+					}
 					continue
 				}
 				seenReqIDs[key] = struct{}{}
 			}
-			conn.InjectIncomingLineWithSeq(f.Seq, f.Line)
+			if conn.InjectIncomingLineWithSeq(f.Seq, f.Line) && !conn.IsDetached() && !d.isDetached() && !conn.isDone() {
+				if f.Seq > ackedSeq {
+					ackedSeq = f.Seq
+				}
+			}
 		}
 		for _, req := range res.PendingServerRequests {
+			if conn.IsDetached() || d.isDetached() || conn.isDone() {
+				break
+			}
 			key := canonicalJSONID(req.RawID)
 			if key != "" {
 				if _, seen := seenReqIDs[key]; seen {
@@ -1883,13 +1900,16 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 				conn.InjectIncomingLine(rawLine)
 			}
 		}
-		if maxSeq > 0 {
-			_ = client.Ack(snap.ProcID, maxSeq)
+		if ackedSeq > 0 && !conn.IsDetached() && !d.isDetached() && !conn.isDone() {
+			_ = client.Ack(snap.ProcID, ackedSeq)
 		}
 	}
 
-	if cb.OnProcessExited != nil {
+	if !d.isDetached() && cb.OnProcessExited != nil {
 		for _, ts := range tombstones {
+			if d.isDetached() {
+				break
+			}
 			if len(ts.SessionIDs) == 0 {
 				continue
 			}
@@ -1913,6 +1933,9 @@ func (d *ACPDriver) Detach() {
 	var conns []*jsonrpcConn
 	for _, entry := range d.conns {
 		if entry != nil && entry.conn != nil {
+			if entry.conn.IsBrokerBacked() {
+				entry.conn.detached.Store(true)
+			}
 			conns = append(conns, entry.conn)
 		}
 	}

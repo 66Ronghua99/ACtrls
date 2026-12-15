@@ -2217,6 +2217,580 @@ func TestBrokerAttachExistingPublishesClientAtomicallyAndGuardsStopping(t *testi
 			t.Fatalf("expected brokerClient==nil and brokerDialHolding==false after aborted attach, got client=%v holding=%v", client != nil, holding)
 		}
 	})
+
+	t.Run("broker_disconnect_after_register_before_session_insert_leaves_no_zombies", func(t *testing.T) {
+		env := startBrokerTestEnv(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		mgr1 := env.newManager(ManagerCallbacks{})
+		sid, _, rpcErr := mgr1.OpenNewEmptySession(ctx, "agy", env.projDir, ConfigPatch{})
+		if rpcErr != nil {
+			t.Fatalf("OpenNewEmptySession: %v", rpcErr)
+		}
+		mgr1.Detach()
+
+		acpDrv := NewACPDriver(ACPDriverOptions{
+			AgentType:      "agy",
+			DefaultBinary:  env.acpBin,
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+		var mgr2 *Manager
+		hookDrv := &hookAttachDriver{
+			Driver:                 acpDrv,
+			BrokerAttachableDriver: acpDrv,
+			afterAttach: func() {
+				mgr2.brokerMu.Lock()
+				genBefore := mgr2.brokerClientGen
+				mgr2.brokerMu.Unlock()
+
+				// Disconnect broker AFTER AttachFromBroker registered conn in m.brokerConns
+				// and BEFORE AttachExisting inserts m.sessions[key].
+				env.cancelSrv()
+				select {
+				case <-env.srvDone:
+				case <-time.After(5 * time.Second):
+					t.Errorf("broker server did not shut down")
+					return
+				}
+				waitCondition(t, 5*time.Second, func() bool {
+					mgr2.brokerMu.Lock()
+					changed := mgr2.brokerClientGen != genBefore
+					mgr2.brokerMu.Unlock()
+					return changed
+				}, "OnDisconnected to invalidate brokerClientGen")
+			},
+		}
+		mgr2 = NewManager(env.cfg, nil, []Driver{hookDrv}, ManagerCallbacks{})
+		mgr2.SetBrokerConfig(broker.SpawnOptions{
+			ConfigDir:  env.cfgDir,
+			SocketPath: env.sockPath,
+			LockPath:   env.lockPath,
+		})
+		defer mgr2.Shutdown(context.Background())
+
+		if err := mgr2.AttachExisting(ctx); err == nil {
+			t.Fatalf("expected AttachExisting to fail after mid-attach broker disconnect")
+		}
+		if mgr2.HasLiveSession("agy", sid) {
+			t.Fatalf("expected zero zombie m.sessions for %s after mid-attach disconnect", sid)
+		}
+		waitCondition(t, 5*time.Second, func() bool {
+			acpDrv.mu.Lock()
+			connsLen := len(acpDrv.conns)
+			sessLen := len(acpDrv.sessions)
+			acpDrv.mu.Unlock()
+			return connsLen == 0 && sessLen == 0
+		}, "ACPDriver conns and sessions cleaned up after mid-attach disconnect")
+
+		mgr2.mu.Lock()
+		mgrSessLen := len(mgr2.sessions)
+		mgr2.mu.Unlock()
+		mgr2.brokerMu.Lock()
+		bClient := mgr2.brokerClient
+		bConnsLen := len(mgr2.brokerConns)
+		bHolding := mgr2.brokerDialHolding
+		mgr2.brokerMu.Unlock()
+		if mgrSessLen != 0 || bClient != nil || bConnsLen != 0 || bHolding {
+			t.Fatalf("unexpected residual manager state: sessions=%d client=%v brokerConns=%d holding=%v",
+				mgrSessLen, bClient != nil, bConnsLen, bHolding)
+		}
+	})
+
+	t.Run("broker_disconnect_before_register_triggers_remote_exit_on_orphan_conns", func(t *testing.T) {
+		for _, target := range []string{"acp", "codex"} {
+			t.Run(target, func(t *testing.T) {
+				env := startBrokerTestEnv(t)
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+
+				mgr1 := env.newManager(ManagerCallbacks{})
+				var agentType, sessID string
+				if target == "acp" {
+					agentType = "agy"
+					release := filepath.Join(env.projDir, "orphan-release.flag")
+					done := filepath.Join(env.projDir, "orphan-done.flag")
+					sid, _, rpcErr := mgr1.OpenNewEmptySession(ctx, "agy", env.projDir, ConfigPatch{})
+					if rpcErr != nil {
+						t.Fatalf("OpenNewEmptySession agy: %v", rpcErr)
+					}
+					if rpcErr := mgr1.SendPrompt(ctx, "agy", sid, env.projDir, PromptInput{
+						Text: "wait:" + release + "|" + done,
+					}, ConfigPatch{}); rpcErr != nil {
+						t.Fatalf("SendPrompt agy: %v", rpcErr)
+					}
+					waitCondition(t, 5*time.Second, func() bool {
+						st, _ := mgr1.GetSessionLiveState(ctx, "agy", sid, env.projDir, false)
+						return st != nil && strings.Contains(st.StreamingMarkdown, "part1-")
+					}, "agy part1- before detach")
+					sessID = sid
+				} else {
+					agentType = "codex"
+					tid, _, rpcErr := mgr1.OpenNewEmptySession(ctx, "codex", env.projDir, ConfigPatch{})
+					if rpcErr != nil {
+						t.Fatalf("OpenNewEmptySession codex: %v", rpcErr)
+					}
+					sessID = tid
+				}
+				mgr1.Detach()
+
+				var acpDrv *ACPDriver
+				var codexDrv *CodexDriver
+				var baseDrv Driver
+				var badDrv BrokerAttachableDriver
+				if target == "acp" {
+					acpDrv = NewACPDriver(ACPDriverOptions{
+						AgentType:      "agy",
+						DefaultBinary:  env.acpBin,
+						InitTimeout:    5 * time.Second,
+						RequestTimeout: 5 * time.Second,
+					})
+					baseDrv, badDrv = acpDrv, acpDrv
+				} else {
+					codexDrv = NewCodexDriver(CodexDriverOptions{
+						DefaultBinary:  env.codexBin,
+						InitTimeout:    5 * time.Second,
+						RequestTimeout: 5 * time.Second,
+					})
+					baseDrv, badDrv = codexDrv, codexDrv
+				}
+
+				var mgr2 *Manager
+				hook := &hookAttachDriver{
+					Driver:                 baseDrv,
+					BrokerAttachableDriver: badDrv,
+					beforeAttach: func() {
+						mgr2.brokerMu.Lock()
+						genBefore := mgr2.brokerClientGen
+						mgr2.brokerMu.Unlock()
+
+						// Disconnect BEFORE AttachFromBroker registers conn in m.brokerConns so
+						// OnDisconnected misses it and AttachExisting catches it in orphanConns.
+						env.cancelSrv()
+						select {
+						case <-env.srvDone:
+						case <-time.After(5 * time.Second):
+							t.Errorf("broker server did not shut down")
+							return
+						}
+						waitCondition(t, 5*time.Second, func() bool {
+							mgr2.brokerMu.Lock()
+							changed := mgr2.brokerClientGen != genBefore
+							mgr2.brokerMu.Unlock()
+							return changed
+						}, "OnDisconnected to run before registerFn")
+					},
+				}
+				mgr2 = NewManager(env.cfg, nil, []Driver{hook}, ManagerCallbacks{})
+				mgr2.SetBrokerConfig(broker.SpawnOptions{
+					ConfigDir:  env.cfgDir,
+					SocketPath: env.sockPath,
+					LockPath:   env.lockPath,
+				})
+				defer mgr2.Shutdown(context.Background())
+
+				if err := mgr2.AttachExisting(ctx); err == nil {
+					t.Fatalf("expected AttachExisting to fail when broker disconnected before registerFn")
+				}
+				if mgr2.HasLiveSession(agentType, sessID) {
+					t.Fatalf("expected zero zombie m.sessions for %s/%s after orphanConn TriggerRemoteExit", agentType, sessID)
+				}
+
+				if acpDrv != nil {
+					acpDrv.mu.Lock()
+					acpConns, acpSess, acpPend := len(acpDrv.conns), len(acpDrv.sessions), len(acpDrv.pending)
+					acpDrv.mu.Unlock()
+					if acpConns != 0 || acpSess != 0 || acpPend != 0 {
+						t.Fatalf("expected ACPDriver clean after orphanConn TriggerRemoteExit, got conns=%d sessions=%d pending=%d",
+							acpConns, acpSess, acpPend)
+					}
+				}
+				if codexDrv != nil {
+					codexDrv.mu.Lock()
+					codexConnNil := codexDrv.conn == nil
+					codexThreads, codexPend := len(codexDrv.threads), len(codexDrv.pending)
+					codexDrv.mu.Unlock()
+					if !codexConnNil || codexThreads != 0 || codexPend != 0 {
+						t.Fatalf("expected CodexDriver clean after orphanConn TriggerRemoteExit, got connNil=%v threads=%d pending=%d",
+							codexConnNil, codexThreads, codexPend)
+					}
+				}
+
+				mgr2.mu.Lock()
+				mgrSessLen := len(mgr2.sessions)
+				mgr2.mu.Unlock()
+				mgr2.brokerMu.Lock()
+				bClient := mgr2.brokerClient
+				bConnsLen := len(mgr2.brokerConns)
+				bHolding := mgr2.brokerDialHolding
+				mgr2.brokerMu.Unlock()
+				if mgrSessLen != 0 || bClient != nil || bConnsLen != 0 || bHolding {
+					t.Fatalf("unexpected residual manager state: sessions=%d client=%v brokerConns=%d holding=%v",
+						mgrSessLen, bClient != nil, bConnsLen, bHolding)
+				}
+			})
+		}
+	})
+
+	t.Run("broker_disconnect_after_first_driver_rolls_back_inserted_sessions", func(t *testing.T) {
+		env := startBrokerTestEnv(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		mgr1 := env.newManager(ManagerCallbacks{})
+		sid, _, rpcErr := mgr1.OpenNewEmptySession(ctx, "agy", env.projDir, ConfigPatch{})
+		if rpcErr != nil {
+			t.Fatalf("OpenNewEmptySession agy: %v", rpcErr)
+		}
+		tid, _, rpcErr := mgr1.OpenNewEmptySession(ctx, "codex", env.projDir, ConfigPatch{})
+		if rpcErr != nil {
+			t.Fatalf("OpenNewEmptySession codex: %v", rpcErr)
+		}
+		mgr1.Detach()
+
+		acpDrv := NewACPDriver(ACPDriverOptions{
+			AgentType:      "agy",
+			DefaultBinary:  env.acpBin,
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+		codexDrv := NewCodexDriver(CodexDriverOptions{
+			DefaultBinary:  env.codexBin,
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+
+		var mgr2 *Manager
+		var callCount atomic.Int32
+		disconnectOnSecond := func() {
+			if callCount.Add(1) != 2 {
+				return
+			}
+			// At this point driver #1 has already attached AND inserted its session into m.sessions.
+			mgr2.brokerMu.Lock()
+			genBefore := mgr2.brokerClientGen
+			mgr2.brokerMu.Unlock()
+
+			env.cancelSrv()
+			select {
+			case <-env.srvDone:
+			case <-time.After(5 * time.Second):
+				t.Errorf("broker server did not shut down")
+				return
+			}
+			waitCondition(t, 5*time.Second, func() bool {
+				mgr2.brokerMu.Lock()
+				changed := mgr2.brokerClientGen != genBefore
+				mgr2.brokerMu.Unlock()
+				return changed
+			}, "OnDisconnected during second driver attach")
+		}
+
+		acpHook := &hookAttachDriver{Driver: acpDrv, BrokerAttachableDriver: acpDrv, beforeAttach: disconnectOnSecond}
+		codexHook := &hookAttachDriver{Driver: codexDrv, BrokerAttachableDriver: codexDrv, beforeAttach: disconnectOnSecond}
+		mgr2 = NewManager(env.cfg, nil, []Driver{acpHook, codexHook}, ManagerCallbacks{})
+		mgr2.SetBrokerConfig(broker.SpawnOptions{
+			ConfigDir:  env.cfgDir,
+			SocketPath: env.sockPath,
+			LockPath:   env.lockPath,
+		})
+		defer mgr2.Shutdown(context.Background())
+
+		if err := mgr2.AttachExisting(ctx); err == nil {
+			t.Fatalf("expected AttachExisting to fail when broker disconnected during second driver")
+		}
+		if mgr2.HasLiveSession("agy", sid) || mgr2.HasLiveSession("codex", tid) {
+			t.Fatalf("expected rolled-back m.sessions after mid-attach disconnect (agy=%v codex=%v)",
+				mgr2.HasLiveSession("agy", sid), mgr2.HasLiveSession("codex", tid))
+		}
+		waitCondition(t, 5*time.Second, func() bool {
+			acpDrv.mu.Lock()
+			acpEmpty := len(acpDrv.conns) == 0 && len(acpDrv.sessions) == 0
+			acpDrv.mu.Unlock()
+			codexDrv.mu.Lock()
+			codexEmpty := codexDrv.conn == nil && len(codexDrv.threads) == 0
+			codexDrv.mu.Unlock()
+			return acpEmpty && codexEmpty
+		}, "both drivers cleaned up after mid-attach disconnect")
+	})
+}
+
+type hookAttachDriver struct {
+	Driver
+	BrokerAttachableDriver
+	beforeAttach func()
+	afterAttach  func()
+}
+
+func (h *hookAttachDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession {
+	if h.beforeAttach != nil {
+		h.beforeAttach()
+	}
+	res := h.BrokerAttachableDriver.AttachFromBroker(client, procs, tombstones)
+	if h.afterAttach != nil {
+		h.afterAttach()
+	}
+	return res
+}
+
+func TestBrokerReplayFromBrokerDetachDoesNotAckUndispatchedFrames(t *testing.T) {
+	t.Run("acp", func(t *testing.T) {
+		env := startBrokerTestEnv(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		release := filepath.Join(env.projDir, "acp-replay-detach-release.flag")
+		done := filepath.Join(env.projDir, "acp-replay-detach-done.flag")
+
+		mgr1 := env.newManager(ManagerCallbacks{})
+		sid, _, rpcErr := mgr1.OpenNewEmptySession(ctx, "agy", env.projDir, ConfigPatch{})
+		if rpcErr != nil {
+			t.Fatalf("OpenNewEmptySession: %v", rpcErr)
+		}
+		if rpcErr := mgr1.SendPrompt(ctx, "agy", sid, env.projDir, PromptInput{
+			Text: "wait:" + release + "|" + done,
+		}, ConfigPatch{}); rpcErr != nil {
+			t.Fatalf("SendPrompt: %v", rpcErr)
+		}
+		waitCondition(t, 5*time.Second, func() bool {
+			st, _ := mgr1.GetSessionLiveState(ctx, "agy", sid, env.projDir, false)
+			return st != nil && strings.Contains(st.StreamingMarkdown, "part1-")
+		}, "acp part1- before detach")
+
+		mgr1.Detach()
+
+		// Complete turn while disconnected so part2 + critical session/prompt response sit in broker buffer.
+		if err := os.WriteFile(release, []byte("go"), 0o600); err != nil {
+			t.Fatalf("write release: %v", err)
+		}
+		waitFileExists(t, done, 5*time.Second)
+
+		// mgr2 attaches, then simulates rapid second restart calling acpDrv.Detach() mid-ReplayFromBroker
+		// BEFORE mgr2.brokerClient.Close() closes the UDS socket.
+		acpDrv2 := NewACPDriver(ACPDriverOptions{
+			AgentType:      "agy",
+			DefaultBinary:  env.acpBin,
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+		mgr2 := NewManager(env.cfg, nil, []Driver{acpDrv2}, ManagerCallbacks{})
+		mgr2.SetBrokerConfig(broker.SpawnOptions{
+			ConfigDir:  env.cfgDir,
+			SocketPath: env.sockPath,
+			LockPath:   env.lockPath,
+		})
+		if err := mgr2.AttachExisting(ctx); err != nil {
+			t.Fatalf("mgr2.AttachExisting: %v", err)
+		}
+
+		var detachTriggered atomic.Bool
+		acpDrv2.mu.Lock()
+		origDelta := acpDrv2.cb.OnContentDelta
+		acpDrv2.cb.OnContentDelta = func(key SessionKey, turnID, delta string) {
+			if strings.Contains(delta, "part2") && detachTriggered.CompareAndSwap(false, true) {
+				// Detach driver & conn while mgr2.brokerClient is STILL OPEN!
+				// ReplayFromBroker must stop iterating and must NOT send client.Ack.
+				acpDrv2.Detach()
+				return
+			}
+			if origDelta != nil {
+				origDelta(key, turnID, delta)
+			}
+		}
+		acpDrv2.mu.Unlock()
+
+		mgr2.ReplayBuffered(ctx)
+		if !detachTriggered.Load() {
+			t.Fatalf("expected part2 replay callback to trigger mid-replay Detach")
+		}
+		mgr2.Detach()
+
+		// mgr3 attaches and replays: both part2 and critical session/prompt completion MUST survive un-acked!
+		turnDone := make(chan string, 2)
+		var streamMu sync.Mutex
+		var streamed strings.Builder
+		mgr3 := env.newManager(ManagerCallbacks{
+			OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+				if ev.SessionID == sid && ev.StreamingMarkdown != "" {
+					streamMu.Lock()
+					streamed.WriteString(ev.StreamingMarkdown)
+					streamMu.Unlock()
+				}
+			},
+			OnTurnFinished: func(_ context.Context, agentType, sessionID string, err error) {
+				if err != nil {
+					t.Errorf("unexpected turn error on mgr3 %s/%s: %v", agentType, sessionID, err)
+				}
+				if agentType == "agy" {
+					turnDone <- sessionID
+				}
+			},
+		})
+		defer mgr3.Shutdown(context.Background())
+
+		if err := mgr3.AttachExisting(ctx); err != nil {
+			t.Fatalf("mgr3.AttachExisting: %v", err)
+		}
+		mgr3.ReplayBuffered(ctx)
+
+		select {
+		case gotSID := <-turnDone:
+			if gotSID != sid {
+				t.Fatalf("expected turn completion for %s, got %s", sid, gotSID)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for un-acked ACP turn completion on mgr3 (frames were erroneously acked on detach!)")
+		}
+		streamMu.Lock()
+		gotStream := streamed.String()
+		streamMu.Unlock()
+		if !strings.Contains(gotStream, "part2") {
+			t.Fatalf("expected buffered part2 chunk to survive mid-replay detach, got %q", gotStream)
+		}
+	})
+
+	t.Run("codex", func(t *testing.T) {
+		env := startBrokerTestEnv(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		release := filepath.Join(env.projDir, "codex-replay-detach-release.flag")
+		done := filepath.Join(env.projDir, "codex-replay-detach-done.flag")
+
+		mgr1 := env.newManager(ManagerCallbacks{})
+		tid, _, rpcErr := mgr1.OpenNewEmptySession(ctx, "codex", env.projDir, ConfigPatch{})
+		if rpcErr != nil {
+			t.Fatalf("OpenNewEmptySession: %v", rpcErr)
+		}
+		if rpcErr := mgr1.SendPrompt(ctx, "codex", tid, env.projDir, PromptInput{
+			Text: "wait:" + release + "|" + done,
+		}, ConfigPatch{}); rpcErr != nil {
+			t.Fatalf("SendPrompt: %v", rpcErr)
+		}
+		waitCondition(t, 5*time.Second, func() bool {
+			st, _ := mgr1.GetSessionLiveState(ctx, "codex", tid, env.projDir, false)
+			return st != nil && strings.Contains(st.StreamingMarkdown, "codex-wait-part1-")
+		}, "codex-wait-part1- before detach")
+
+		mgr1.Detach()
+
+		if err := os.WriteFile(release, []byte("go"), 0o600); err != nil {
+			t.Fatalf("write release: %v", err)
+		}
+		waitFileExists(t, done, 5*time.Second)
+
+		codexDrv2 := NewCodexDriver(CodexDriverOptions{
+			DefaultBinary:  env.codexBin,
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+		mgr2 := NewManager(env.cfg, nil, []Driver{codexDrv2}, ManagerCallbacks{})
+		mgr2.SetBrokerConfig(broker.SpawnOptions{
+			ConfigDir:  env.cfgDir,
+			SocketPath: env.sockPath,
+			LockPath:   env.lockPath,
+		})
+		if err := mgr2.AttachExisting(ctx); err != nil {
+			t.Fatalf("mgr2.AttachExisting: %v", err)
+		}
+
+		var detachTriggered atomic.Bool
+		codexDrv2.mu.Lock()
+		origDelta := codexDrv2.cb.OnContentDelta
+		codexDrv2.cb.OnContentDelta = func(key SessionKey, turnID, delta string) {
+			if strings.Contains(delta, "codex-wait-part2") && detachTriggered.CompareAndSwap(false, true) {
+				// Detach driver & conn while mgr2.brokerClient is STILL OPEN!
+				codexDrv2.Detach()
+				return
+			}
+			if origDelta != nil {
+				origDelta(key, turnID, delta)
+			}
+		}
+		codexDrv2.mu.Unlock()
+
+		mgr2.ReplayBuffered(ctx)
+		if !detachTriggered.Load() {
+			t.Fatalf("expected codex-wait-part2 replay callback to trigger mid-replay Detach")
+		}
+		mgr2.Detach()
+
+		turnDone := make(chan string, 2)
+		var streamMu sync.Mutex
+		var streamed strings.Builder
+		mgr3 := env.newManager(ManagerCallbacks{
+			OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+				if ev.SessionID == tid && ev.StreamingMarkdown != "" {
+					streamMu.Lock()
+					streamed.WriteString(ev.StreamingMarkdown)
+					streamMu.Unlock()
+				}
+			},
+			OnTurnFinished: func(_ context.Context, agentType, sessionID string, err error) {
+				if err != nil {
+					t.Errorf("unexpected turn error on mgr3 %s/%s: %v", agentType, sessionID, err)
+				}
+				if agentType == "codex" {
+					turnDone <- sessionID
+				}
+			},
+		})
+		defer mgr3.Shutdown(context.Background())
+
+		if err := mgr3.AttachExisting(ctx); err != nil {
+			t.Fatalf("mgr3.AttachExisting: %v", err)
+		}
+		mgr3.ReplayBuffered(ctx)
+
+		select {
+		case gotTID := <-turnDone:
+			if gotTID != tid {
+				t.Fatalf("expected turn completion for %s, got %s", tid, gotTID)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for un-acked Codex turn completion on mgr3 (frames were erroneously acked on detach!)")
+		}
+		streamMu.Lock()
+		gotStream := streamed.String()
+		streamMu.Unlock()
+		if !strings.Contains(gotStream, "codex-wait-part2") {
+			t.Fatalf("expected buffered codex-wait-part2 chunk to survive mid-replay detach, got %q", gotStream)
+		}
+	})
+
+	t.Run("jsonrpcConn_InjectIncomingLineWithSeq_returns_false_on_detach_and_done", func(t *testing.T) {
+		notif := []byte(`{"jsonrpc":"2.0","method":"session/update","params":{}}`)
+		resp := []byte(`{"jsonrpc":"2.0","id":7,"result":{}}`)
+		srvReq := []byte(`{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{}}`)
+
+		// 1. Detach racing inside OnNotification causes InjectIncomingLineWithSeq to return false.
+		var conn1 *jsonrpcConn
+		conn1 = newBrokerJSONRPCConn(context.Background(), &broker.Client{}, "agy:", "", 0, rpcHandlers{
+			OnNotification: func(string, json.RawMessage) {
+				conn1.Detach()
+			},
+		})
+		if conn1.InjectIncomingLineWithSeq(1, notif) {
+			t.Fatalf("expected InjectIncomingLineWithSeq to return false when Detach fires during OnNotification")
+		}
+		if conn1.InjectIncomingLineWithSeq(2, notif) {
+			t.Fatalf("expected InjectIncomingLineWithSeq to return false when already detached")
+		}
+		if conn1.InjectIncomingLineWithSeq(3, resp) {
+			t.Fatalf("expected InjectIncomingLineWithSeq to return false for response when detached")
+		}
+		if conn1.InjectIncomingLineWithSeq(4, srvReq) {
+			t.Fatalf("expected InjectIncomingLineWithSeq to return false for server request when detached")
+		}
+
+		// 2. Exited conn (<-done closed via TriggerRemoteExit) returns false.
+		conn2 := newBrokerJSONRPCConn(context.Background(), &broker.Client{}, "agy:", "", 0, rpcHandlers{})
+		conn2.TriggerRemoteExit(fmt.Errorf("disconnected"))
+		if conn2.InjectIncomingLineWithSeq(1, notif) {
+			t.Fatalf("expected InjectIncomingLineWithSeq to return false after TriggerRemoteExit")
+		}
+	})
 }
 
 func TestCodexDriverDetachSerializesWithSendPrompt(t *testing.T) {

@@ -284,6 +284,18 @@ func (c *jsonrpcConn) IsDetached() bool {
 	return c != nil && c.detached.Load()
 }
 
+func (c *jsonrpcConn) isDone() bool {
+	if c == nil {
+		return true
+	}
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *jsonrpcConn) LastSeq() uint64 {
 	if c == nil {
 		return 0
@@ -346,36 +358,35 @@ func (c *jsonrpcConn) AppendStderrLine(line string) {
 
 // InjectIncomingLine feeds a single JSON-RPC stdout line received from the broker into dispatch.
 func (c *jsonrpcConn) InjectIncomingLine(line []byte) {
-	if c.detached.Load() {
-		return
+	c.injectIncomingLine(line)
+}
+
+func (c *jsonrpcConn) injectIncomingLine(line []byte) bool {
+	if c.detached.Load() || c.isDone() {
+		return false
 	}
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return
+		return !c.detached.Load() && !c.isDone()
 	}
-	select {
-	case <-c.done:
-		return
-	default:
-	}
-	c.handleIncomingLine(trimmed)
+	return c.handleIncomingLine(trimmed)
 }
 
 // InjectIncomingLineWithSeq deduplicates sequenced broker frames and feeds new frames into dispatch.
-// It returns true when the frame was newly accepted for dispatch.
+// It returns true when the frame was newly accepted and dispatched.
 func (c *jsonrpcConn) InjectIncomingLineWithSeq(seq uint64, line []byte) bool {
-	if c.detached.Load() {
+	if c.detached.Load() || c.isDone() {
 		return false
-	}
-	select {
-	case <-c.done:
-		return false
-	default:
 	}
 	if seq > 0 && !c.noteSeq(seq) {
 		return false
 	}
-	c.InjectIncomingLine(line)
+	if !c.injectIncomingLine(line) {
+		return false
+	}
+	if c.detached.Load() || c.isDone() {
+		return false
+	}
 	return true
 }
 
@@ -611,13 +622,13 @@ func canonicalJSONID(raw json.RawMessage) string {
 	return string(trimmed)
 }
 
-func (c *jsonrpcConn) handleIncomingLine(line []byte) {
-	if c.detached.Load() {
-		return
+func (c *jsonrpcConn) handleIncomingLine(line []byte) bool {
+	if c.detached.Load() || c.isDone() {
+		return false
 	}
 	var env rpcEnvelope
 	if err := json.Unmarshal(line, &env); err != nil {
-		return
+		return !c.detached.Load() && !c.isDone()
 	}
 
 	hasID := hasNonNullID(env.ID)
@@ -631,14 +642,14 @@ func (c *jsonrpcConn) handleIncomingLine(line []byte) {
 		method := env.Method
 		params := append(json.RawMessage(nil), env.Params...)
 		c.pendingMu.Lock()
-		if c.closed {
+		if c.closed || c.detached.Load() {
 			c.pendingMu.Unlock()
-			return
+			return false
 		}
 		if reqKey != "" {
 			if _, dup := c.activeServerReqs[reqKey]; dup {
 				c.pendingMu.Unlock()
-				return
+				return true
 			}
 			c.activeServerReqs[reqKey] = struct{}{}
 		}
@@ -655,20 +666,29 @@ func (c *jsonrpcConn) handleIncomingLine(line []byte) {
 			}()
 			c.handleServerRequest(reqID, method, params)
 		}()
+		return !c.detached.Load()
 
 	case hasMethod && !hasID:
 		// Notification.
-		if !c.detached.Load() && c.handlers.OnNotification != nil {
+		if c.detached.Load() {
+			return false
+		}
+		if c.handlers.OnNotification != nil {
 			c.handlers.OnNotification(env.Method, env.Params)
 		}
+		return !c.detached.Load() && !c.isDone()
 
 	case !hasMethod && hasID:
 		// Response to an earlier client Call.
 		var id int64
 		if err := json.Unmarshal(env.ID, &id); err != nil {
-			return
+			return !c.detached.Load() && !c.isDone()
 		}
 		c.pendingMu.Lock()
+		if c.closed || c.detached.Load() {
+			c.pendingMu.Unlock()
+			return false
+		}
 		pc, ok := c.pending[id]
 		if ok {
 			delete(c.pending, id)
@@ -680,7 +700,9 @@ func (c *jsonrpcConn) handleIncomingLine(line []byte) {
 			default:
 			}
 		}
+		return !c.detached.Load() && !c.isDone()
 	}
+	return !c.detached.Load() && !c.isDone()
 }
 
 func (c *jsonrpcConn) handleServerRequest(rawID json.RawMessage, method string, params json.RawMessage) {
