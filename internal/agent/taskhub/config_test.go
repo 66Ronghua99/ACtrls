@@ -176,3 +176,87 @@ func TestBuiltinFinishTaskTypeValidationAndHumanFlowEdge(t *testing.T) {
 		t.Fatalf("expected bot accepting %q to fail validation", DefaultTaskTypeFinish)
 	}
 }
+
+func TestInitStarterPack_FeatureBranchFlowValidatesCleanly(t *testing.T) {
+	cfg := &config.Config{
+		EnabledCLIs: []string{"agy", "codex"},
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy":   {DefaultPermission: "workspace-write", AllowFullAccess: false},
+			"codex": {DefaultPermission: "workspace-write", AllowFullAccess: false},
+		},
+	}
+
+	repo := initTempGitRepo(t)
+	created, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackFeatureBranchFlow, cfg.EnabledCLIs)
+	if err != nil {
+		t.Fatalf("InitStarterPack(%s): %v", PackFeatureBranchFlow, err)
+	}
+	if len(created) != 4 {
+		t.Fatalf("expected 4 created bots in %s, got %d: %v", PackFeatureBranchFlow, len(created), created)
+	}
+
+	reg, err := LoadScopeRegistry(t.TempDir(), repo)
+	if err != nil {
+		t.Fatalf("LoadScopeRegistry: %v", err)
+	}
+	rep := ValidateRegistry(reg, cfg)
+	if !rep.Valid || len(rep.Errors) != 0 {
+		t.Fatalf("expected %s to validate cleanly with zero errors, got valid=%v errors=%v", PackFeatureBranchFlow, rep.Valid, rep.Errors)
+	}
+	if len(rep.Warnings) != 0 {
+		t.Fatalf("expected zero validation warnings in %s, got %v", PackFeatureBranchFlow, rep.Warnings)
+	}
+
+	for _, tt := range []string{"dev.code", "code.review", "branch.merge", "feature.merge"} {
+		if _, ok := reg.TaskTypes[tt]; !ok {
+			t.Fatalf("expected task type %q in %s", tt, PackFeatureBranchFlow)
+		}
+	}
+	for _, botID := range []string{"dev-bot", "review-bot", "branch-merge-bot", "release-merge-bot"} {
+		if _, ok := reg.Bots[botID]; !ok {
+			t.Fatalf("expected bot %q in %s", botID, PackFeatureBranchFlow)
+		}
+	}
+
+	devBot := reg.Bots["dev-bot"]
+	if devBot.Workspace.Mode != WorkspaceWorktree || devBot.Budget.MaxConcurrency != 3 || devBot.Budget.MaxHops != 6 {
+		t.Fatalf("unexpected dev-bot spec: workspace=%+v budget=%+v", devBot.Workspace, devBot.Budget)
+	}
+	revBot := reg.Bots["review-bot"]
+	if revBot.Workspace.Mode != WorkspaceInheritWorktree || revBot.Permissions.CLIPermission != CLIPermReadOnlyAuto || revBot.Budget.MaxConcurrency != 2 || revBot.Budget.MaxHops != 6 {
+		t.Fatalf("unexpected review-bot spec: workspace=%+v perms=%+v budget=%+v", revBot.Workspace, revBot.Permissions, revBot.Budget)
+	}
+	bmBot := reg.Bots["branch-merge-bot"]
+	if bmBot.Workspace.Mode != WorkspaceBranchWorktree || bmBot.Workspace.BranchField != "target_branch" || bmBot.Workspace.CreateFromField != "base_branch" || bmBot.Budget.MaxConcurrency != 3 || bmBot.Budget.MaxHops != 6 {
+		t.Fatalf("unexpected branch-merge-bot spec: workspace=%+v budget=%+v", bmBot.Workspace, bmBot.Budget)
+	}
+	rmBot := reg.Bots["release-merge-bot"]
+	if rmBot.Workspace.Mode != WorkspaceBranchWorktree || rmBot.Workspace.BranchField != "target_branch" || !rmBot.Permissions.Approval.OnComplete || rmBot.Budget.MaxConcurrency != 1 || rmBot.Budget.MaxHops != 6 || len(rmBot.Budget.Locks) != 2 {
+		t.Fatalf("unexpected release-merge-bot spec: workspace=%+v perms=%+v budget=%+v", rmBot.Workspace, rmBot.Permissions, rmBot.Budget)
+	}
+
+	// Verify cross-bot git-branch lock resolution on both branch_worktree merge bots.
+	bmLocks, err := ResolveTaskLocks(bmBot, Task{
+		ID:     "tsk-bm",
+		Type:   "branch.merge",
+		Fields: map[string]any{"branch": "actrl/dev-bot/tsk-1", "target_branch": "feat/auth", "base_branch": "dev"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ResolveTaskLocks(branch-merge-bot): %v", err)
+	}
+	if len(bmLocks) != 1 || bmLocks[0].Key != "git-branch:feat/auth" || bmLocks[0].Limit != 1 {
+		t.Fatalf("unexpected branch-merge-bot locks: %+v", bmLocks)
+	}
+
+	rmLocks, err := ResolveTaskLocks(rmBot, Task{
+		ID:     "tsk-rm",
+		Type:   "feature.merge",
+		Fields: map[string]any{"branch": "feat/auth", "target_branch": "dev"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ResolveTaskLocks(release-merge-bot): %v", err)
+	}
+	if len(rmLocks) != 2 || rmLocks[0].Key != "git-branch:dev" || rmLocks[0].Limit != 1 || rmLocks[1].Key != "git-branch:feat/auth" || rmLocks[1].Limit != 1 {
+		t.Fatalf("unexpected release-merge-bot locks: %+v", rmLocks)
+	}
+}

@@ -103,7 +103,7 @@ func BotSchema() protocol.BotSchemaResponse {
 				RequiresGit: true,
 			},
 			{
-				Name:        "feature-branch-flow",
+				Name:        PackFeatureBranchFlow,
 				Description: "Parallel task development with serialized integration onto a shared feature branch via branch_worktree.",
 				RequiresGit: true,
 			},
