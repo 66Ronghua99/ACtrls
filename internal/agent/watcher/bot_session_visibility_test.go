@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -232,5 +233,143 @@ func TestBotWorktreeSessionVisibilityAndIsolation(t *testing.T) {
 	}
 	if _, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "rogue-sess"); rpcErr == nil {
 		t.Fatalf("expected rogue-sess GetSessionLiveState to fail")
+	}
+}
+
+func TestBotSessionLateBindingEmitsCorrectiveSessionUpdated(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	allowedRepo := filepath.Join(tmp, "allowed-repo")
+	worktreeBase := filepath.Join(tmp, ".actrl", "worktrees")
+	watchRoot := filepath.Join(tmp, "transcripts")
+	for _, d := range []string{allowedRepo, worktreeBase, watchRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessFile := filepath.Join(watchRoot, "repo-bot-sess.jsonl")
+	if err := os.WriteFile(sessFile, []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	nowUnix := time.Now().Unix()
+	ad := &pathFilteringStubAdapter{
+		stubRewindAdapter: &stubRewindAdapter{
+			name:       "agy",
+			watchRoots: []string{watchRoot},
+			records:    map[string]adapters.SessionRecord{},
+		},
+	}
+
+	cfg := &config.Config{
+		MachineID:    "m1",
+		AllowedRoots: []string{allowedRepo},
+		EnabledCLIs:  []string{"agy"},
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {DefaultPermission: "default", AllowFullAccess: false},
+		},
+	}
+
+	rec := &eventRecorder{}
+	mgr := NewManager(cfg, st, nil, []adapters.AgentAdapter{ad}, rec.emit)
+
+	var botBound atomic.Bool
+	mgr.SetBotSessionResolver(worktreeBase, func(agentType, sessionID string) (string, string, bool) {
+		if botBound.Load() && agentType == "agy" && sessionID == "repo-bot-sess" {
+			return allowedRepo, allowedRepo, true
+		}
+		return "", "", false
+	})
+
+	// Establish empty initial baseline.
+	mgr.scanAll(ctx, true)
+	if got := rec.snapshot(); len(got) != 0 {
+		t.Fatalf("baseline scan must emit 0 events, got %+v", got)
+	}
+
+	// Simulate scan occurring mid-CreateSession before taskhub binds runsBySession:
+	// the repo-mode Bot session is already visible under allowedRepo with Status="running",
+	// while isBotSession still returns false.
+	ad.records[sessFile] = adapters.SessionRecord{
+		AgentType:   "agy",
+		SessionID:   "repo-bot-sess",
+		ProjectPath: allowedRepo,
+		FilePath:    sessFile,
+		Title:       "Repo Bot Task",
+		Status:      "running",
+		UpdatedAt:   nowUnix,
+	}
+
+	mgr.scanAll(ctx, false)
+	evBefore := rec.snapshot()
+	if len(evBefore) != 1 || evBefore[0].action != "session.updated" {
+		t.Fatalf("expected 1 initial session.updated event, got %+v", evBefore)
+	}
+	initialSummary, ok := evBefore[0].payload.(protocol.SessionSummary)
+	if !ok {
+		t.Fatalf("expected SessionSummary payload, got %T", evBefore[0].payload)
+	}
+	if initialSummary.Status != "running" || initialSummary.IsBot || initialSummary.IsAutomated {
+		t.Fatalf("expected initial summary running/isBot=false/isAutomated=false, got %+v", initialSummary)
+	}
+
+	// Bind the Bot session without changing status, content, unread, mode, user seq, or hash.
+	rec.reset()
+	botBound.Store(true)
+	mgr.scanAll(ctx, false)
+
+	evAfter := rec.snapshot()
+	if len(evAfter) != 1 || evAfter[0].action != "session.updated" {
+		t.Fatalf("expected 1 corrective session.updated event after isBot flipped true, got %+v", evAfter)
+	}
+	correctedSummary, ok := evAfter[0].payload.(protocol.SessionSummary)
+	if !ok {
+		t.Fatalf("expected SessionSummary payload, got %T", evAfter[0].payload)
+	}
+	if correctedSummary.SessionID != "repo-bot-sess" {
+		t.Fatalf("unexpected session_id: %q", correctedSummary.SessionID)
+	}
+	if correctedSummary.Status != "running" {
+		t.Fatalf("expected status to remain running, got %q", correctedSummary.Status)
+	}
+	if !correctedSummary.IsBot || !correctedSummary.IsAutomated || correctedSummary.HasUnread {
+		t.Fatalf("expected corrective summary IsBot=true IsAutomated=true HasUnread=false, got %+v", correctedSummary)
+	}
+
+	// Subsequent identical scan must not emit duplicate events once cachedSession.isBot is synced.
+	rec.reset()
+	mgr.scanAll(ctx, false)
+	if dup := rec.snapshot(); len(dup) != 0 {
+		t.Fatalf("expected 0 duplicate events on steady-state scan, got %+v", dup)
+	}
+
+	// Also verify NotifySessionStateChanged updates cachedSession.isBot so a following scan does not re-emit.
+	botBound.Store(false)
+	mgr.scanAll(ctx, false)
+	rec.reset()
+
+	botBound.Store(true)
+	if !mgr.NotifySessionStateChanged(ctx, "agy", "repo-bot-sess") {
+		t.Fatalf("expected NotifySessionStateChanged to find cached session")
+	}
+	evNotified := rec.snapshot()
+	if len(evNotified) != 1 || evNotified[0].action != "session.updated" {
+		t.Fatalf("expected 1 session.updated from NotifySessionStateChanged, got %+v", evNotified)
+	}
+	notifiedSummary := evNotified[0].payload.(protocol.SessionSummary)
+	if !notifiedSummary.IsBot || !notifiedSummary.IsAutomated {
+		t.Fatalf("expected NotifySessionStateChanged summary IsBot=true IsAutomated=true, got %+v", notifiedSummary)
+	}
+
+	rec.reset()
+	mgr.scanAll(ctx, false)
+	if dup := rec.snapshot(); len(dup) != 0 {
+		t.Fatalf("expected 0 duplicate events on scan after NotifySessionStateChanged synced isBot, got %+v", dup)
 	}
 }
