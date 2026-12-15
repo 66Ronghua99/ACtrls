@@ -401,6 +401,9 @@ func runServe(args []string) {
 	if existing, err := mgr.ListSessions(ctx); err == nil {
 		seenProj := make(map[string]struct{})
 		for _, s := range existing {
+			if s.IsBot {
+				continue
+			}
 			p := strings.TrimSpace(s.ProjectPath)
 			if p == "" {
 				continue

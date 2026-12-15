@@ -49,7 +49,10 @@ export function ProjectDetailView({
   }, [machineId, projectId]);
 
   const projectAll = useMemo(
-    () => sessions.filter((s) => s.machine_id === machineId && s.project_id === projectId),
+    () =>
+      sessions.filter(
+        (s) => s.machine_id === machineId && s.project_id === projectId && !s.is_bot
+      ),
     [sessions, machineId, projectId]
   );
 

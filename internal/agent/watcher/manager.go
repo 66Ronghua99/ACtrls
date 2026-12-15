@@ -76,6 +76,7 @@ type cachedSession struct {
 	pane               *tmux.PaneInfo
 	mode               string // "native" | "managed" | "local_tmux" | "local_readonly"
 	hasUnread          bool
+	isBot              bool
 	effectiveAutomated bool
 	createdRemotely    bool
 	evaluatedSeq       int64
@@ -1644,6 +1645,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				mode:               mode,
 				pane:               matchedPane,
 				hasUnread:          hasUnread,
+				isBot:              item.isBot,
 				effectiveAutomated: effectiveAutomated,
 				createdRemotely:    item.createdRemotely,
 				evaluatedSeq:       evaluatedSeq,
@@ -1663,7 +1665,8 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				modeChanged := hadPrev && (prev.mode != mode || prev.paneID != cs.paneID)
 				userChanged := hadPrev && prev.rec.LatestUserSeq != rec.LatestUserSeq
 				hashChanged := hadPrev && prev.contentHash != st.LastContentHash
-				if hasNewContent || statusChanged || errChanged || unreadChanged || modeChanged || userChanged || hashChanged || pendingEvicted {
+				botOrAutoChanged := hadPrev && (prev.isBot != item.isBot || prev.effectiveAutomated != effectiveAutomated)
+				if hasNewContent || statusChanged || errChanged || unreadChanged || modeChanged || userChanged || hashChanged || botOrAutoChanged || pendingEvicted {
 					m.emitSessionUpdated(ctx, cs, &st)
 				}
 				if shouldEvaluateTurn {
@@ -2238,6 +2241,7 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		Watched:                 watched,
 		Pinned:                  pinned,
 		IsAutomated:             effectiveAutomated,
+		IsBot:                   isBot,
 		LastCompletedAt:         cs.rec.UpdatedAt,
 		RunningSince:            runningSince,
 		LastActivityAt:          lastActivityAt,
@@ -2269,6 +2273,7 @@ func (m *Manager) NotifySessionStateChanged(ctx context.Context, agentType, sess
 	isBot := m.isBotSession(agentType, sessionID)
 	m.mu.Lock()
 	if cur, ok := m.sessions[key]; ok {
+		cur.isBot = isBot
 		if isBot {
 			cur.effectiveAutomated = true
 		}
