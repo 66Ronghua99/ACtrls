@@ -316,6 +316,10 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 	}
 	bin := d.resolveBinary(policy)
 	d.mu.Lock()
+	if d.detached {
+		d.mu.Unlock()
+		return nil, nil, fmt.Errorf("acp driver detached")
+	}
 	if d.baseCtx.Err() != nil {
 		d.mu.Unlock()
 		return nil, nil, d.baseCtx.Err()
@@ -338,6 +342,10 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 	defer d.connStartMu.Unlock()
 
 	d.mu.Lock()
+	if d.detached {
+		d.mu.Unlock()
+		return nil, nil, fmt.Errorf("acp driver detached")
+	}
 	if d.baseCtx.Err() != nil {
 		d.mu.Unlock()
 		return nil, nil, d.baseCtx.Err()
@@ -443,18 +451,24 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 	supportsFork := parseACPInitSupportsFork(initRes)
 
 	d.mu.Lock()
-	if d.baseCtx.Err() != nil {
+	if d.detached || d.baseCtx.Err() != nil {
 		det := d.detached
+		err := d.baseCtx.Err()
+		if err == nil {
+			err = fmt.Errorf("acp driver detached")
+		}
 		d.mu.Unlock()
 		if unregisterFn != nil && conn.IsBrokerBacked() {
 			unregisterFn(conn.BrokerProcID(), conn)
 		}
-		if det {
+		if det && conn.IsBrokerBacked() {
 			conn.Detach()
 		} else {
-			_ = conn.Close(context.Background())
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = conn.Close(closeCtx)
+			cancel()
 		}
-		return nil, nil, d.baseCtx.Err()
+		return nil, nil, err
 	}
 	if d.conns == nil {
 		d.conns = make(map[string]*acpConnEntry)
@@ -610,11 +624,16 @@ func (d *ACPDriver) handleConnExit(exited *jsonrpcConn, err error) {
 	// Always clean up any sessions/pending requests bound to exited, even if d.conns
 	// already dropped the entry concurrently (e.g. during CloseSession/EvictIdleProcess).
 	var sids []string
+	var turnCancels []context.CancelFunc
 	exitedSet := make(map[string]struct{})
 	for sid, meta := range d.sessions {
 		if meta != nil && meta.conn == exited {
 			sids = append(sids, sid)
 			exitedSet[sid] = struct{}{}
+			if meta.turnCancel != nil {
+				turnCancels = append(turnCancels, meta.turnCancel)
+				meta.turnCancel = nil
+			}
 			delete(d.sessions, sid)
 			delete(d.sessionCommands, sid)
 		}
@@ -628,6 +647,10 @@ func (d *ACPDriver) handleConnExit(exited *jsonrpcConn, err error) {
 	cb := d.cb
 	unregisterFn := d.brokerUnregisterFn
 	d.mu.Unlock()
+
+	for _, cancel := range turnCancels {
+		cancel()
+	}
 
 	if unregisterFn != nil && exited != nil && exited.IsBrokerBacked() {
 		unregisterFn(exited.BrokerProcID(), exited)
@@ -1572,12 +1595,22 @@ func (d *ACPDriver) Shutdown(ctx context.Context) error {
 		delete(d.pending, id)
 		close(pr.ch)
 	}
+	var turnCancels []context.CancelFunc
+	for _, meta := range d.sessions {
+		if meta != nil && meta.turnCancel != nil {
+			turnCancels = append(turnCancels, meta.turnCancel)
+			meta.turnCancel = nil
+		}
+	}
 	d.sessions = make(map[string]*acpSessionMeta)
 	d.sessionCommands = make(map[string][]protocol.SlashCommand)
 	d.attachedProcs = nil
 	d.attachedTombstones = nil
 	unregisterFn := d.brokerUnregisterFn
 	d.mu.Unlock()
+	for _, cancel := range turnCancels {
+		cancel()
+	}
 	var firstErr error
 	for _, conn := range conns {
 		if unregisterFn != nil && conn.IsBrokerBacked() {
@@ -1599,9 +1632,13 @@ func (d *ACPDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcS
 
 	var matchedProcs []broker.ProcSnapshot
 	for _, p := range procs {
-		if p.AgentType == d.opts.AgentType {
-			matchedProcs = append(matchedProcs, p)
+		if p.AgentType != d.opts.AgentType {
+			continue
 		}
+		if len(bytes.TrimSpace(p.InitResult)) == 0 && len(p.Sessions) == 0 {
+			continue
+		}
+		matchedProcs = append(matchedProcs, p)
 	}
 	var matchedTombstones []broker.ExitedTombstone
 	for _, ts := range tombstones {
@@ -1629,6 +1666,10 @@ func (d *ACPDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcS
 	var reattached []ReattachedSession
 
 	d.mu.Lock()
+	if d.detached || d.baseCtx.Err() != nil {
+		d.mu.Unlock()
+		return nil
+	}
 	registerFn := d.brokerRegisterFn
 	unregisterFn := d.brokerUnregisterFn
 	if d.conns == nil {
@@ -1748,10 +1789,16 @@ func (d *ACPDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcS
 	d.mu.Unlock()
 
 	for _, oldConn := range oldConns {
-		if unregisterFn != nil && oldConn.IsBrokerBacked() {
-			unregisterFn(oldConn.BrokerProcID(), oldConn)
+		if oldConn.IsBrokerBacked() {
+			if unregisterFn != nil {
+				unregisterFn(oldConn.BrokerProcID(), oldConn)
+			}
+			oldConn.Detach()
+		} else {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = oldConn.Close(closeCtx)
+			cancel()
 		}
-		oldConn.Detach()
 	}
 	for _, w := range waits {
 		go d.waitPromptResponse(w.turnCtx, w.conn, w.sessionID, w.turnID, w.ch, w.cleanup)
@@ -1802,6 +1849,13 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 			continue
 		}
 
+		pendingReqIDs := make(map[string]struct{}, len(res.PendingServerRequests))
+		for _, req := range res.PendingServerRequests {
+			if key := canonicalJSONID(req.RawID); key != "" {
+				pendingReqIDs[key] = struct{}{}
+			}
+		}
+
 		seenReqIDs := make(map[string]struct{})
 		var maxSeq uint64
 		for _, f := range res.Frames {
@@ -1809,6 +1863,10 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 				maxSeq = f.Seq
 			}
 			if key := serverRequestIDKeyFromLine(f.Line); key != "" {
+				if _, stillPending := pendingReqIDs[key]; !stillPending {
+					conn.noteSeq(f.Seq)
+					continue
+				}
 				seenReqIDs[key] = struct{}{}
 			}
 			conn.InjectIncomingLineWithSeq(f.Seq, f.Line)
@@ -1859,6 +1917,13 @@ func (d *ACPDriver) Detach() {
 		}
 	}
 	d.conns = make(map[string]*acpConnEntry)
+	var turnCancels []context.CancelFunc
+	for _, meta := range d.sessions {
+		if meta != nil && meta.turnCancel != nil {
+			turnCancels = append(turnCancels, meta.turnCancel)
+			meta.turnCancel = nil
+		}
+	}
 	d.sessions = make(map[string]*acpSessionMeta)
 	d.sessionCommands = make(map[string][]protocol.SlashCommand)
 	d.attachedProcs = nil
@@ -1867,13 +1932,23 @@ func (d *ACPDriver) Detach() {
 	d.mu.Unlock()
 	d.detachMu.Unlock()
 
-	// Detach connections FIRST so blocked OnRequest goroutines see conn.IsDetached()==true
-	// and exit without sending a spurious cancellation response to broker stdin.
+	// Detach broker-backed connections FIRST so blocked OnRequest goroutines see conn.IsDetached()==true
+	// and exit without sending a spurious cancellation response to broker stdin. Non-broker local child
+	// processes must still be closed so they are never leaked on Detach.
 	for _, conn := range conns {
-		if unregisterFn != nil && conn.IsBrokerBacked() {
-			unregisterFn(conn.BrokerProcID(), conn)
+		if conn.IsBrokerBacked() {
+			if unregisterFn != nil {
+				unregisterFn(conn.BrokerProcID(), conn)
+			}
+			conn.Detach()
+		} else {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = conn.Close(closeCtx)
+			cancel()
 		}
-		conn.Detach()
+	}
+	for _, cancel := range turnCancels {
+		cancel()
 	}
 	d.cancel()
 

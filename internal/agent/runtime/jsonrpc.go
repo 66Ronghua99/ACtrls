@@ -78,10 +78,11 @@ type jsonrpcConn struct {
 	stdout io.ReadCloser
 	stderr io.ReadCloser
 
-	brokerClient *broker.Client
-	brokerProcID string
-	detached     atomic.Bool
-	lastSeq      atomic.Uint64
+	brokerClient   *broker.Client
+	brokerProcID   string
+	initialIDFloor int64
+	detached       atomic.Bool
+	lastSeq        atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -196,10 +197,14 @@ func newBrokerJSONRPCConn(
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+	if nextIDFloor < 0 {
+		nextIDFloor = 0
+	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	c := &jsonrpcConn{
 		brokerClient:     client,
 		brokerProcID:     procID,
+		initialIDFloor:   nextIDFloor,
 		ctx:              ctx,
 		cancel:           cancel,
 		pending:          make(map[int64]*pendingCall),
@@ -268,6 +273,13 @@ func (c *jsonrpcConn) BrokerProcID() string {
 	return c.brokerProcID
 }
 
+func (c *jsonrpcConn) InitialIDFloor() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.initialIDFloor
+}
+
 func (c *jsonrpcConn) IsDetached() bool {
 	return c != nil && c.detached.Load()
 }
@@ -279,17 +291,17 @@ func (c *jsonrpcConn) LastSeq() uint64 {
 	return c.lastSeq.Load()
 }
 
-func (c *jsonrpcConn) noteSeq(seq uint64) {
+func (c *jsonrpcConn) noteSeq(seq uint64) bool {
 	if seq == 0 {
-		return
+		return true
 	}
 	for {
 		cur := c.lastSeq.Load()
 		if seq <= cur {
-			return
+			return false
 		}
 		if c.lastSeq.CompareAndSwap(cur, seq) {
-			return
+			return true
 		}
 	}
 }
@@ -350,14 +362,49 @@ func (c *jsonrpcConn) InjectIncomingLine(line []byte) {
 }
 
 // InjectIncomingLineWithSeq deduplicates sequenced broker frames and feeds new frames into dispatch.
-func (c *jsonrpcConn) InjectIncomingLineWithSeq(seq uint64, line []byte) {
-	if seq > 0 {
-		if seq <= c.lastSeq.Load() {
-			return
-		}
-		c.noteSeq(seq)
+// It returns true when the frame was newly accepted for dispatch.
+func (c *jsonrpcConn) InjectIncomingLineWithSeq(seq uint64, line []byte) bool {
+	if c.detached.Load() {
+		return false
+	}
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+	if seq > 0 && !c.noteSeq(seq) {
+		return false
 	}
 	c.InjectIncomingLine(line)
+	return true
+}
+
+// isPostAttachClientResponse reports whether line is a JSON-RPC response (no method)
+// whose numeric integer id is strictly greater than floor.
+func isPostAttachClientResponse(line []byte, floor int64) bool {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var hdr struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	if json.Unmarshal(trimmed, &hdr) != nil {
+		return false
+	}
+	if strings.TrimSpace(hdr.Method) != "" || !hasNonNullID(hdr.ID) {
+		return false
+	}
+	idRaw := bytes.TrimSpace(hdr.ID)
+	if len(idRaw) == 0 || idRaw[0] == '"' {
+		return false
+	}
+	id, err := strconv.ParseInt(string(idRaw), 10, 64)
+	if err != nil {
+		return false
+	}
+	return id > floor
 }
 
 // RegisterPendingCall pre-registers a waiter for a JSON-RPC response matching id (used on re-attach).
@@ -771,14 +818,17 @@ func (c *jsonrpcConn) sendRequestWithID(id int64, method string, params any) (<-
 
 // CallWithID sends a JSON-RPC request using an explicit caller-allocated id and waits for the matching response.
 func (c *jsonrpcConn) CallWithID(ctx context.Context, id int64, method string, params any, out any) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	ch, cleanup, err := c.sendRequestWithID(id, method, params)
 	if err != nil {
 		return err
 	}
+	return c.waitResponse(ctx, method, ch, cleanup, out)
+}
 
+func (c *jsonrpcConn) waitResponse(ctx context.Context, method string, ch <-chan rpcEnvelope, cleanup func(), out any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
 	case env, ok := <-ch:
 		if !ok {

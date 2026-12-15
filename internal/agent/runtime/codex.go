@@ -88,6 +88,7 @@ type CodexDriver struct {
 	opts CodexDriverOptions
 
 	connStartMu sync.Mutex
+	detachMu    sync.RWMutex
 	mu          sync.Mutex
 	cb          DriverCallbacks
 	conn        *jsonrpcConn
@@ -204,9 +205,20 @@ func (d *CodexDriver) snapshotPersistedThreadLocked(meta *codexThreadMeta) (*bro
 	return client, procID, meta.threadID, raw
 }
 
+func (d *CodexDriver) isDetached() bool {
+	d.mu.Lock()
+	det := d.detached
+	d.mu.Unlock()
+	return det
+}
+
 func (d *CodexDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (*jsonrpcConn, error) {
 	bin := d.resolveBinary(policy)
 	d.mu.Lock()
+	if d.detached {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("codex driver detached")
+	}
 	if d.baseCtx.Err() != nil {
 		d.mu.Unlock()
 		return nil, d.baseCtx.Err()
@@ -228,6 +240,10 @@ func (d *CodexDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (
 	defer d.connStartMu.Unlock()
 
 	d.mu.Lock()
+	if d.detached {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("codex driver detached")
+	}
 	if d.baseCtx.Err() != nil {
 		d.mu.Unlock()
 		return nil, d.baseCtx.Err()
@@ -316,18 +332,24 @@ func (d *CodexDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (
 	}
 
 	d.mu.Lock()
-	if d.baseCtx.Err() != nil {
+	if d.detached || d.baseCtx.Err() != nil {
 		det := d.detached
+		err := d.baseCtx.Err()
+		if err == nil {
+			err = fmt.Errorf("codex driver detached")
+		}
 		d.mu.Unlock()
 		if unregisterFn != nil && conn.IsBrokerBacked() {
 			unregisterFn(conn.BrokerProcID(), conn)
 		}
-		if det {
+		if det && conn.IsBrokerBacked() {
 			conn.Detach()
 		} else {
-			_ = conn.Close(context.Background())
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = conn.Close(closeCtx)
+			cancel()
 		}
-		return nil, d.baseCtx.Err()
+		return nil, err
 	}
 	d.conn = conn
 	d.lastUsedAt = time.Now()
@@ -1086,10 +1108,8 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 					Message: "/compact does not accept arguments or attachments in Codex",
 				}
 			}
-			d.markTurnStarting(sessionID)
-			if err := conn.Call(callCtx, "thread/compact/start", map[string]any{"threadId": sessionID}, nil); err != nil {
-				d.clearTurnStartingOnError(sessionID)
-				return fmt.Errorf("codex thread/compact/start: %w", err)
+			if err := d.callTurnStart(callCtx, conn, sessionID, "thread/compact/start", map[string]any{"threadId": sessionID}, nil); err != nil {
+				return err
 			}
 			return nil
 		case "review":
@@ -1111,14 +1131,12 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 					ID string `json:"id"`
 				} `json:"turn"`
 			}
-			d.markTurnStarting(sessionID)
-			if err := conn.Call(callCtx, "review/start", map[string]any{
+			if err := d.callTurnStart(callCtx, conn, sessionID, "review/start", map[string]any{
 				"threadId": sessionID,
 				"delivery": "inline",
 				"target":   target,
 			}, &revRes); err != nil {
-				d.clearTurnStartingOnError(sessionID)
-				return fmt.Errorf("codex review/start: %w", err)
+				return err
 			}
 			if revRes.Turn.ID != "" {
 				d.setActiveTurnID(sessionID, revRes.Turn.ID)
@@ -1154,10 +1172,8 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
-	d.markTurnStarting(sessionID)
-	if err := conn.Call(callCtx, "turn/start", params, &res); err != nil {
-		d.clearTurnStartingOnError(sessionID)
-		return fmt.Errorf("codex turn/start: %w", err)
+	if err := d.callTurnStart(callCtx, conn, sessionID, "turn/start", params, &res); err != nil {
+		return err
 	}
 
 	if res.Turn.ID != "" {
@@ -1166,20 +1182,58 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 	return nil
 }
 
-func (d *CodexDriver) markTurnStarting(threadID string) {
+func (d *CodexDriver) callTurnStart(ctx context.Context, conn *jsonrpcConn, sessionID, method string, params any, out any) error {
+	// Serialize markTurnStarting (UpsertSession) + stdin write against Detach() so we
+	// never persist a phantom active_turn=true without writing the request to stdin.
+	d.detachMu.RLock()
+	if d.isDetached() || conn.IsDetached() {
+		d.detachMu.RUnlock()
+		return fmt.Errorf("codex %s: codex driver detached", method)
+	}
+	if !d.markTurnStarting(sessionID) {
+		d.detachMu.RUnlock()
+		return fmt.Errorf("codex %s: codex thread %q not open", method, sessionID)
+	}
+	ch, cleanup, err := conn.sendRequestWithID(conn.NextID(), method, params)
+	if err != nil {
+		if !conn.IsDetached() && !d.isDetached() {
+			d.clearTurnStartingOnError(sessionID)
+		}
+		d.detachMu.RUnlock()
+		return fmt.Errorf("codex %s: %w", method, err)
+	}
+	d.detachMu.RUnlock()
+
+	if err := conn.waitResponse(ctx, method, ch, cleanup, out); err != nil {
+		if !conn.IsDetached() && !d.isDetached() {
+			d.clearTurnStartingOnError(sessionID)
+		}
+		return fmt.Errorf("codex %s: %w", method, err)
+	}
+	return nil
+}
+
+func (d *CodexDriver) markTurnStarting(threadID string) bool {
 	var bClient *broker.Client
 	var bProcID, bTID string
 	var bMeta json.RawMessage
+	ok := false
 	d.mu.Lock()
-	if cur, exists := d.threads[threadID]; exists {
-		cur.turnActive = true
-		cur.activeTurnID = ""
-		cur.pendingCancel = false
-		cur.cancelledTurnID = ""
-		bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+	if !d.detached {
+		if cur, exists := d.threads[threadID]; exists {
+			cur.turnActive = true
+			cur.activeTurnID = ""
+			cur.pendingCancel = false
+			cur.cancelledTurnID = ""
+			bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+			ok = true
+		}
 	}
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	if ok {
+		syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	}
+	return ok
 }
 
 func (d *CodexDriver) clearTurnStartingOnError(threadID string) {
@@ -1580,9 +1634,13 @@ func (d *CodexDriver) AttachFromBroker(client *broker.Client, procs []broker.Pro
 
 	var matchedProcs []broker.ProcSnapshot
 	for _, p := range procs {
-		if p.AgentType == "codex" {
-			matchedProcs = append(matchedProcs, p)
+		if p.AgentType != "codex" {
+			continue
 		}
+		if len(bytes.TrimSpace(p.InitResult)) == 0 && len(p.Sessions) == 0 {
+			continue
+		}
+		matchedProcs = append(matchedProcs, p)
 	}
 	var matchedTombstones []broker.ExitedTombstone
 	for _, ts := range tombstones {
@@ -1600,6 +1658,10 @@ func (d *CodexDriver) AttachFromBroker(client *broker.Client, procs []broker.Pro
 	var reattached []ReattachedSession
 
 	d.mu.Lock()
+	if d.detached || d.baseCtx.Err() != nil {
+		d.mu.Unlock()
+		return nil
+	}
 	registerFn := d.brokerRegisterFn
 	unregisterFn := d.brokerUnregisterFn
 	d.attachedProcs = append([]broker.ProcSnapshot(nil), matchedProcs...)
@@ -1663,10 +1725,16 @@ func (d *CodexDriver) AttachFromBroker(client *broker.Client, procs []broker.Pro
 	d.mu.Unlock()
 
 	for _, oldConn := range oldConns {
-		if unregisterFn != nil && oldConn.IsBrokerBacked() {
-			unregisterFn(oldConn.BrokerProcID(), oldConn)
+		if oldConn.IsBrokerBacked() {
+			if unregisterFn != nil {
+				unregisterFn(oldConn.BrokerProcID(), oldConn)
+			}
+			oldConn.Detach()
+		} else {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = oldConn.Close(closeCtx)
+			cancel()
 		}
-		oldConn.Detach()
 	}
 	if registerFn != nil {
 		for _, r := range regs {
@@ -1710,6 +1778,13 @@ func (d *CodexDriver) ReplayFromBroker(ctx context.Context, client *broker.Clien
 			continue
 		}
 
+		pendingReqIDs := make(map[string]struct{}, len(res.PendingServerRequests))
+		for _, req := range res.PendingServerRequests {
+			if key := canonicalJSONID(req.RawID); key != "" {
+				pendingReqIDs[key] = struct{}{}
+			}
+		}
+
 		seenReqIDs := make(map[string]struct{})
 		var maxSeq uint64
 		for _, f := range res.Frames {
@@ -1717,6 +1792,10 @@ func (d *CodexDriver) ReplayFromBroker(ctx context.Context, client *broker.Clien
 				maxSeq = f.Seq
 			}
 			if key := serverRequestIDKeyFromLine(f.Line); key != "" {
+				if _, stillPending := pendingReqIDs[key]; !stillPending {
+					conn.noteSeq(f.Seq)
+					continue
+				}
 				seenReqIDs[key] = struct{}{}
 			}
 			conn.InjectIncomingLineWithSeq(f.Seq, f.Line)
@@ -1755,6 +1834,9 @@ func (d *CodexDriver) ReplayFromBroker(ctx context.Context, client *broker.Clien
 
 // Detach disconnects the broker-backed Codex connection without terminating the detached CLI process.
 func (d *CodexDriver) Detach() {
+	// Wait for any in-flight SendPrompt (markTurnStarting + stdin write) to complete
+	// before flipping detached so no phantom active_turn=true can be persisted.
+	d.detachMu.Lock()
 	d.mu.Lock()
 	d.detached = true
 	conn := d.conn
@@ -1764,12 +1846,19 @@ func (d *CodexDriver) Detach() {
 	d.attachedTombstones = nil
 	unregisterFn := d.brokerUnregisterFn
 	d.mu.Unlock()
+	d.detachMu.Unlock()
 
 	if conn != nil {
-		if unregisterFn != nil && conn.IsBrokerBacked() {
-			unregisterFn(conn.BrokerProcID(), conn)
+		if conn.IsBrokerBacked() {
+			if unregisterFn != nil {
+				unregisterFn(conn.BrokerProcID(), conn)
+			}
+			conn.Detach()
+		} else {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = conn.Close(closeCtx)
+			cancel()
 		}
-		conn.Detach()
 	}
 	d.cancel()
 

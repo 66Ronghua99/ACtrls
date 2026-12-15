@@ -1680,3 +1680,85 @@ func TestWriteStdinNoteClientStdinOnlyAfterEnqueueAndFailedWelcomeZeroProcsSince
 		srv.mu.Unlock()
 	})
 }
+
+func TestClientManualAckDefersEvictionUntilRecordAck(t *testing.T) {
+	root := makeShortTempDir(t)
+	cfgDir := filepath.Join(root, "cfg")
+	fakeBin := writeFakeCLIWrapper(t, root, "fake.sh")
+	writeTestBrokerConfig(t, cfgDir, fakeBin, nil)
+
+	_, sockPath, _, _ := startTestServer(t, Options{
+		ConfigDir:      cfgDir,
+		IdleExitTTL:    time.Minute,
+		OrphanEvictTTL: time.Minute,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	stdoutCh := make(chan uint64, 128)
+	client, _, err := Dial(ctx, sockPath, ClientHandlers{
+		ManualAck: true,
+		OnStdout: func(_ string, seq uint64, _ []byte, _ bool) {
+			stdoutCh <- seq
+		},
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	snap, err := client.EnsureProc(ctx, EnsureProcRequest{AgentType: "agy"})
+	if err != nil {
+		t.Fatalf("EnsureProc: %v", err)
+	}
+
+	// Emit more than ackFlushBatchCount (32) stdout frames and wait longer than
+	// ackFlushInterval (50ms) without calling RecordAck.
+	const burstCount = ackFlushBatchCount + 8
+	const expectedFrames = burstCount + 2 // burstCount deltas + turn/completed + RPC response
+	if err := client.SendStdin(snap.ProcID, []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"delayed_burst","params":{"count":%d}}`, burstCount))); err != nil {
+		t.Fatalf("SendStdin delayed_burst: %v", err)
+	}
+
+	var maxSeq uint64
+	received := 0
+	deadline := time.After(5 * time.Second)
+	for received < expectedFrames {
+		select {
+		case seq := <-stdoutCh:
+			if seq > maxSeq {
+				maxSeq = seq
+			}
+			received++
+		case <-deadline:
+			t.Fatalf("timed out waiting for burst stdout (got %d/%d)", received, expectedFrames)
+		}
+	}
+
+	// Sleep well past ackFlushInterval to prove ackLoop does not auto-ack.
+	time.Sleep(150 * time.Millisecond)
+
+	resBefore, err := client.Replay(ctx, snap.ProcID, 0)
+	if err != nil {
+		t.Fatalf("Replay before RecordAck: %v", err)
+	}
+	if len(resBefore.Frames) != expectedFrames {
+		t.Fatalf("expected all %d unacked frames retained under ManualAck, got %d", expectedFrames, len(resBefore.Frames))
+	}
+
+	// Now explicitly record ack and wait for ackLoop to flush.
+	client.RecordAck(snap.ProcID, maxSeq)
+	flushDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(flushDeadline) {
+		resAfter, err := client.Replay(ctx, snap.ProcID, 0)
+		if err != nil {
+			t.Fatalf("Replay after RecordAck: %v", err)
+		}
+		if len(resAfter.Frames) == 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected RecordAck(%d) to flush and evict buffered frames", maxSeq)
+}

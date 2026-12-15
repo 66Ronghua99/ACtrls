@@ -344,7 +344,9 @@ func (m *Manager) brokerSocketPathLocked() string {
 
 func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 	return broker.ClientHandlers{
+		ManualAck: true,
 		OnStdout: func(procID string, seq uint64, line []byte, _ bool) {
+			lineCopy := append([]byte(nil), line...)
 			m.brokerMu.Lock()
 			if m.brokerClientGen != gen {
 				m.brokerMu.Unlock()
@@ -359,15 +361,28 @@ func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 					kind:   brokerEvStdout,
 					procID: procID,
 					seq:    seq,
-					line:   append([]byte(nil), line...),
+					line:   lineCopy,
 				})
+				var bypassConn *jsonrpcConn
+				if !m.brokerDialHolding && holding {
+					if conn := m.brokerConns[procID]; conn != nil && isPostAttachClientResponse(lineCopy, conn.InitialIDFloor()) {
+						bypassConn = conn
+					}
+				}
 				m.brokerMu.Unlock()
+				if bypassConn != nil {
+					// Immediately unblock post-attach synchronous client RPCs (e.g. CancelTurn/CloseSession
+					// during startup rehydration) without advancing lastSeq or broker Ack past unreplayed frames.
+					bypassConn.InjectIncomingLine(lineCopy)
+				}
 				return
 			}
 			conn := m.brokerConns[procID]
 			m.brokerMu.Unlock()
-			if conn != nil {
-				conn.InjectIncomingLineWithSeq(seq, line)
+			if conn != nil && conn.InjectIncomingLineWithSeq(seq, lineCopy) {
+				if bc := conn.BrokerClient(); bc != nil {
+					bc.RecordAck(procID, seq)
+				}
 			}
 		},
 		OnStderr: func(procID, line string) {
@@ -582,7 +597,6 @@ func (m *Manager) AttachExisting(ctx context.Context) error {
 		_ = client.Close()
 		return fmt.Errorf("runtime broker disconnected during attach")
 	}
-	m.brokerClient = client
 	m.brokerMu.Unlock()
 
 	m.mu.Lock()
@@ -593,7 +607,11 @@ func (m *Manager) AttachExisting(ctx context.Context) error {
 	m.mu.Unlock()
 
 	now := m.now()
+	aborted := false
 	for agentType, d := range drivers {
+		if aborted {
+			break
+		}
 		bad, ok := d.(BrokerAttachableDriver)
 		if !ok {
 			continue
@@ -619,6 +637,11 @@ func (m *Manager) AttachExisting(ctx context.Context) error {
 				}
 			}
 			m.mu.Lock()
+			if m.stopping {
+				m.mu.Unlock()
+				aborted = true
+				break
+			}
 			m.sessions[key] = &managedSession{
 				key:             key,
 				projectPath:     rs.ProjectPath,
@@ -637,20 +660,42 @@ func (m *Manager) AttachExisting(ctx context.Context) error {
 		}
 	}
 
+	m.mu.Lock()
+	stopping = m.stopping
+	m.mu.Unlock()
 	m.brokerMu.Lock()
-	if m.brokerClientGen == gen {
-		for _, p := range welcome.Procs {
-			if m.brokerConns[p.ProcID] != nil {
-				m.brokerHoldingProcs[p.ProcID] = struct{}{}
+	if aborted || stopping || m.brokerClientGen != gen {
+		if m.brokerClientGen == gen {
+			m.brokerDialHolding = false
+			m.brokerHoldingProcs = nil
+			m.brokerQueuedByProc = nil
+		}
+		var orphanConns []*jsonrpcConn
+		for procID, conn := range m.brokerConns {
+			if conn != nil && conn.BrokerClient() == client {
+				orphanConns = append(orphanConns, conn)
+				delete(m.brokerConns, procID)
 			}
 		}
-		for procID := range m.brokerQueuedByProc {
-			if _, held := m.brokerHoldingProcs[procID]; !held {
-				delete(m.brokerQueuedByProc, procID)
-			}
+		m.brokerMu.Unlock()
+		for _, conn := range orphanConns {
+			conn.Detach()
 		}
-		m.brokerDialHolding = false
+		_ = client.Close()
+		return fmt.Errorf("runtime broker disconnected during attach")
 	}
+	for _, p := range welcome.Procs {
+		if m.brokerConns[p.ProcID] != nil {
+			m.brokerHoldingProcs[p.ProcID] = struct{}{}
+		}
+	}
+	for procID := range m.brokerQueuedByProc {
+		if _, held := m.brokerHoldingProcs[procID]; !held {
+			delete(m.brokerQueuedByProc, procID)
+		}
+	}
+	m.brokerDialHolding = false
+	m.brokerClient = client
 	m.brokerMu.Unlock()
 	return nil
 }
@@ -730,7 +775,11 @@ func (m *Manager) dispatchQueuedBrokerEvent(ev queuedBrokerEvent) {
 	}
 	switch ev.kind {
 	case brokerEvStdout:
-		conn.InjectIncomingLineWithSeq(ev.seq, ev.line)
+		if conn.InjectIncomingLineWithSeq(ev.seq, ev.line) {
+			if bc := conn.BrokerClient(); bc != nil {
+				bc.RecordAck(ev.procID, ev.seq)
+			}
+		}
 	case brokerEvStderr:
 		conn.AppendStderrLine(ev.stderrLine)
 	case brokerEvExited:
