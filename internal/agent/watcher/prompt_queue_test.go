@@ -11,6 +11,7 @@ import (
 	"image/color"
 	"image/png"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1070,4 +1071,301 @@ func TestPromptQueueNonNativeRejectedRewindClearsAndStopDrops(t *testing.T) {
 			t.Fatalf("expected ERR_INTERNAL after Manager.Stop(), got %+v", rpcErr)
 		}
 	})
+}
+
+func TestPromptQueueRejectsBusyNonRuntimeSessions(t *testing.T) {
+	t.Run("busy_non_tmux_disk_session_returns_busy_without_enqueueing", func(t *testing.T) {
+		root := t.TempDir()
+		projDir := filepath.Join(root, "repo")
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		codexDir := filepath.Join(t.TempDir(), "codex")
+		if err := os.MkdirAll(codexDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Unclosed task_started on disk => cs.rec.Status == "running", no tmux pane => cs.mode == "native",
+		// while rt.HasNativeDriver("codex") == true and rt.IsSessionBusy("codex", "disk-busy-1") == false.
+		sf := filepath.Join(codexDir, "rollout-disk-busy-1.jsonl")
+		fixture := strings.Join([]string{
+			`{"type":"session_meta","payload":{"session_id":"disk-busy-1","cwd":"` + projDir + `"}}`,
+			`{"type":"event_msg","payload":{"type":"task_started"}}`,
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"local terminal run"}]}}`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(sf, []byte(fixture), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		cfg := &config.Config{
+			MachineID:    "m-disk-busy",
+			AllowedRoots: []string{root},
+			EnabledCLIs:  []string{"codex"},
+		}
+		mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(codexDir, "codex")}, nil)
+		drv := newQueueTestDriver("codex")
+		rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{})
+		defer func() {
+			mgr.Stop()
+			rtMgr.Shutdown(context.Background())
+		}()
+		mgr.SetRuntime(rtMgr)
+		mgr.InitBaseline(context.Background())
+
+		if !rtMgr.HasNativeDriver("codex") {
+			t.Fatalf("expected native driver for codex")
+		}
+		if rtMgr.IsSessionBusy("codex", "disk-busy-1") {
+			t.Fatalf("expected runtime IsSessionBusy == false for external disk session")
+		}
+
+		resp, rpcErr := mgr.SendPrompt(context.Background(), "codex", "disk-busy-1", "do not strand me", nil, runtime.ConfigPatch{})
+		if rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+			t.Fatalf("expected ERR_SESSION_BUSY for busy non-tmux disk session, got resp=%+v err=%+v", resp, rpcErr)
+		}
+		if mgr.queuedPromptCount("codex:disk-busy-1") != 0 {
+			t.Fatalf("expected zero queued prompts for busy non-runtime disk session, got %d", mgr.queuedPromptCount("codex:disk-busy-1"))
+		}
+		live, liveErr := mgr.GetSessionLiveState(context.Background(), "codex", "disk-busy-1")
+		if liveErr != nil {
+			t.Fatalf("GetSessionLiveState: %v", liveErr)
+		}
+		if len(live.QueuedPrompts) != 0 {
+			t.Fatalf("expected empty QueuedPrompts in live state, got %+v", live.QueuedPrompts)
+		}
+	})
+
+	t.Run("busy_non_native_managed_run_returns_busy_without_enqueueing", func(t *testing.T) {
+		h := newQueueTestHarness(t, "managed-run-1")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		key := h.mgr.runs.Key("codex", "managed-run-1")
+		cmd := exec.CommandContext(ctx, "sleep", "30")
+		if rpcErr := h.mgr.runs.Start(key, cmd, nil); rpcErr != nil {
+			t.Fatalf("runs.Start: %+v", rpcErr)
+		}
+		defer h.mgr.runs.AbortAll()
+
+		if h.rtMgr.IsSessionBusy("codex", "managed-run-1") {
+			t.Fatalf("expected rt.IsSessionBusy == false while only legacy managed run is active")
+		}
+		resp, rpcErr := h.mgr.SendPrompt(ctx, "codex", "managed-run-1", "do not queue", nil, runtime.ConfigPatch{})
+		if rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+			t.Fatalf("expected ERR_SESSION_BUSY for busy non-native managed run, got resp=%+v err=%+v", resp, rpcErr)
+		}
+		if h.mgr.queuedPromptCount(key) != 0 {
+			t.Fatalf("expected zero queued prompts, got %d", h.mgr.queuedPromptCount(key))
+		}
+	})
+}
+
+type blockingContextFileResolver struct {
+	inner ContextFileResolver
+
+	mu      sync.Mutex
+	calls   int
+	blockOn int
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingContextFileResolver) ResolveContextFile(projectPath, relPath string, startLine, endLine int, maxEmbedBytes int) (*files.ContextFile, *protocol.RPCError) {
+	b.mu.Lock()
+	b.calls++
+	callNum := b.calls
+	entered := b.entered
+	release := b.release
+	blockOn := b.blockOn
+	b.mu.Unlock()
+
+	if callNum == blockOn {
+		close(entered)
+		<-release
+	}
+	return b.inner.ResolveContextFile(projectPath, relPath, startLine, endLine, maxEmbedBytes)
+}
+
+func TestCancelQueuedPromptWhileDrainingPreservesPause(t *testing.T) {
+	runCase := func(t *testing.T, sid string, triggerPause func(t *testing.T, ctx context.Context, h *queueTestHarness), expectedReasonSubstr string) {
+		t.Helper()
+		h := newQueueTestHarness(t, sid)
+		ctx := context.Background()
+
+		notePath := filepath.Join(h.projDir, "note.txt")
+		if err := os.WriteFile(notePath, []byte("context for draining test\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Block the 2nd ResolveContextFile call (step 4 of runQueuedPromptDispatch for Q1),
+		// letting the 1st call (fast-fail validation during SendPrompt enqueue) pass immediately.
+		blocker := &blockingContextFileResolver{
+			inner:   h.fileSvc,
+			blockOn: 2,
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		releaseBlocker := func() {
+			releaseOnce.Do(func() { close(blocker.release) })
+		}
+		t.Cleanup(releaseBlocker)
+		h.mgr.SetFileResolver(blocker)
+
+		// Turn 1 starts on native runtime.
+		if _, rpcErr := h.mgr.SendPrompt(ctx, "codex", sid, "turn 1", nil, runtime.ConfigPatch{}); rpcErr != nil {
+			t.Fatalf("turn 1 SendPrompt: %+v", rpcErr)
+		}
+		_ = waitForDriverPrompt(t, h.drv, time.Second)
+
+		// Enqueue Q1 (with @file attachment so step 4 invokes blocker) and Q2.
+		q1Resp, rpcErr := h.mgr.SendPrompt(ctx, "codex", sid, "queued 1", []protocol.PromptAttachment{
+			{Type: "project_file", Path: "note.txt"},
+		}, runtime.ConfigPatch{})
+		if rpcErr != nil || !q1Resp.Queued || q1Resp.QueuedPrompt == nil {
+			t.Fatalf("enqueue Q1 failed: resp=%+v err=%+v", q1Resp, rpcErr)
+		}
+		q2Resp, rpcErr := h.mgr.SendPrompt(ctx, "codex", sid, "queued 2", nil, runtime.ConfigPatch{})
+		if rpcErr != nil || !q2Resp.Queued || q2Resp.QueuedPrompt == nil {
+			t.Fatalf("enqueue Q2 failed: resp=%+v err=%+v", q2Resp, rpcErr)
+		}
+		q1ID := q1Resp.QueuedPrompt.QueueID
+		q2ID := q2Resp.QueuedPrompt.QueueID
+
+		// Finish turn 1 -> pops Q1 (q.draining = true, q.items = [Q2]) and enters step 4.
+		h.drv.finishTurn(sid, nil)
+		select {
+		case <-blocker.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for draining goroutine to reach step 4 file resolution")
+		}
+
+		// Concurrently pause the queue (AbortSession or PauseAllPromptQueues), then cancel Q2
+		// so len(q.items) becomes 0 while q.draining is still true.
+		triggerPause(t, ctx, h)
+
+		cancelResp, rpcErr := h.mgr.CancelQueuedPrompt(ctx, "codex", sid, q2ID)
+		if rpcErr != nil || !cancelResp.OK {
+			t.Fatalf("CancelQueuedPrompt(Q2) failed: resp=%+v err=%+v", cancelResp, rpcErr)
+		}
+		if len(cancelResp.QueuedPrompts) != 0 || cancelResp.QueuePaused || cancelResp.PauseReason != "" {
+			t.Fatalf("expected empty non-paused snapshot when len(items)==0, got %+v", cancelResp)
+		}
+
+		// Release Q1 from step 4 so it proceeds to step 5 pre-send checks.
+		releaseBlocker()
+
+		waitUntilCond(t, 2*time.Second, "Q1 restored as paused after draining race", func() bool {
+			live, err := h.mgr.GetSessionLiveState(ctx, "codex", sid)
+			if err != nil {
+				return false
+			}
+			return !h.mgr.isPromptQueueDraining(h.mgr.runs.Key("codex", sid)) &&
+				live.QueuePaused &&
+				len(live.QueuedPrompts) == 1 &&
+				live.QueuedPrompts[0].QueueID == q1ID &&
+				live.QueuedPrompts[0].State == "paused"
+		})
+
+		live, liveErr := h.mgr.GetSessionLiveState(ctx, "codex", sid)
+		if liveErr != nil {
+			t.Fatalf("GetSessionLiveState: %v", liveErr)
+		}
+		if !strings.Contains(strings.ToLower(live.QueuePauseReason), strings.ToLower(expectedReasonSubstr)) {
+			t.Fatalf("expected pause reason containing %q, got %q", expectedReasonSubstr, live.QueuePauseReason)
+		}
+		if h.drv.promptCount() != 1 {
+			t.Fatalf("expected Q1 NOT to dispatch after concurrent pause + CancelQueuedPrompt(Q2), driver promptCount=%d", h.drv.promptCount())
+		}
+	}
+
+	t.Run("abort_session_and_cancel_last_item_while_draining", func(t *testing.T) {
+		runCase(t, "q-race-abort", func(t *testing.T, ctx context.Context, h *queueTestHarness) {
+			// Turn 1 already ended while Q1 is draining in step 4, so AbortSession pauses
+			// the queue before returning ERR_NOT_FOUND for the absent active runtime turn.
+			if rpcErr := h.mgr.AbortSession(ctx, "codex", "q-race-abort"); rpcErr != nil && rpcErr.Code != protocol.ErrNotFound {
+				t.Fatalf("AbortSession unexpected error: %+v", rpcErr)
+			}
+		}, "stopped")
+	})
+
+	t.Run("pause_all_readonly_and_cancel_last_item_while_draining", func(t *testing.T) {
+		runCase(t, "q-race-readonly", func(t *testing.T, ctx context.Context, h *queueTestHarness) {
+			if err := h.guard.SetMode(config.ModeReadOnly); err != nil {
+				t.Fatalf("SetMode(readonly): %v", err)
+			}
+			h.mgr.PauseAllPromptQueues(ctx, "Machine switched to read-only mode")
+		}, "read-only")
+	})
+
+	t.Run("readonly_kill_switch_without_pause_all_caught_at_step_5", func(t *testing.T) {
+		runCase(t, "q-race-ro-step5", func(t *testing.T, _ context.Context, h *queueTestHarness) {
+			// Simulate the window where SetMode(readonly) completed before PauseAllPromptQueues ran.
+			if err := h.guard.SetMode(config.ModeReadOnly); err != nil {
+				t.Fatalf("SetMode(readonly): %v", err)
+			}
+		}, "read-only")
+	})
+}
+
+func TestValidateQueuedPromptPolicyFallbackDefaultDeny(t *testing.T) {
+	cfg := &config.Config{
+		MachineID: "m-fallback",
+		Mode:      config.ModeControl,
+		// Deliberately omit CLIPolicies["codex"] to verify default-deny fallback when m.policy == nil.
+		CLIPolicies: map[string]config.CLIPolicy{},
+	}
+	mgr := NewManager(cfg, nil, &mockTmux{}, nil, nil)
+
+	fullAccess := "full-access"
+	if rpcErr := mgr.validateQueuedPromptPolicy("codex", "/tmp/proj", runtime.ConfigPatch{PermissionMode: &fullAccess}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for full-access when CLIPolicies entry missing, got %+v", rpcErr)
+	}
+	for _, autoMode := range []string{"auto", "yolo", "bypass_permissions", "never-ask"} {
+		mode := autoMode
+		if rpcErr := mgr.validateQueuedPromptPolicy("codex", "/tmp/proj", runtime.ConfigPatch{AgentMode: &mode}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected ERR_PATH_FORBIDDEN for auto-approval agent_mode=%q when CLIPolicies entry missing, got %+v", autoMode, rpcErr)
+		}
+	}
+	safeMode := "plan"
+	if rpcErr := mgr.validateQueuedPromptPolicy("codex", "/tmp/proj", runtime.ConfigPatch{AgentMode: &safeMode}); rpcErr != nil {
+		t.Fatalf("expected non-auto agent_mode %q allowed, got %+v", safeMode, rpcErr)
+	}
+	badMode := "plan\nbad"
+	if rpcErr := mgr.validateQueuedPromptPolicy("codex", "/tmp/proj", runtime.ConfigPatch{AgentMode: &badMode}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for malformed agent_mode, got %+v", rpcErr)
+	}
+	badModel := "gpt\nbad"
+	if rpcErr := mgr.validateQueuedPromptPolicy("codex", "/tmp/proj", runtime.ConfigPatch{Model: &badModel}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for malformed model, got %+v", rpcErr)
+	}
+
+	// Explicit AllowFullAccess=true + AllowedModels permits full-access/auto while enforcing model allowlist.
+	cfg.CLIPolicies["codex"] = config.CLIPolicy{
+		AllowFullAccess: true,
+		AllowedModels:   []string{"gpt-6.2-sol"},
+	}
+	autoMode := "auto"
+	okModel := "gpt-6.2-sol"
+	if rpcErr := mgr.validateQueuedPromptPolicy("codex", "/tmp/proj", runtime.ConfigPatch{
+		PermissionMode: &fullAccess,
+		AgentMode:      &autoMode,
+		Model:          &okModel,
+	}); rpcErr != nil {
+		t.Fatalf("expected allowed full-access/auto/model when explicitly permitted, got %+v", rpcErr)
+	}
+	deniedModel := "gpt-other"
+	if rpcErr := mgr.validateQueuedPromptPolicy("codex", "/tmp/proj", runtime.ConfigPatch{Model: &deniedModel}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for disallowed model, got %+v", rpcErr)
+	}
+
+	// Read-only mode in fallback config always denies.
+	cfg.Mode = config.ModeReadOnly
+	if rpcErr := mgr.validateQueuedPromptPolicy("codex", "/tmp/proj", runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+		t.Fatalf("expected ERR_MACHINE_READ_ONLY in fallback readonly mode, got %+v", rpcErr)
+	}
 }

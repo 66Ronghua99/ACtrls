@@ -2949,7 +2949,8 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 	busyErr := m.checkSessionIdle(agentType, sessionID, cs)
 	queueEligible := m.isPromptQueueEligible(agentType, cs, st)
 	if busyErr != nil {
-		if !queueEligible {
+		rt := m.runtimeMgr()
+		if !queueEligible || rt == nil || !rt.IsSessionBusy(agentType, sessionID) {
 			return nil, busyErr
 		}
 		return m.enqueueQueuedPrompt(ctx, agentType, sessionID, cs, text, attachments, patch)

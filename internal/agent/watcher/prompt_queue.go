@@ -7,6 +7,7 @@ import (
 
 	"github.com/cory/actrls/internal/agent/adapters"
 	"github.com/cory/actrls/internal/agent/config"
+	"github.com/cory/actrls/internal/agent/guard"
 	"github.com/cory/actrls/internal/agent/runtime"
 	"github.com/cory/actrls/internal/agent/store"
 	"github.com/cory/actrls/internal/protocol"
@@ -99,28 +100,44 @@ func (m *Manager) validateQueuedPromptPolicy(agentType, projectPath string, patc
 		}
 		return nil
 	}
+	var policy config.CLIPolicy
 	if m.cfg != nil {
 		if m.cfg.Mode == config.ModeReadOnly {
 			return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
 		}
-		if policy, ok := m.cfg.CLIPolicies[agentType]; ok {
-			if patch.PermissionMode != nil && strings.EqualFold(strings.TrimSpace(*patch.PermissionMode), "full-access") && !policy.AllowFullAccess {
-				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
+		policy = m.cfg.CLIPolicies[agentType]
+	}
+	if patch.PermissionMode != nil && strings.EqualFold(strings.TrimSpace(*patch.PermissionMode), "full-access") && !policy.AllowFullAccess {
+		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
+	}
+	if patch.Model != nil {
+		want := strings.TrimSpace(*patch.Model)
+		if want != "" {
+			if strings.ContainsAny(want, "\x00\r\n") || len(want) > 256 {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid model identifier"}
 			}
-			if patch.Model != nil && len(policy.AllowedModels) > 0 {
-				want := strings.TrimSpace(*patch.Model)
-				if want != "" {
-					allowed := false
-					for _, mID := range policy.AllowedModels {
-						if strings.TrimSpace(mID) == want {
-							allowed = true
-							break
-						}
-					}
-					if !allowed {
-						return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "model not in local allowed_models policy: " + want}
+			if len(policy.AllowedModels) > 0 {
+				allowed := false
+				for _, mID := range policy.AllowedModels {
+					if strings.TrimSpace(mID) == want {
+						allowed = true
+						break
 					}
 				}
+				if !allowed {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "model not in local allowed_models policy: " + want}
+				}
+			}
+		}
+	}
+	if patch.AgentMode != nil {
+		mode := strings.TrimSpace(*patch.AgentMode)
+		if mode != "" {
+			if strings.ContainsAny(mode, "\x00\r\n") || len(mode) > 128 {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid agent_mode identifier"}
+			}
+			if guard.IsFullAccessAgentMode(mode) && !policy.AllowFullAccess {
+				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "auto-approval agent_mode is disabled by local machine policy"}
 			}
 		}
 	}
@@ -460,17 +477,19 @@ func (m *Manager) CancelQueuedPrompt(ctx context.Context, agentType, sessionID, 
 	if q.interruptTargetID == queueID {
 		q.interruptTargetID = ""
 	}
-	if len(q.items) == 0 {
+	if len(q.items) == 0 && !q.draining {
 		q.paused = false
 		q.pauseReason = ""
 		q.interruptTargetID = ""
-		if !q.draining {
-			delete(m.promptQueues, key)
-		}
+		delete(m.promptQueues, key)
 	}
 	views := q.viewsLocked()
 	paused := q.paused
 	reason := q.pauseReason
+	if len(views) == 0 {
+		paused = false
+		reason = ""
+	}
 	m.queueMu.Unlock()
 
 	m.recordAudit("cancel_queued_prompt", "ok", fmt.Sprintf("agent=%s session=%s queue_id=%s remaining=%d",
@@ -969,7 +988,6 @@ func (m *Manager) launchQueuedDispatch(item *queuedPrompt, gen uint64) {
 }
 
 func (m *Manager) finishQueuedDispatchDropped(item *queuedPrompt, gen uint64) {
-	stopping := m.isStopping()
 	key := m.runs.Key(item.AgentType, item.SessionID)
 	m.queueMu.Lock()
 	m.subtractQueuedImageBytesLocked(item.ImageBytes)
@@ -977,7 +995,10 @@ func (m *Manager) finishQueuedDispatchDropped(item *queuedPrompt, gen uint64) {
 		q.draining = false
 		q.turnFinishedWhileDraining = false
 		q.turnErrWhileDraining = nil
-		if len(q.items) == 0 && (q.generation != gen || stopping) {
+		if len(q.items) == 0 {
+			q.paused = false
+			q.pauseReason = ""
+			q.interruptTargetID = ""
 			delete(m.promptQueues, key)
 		}
 	}
@@ -1008,6 +1029,9 @@ func (m *Manager) runQueuedPromptDispatch(ctx context.Context, item *queuedPromp
 				q.turnFinishedWhileDraining = false
 				q.turnErrWhileDraining = nil
 				if len(q.items) == 0 {
+					q.paused = false
+					q.pauseReason = ""
+					q.interruptTargetID = ""
 					delete(m.promptQueues, key)
 				}
 			}
@@ -1083,7 +1107,7 @@ func (m *Manager) runQueuedPromptDispatch(ctx context.Context, item *queuedPromp
 	}
 
 	// 5. Final pre-send check: abort dispatch cleanly if stopping, cleared (rewind/prune),
-	// or paused concurrently (e.g. plain Stop or machine readonly switch).
+	// paused concurrently (e.g. plain Stop or machine readonly switch), or read-only mode is active.
 	if m.isStopping() || ctx.Err() != nil {
 		m.finishQueuedDispatchDropped(item, gen)
 		return
@@ -1105,6 +1129,11 @@ func (m *Manager) runQueuedPromptDispatch(ctx context.Context, item *queuedPromp
 	q.turnFinishedWhileDraining = false
 	q.turnErrWhileDraining = nil
 	m.queueMu.Unlock()
+
+	if checker := m.policyChecker(); (checker != nil && checker.Mode() == config.ModeReadOnly) || (checker == nil && m.cfg != nil && m.cfg.Mode == config.ModeReadOnly) {
+		restoreAsPaused("machine is in read-only kill-switch mode", protocol.ErrMachineReadOnly)
+		return
+	}
 
 	// 6. Execute the native send path.
 	if sendErr := m.executeNativeSend(ctx, item.AgentType, item.SessionID, cs, st, item.Text, input, cloneConfigPatch(item.Patch), item.MarkRemoteOrigin); sendErr != nil {
