@@ -696,6 +696,16 @@ func (m *Manager) buildBotSummary(ctx context.Context, b BotSpec, groupID, valEr
 	if b.ScopeRoot != "" {
 		projName = filepath.Base(b.ScopeRoot)
 	}
+	var locks []protocol.ResourceLockSummary
+	if len(b.Budget.Locks) > 0 {
+		locks = make([]protocol.ResourceLockSummary, 0, len(b.Budget.Locks))
+		for _, lk := range b.Budget.Locks {
+			locks = append(locks, protocol.ResourceLockSummary{
+				Key:   lk.Key,
+				Limit: lk.EffectiveLimit(),
+			})
+		}
+	}
 	return protocol.BotSummary{
 		ID:          b.ID,
 		ScopeRoot:   b.ScopeRoot,
@@ -716,9 +726,11 @@ func (m *Manager) buildBotSummary(ctx context.Context, b BotSpec, groupID, valEr
 			TimeoutSec: b.Runtime.TimeoutSec,
 		},
 		Workspace: protocol.BotWorkspaceSummary{
-			Mode:        b.Workspace.Mode,
-			SharedPaths: append([]string(nil), b.Workspace.SharedPaths...),
-			RetainHours: b.Workspace.RetainHours,
+			Mode:            b.Workspace.Mode,
+			BranchField:     b.Workspace.BranchField,
+			CreateFromField: b.Workspace.CreateFromField,
+			SharedPaths:     append([]string(nil), b.Workspace.SharedPaths...),
+			RetainHours:     b.Workspace.RetainHours,
 		},
 		Permissions: protocol.BotPermissionsSummary{
 			CLIPermission:      b.Permissions.CLIPermission,
@@ -728,6 +740,7 @@ func (m *Manager) buildBotSummary(ctx context.Context, b BotSpec, groupID, valEr
 			ApprovalOnStart:    b.Permissions.Approval.OnStart,
 			ApprovalOnComplete: b.Permissions.Approval.OnComplete,
 		},
+		Locks:           locks,
 		GateCommands:    gateCmds,
 		Triggers:        triggers,
 		MaxConcurrency:  b.Budget.EffectiveConcurrency(),
@@ -933,6 +946,30 @@ func matchBotInRegistry(reg *ScopeRegistry, taskType, targetBotID string) *BotSp
 	return nil
 }
 
+func (m *Manager) GetBotSchema() protocol.BotSchemaResponse {
+	return BotSchema()
+}
+
+func inheritGroupContextFields(typeSpec TaskTypeSpec, inputFields, groupCtx map[string]any) map[string]any {
+	merged := make(map[string]any, len(inputFields)+len(typeSpec.Fields))
+	for k, v := range inputFields {
+		merged[k] = v
+	}
+	if len(groupCtx) == 0 || len(typeSpec.Fields) == 0 {
+		return merged
+	}
+	for fieldName := range typeSpec.Fields {
+		val, exists := merged[fieldName]
+		if exists && val != nil && val != "" {
+			continue
+		}
+		if ctxVal, ok := groupCtx[fieldName]; ok && ctxVal != nil && ctxVal != "" {
+			merged[fieldName] = ctxVal
+		}
+	}
+	return merged
+}
+
 // CreateTask validates task type, fields, permission intersection, queue limits, and enqueues a Task.
 func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest, createdBy string) (*Task, error) {
 	if err := m.checkWritable(); err != nil {
@@ -958,6 +995,22 @@ func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest
 		m.RegisterProject(canonProj)
 	}
 
+	taskGroupID := strings.TrimSpace(req.TaskGroupID)
+	var taskGroup *TaskGroup
+	if taskGroupID != "" {
+		tg, gErr := m.store.GetTaskGroup(ctx, taskGroupID)
+		if gErr != nil {
+			return nil, mapStoreErr(gErr)
+		}
+		if tg.Status == TaskGroupStatusArchived {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("task group %q is archived", tg.ID)}
+		}
+		if tg.ProjectRoot != canonProj {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("task project_root %q does not match task group %q project_root %q", canonProj, tg.ID, tg.ProjectRoot)}
+		}
+		taskGroup = tg
+	}
+
 	reg, bot, _, err := m.resolveBotForTask(ctx, canonProj, taskType, req.TargetBotID)
 	if err != nil {
 		return nil, err
@@ -966,7 +1019,11 @@ func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest
 	if !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("unknown task type %q", taskType)}
 	}
-	fields, err := ValidateTaskFields(typeSpec, req.Fields)
+	inputFields := req.Fields
+	if taskGroup != nil {
+		inputFields = inheritGroupContextFields(typeSpec, req.Fields, taskGroup.Context)
+	}
+	fields, err := ValidateTaskFields(typeSpec, inputFields)
 	if err != nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 	}
@@ -1001,11 +1058,18 @@ func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest
 		}
 		// Prevent prompt-injected bots from escalating via unauthenticated control.sock POST /v1/tasks:
 		// local-cli tasks targeting write-capable bots require Owner Ed25519 sign-off before execution.
+		// Even when attached to an already-active or paused Task Group, this check remains enforced.
 		if createdBy == "local-cli" &&
-			(eff.WorkspaceMode == WorkspaceWorktree || eff.WorkspaceMode == WorkspaceDirect || eff.CLIPermission != "default") {
+			(eff.WorkspaceMode == WorkspaceWorktree || eff.WorkspaceMode == WorkspaceBranchWorktree || eff.WorkspaceMode == WorkspaceDirect || eff.CLIPermission != CLIPermDefault) {
 			initialStatus = TaskStatusPendingApproval
 		}
 		groupID = reg.BotGroup[bot.ID]
+	}
+
+	// Tasks added to a draft Task Group are staged until SubmitTaskGroup / ApproveTaskGroup
+	// so Owner sign-off happens once at the group level instead of N per-task asks.
+	if taskGroup != nil && taskGroup.Status == TaskGroupStatusDraft {
+		initialStatus = TaskStatusStaged
 	}
 
 	dependsMode, err := normalizeDependsMode(req.DependsMode)
@@ -1018,6 +1082,7 @@ func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest
 		Title:           title,
 		ProjectRoot:     canonProj,
 		GroupID:         groupID,
+		TaskGroupID:     taskGroupID,
 		TargetBotID:     strings.TrimSpace(req.TargetBotID),
 		Status:          initialStatus,
 		Fields:          fields,
@@ -1052,7 +1117,9 @@ func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest
 	}
 
 	m.emitTaskUpdated(*task)
-	m.triggerSchedule()
+	if initialStatus == TaskStatusReady {
+		m.triggerSchedule()
+	}
 	return task, nil
 }
 
@@ -1205,7 +1272,7 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 	}
 
 	switch eff.WorkspaceMode {
-	case WorkspaceWorktree:
+	case WorkspaceWorktree, WorkspaceBranchWorktree:
 		if strings.TrimSpace(prevRun.WorktreePath) == "" {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "previous run had no worktree; use Retry instead"}
 		}
@@ -1781,6 +1848,45 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 			Summary: fmt.Sprintf("Worktree provisioned on branch %s", branchName),
 			Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName},
 		})
+	case WorkspaceBranchWorktree:
+		if task.ProjectRoot == "" || !isValidGitWorktree(runCtx, task.ProjectRoot) {
+			m.failRunAndMaybeRetry(ctx, task, run, bot, "branch_worktree mode requires a git project_root")
+			return
+		}
+		var groupCtx map[string]any
+		if task.TaskGroupID != "" {
+			if tg, gErr := m.store.GetTaskGroup(ctx, task.TaskGroupID); gErr == nil && tg != nil {
+				groupCtx = tg.Context
+			}
+		}
+		targetBranch, createFrom := ResolveTargetBranch(bot, task, groupCtx)
+		if targetBranch == "" {
+			m.failRunAndMaybeRetry(ctx, task, run, bot, "branch_worktree mode could not resolve target branch from task fields or task group context")
+			return
+		}
+		wtSlug := task.ID
+		if run.Attempt > 1 {
+			wtSlug = fmt.Sprintf("%s-a%d", task.ID, run.Attempt)
+		}
+		wtPath, branchName, err = m.wt.ProvisionBranch(runCtx, task.ProjectRoot, wtSlug, targetBranch, createFrom, bot.Workspace.SharedPaths)
+		if err != nil {
+			var checkedOutErr *ErrBranchCheckedOut
+			if errors.As(err, &checkedOutErr) {
+				m.handleBranchCheckedOut(ctx, task, run, bot, eff, checkedOutErr)
+				return
+			}
+			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("branch_worktree provision failed: %v", err))
+			return
+		}
+		_ = m.tryReserveWorktree(runCtx, wtPath, run.ID)
+		workDir = wtPath
+		_, _ = m.store.AppendEvent(ctx, TaskEvent{
+			TaskID:  task.ID,
+			RunID:   run.ID,
+			Kind:    "lifecycle",
+			Summary: fmt.Sprintf("Branch worktree provisioned on %s", branchName),
+			Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName, "mode": WorkspaceBranchWorktree},
+		})
 	case WorkspaceInheritWorktree:
 		if task.ProjectRoot == "" {
 			m.failRunAndMaybeRetry(ctx, task, run, bot, "inherit_worktree mode requires a git project_root")
@@ -1868,6 +1974,10 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		Kind:    "lifecycle",
 		Summary: fmt.Sprintf("Claimed by %s (%s, attempt %d)", bot.ID, eff.CLI, run.Attempt),
 	})
+
+	if wtPath != "" || branchName != "" {
+		_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, "", wtPath, branchName, wtInherited)
+	}
 
 	preamble := m.buildBotPreamble(task, run, bot, reg, rc)
 
@@ -2178,7 +2288,7 @@ func (m *Manager) tryLaunchResumeInPlace(
 	wtInherited := prevRun.WorktreeInherited
 
 	switch eff.WorkspaceMode {
-	case WorkspaceWorktree:
+	case WorkspaceWorktree, WorkspaceBranchWorktree:
 		if strings.TrimSpace(prevRun.WorktreePath) == "" ||
 			m.validateResumableWorktree(prevRun.WorktreePath) != nil ||
 			!isValidGitWorktree(runCtx, prevRun.WorktreePath) {
@@ -2354,6 +2464,9 @@ func (m *Manager) tryLaunchResumeInPlace(
 		if resumeNote != "" {
 			preamble += fmt.Sprintf("- Resume Note: %s\n", truncateUTF8(resumeNote, 600))
 		}
+		if wtPath != "" || branchName != "" {
+			_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, "", wtPath, branchName, wtInherited)
+		}
 		sessionID, _, rpcErr := m.rt.CreateSession(runCtx, eff.CLI, workDir, runtime.PromptInput{Text: preamble}, patch)
 		if rpcErr != nil {
 			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("runtime CreateSession failed: %s", rpcErr.Message))
@@ -2410,10 +2523,33 @@ func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *Sco
 		fmt.Fprintf(&b, "- Working Directory: `%s`\n", rc.WorkDir)
 	}
 	if rc.BranchName != "" {
-		if rc.WorktreeInherited {
+		switch {
+		case rc.WorktreeInherited:
 			fmt.Fprintf(&b, "- Inherited Read-Only Worktree Branch: `%s` (inspect/test only; do NOT modify files or switch branches)\n", rc.BranchName)
-		} else {
+		case rc.WorkspaceMode == WorkspaceBranchWorktree:
+			fmt.Fprintf(&b, "- Target Branch Worktree: `%s` (shared target branch; commit or clean working tree before completing)\n", rc.BranchName)
+		default:
 			fmt.Fprintf(&b, "- Isolated Branch: `%s`\n", rc.BranchName)
+		}
+	}
+	if task.TaskGroupID != "" {
+		if tg, gErr := m.store.GetTaskGroup(context.Background(), task.TaskGroupID); gErr == nil && tg != nil {
+			fmt.Fprintf(&b, "- Task Group: %s (`%s`)\n", tg.Title, tg.ID)
+			if len(tg.Context) > 0 {
+				keys := make([]string, 0, len(tg.Context))
+				for k := range tg.Context {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				parts := make([]string, 0, len(keys))
+				for _, k := range keys {
+					vb, _ := json.Marshal(tg.Context[k])
+					parts = append(parts, fmt.Sprintf("%s=%s", k, truncateUTF8(string(vb), 120)))
+				}
+				fmt.Fprintf(&b, "- Task Group Context: %s\n", strings.Join(parts, ", "))
+			}
+		} else {
+			fmt.Fprintf(&b, "- Task Group ID: `%s`\n", task.TaskGroupID)
 		}
 	}
 	if bot.MemoryPath != "" {
@@ -2572,7 +2708,20 @@ func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protoc
 	if !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("unknown task type %q", targetType)}
 	}
-	fields, err := ValidateTaskFields(typeSpec, req.Fields)
+	var parentTask *Task
+	if pt, pErr := m.store.GetTask(ctx, rc.TaskID); pErr == nil && pt != nil {
+		parentTask = pt
+	}
+	taskGroupID := ""
+	var groupCtx map[string]any
+	if parentTask != nil && parentTask.TaskGroupID != "" {
+		taskGroupID = parentTask.TaskGroupID
+		if tg, gErr := m.store.GetTaskGroup(ctx, taskGroupID); gErr == nil && tg != nil {
+			groupCtx = tg.Context
+		}
+	}
+	mergedFields := inheritGroupContextFields(typeSpec, req.Fields, groupCtx)
+	fields, err := ValidateTaskFields(typeSpec, mergedFields)
 	if err != nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 	}
@@ -2580,7 +2729,7 @@ func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protoc
 	targetBotID := strings.TrimSpace(req.TargetBotID)
 	if targetType == DefaultTaskTypeFinish {
 		targetBotID = HumanConsumerID
-		if parentTask, pErr := m.store.GetTask(ctx, rc.TaskID); pErr == nil && parentTask != nil {
+		if parentTask != nil {
 			groupID = parentTask.GroupID
 		}
 	} else if childBot != nil {
@@ -2603,6 +2752,7 @@ func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protoc
 		Title:           strings.TrimSpace(req.Title),
 		ProjectRoot:     projRoot,
 		GroupID:         groupID,
+		TaskGroupID:     taskGroupID,
 		TargetBotID:     targetBotID,
 		Status:          TaskStatusStaged,
 		Fields:          fields,
@@ -2854,6 +3004,111 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	return updated, gateResults, nil
 }
 
+func (m *Manager) handleBranchCheckedOut(ctx context.Context, task Task, run TaskRun, bot BotSpec, eff EffectivePolicy, checkedOutErr *ErrBranchCheckedOut) {
+	m.revokeRun(run.ID, true)
+	_ = m.store.FinishRun(ctx, run.ID, RunStatusFailed, checkedOutErr.Error())
+	_ = m.store.CancelStagedChildren(ctx, task.ID)
+
+	conflictPath := strings.TrimSpace(checkedOutErr.Path)
+	prompt := fmt.Sprintf("Branch %q is already checked out at %q and cannot be checked out for task %q. Switch or release that worktree, then retry or cancel.", checkedOutErr.Branch, conflictPath, task.Title)
+	if conflictPath == "" {
+		prompt = fmt.Sprintf("Branch %q is already checked out in another worktree and cannot be checked out for task %q. Release that worktree, then retry or cancel.", checkedOutErr.Branch, task.Title)
+	}
+	ok, _ := m.store.UpdateTaskStatusIfNotCancelled(ctx, task.ID, TaskStatusNeedsYou, "")
+	if ok {
+		ask, _ := m.store.CreateAsk(ctx, TaskAsk{
+			TaskID:  task.ID,
+			RunID:   run.ID,
+			Kind:    AskKindBotQuestion,
+			Prompt:  prompt,
+			Options: []string{"Retry", "Cancel"},
+			Context: map[string]any{
+				"reason":           "branch_checked_out",
+				"branch":           checkedOutErr.Branch,
+				"checked_out_path": conflictPath,
+				"bot_id":           bot.ID,
+			},
+		})
+		_, _ = m.store.AppendEvent(ctx, TaskEvent{
+			TaskID:  task.ID,
+			RunID:   run.ID,
+			Kind:    "ask",
+			Summary: fmt.Sprintf("Needs You: branch %q is already checked out at %q", checkedOutErr.Branch, conflictPath),
+			Detail:  map[string]any{"branch": checkedOutErr.Branch, "checked_out_path": conflictPath},
+		})
+		if updated, err := m.store.GetTask(ctx, task.ID); err == nil && updated != nil {
+			m.emitTaskUpdated(*updated)
+			if ask != nil {
+				m.emitAskOpened(*updated, *ask, eff.NotifyOwner)
+			}
+		}
+	}
+	m.triggerSchedule()
+}
+
+func (m *Manager) releaseBranchWorktreeIfClean(ctx context.Context, taskID, runID string) {
+	if m.wt == nil || strings.TrimSpace(runID) == "" {
+		return
+	}
+	run, err := m.store.GetRun(ctx, runID)
+	if err != nil || run == nil || strings.TrimSpace(run.WorktreePath) == "" {
+		return
+	}
+	if _, statErr := os.Stat(run.WorktreePath); os.IsNotExist(statErr) {
+		return
+	}
+	task, err := m.store.GetTask(ctx, taskID)
+	if err != nil || task == nil {
+		return
+	}
+	_, bot, _, bErr := m.resolveBotForTask(ctx, task.ProjectRoot, task.Type, run.BotID)
+	if bErr != nil || bot == nil {
+		return
+	}
+	wsMode := bot.Workspace.Mode
+	if eff, eErr := ResolveEffectivePolicy(m.cfg, *bot, task.PermissionGrant, task.RuntimeOverride); eErr == nil {
+		wsMode = eff.WorkspaceMode
+	}
+	if wsMode != WorkspaceBranchWorktree {
+		return
+	}
+
+	clean, cleanErr := m.wt.IsWorktreeClean(ctx, run.WorktreePath)
+	if cleanErr == nil && clean {
+		m.releaseWorktree(run.WorktreePath, runID)
+		if cErr := m.wt.Cleanup(ctx, task.ProjectRoot, run.WorktreePath); cErr != nil {
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  taskID,
+				RunID:   runID,
+				Kind:    "lifecycle",
+				Summary: fmt.Sprintf("Warning: failed to release clean branch worktree (%s): %v", run.BranchName, cErr),
+				Detail:  map[string]any{"worktree_path": run.WorktreePath, "branch": run.BranchName},
+			})
+			return
+		}
+		_, _ = m.store.AppendEvent(ctx, TaskEvent{
+			TaskID:  taskID,
+			RunID:   runID,
+			Kind:    "lifecycle",
+			Summary: fmt.Sprintf("Released clean branch worktree for %s", run.BranchName),
+			Detail:  map[string]any{"worktree_path": run.WorktreePath, "branch": run.BranchName},
+		})
+		return
+	}
+
+	reason := "uncommitted changes or untracked files"
+	if cleanErr != nil {
+		reason = cleanErr.Error()
+	}
+	_, _ = m.store.AppendEvent(ctx, TaskEvent{
+		TaskID:  taskID,
+		RunID:   runID,
+		Kind:    "lifecycle",
+		Summary: fmt.Sprintf("Warning: retained dirty branch worktree for %s (%s)", run.BranchName, truncateUTF8(reason, 200)),
+		Detail:  map[string]any{"worktree_path": run.WorktreePath, "branch": run.BranchName, "dirty": true},
+	})
+}
+
 func (m *Manager) finalizeTaskCompleted(ctx context.Context, taskID, runID, expectedStatus, summary string, deliverables map[string]string) {
 	m.revokeRunGraceful(runID)
 	ok, err := m.store.UpdateTaskResultIfStatus(ctx, taskID, expectedStatus, TaskStatusCompleted, summary, deliverables)
@@ -2861,6 +3116,9 @@ func (m *Manager) finalizeTaskCompleted(ctx context.Context, taskID, runID, expe
 		// Task was concurrently cancelled or transitioned elsewhere; do not overwrite or promote children.
 		return
 	}
+	// Release clean branch_worktree BEFORE FinishRun frees the git-branch lock so the next queued run
+	// on the same branch never races with worktree removal.
+	m.releaseBranchWorktreeIfClean(ctx, taskID, runID)
 	_ = m.store.FinishRun(ctx, runID, RunStatusCompleted, "")
 	_, _ = m.store.AppendEvent(ctx, TaskEvent{
 		TaskID:  taskID,
@@ -3467,6 +3725,685 @@ func (m *Manager) RunWorktreeJanitor(ctx context.Context) int {
 	return cleaned
 }
 
+// --- Task Group Lifecycle & Diagnostics ---
+
+func deriveTaskGroupStatus(status string, counts protocol.TaskGroupCounts) string {
+	if status != TaskGroupStatusActive {
+		return status
+	}
+	if counts.Total == 0 {
+		return TaskGroupStatusActive
+	}
+	if counts.NeedsYou > 0 || counts.PendingApproval > 0 {
+		return TaskStatusNeedsYou
+	}
+	if counts.Running > 0 || counts.GateChecking > 0 {
+		return TaskStatusRunning
+	}
+	if counts.Ready > 0 || counts.Staged > 0 {
+		return TaskStatusReady
+	}
+	if counts.Failed > 0 {
+		return TaskStatusFailed
+	}
+	if counts.Completed > 0 {
+		return TaskStatusCompleted
+	}
+	return TaskStatusCancelled
+}
+
+func computeTaskGroupCounts(tasks []Task) protocol.TaskGroupCounts {
+	var c protocol.TaskGroupCounts
+	for _, t := range tasks {
+		c.Total++
+		switch t.Status {
+		case TaskStatusStaged:
+			c.Staged++
+		case TaskStatusPendingApproval:
+			c.PendingApproval++
+		case TaskStatusReady:
+			c.Ready++
+		case TaskStatusRunning:
+			c.Running++
+		case TaskStatusGateChecking:
+			c.GateChecking++
+		case TaskStatusNeedsYou:
+			c.NeedsYou++
+		case TaskStatusCompleted:
+			c.Completed++
+		case TaskStatusFailed:
+			c.Failed++
+		case TaskStatusCancelled:
+			c.Cancelled++
+		}
+	}
+	return c
+}
+
+func toProtocolTaskGroupSummary(tg TaskGroup, tasks []Task) protocol.TaskGroupSummary {
+	projName := "Global"
+	if tg.ProjectRoot != "" {
+		projName = filepath.Base(tg.ProjectRoot)
+	}
+	counts := computeTaskGroupCounts(tasks)
+	return protocol.TaskGroupSummary{
+		ID:            tg.ID,
+		ProjectRoot:   tg.ProjectRoot,
+		ProjectName:   projName,
+		Title:         tg.Title,
+		Description:   tg.Description,
+		Status:        tg.Status,
+		DerivedStatus: deriveTaskGroupStatus(tg.Status, counts),
+		Context:       tg.Context,
+		BotLimits:     tg.BotLimits,
+		Counts:        counts,
+		CreatedBy:     tg.CreatedBy,
+		CreatedAt:     tg.CreatedAt,
+		UpdatedAt:     tg.UpdatedAt,
+	}
+}
+
+func (m *Manager) buildTaskGroupSummary(ctx context.Context, tg TaskGroup) protocol.TaskGroupSummary {
+	tasks, _ := m.store.ListTasks(ctx, TaskFilter{
+		TaskGroupID:     tg.ID,
+		IncludeArchived: true,
+		Limit:           2000,
+	})
+	return toProtocolTaskGroupSummary(tg, tasks)
+}
+
+func (m *Manager) emitTaskGroupUpdated(summary protocol.TaskGroupSummary) {
+	m.emitEvent(protocol.EventTaskGroupUpdated, summary)
+}
+
+func (m *Manager) CreateTaskGroup(ctx context.Context, req protocol.CreateTaskGroupRequest, createdBy string) (*protocol.TaskGroupSummary, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "title is required"}
+	}
+	canonProj, _, err := CanonicalProjectRoot(req.ProjectRoot)
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+	}
+	if canonProj != "" {
+		if !m.isPathAllowed(canonProj) {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project_root outside allowed_roots"}
+		}
+		m.RegisterProject(canonProj)
+	}
+	if err := validateBotLimits(req.BotLimits); err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+	}
+
+	status := TaskGroupStatusActive
+	if createdBy == "local-cli" || req.Draft {
+		status = TaskGroupStatusDraft
+	}
+	if strings.TrimSpace(createdBy) == "" {
+		createdBy = "owner"
+	}
+
+	tg, err := m.store.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: canonProj,
+		Title:       title,
+		Description: strings.TrimSpace(req.Description),
+		Status:      status,
+		Context:     req.Context,
+		BotLimits:   req.BotLimits,
+		CreatedBy:   createdBy,
+	})
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+	}
+	summary := toProtocolTaskGroupSummary(*tg, nil)
+	m.emitTaskGroupUpdated(summary)
+	return &summary, nil
+}
+
+func (m *Manager) SubmitTaskGroup(ctx context.Context, groupID string) (*protocol.TaskGroupSummary, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
+	}
+	tg, err := m.store.GetTaskGroup(ctx, groupID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	if tg.Status != TaskGroupStatusDraft {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("task group %q is in status %q, expected draft", tg.ID, tg.Status)}
+	}
+
+	tasks, err := m.store.ListTasks(ctx, TaskFilter{
+		TaskGroupID: tg.ID,
+		Limit:       2000,
+	})
+	if err != nil {
+		return nil, err
+	}
+	rootStaged := make([]Task, 0, len(tasks))
+	for _, t := range tasks {
+		if t.ParentID == "" && t.Status == TaskStatusStaged {
+			rootStaged = append(rootStaged, t)
+		}
+	}
+	if len(rootStaged) == 0 {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("task group %q has no staged tasks to submit", tg.ID)}
+	}
+
+	allReadOnly := true
+	for _, t := range rootStaged {
+		_, bot, _, bErr := m.resolveBotForTask(ctx, t.ProjectRoot, t.Type, t.TargetBotID)
+		if bErr != nil || bot == nil {
+			allReadOnly = false
+			break
+		}
+		trustStatus, enabled := m.trustStateForBot(ctx, *bot)
+		if trustStatus != TrustStatusTrusted || !enabled {
+			allReadOnly = false
+			break
+		}
+		eff, pErr := ResolveEffectivePolicy(m.cfg, *bot, t.PermissionGrant, t.RuntimeOverride)
+		if pErr != nil {
+			allReadOnly = false
+			break
+		}
+		strictlyReadOnly := (eff.WorkspaceMode == WorkspaceNone || eff.WorkspaceMode == WorkspaceReadOnly) &&
+			eff.CLIPermission == CLIPermDefault &&
+			!eff.ApprovalOnStart
+		if !strictlyReadOnly {
+			allReadOnly = false
+			break
+		}
+	}
+
+	if allReadOnly {
+		updatedTG, uErr := m.store.UpdateTaskGroup(ctx, TaskGroup{
+			ID:     tg.ID,
+			Status: TaskGroupStatusActive,
+		})
+		if uErr != nil {
+			return nil, mapStoreErr(uErr)
+		}
+		promoted, pErr := m.store.PromoteDraftGroupTasks(ctx, tg.ID)
+		if pErr != nil {
+			return nil, pErr
+		}
+		for _, pt := range promoted {
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  pt.ID,
+				Kind:    "lifecycle",
+				Summary: fmt.Sprintf("Promoted to ready via read-only task group %s submission", tg.ID),
+			})
+			m.emitTaskUpdated(pt)
+		}
+		summary := m.buildTaskGroupSummary(ctx, *updatedTG)
+		m.emitTaskGroupUpdated(summary)
+		m.triggerSchedule()
+		return &summary, nil
+	}
+
+	updatedTG, uErr := m.store.UpdateTaskGroup(ctx, TaskGroup{
+		ID:     tg.ID,
+		Status: TaskGroupStatusPendingApproval,
+	})
+	if uErr != nil {
+		return nil, mapStoreErr(uErr)
+	}
+	summary := m.buildTaskGroupSummary(ctx, *updatedTG)
+	m.emitTaskGroupUpdated(summary)
+	return &summary, nil
+}
+
+func (m *Manager) ApproveTaskGroup(ctx context.Context, req protocol.ApproveTaskGroupRequest, actor string) (*protocol.TaskGroupSummary, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	groupID := strings.TrimSpace(req.TaskGroupID)
+	decision := strings.ToLower(strings.TrimSpace(req.Decision))
+	if groupID == "" {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
+	}
+	if decision != "approve" && decision != "cancel" {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "decision must be approve or cancel"}
+	}
+	if req.BotLimits != nil {
+		if err := validateBotLimits(req.BotLimits); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+		}
+	}
+
+	tg, err := m.store.GetTaskGroup(ctx, groupID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	if tg.Status != TaskGroupStatusPendingApproval && tg.Status != TaskGroupStatusDraft {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("task group %q is in status %q and cannot be approved/cancelled via approve_task_group", tg.ID, tg.Status)}
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "owner"
+	}
+
+	if decision == "approve" {
+		updatedTG, uErr := m.store.UpdateTaskGroup(ctx, TaskGroup{
+			ID:        tg.ID,
+			Status:    TaskGroupStatusActive,
+			BotLimits: req.BotLimits,
+		})
+		if uErr != nil {
+			return nil, mapStoreErr(uErr)
+		}
+		promoted, pErr := m.store.PromoteDraftGroupTasks(ctx, tg.ID)
+		if pErr != nil {
+			return nil, pErr
+		}
+		for _, pt := range promoted {
+			var detail map[string]any
+			if note := strings.TrimSpace(req.Note); note != "" {
+				detail = map[string]any{"note": truncateUTF8(note, 600)}
+			}
+			_, _ = m.store.AppendEvent(ctx, TaskEvent{
+				TaskID:  pt.ID,
+				Kind:    "lifecycle",
+				Summary: fmt.Sprintf("Approved and promoted to ready via task group %s by %s", tg.ID, actor),
+				Detail:  detail,
+			})
+			m.emitTaskUpdated(pt)
+		}
+		summary := m.buildTaskGroupSummary(ctx, *updatedTG)
+		m.emitTaskGroupUpdated(summary)
+		m.triggerSchedule()
+		return &summary, nil
+	}
+
+	// decision == "cancel"
+	reason := "task group approval cancelled by " + actor
+	if note := strings.TrimSpace(req.Note); note != "" {
+		reason += ": " + note
+	}
+	tasks, _ := m.store.ListTasks(ctx, TaskFilter{
+		TaskGroupID: tg.ID,
+		Limit:       2000,
+	})
+	for _, t := range tasks {
+		if !IsTerminalTaskStatus(t.Status) {
+			_, _ = m.CancelTask(ctx, t.ID, reason)
+		}
+	}
+	updatedTG, uErr := m.store.UpdateTaskGroup(ctx, TaskGroup{
+		ID:     tg.ID,
+		Status: TaskGroupStatusArchived,
+	})
+	if uErr != nil {
+		return nil, mapStoreErr(uErr)
+	}
+	summary := m.buildTaskGroupSummary(ctx, *updatedTG)
+	m.emitTaskGroupUpdated(summary)
+	return &summary, nil
+}
+
+func (m *Manager) UpdateTaskGroup(ctx context.Context, req protocol.UpdateTaskGroupRequest) (*protocol.TaskGroupSummary, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	groupID := strings.TrimSpace(req.TaskGroupID)
+	if groupID == "" {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
+	}
+	tg, err := m.store.GetTaskGroup(ctx, groupID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	if tg.Status == TaskGroupStatusArchived {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("task group %q is archived", tg.ID)}
+	}
+	nextStatus := strings.TrimSpace(req.Status)
+	if nextStatus != "" {
+		if nextStatus != TaskGroupStatusActive && nextStatus != TaskGroupStatusPaused {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("invalid status %q for update_task_group (expected active | paused)", nextStatus)}
+		}
+		if tg.Status == TaskGroupStatusDraft || tg.Status == TaskGroupStatusPendingApproval {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("task group %q is %s; use approve_task_group to activate", tg.ID, tg.Status)}
+		}
+	}
+	if req.BotLimits != nil {
+		if err := validateBotLimits(req.BotLimits); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+		}
+	}
+
+	updatedTG, err := m.store.UpdateTaskGroup(ctx, TaskGroup{
+		ID:          tg.ID,
+		Title:       strings.TrimSpace(req.Title),
+		Description: req.Description,
+		Status:      nextStatus,
+		BotLimits:   req.BotLimits,
+	})
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	summary := m.buildTaskGroupSummary(ctx, *updatedTG)
+	m.emitTaskGroupUpdated(summary)
+	if updatedTG.Status == TaskGroupStatusActive && (nextStatus == TaskGroupStatusActive || req.BotLimits != nil) {
+		m.triggerSchedule()
+	}
+	return &summary, nil
+}
+
+func (m *Manager) CancelTaskGroup(ctx context.Context, req protocol.CancelTaskGroupRequest) (*protocol.TaskGroupSummary, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	groupID := strings.TrimSpace(req.TaskGroupID)
+	if groupID == "" {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
+	}
+	tg, err := m.store.GetTaskGroup(ctx, groupID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	origStatus := tg.Status
+	// Temporarily pause active groups so the scheduler cannot claim ready member tasks mid-cancellation.
+	if origStatus == TaskGroupStatusActive {
+		if _, err := m.store.UpdateTaskGroup(ctx, TaskGroup{ID: tg.ID, Status: TaskGroupStatusPaused}); err != nil {
+			return nil, mapStoreErr(err)
+		}
+	}
+
+	reason := "task group cancelled"
+	if r := strings.TrimSpace(req.Reason); r != "" {
+		reason += ": " + r
+	}
+	tasks, err := m.store.ListTasks(ctx, TaskFilter{
+		TaskGroupID: tg.ID,
+		Limit:       2000,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Cancel queued/staged tasks first, then abort running/gate_checking tasks.
+	var runningTasks []Task
+	var firstErr error
+	for _, t := range tasks {
+		if IsTerminalTaskStatus(t.Status) {
+			continue
+		}
+		if t.Status == TaskStatusRunning || t.Status == TaskStatusGateChecking {
+			runningTasks = append(runningTasks, t)
+			continue
+		}
+		if _, cErr := m.CancelTask(ctx, t.ID, reason); cErr != nil && !errors.Is(cErr, ErrNotFound) && firstErr == nil {
+			firstErr = cErr
+		}
+	}
+	for _, t := range runningTasks {
+		if _, cErr := m.CancelTask(ctx, t.ID, reason); cErr != nil && !errors.Is(cErr, ErrNotFound) && firstErr == nil {
+			firstErr = cErr
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	finalStatus := origStatus
+	if origStatus == TaskGroupStatusDraft || origStatus == TaskGroupStatusPendingApproval {
+		finalStatus = TaskGroupStatusArchived
+	}
+	updatedTG, uErr := m.store.UpdateTaskGroup(ctx, TaskGroup{
+		ID:     tg.ID,
+		Status: finalStatus,
+	})
+	if uErr != nil {
+		return nil, mapStoreErr(uErr)
+	}
+	summary := m.buildTaskGroupSummary(ctx, *updatedTG)
+	m.emitTaskGroupUpdated(summary)
+	m.triggerSchedule()
+	return &summary, nil
+}
+
+func (m *Manager) ArchiveTaskGroup(ctx context.Context, req protocol.ArchiveTaskGroupRequest) (*protocol.TaskGroupSummary, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	groupID := strings.TrimSpace(req.TaskGroupID)
+	if groupID == "" {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
+	}
+	tg, err := m.store.GetTaskGroup(ctx, groupID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	tasks, err := m.store.ListTasks(ctx, TaskFilter{
+		TaskGroupID:     tg.ID,
+		IncludeArchived: true,
+		Limit:           2000,
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range tasks {
+		if t.Status == TaskStatusRunning || t.Status == TaskStatusGateChecking {
+			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "cannot archive task group with active running tasks; cancel it first"}
+		}
+	}
+	updatedTG, uErr := m.store.UpdateTaskGroup(ctx, TaskGroup{
+		ID:     tg.ID,
+		Status: TaskGroupStatusArchived,
+	})
+	if uErr != nil {
+		return nil, mapStoreErr(uErr)
+	}
+	summary := toProtocolTaskGroupSummary(*updatedTG, tasks)
+	m.emitTaskGroupUpdated(summary)
+	return &summary, nil
+}
+
+func (m *Manager) ListTaskGroups(ctx context.Context, req protocol.ListTaskGroupsRequest) (*protocol.ListTaskGroupsResponse, error) {
+	proj := req.ProjectRoot
+	if proj != "" {
+		if canon, _, err := CanonicalProjectRoot(proj); err == nil {
+			proj = canon
+		}
+	}
+	groups, err := m.store.ListTaskGroups(ctx, TaskGroupFilter{
+		Scope:           req.Scope,
+		ProjectRoot:     proj,
+		Status:          req.Status,
+		IncludeArchived: req.IncludeArchived,
+	})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]protocol.TaskGroupSummary, 0, len(groups))
+	for _, tg := range groups {
+		items = append(items, m.buildTaskGroupSummary(ctx, tg))
+	}
+	return &protocol.ListTaskGroupsResponse{
+		MachineID: m.cfg.MachineID,
+		Groups:    items,
+	}, nil
+}
+
+func (m *Manager) GetTaskGroupDetail(ctx context.Context, groupID string) (*protocol.TaskGroupDetailResponse, error) {
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
+	}
+	tg, err := m.store.GetTaskGroup(ctx, groupID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	tasks, err := m.store.ListTasks(ctx, TaskFilter{
+		TaskGroupID:     tg.ID,
+		IncludeArchived: true,
+		Limit:           2000,
+	})
+	if err != nil {
+		return nil, err
+	}
+	openAsks, _ := m.store.ListOpenAsks(ctx, tg.ProjectRoot)
+	asksByTask := make(map[string]int)
+	for _, a := range openAsks {
+		asksByTask[a.TaskID]++
+	}
+	wrr := newWaitingReasonResolver(m)
+	wrr.groups[tg.ID] = tg
+	wrr.groupsLoaded[tg.ID] = true
+
+	taskItems := make([]protocol.TaskSummary, 0, len(tasks))
+	for _, t := range tasks {
+		s := toProtocolTaskSummary(t)
+		s.OpenAskCount = asksByTask[t.ID]
+		s.WaitingReason = wrr.resolve(ctx, t)
+		taskItems = append(taskItems, s)
+	}
+	return &protocol.TaskGroupDetailResponse{
+		MachineID: m.cfg.MachineID,
+		Group:     toProtocolTaskGroupSummary(*tg, tasks),
+		Tasks:     taskItems,
+	}, nil
+}
+
+type waitingReasonResolver struct {
+	mgr          *Manager
+	groups       map[string]*TaskGroup
+	groupsLoaded map[string]bool
+	activeLocks  map[string]map[string]int
+	regs         map[string]*ScopeRegistry
+	regsLoaded   map[string]bool
+	globalReg    *ScopeRegistry
+	globalLoaded bool
+	groupBotRuns map[string]int
+}
+
+func newWaitingReasonResolver(m *Manager) *waitingReasonResolver {
+	return &waitingReasonResolver{
+		mgr:          m,
+		groups:       make(map[string]*TaskGroup),
+		groupsLoaded: make(map[string]bool),
+		activeLocks:  make(map[string]map[string]int),
+		regs:         make(map[string]*ScopeRegistry),
+		regsLoaded:   make(map[string]bool),
+		groupBotRuns: make(map[string]int),
+	}
+}
+
+func (r *waitingReasonResolver) getGroup(ctx context.Context, groupID string) *TaskGroup {
+	if groupID == "" {
+		return nil
+	}
+	if !r.groupsLoaded[groupID] {
+		if tg, err := r.mgr.store.GetTaskGroup(ctx, groupID); err == nil {
+			r.groups[groupID] = tg
+		}
+		r.groupsLoaded[groupID] = true
+	}
+	return r.groups[groupID]
+}
+
+func (r *waitingReasonResolver) getActiveLocks(ctx context.Context, scopeRoot string) map[string]int {
+	if locks, ok := r.activeLocks[scopeRoot]; ok {
+		return locks
+	}
+	locks, err := r.mgr.store.ActiveLockCounts(ctx, scopeRoot)
+	if err != nil || locks == nil {
+		locks = map[string]int{}
+	}
+	r.activeLocks[scopeRoot] = locks
+	return locks
+}
+
+func (r *waitingReasonResolver) resolveBot(projectRoot, taskType, targetBotID string) *BotSpec {
+	if projectRoot != "" {
+		if !r.regsLoaded[projectRoot] {
+			if reg, err := r.mgr.loadRegistryForScope(projectRoot); err == nil {
+				r.regs[projectRoot] = reg
+			}
+			r.regsLoaded[projectRoot] = true
+		}
+		if bot := matchBotInRegistry(r.regs[projectRoot], taskType, targetBotID); bot != nil {
+			return bot
+		}
+	}
+	if !r.globalLoaded {
+		if gReg, err := r.mgr.loadRegistryForScope(""); err == nil {
+			r.globalReg = gReg
+		}
+		r.globalLoaded = true
+	}
+	return matchBotInRegistry(r.globalReg, taskType, targetBotID)
+}
+
+func (r *waitingReasonResolver) getGroupBotRunning(ctx context.Context, groupID, botID string) int {
+	key := groupID + "|" + botID
+	if cnt, ok := r.groupBotRuns[key]; ok {
+		return cnt
+	}
+	cnt, _ := r.mgr.store.CountActiveRunsForBotInGroup(ctx, botID, groupID)
+	r.groupBotRuns[key] = cnt
+	return cnt
+}
+
+func (r *waitingReasonResolver) resolve(ctx context.Context, t Task) string {
+	if t.Status != TaskStatusReady {
+		return ""
+	}
+	var tg *TaskGroup
+	if t.TaskGroupID != "" {
+		tg = r.getGroup(ctx, t.TaskGroupID)
+		if tg != nil {
+			switch tg.Status {
+			case TaskGroupStatusDraft, TaskGroupStatusPendingApproval:
+				return "waiting_group_approval"
+			case TaskGroupStatusPaused:
+				return "waiting_group_paused"
+			}
+		}
+	}
+	if len(t.DependsOn) > 0 {
+		if ok, err := r.mgr.store.AreDependenciesCompleted(ctx, t.DependsOn, t.DependsMode); err == nil && !ok {
+			return "waiting_dependencies"
+		}
+	}
+	bot := r.resolveBot(t.ProjectRoot, t.Type, t.TargetBotID)
+	if bot == nil {
+		return ""
+	}
+	var groupCtx map[string]any
+	if tg != nil {
+		groupCtx = tg.Context
+	}
+	if locks, err := ResolveTaskLocks(*bot, t, groupCtx); err == nil && len(locks) > 0 {
+		active := r.getActiveLocks(ctx, t.ProjectRoot)
+		for _, lk := range locks {
+			if active[lk.Key] >= lk.Limit {
+				return "waiting_lock:" + lk.Key
+			}
+		}
+	}
+	if tg != nil {
+		if limit, hasLimit := tg.BotLimits[bot.ID]; hasLimit {
+			effLimit := limit
+			if effLimit < 0 {
+				effLimit = 0
+			}
+			if maxConc := bot.Budget.EffectiveConcurrency(); effLimit > maxConc {
+				effLimit = maxConc
+			}
+			if r.getGroupBotRunning(ctx, tg.ID, bot.ID) >= effLimit {
+				return "waiting_group_limit"
+			}
+		}
+	}
+	return ""
+}
+
 // --- Read / Phase 2 & 3 Management APIs ---
 
 func (m *Manager) ListTasks(ctx context.Context, req protocol.ListTasksRequest) (*protocol.ListTasksResponse, error) {
@@ -3480,6 +4417,7 @@ func (m *Manager) ListTasks(ctx context.Context, req protocol.ListTasksRequest) 
 		Scope:           req.Scope,
 		ProjectRoot:     proj,
 		GroupID:         req.GroupID,
+		TaskGroupID:     strings.TrimSpace(req.TaskGroupID),
 		BotID:           req.BotID,
 		Status:          req.Status,
 		RootID:          req.RootID,
@@ -3496,10 +4434,12 @@ func (m *Manager) ListTasks(ctx context.Context, req protocol.ListTasksRequest) 
 		asksByTask[a.TaskID]++
 		askItems = append(askItems, toProtocolAsk(a))
 	}
+	wrr := newWaitingReasonResolver(m)
 	items := make([]protocol.TaskSummary, 0, len(tasks))
 	for _, t := range tasks {
 		s := toProtocolTaskSummary(t)
 		s.OpenAskCount = asksByTask[t.ID]
+		s.WaitingReason = wrr.resolve(ctx, t)
 		items = append(items, s)
 	}
 	return &protocol.ListTasksResponse{
@@ -3557,13 +4497,17 @@ func (m *Manager) GetTaskDetail(ctx context.Context, taskID string) (*protocol.T
 		}
 		askItems = append(askItems, toProtocolAsk(a))
 	}
+	wrr := newWaitingReasonResolver(m)
 	childItems := make([]protocol.TaskSummary, 0, len(children))
 	for _, c := range children {
-		childItems = append(childItems, toProtocolTaskSummary(c))
+		cs := toProtocolTaskSummary(c)
+		cs.WaitingReason = wrr.resolve(ctx, c)
+		childItems = append(childItems, cs)
 	}
 
 	ts := toProtocolTaskSummary(*task)
 	ts.OpenAskCount = openCount
+	ts.WaitingReason = wrr.resolve(ctx, *task)
 	return &protocol.TaskDetailResponse{
 		MachineID:       m.cfg.MachineID,
 		Task:            ts,
@@ -3745,6 +4689,7 @@ func toProtocolTaskSummary(t Task) protocol.TaskSummary {
 		ProjectRoot:     t.ProjectRoot,
 		ProjectName:     projName,
 		GroupID:         t.GroupID,
+		TaskGroupID:     t.TaskGroupID,
 		TargetBotID:     t.TargetBotID,
 		AssignedBotID:   t.AssignedBotID,
 		AssignedCLI:     t.AssignedCLI,

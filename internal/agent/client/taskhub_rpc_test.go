@@ -139,4 +139,133 @@ func TestTunnelDispatchTaskHubSignedAndReadRPCs(t *testing.T) {
 	if _, rpcErr := tc.dispatch(ctx, protocol.ActionResumeTask, resumeEnv); rpcErr == nil || rpcErr.Code == protocol.ErrInvalidSignature || rpcErr.Code == protocol.ErrUnauthorized {
 		t.Fatalf("expected signed resume_task to pass ControlGuard (and fail in taskhub due to nil runtime/no prior session), got %+v", rpcErr)
 	}
+
+	// 6. Unsigned read actions for BotSchema and TaskGroups succeed.
+	schemaAny, rpcErr := tc.dispatch(ctx, protocol.ActionGetBotSchema, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("get_bot_schema failed: %v", rpcErr)
+	}
+	schemaResp, ok := schemaAny.(protocol.BotSchemaResponse)
+	if !ok || len(schemaResp.WorkspaceModes) != 6 || len(schemaResp.CLIPermissions) != 4 {
+		t.Fatalf("unexpected get_bot_schema response: %#v", schemaAny)
+	}
+
+	// 7. All 5 TaskGroup write actions MUST reject unsigned requests via ControlGuard.
+	for _, act := range []string{
+		protocol.ActionCreateTaskGroup,
+		protocol.ActionApproveTaskGroup,
+		protocol.ActionUpdateTaskGroup,
+		protocol.ActionCancelTaskGroup,
+		protocol.ActionArchiveTaskGroup,
+	} {
+		if _, rpcErr := tc.dispatch(ctx, act, json.RawMessage(`{"title":"unsigned","task_group_id":"tg-x","decision":"approve"}`)); rpcErr == nil {
+			t.Fatalf("expected unsigned %s to be rejected by ControlGuard", act)
+		}
+	}
+
+	// 8. Properly signed TaskGroup write lifecycle + read RPCs succeed end-to-end.
+	createTGEnv := signTestEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionCreateTaskGroup, protocol.CreateTaskGroupRequest{
+		Title: "Signed RPC Group",
+		Draft: true,
+		Context: map[string]any{
+			"goal": "rpc verification",
+		},
+	})
+	tgAny, rpcErr := tc.dispatch(ctx, protocol.ActionCreateTaskGroup, createTGEnv)
+	if rpcErr != nil {
+		t.Fatalf("signed create_task_group failed: %v", rpcErr)
+	}
+	tgSummary := tgAny.(*protocol.TaskGroupSummary)
+	if tgSummary.Status != taskhub.TaskGroupStatusDraft {
+		t.Fatalf("expected draft status, got %s", tgSummary.Status)
+	}
+
+	// Add a task to the draft group (with unique nonce via create_task).
+	addTaskPayload, _ := json.Marshal(protocol.CreateTaskRequest{
+		Type:        "general.task",
+		Title:       "Grouped RPC Task",
+		TaskGroupID: tgSummary.ID,
+	})
+	addTaskEnvObj := protocol.SignedWriteEnvelope{
+		ReqID:     "req-create-task-in-group",
+		MachineID: cfg.MachineID,
+		Action:    protocol.ActionCreateTask,
+		IssuedAt:  time.Now().Unix(),
+		Nonce:     "nonce-create-task-in-group",
+		Payload:   addTaskPayload,
+	}
+	canonAdd, _ := protocol.CanonicalWriteBytes(addTaskEnvObj)
+	addTaskEnvObj.OwnerSig = crypto.SignBytes(ownerPriv, canonAdd)
+	addTaskRaw, _ := json.Marshal(addTaskEnvObj)
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionCreateTask, addTaskRaw); rpcErr != nil {
+		t.Fatalf("signed create_task in group failed: %v", rpcErr)
+	}
+
+	approveTGEnv := signTestEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionApproveTaskGroup, protocol.ApproveTaskGroupRequest{
+		TaskGroupID: tgSummary.ID,
+		Decision:    "approve",
+		BotLimits:   map[string]int{"solo-bot": 1},
+	})
+	approvedAny, rpcErr := tc.dispatch(ctx, protocol.ActionApproveTaskGroup, approveTGEnv)
+	if rpcErr != nil {
+		t.Fatalf("signed approve_task_group failed: %v", rpcErr)
+	}
+	if approvedAny.(*protocol.TaskGroupSummary).Status != taskhub.TaskGroupStatusActive {
+		t.Fatalf("expected active after approve_task_group, got %+v", approvedAny)
+	}
+
+	updateTGEnv := signTestEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionUpdateTaskGroup, protocol.UpdateTaskGroupRequest{
+		TaskGroupID: tgSummary.ID,
+		Status:      taskhub.TaskGroupStatusPaused,
+		Title:       "Signed RPC Group Updated",
+	})
+	updatedAny, rpcErr := tc.dispatch(ctx, protocol.ActionUpdateTaskGroup, updateTGEnv)
+	if rpcErr != nil {
+		t.Fatalf("signed update_task_group failed: %v", rpcErr)
+	}
+	if updatedAny.(*protocol.TaskGroupSummary).Status != taskhub.TaskGroupStatusPaused {
+		t.Fatalf("expected paused after update_task_group, got %+v", updatedAny)
+	}
+
+	// Read list_task_groups and get_task_group_detail.
+	listTGAny, rpcErr := tc.dispatch(ctx, protocol.ActionListTaskGroups, json.RawMessage(`{"scope":"global"}`))
+	if rpcErr != nil {
+		t.Fatalf("list_task_groups failed: %v", rpcErr)
+	}
+	if len(listTGAny.(*protocol.ListTaskGroupsResponse).Groups) != 1 {
+		t.Fatalf("expected 1 task group in list_task_groups, got %+v", listTGAny)
+	}
+
+	detailTGReq, _ := json.Marshal(protocol.GetTaskGroupDetailRequest{TaskGroupID: tgSummary.ID})
+	detailTGAny, rpcErr := tc.dispatch(ctx, protocol.ActionGetTaskGroupDetail, detailTGReq)
+	if rpcErr != nil {
+		t.Fatalf("get_task_group_detail failed: %v", rpcErr)
+	}
+	detailTG := detailTGAny.(*protocol.TaskGroupDetailResponse)
+	if len(detailTG.Tasks) != 1 || detailTG.Tasks[0].WaitingReason != "waiting_group_paused" {
+		t.Fatalf("expected 1 task with waiting_group_paused in detail, got %+v", detailTG.Tasks)
+	}
+
+	cancelTGEnv := signTestEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionCancelTaskGroup, protocol.CancelTaskGroupRequest{
+		TaskGroupID: tgSummary.ID,
+		Reason:      "cleanup test",
+	})
+	cancelledAny, rpcErr := tc.dispatch(ctx, protocol.ActionCancelTaskGroup, cancelTGEnv)
+	if rpcErr != nil {
+		t.Fatalf("signed cancel_task_group failed: %v", rpcErr)
+	}
+	if cancelledAny.(*protocol.TaskGroupSummary).Counts.Cancelled != 1 {
+		t.Fatalf("expected 1 cancelled task after cancel_task_group, got %+v", cancelledAny)
+	}
+
+	archiveTGEnv := signTestEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionArchiveTaskGroup, protocol.ArchiveTaskGroupRequest{
+		TaskGroupID: tgSummary.ID,
+	})
+	archivedAny, rpcErr := tc.dispatch(ctx, protocol.ActionArchiveTaskGroup, archiveTGEnv)
+	if rpcErr != nil {
+		t.Fatalf("signed archive_task_group failed: %v", rpcErr)
+	}
+	if archivedAny.(*protocol.TaskGroupSummary).Status != taskhub.TaskGroupStatusArchived {
+		t.Fatalf("expected archived after archive_task_group, got %+v", archivedAny)
+	}
 }

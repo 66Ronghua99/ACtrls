@@ -34,8 +34,10 @@ func workspaceRank(mode string) (int, bool) {
 		return 2, true
 	case WorkspaceWorktree:
 		return 3, true
-	case WorkspaceDirect:
+	case WorkspaceBranchWorktree:
 		return 4, true
+	case WorkspaceDirect:
+		return 5, true
 	default:
 		return -1, false
 	}

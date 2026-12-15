@@ -2257,3 +2257,892 @@ func TestManagerResumeTaskRespectsNeedsYouConcurrencySlot(t *testing.T) {
 		t.Fatalf("timed out waiting for queued task B to auto-resume after task A freed slot")
 	}
 }
+
+func TestBotSchemaCompleteness(t *testing.T) {
+	schema := BotSchema()
+	if schema.Version != "1" {
+		t.Fatalf("expected schema version 1, got %q", schema.Version)
+	}
+	wantWS := map[string]struct {
+		requiresGit  bool
+		implicitLock string
+	}{
+		WorkspaceNone:            {false, ""},
+		WorkspaceReadOnly:        {false, ""},
+		WorkspaceWorktree:        {true, ""},
+		WorkspaceInheritWorktree: {true, ""},
+		WorkspaceBranchWorktree:  {true, "git-branch:<target_branch>"},
+		WorkspaceDirect:          {false, "workspace-direct:<project_root>"},
+	}
+	if len(schema.WorkspaceModes) != len(wantWS) {
+		t.Fatalf("expected %d workspace modes, got %d", len(wantWS), len(schema.WorkspaceModes))
+	}
+	for _, entry := range schema.WorkspaceModes {
+		exp, ok := wantWS[entry.Name]
+		if !ok {
+			t.Fatalf("unexpected workspace mode %q", entry.Name)
+		}
+		if entry.RequiresGit != exp.requiresGit || entry.ImplicitLock != exp.implicitLock || entry.Description == "" {
+			t.Fatalf("unexpected workspace mode entry %+v", entry)
+		}
+	}
+	if len(schema.CLIPermissions) != 4 {
+		t.Fatalf("expected 4 cli permissions, got %d", len(schema.CLIPermissions))
+	}
+	if len(schema.LockPlaceholders) != 5 {
+		t.Fatalf("expected 5 lock placeholders, got %d", len(schema.LockPlaceholders))
+	}
+	if len(schema.DependsModes) != 2 {
+		t.Fatalf("expected 2 depends_modes, got %d", len(schema.DependsModes))
+	}
+	packNames := make(map[string]bool)
+	for _, p := range schema.StarterPacks {
+		packNames[p.Name] = true
+	}
+	for _, want := range []string{"solo", "dev-pr-flow", "feature-branch-flow", "cron-ops", "pr-ci-hardened"} {
+		if !packNames[want] {
+			t.Fatalf("missing starter pack %q in BotSchema()", want)
+		}
+	}
+}
+
+func TestTaskGroupLifecycleContextInheritanceStageEmitAndWaitingReasons(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Configure a project with dev-bot (worktree + lock), review-bot (inherit_worktree, base_branch field), and solo-bot (readonly).
+	actrlDir := filepath.Join(repo, ".actrl")
+	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "dev-bot"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "review-bot"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "solo-bot"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(actrlDir, "task-types.yaml"), []byte(`version: 1
+types:
+  dev.code:
+    description: "Dev work"
+    fields:
+      base_branch:
+        type: string
+        default: "main"
+      target_branch:
+        type: string
+      acceptance:
+        type: "string[]"
+        required: true
+  code.review:
+    description: "Code review"
+    fields:
+      branch:
+        type: string
+        required: true
+      target_branch:
+        type: string
+  general.task:
+    description: "Read-only task"
+    fields:
+      goal:
+        type: string
+`), 0o600)
+	_ = os.WriteFile(filepath.Join(actrlDir, "bots", "dev-bot", "bot.yaml"), []byte(`id: dev-bot
+name: "Dev Bot"
+enabled: true
+accepts: ["dev.code"]
+emits: ["code.review"]
+runtime: { cli: "agy", timeout_sec: 120 }
+workspace: { mode: "worktree" }
+permissions:
+  cli_permission: "workspace-write"
+  actions: { emit_tasks: true, network: true, notify_owner: true }
+budget:
+  max_concurrency: 3
+  max_retries: 0
+  locks:
+    - key: "group:{{task.task_group_id}}"
+      limit: 2
+`), 0o600)
+	_ = os.WriteFile(filepath.Join(actrlDir, "bots", "review-bot", "bot.yaml"), []byte(`id: review-bot
+name: "Review Bot"
+enabled: true
+accepts: ["code.review"]
+emits: ["finish"]
+runtime: { cli: "agy", timeout_sec: 120 }
+workspace: { mode: "inherit_worktree" }
+permissions:
+  cli_permission: "readonly-auto"
+  actions: { emit_tasks: true, network: true, notify_owner: true }
+budget: { max_concurrency: 2, max_retries: 0 }
+`), 0o600)
+	_ = os.WriteFile(filepath.Join(actrlDir, "bots", "solo-bot", "bot.yaml"), []byte(`id: solo-bot
+name: "Solo ReadOnly Bot"
+enabled: true
+accepts: ["general.task"]
+emits: ["finish"]
+runtime: { cli: "agy", timeout_sec: 120 }
+workspace: { mode: "readonly" }
+permissions:
+  cli_permission: "default"
+  actions: { emit_tasks: true, network: false, notify_owner: true }
+  approval: { on_start: false, on_complete: false }
+budget: { max_concurrency: 2, max_retries: 0 }
+`), 0o600)
+
+	var (
+		mu              sync.Mutex
+		groupEvents     []protocol.TaskGroupSummary
+		capturedPrompts []string
+		releaseDev      = make(chan struct{})
+		devStarted      = make(chan string, 4)
+	)
+	var mgr *Manager
+	frt := &fakeRuntime{}
+	frt.onCreate = func(sid, _, _, prompt string, _ runtime.ConfigPatch) {
+		mu.Lock()
+		capturedPrompts = append(capturedPrompts, prompt)
+		mu.Unlock()
+		m := tokenFileExtractRe.FindStringSubmatch(prompt)
+		if len(m) != 2 {
+			return
+		}
+		tokBytes, err := os.ReadFile(m[1])
+		if err != nil {
+			return
+		}
+		rc, ok := mgr.LookupRunToken(strings.TrimSpace(string(tokBytes)))
+		if !ok {
+			return
+		}
+		switch rc.BotID {
+		case "dev-bot":
+			devStarted <- rc.TaskID
+			<-releaseDev
+			// Emit code.review WITHOUT passing target_branch so StageEmit must inherit it from group.Context!
+			_, _ = mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
+				Type:   "code.review",
+				Title:  "Review " + rc.TaskID,
+				Fields: map[string]any{"branch": rc.BranchName},
+			})
+			_, _, _ = mgr.CompleteRun(ctx, rc, "dev complete", nil)
+		case "review-bot":
+			_, _, _ = mgr.CompleteRun(ctx, rc, "review complete", nil)
+		case "solo-bot":
+			_, _, _ = mgr.CompleteRun(ctx, rc, "solo complete", nil)
+		}
+	}
+
+	mgr = NewManager(cfg, g, st, frt, ManagerOptions{
+		GlobalDir:           globalDir,
+		SchedTick:           30 * time.Millisecond,
+		CronTick:            1 * time.Hour,
+		SessionDrainTimeout: -1,
+		OnEvent: func(action string, payload any) {
+			if action == protocol.EventTaskGroupUpdated {
+				if s, ok := payload.(protocol.TaskGroupSummary); ok {
+					mu.Lock()
+					groupEvents = append(groupEvents, s)
+					mu.Unlock()
+				}
+			}
+		},
+	})
+	mgr.RegisterProject(repo)
+	for _, bid := range []string{"dev-bot", "review-bot", "solo-bot"} {
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: bid}, "owner"); err != nil {
+			t.Fatalf("TrustBot(%s): %v", bid, err)
+		}
+	}
+
+	// Verify BotSummary.Locks is populated by ListBots.
+	botsResp, err := mgr.ListBots(ctx, repo)
+	if err != nil {
+		t.Fatalf("ListBots: %v", err)
+	}
+	foundLocks := false
+	for _, b := range botsResp.Bots {
+		if b.ID == "dev-bot" && len(b.Locks) == 1 && b.Locks[0].Key == "group:{{task.task_group_id}}" && b.Locks[0].Limit == 2 {
+			foundLocks = true
+		}
+	}
+	if !foundLocks {
+		t.Fatalf("expected dev-bot BotSummary.Locks populated, got %+v", botsResp.Bots)
+	}
+
+	// 1. Read-only draft group created via local-cli auto-promotes directly to active + ready on SubmitTaskGroup.
+	roGroup, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Read-Only Audit",
+		Context:     map[string]any{"goal": "inspect docs"},
+		Draft:       false, // local-cli MUST still force draft
+	}, "local-cli")
+	if err != nil {
+		t.Fatalf("CreateTaskGroup(ro): %v", err)
+	}
+	if roGroup.Status != TaskGroupStatusDraft {
+		t.Fatalf("expected local-cli group forced to draft, got %s", roGroup.Status)
+	}
+	// Empty submit must fail.
+	if _, err := mgr.SubmitTaskGroup(ctx, roGroup.ID); err == nil {
+		t.Fatalf("expected SubmitTaskGroup on empty group to fail")
+	}
+	roTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "general.task",
+		Title:       "Check README",
+		ProjectRoot: repo,
+		TaskGroupID: roGroup.ID,
+	}, "local-cli")
+	if err != nil {
+		t.Fatalf("CreateTask(ro): %v", err)
+	}
+	if roTask.Status != TaskStatusStaged || roTask.Fields["goal"] != "inspect docs" {
+		t.Fatalf("expected staged task with inherited goal, got status=%s fields=%+v", roTask.Status, roTask.Fields)
+	}
+	roSubmitted, err := mgr.SubmitTaskGroup(ctx, roGroup.ID)
+	if err != nil {
+		t.Fatalf("SubmitTaskGroup(ro): %v", err)
+	}
+	if roSubmitted.Status != TaskGroupStatusActive || roSubmitted.Counts.Ready != 1 {
+		t.Fatalf("expected read-only submit directly active+ready, got %+v", roSubmitted)
+	}
+
+	// 2. Write-capable draft group: draft -> submit (pending_approval, NO per-task asks) -> approve -> run!
+	devGroup, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Issue #5 Feature Rollout",
+		Context: map[string]any{
+			"base_branch":   "main",
+			"target_branch": "feat/issue-5",
+			"ignored_key":   "not-in-schema",
+		},
+	}, "local-cli")
+	if err != nil {
+		t.Fatalf("CreateTaskGroup(dev): %v", err)
+	}
+	t1, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Implement part 1",
+		ProjectRoot: repo,
+		TaskGroupID: devGroup.ID,
+		Fields:      map[string]any{"acceptance": []string{"passes tests"}},
+	}, "local-cli")
+	if err != nil {
+		t.Fatalf("CreateTask(t1): %v", err)
+	}
+	if t1.Status != TaskStatusStaged || t1.Fields["target_branch"] != "feat/issue-5" {
+		t.Fatalf("expected staged task inheriting target_branch, got status=%s fields=%+v", t1.Status, t1.Fields)
+	}
+	if _, leaked := t1.Fields["ignored_key"]; leaked {
+		t.Fatalf("group context keys not in typeSpec.Fields must not be copied into task fields")
+	}
+	t2, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Implement part 2",
+		ProjectRoot: repo,
+		TaskGroupID: devGroup.ID,
+		Fields:      map[string]any{"acceptance": []string{"passes tests"}},
+	}, "local-cli")
+	if err != nil {
+		t.Fatalf("CreateTask(t2): %v", err)
+	}
+	t3, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Implement part 3 (depends on t1)",
+		ProjectRoot: repo,
+		TaskGroupID: devGroup.ID,
+		DependsOn:   []string{t1.ID},
+		Fields:      map[string]any{"acceptance": []string{"passes tests"}},
+	}, "local-cli")
+	if err != nil {
+		t.Fatalf("CreateTask(t3): %v", err)
+	}
+
+	// Verify NO per-task approval_start asks exist for staged draft group tasks.
+	openAsks, _ := st.ListOpenAsks(ctx, repo)
+	if len(openAsks) != 0 {
+		t.Fatalf("expected 0 per-task asks for draft group tasks, got %d", len(openAsks))
+	}
+
+	// Submit transitions to pending_approval (NOT active).
+	submitted, err := mgr.SubmitTaskGroup(ctx, devGroup.ID)
+	if err != nil {
+		t.Fatalf("SubmitTaskGroup(dev): %v", err)
+	}
+	if submitted.Status != TaskGroupStatusPendingApproval || submitted.Counts.Staged != 3 {
+		t.Fatalf("expected pending_approval with 3 staged tasks, got %+v", submitted)
+	}
+
+	// Approve with bot_limits={"dev-bot": 1} -> promotes tasks to ready and starts scheduler.
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	approved, err := mgr.ApproveTaskGroup(ctx, protocol.ApproveTaskGroupRequest{
+		TaskGroupID: devGroup.ID,
+		Decision:    "approve",
+		BotLimits:   map[string]int{"dev-bot": 1},
+		Note:        "ship it",
+	}, "owner")
+	if err != nil {
+		t.Fatalf("ApproveTaskGroup: %v", err)
+	}
+	if approved.Status != TaskGroupStatusActive || approved.BotLimits["dev-bot"] != 1 {
+		t.Fatalf("unexpected approved group: %+v", approved)
+	}
+
+	// Wait for exactly 1 dev-bot task (either t1 or t2) to start; the other must report waiting_group_limit
+	// and t3 (which depends on t1) must report waiting_dependencies!
+	var startedID, queuedPeerID string
+	select {
+	case startedID = <-devStarted:
+		if startedID == t1.ID {
+			queuedPeerID = t2.ID
+		} else if startedID == t2.ID {
+			queuedPeerID = t1.ID
+		} else {
+			t.Fatalf("unexpected task started first: %s", startedID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for first dev-bot task to start")
+	}
+	detail, err := mgr.GetTaskGroupDetail(ctx, devGroup.ID)
+	if err != nil {
+		t.Fatalf("GetTaskGroupDetail: %v", err)
+	}
+	reasons := make(map[string]string)
+	for _, ts := range detail.Tasks {
+		reasons[ts.ID] = ts.WaitingReason
+	}
+	if reasons[queuedPeerID] != "waiting_group_limit" {
+		t.Fatalf("expected peer task %s waiting_group_limit, got %q", queuedPeerID, reasons[queuedPeerID])
+	}
+	if reasons[t3.ID] != "waiting_dependencies" {
+		t.Fatalf("expected t3 waiting_dependencies, got %q", reasons[t3.ID])
+	}
+
+	// Pause the group -> ready tasks report waiting_group_paused.
+	paused, err := mgr.UpdateTaskGroup(ctx, protocol.UpdateTaskGroupRequest{
+		TaskGroupID: devGroup.ID,
+		Status:      TaskGroupStatusPaused,
+	})
+	if err != nil {
+		t.Fatalf("UpdateTaskGroup(paused): %v", err)
+	}
+	if paused.Status != TaskGroupStatusPaused {
+		t.Fatalf("expected paused status, got %s", paused.Status)
+	}
+	peerDet, err := mgr.GetTaskDetail(ctx, queuedPeerID)
+	if err != nil {
+		t.Fatalf("GetTaskDetail(peer): %v", err)
+	}
+	if peerDet.Task.WaitingReason != "waiting_group_paused" {
+		t.Fatalf("expected waiting_group_paused while group paused, got %q", peerDet.Task.WaitingReason)
+	}
+
+	// Archiving while t1 is still running must fail with ErrSessionBusy.
+	if _, err := mgr.ArchiveTaskGroup(ctx, protocol.ArchiveTaskGroupRequest{TaskGroupID: devGroup.ID}); err == nil {
+		t.Fatalf("expected ArchiveTaskGroup while running to fail")
+	}
+
+	// Resume group and release dev-bot runs so all tasks + StageEmit children complete.
+	if _, err := mgr.UpdateTaskGroup(ctx, protocol.UpdateTaskGroupRequest{
+		TaskGroupID: devGroup.ID,
+		Status:      TaskGroupStatusActive,
+		BotLimits:   map[string]int{"dev-bot": 2},
+	}); err != nil {
+		t.Fatalf("UpdateTaskGroup(active): %v", err)
+	}
+	close(releaseDev)
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		det, err := mgr.GetTaskGroupDetail(ctx, devGroup.ID)
+		if err == nil && det.Group.Counts.Total == 6 && det.Group.Counts.Completed == 6 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	finalDet, err := mgr.GetTaskGroupDetail(ctx, devGroup.ID)
+	if err != nil {
+		t.Fatalf("final GetTaskGroupDetail: %v", err)
+	}
+	if finalDet.Group.Counts.Total != 6 || finalDet.Group.Counts.Completed != 6 || finalDet.Group.DerivedStatus != TaskStatusCompleted {
+		t.Fatalf("expected 6 completed tasks (3 dev + 3 review) and derived_status=completed, got %+v", finalDet.Group)
+	}
+
+	// Verify StageEmit propagated TaskGroupID and inherited target_branch="feat/issue-5" into review child!
+	children, err := st.ListChildren(ctx, t1.ID)
+	if err != nil || len(children) != 1 {
+		t.Fatalf("expected 1 review child for t1, got %d err=%v", len(children), err)
+	}
+	if children[0].TaskGroupID != devGroup.ID || children[0].Fields["target_branch"] != "feat/issue-5" {
+		t.Fatalf("expected child to inherit task_group_id and target_branch, got group=%q fields=%+v", children[0].TaskGroupID, children[0].Fields)
+	}
+
+	// Verify preamble included Task Group title and context summary.
+	mu.Lock()
+	foundPreambleCtx := false
+	for _, p := range capturedPrompts {
+		if strings.Contains(p, "Task Group: Issue #5 Feature Rollout") && strings.Contains(p, `target_branch="feat/issue-5"`) {
+			foundPreambleCtx = true
+			break
+		}
+	}
+	evCount := len(groupEvents)
+	mu.Unlock()
+	if !foundPreambleCtx {
+		t.Fatalf("expected bot preamble to include Task Group title and context summary")
+	}
+	if evCount == 0 {
+		t.Fatalf("expected EventTaskGroupUpdated emissions")
+	}
+
+	// Archive completed group succeeds and hides it from default ListTaskGroups.
+	archived, err := mgr.ArchiveTaskGroup(ctx, protocol.ArchiveTaskGroupRequest{TaskGroupID: devGroup.ID})
+	if err != nil || archived.Status != TaskGroupStatusArchived {
+		t.Fatalf("ArchiveTaskGroup failed: %+v err=%v", archived, err)
+	}
+	listResp, err := mgr.ListTaskGroups(ctx, protocol.ListTaskGroupsRequest{ProjectRoot: repo})
+	if err != nil {
+		t.Fatalf("ListTaskGroups: %v", err)
+	}
+	for _, gItem := range listResp.Groups {
+		if gItem.ID == devGroup.ID {
+			t.Fatalf("archived group %s should not appear in default ListTaskGroups", devGroup.ID)
+		}
+	}
+}
+
+func TestBranchWorktreeExecutionCheckedOutNeedsYouAndCleanRelease(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	actrlDir := filepath.Join(repo, ".actrl")
+	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "branch-bot"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(actrlDir, "task-types.yaml"), []byte(`version: 1
+types:
+  branch.merge:
+    description: "Integrate work onto a shared branch"
+    fields:
+      target_branch:
+        type: string
+        required: true
+      create_from:
+        type: string
+      leave_dirty:
+        type: boolean
+        default: false
+`), 0o600)
+	_ = os.WriteFile(filepath.Join(actrlDir, "bots", "branch-bot", "bot.yaml"), []byte(`id: branch-bot
+name: "Branch Integrator"
+enabled: true
+accepts: ["branch.merge"]
+emits: ["finish"]
+runtime: { cli: "agy", timeout_sec: 120 }
+workspace:
+  mode: "branch_worktree"
+  branch_field: "target_branch"
+  create_from_field: "create_from"
+permissions:
+  cli_permission: "workspace-write"
+  actions: { emit_tasks: true, network: false, notify_owner: true }
+budget:
+  max_concurrency: 2
+  max_retries: 2
+`), 0o600)
+
+	var (
+		mu       sync.Mutex
+		wtByTask = make(map[string]string)
+	)
+	var mgr *Manager
+	frt := &fakeRuntime{}
+	frt.onCreate = func(_, _, projectPath, prompt string, _ runtime.ConfigPatch) {
+		m := tokenFileExtractRe.FindStringSubmatch(prompt)
+		if len(m) != 2 {
+			return
+		}
+		tokBytes, err := os.ReadFile(m[1])
+		if err != nil {
+			return
+		}
+		rc, ok := mgr.LookupRunToken(strings.TrimSpace(string(tokBytes)))
+		if !ok {
+			return
+		}
+		task, err := st.GetTask(ctx, rc.TaskID)
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		wtByTask[rc.TaskID] = projectPath
+		mu.Unlock()
+
+		leaveDirty, _ := task.Fields["leave_dirty"].(bool)
+		if leaveDirty {
+			_ = os.WriteFile(filepath.Join(projectPath, "uncommitted.txt"), []byte("dirty\n"), 0o644)
+		} else {
+			fname := rc.TaskID + ".txt"
+			_ = os.WriteFile(filepath.Join(projectPath, fname), []byte("committed by "+rc.TaskID+"\n"), 0o644)
+			runGitTest(t, projectPath, "add", fname)
+			runGitTest(t, projectPath, "commit", "-m", "commit "+rc.TaskID)
+		}
+		_, _, _ = mgr.CompleteRun(ctx, rc, "merged on "+rc.BranchName, nil)
+	}
+
+	mgr = NewManager(cfg, g, st, frt, ManagerOptions{
+		GlobalDir:           globalDir,
+		SchedTick:           30 * time.Millisecond,
+		CronTick:            1 * time.Hour,
+		SessionDrainTimeout: -1,
+	})
+	mgr.RegisterProject(repo)
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "branch-bot"}, "owner"); err != nil {
+		t.Fatalf("TrustBot: %v", err)
+	}
+
+	// Verify BotWorkspaceSummary exposes branch_field and create_from_field.
+	botsResp, err := mgr.ListBots(ctx, repo)
+	if err != nil {
+		t.Fatalf("ListBots: %v", err)
+	}
+	if len(botsResp.Bots) != 1 || botsResp.Bots[0].Workspace.BranchField != "target_branch" || botsResp.Bots[0].Workspace.CreateFromField != "create_from" {
+		t.Fatalf("expected branch_field/create_from_field in BotSummary, got %+v", botsResp.Bots)
+	}
+
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	// 1. Target branch "main" is already checked out at repo -> must transition to needs_you with actionable Ask (no retry burn).
+	conflictTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.merge",
+		Title:       "Conflict on main",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"target_branch": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatalf("CreateTask(conflict): %v", err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur, err := st.GetTask(ctx, conflictTask.ID); err == nil && cur.Status == TaskStatusNeedsYou {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	detConflict, err := mgr.GetTaskDetail(ctx, conflictTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detConflict.Task.Status != TaskStatusNeedsYou {
+		t.Fatalf("expected needs_you for checked-out branch, got %s", detConflict.Task.Status)
+	}
+	if len(detConflict.Runs) != 1 {
+		t.Fatalf("expected 1 run (no retry burn on ErrBranchCheckedOut), got %d", len(detConflict.Runs))
+	}
+	if len(detConflict.Asks) != 1 || detConflict.Asks[0].Kind != AskKindBotQuestion ||
+		!strings.Contains(detConflict.Asks[0].Prompt, "main") || !strings.Contains(detConflict.Asks[0].Prompt, repo) {
+		t.Fatalf("expected actionable AskKindBotQuestion naming branch & path, got %+v", detConflict.Asks)
+	}
+
+	// 2. Two sequential tasks on shared branch "feat/shared" (auto-created from main):
+	//    First commits cleanly -> worktree is released immediately -> second immediately provisions & commits on top!
+	clean1, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.merge",
+		Title:       "Merge 1 onto feat/shared",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"target_branch": "feat/shared", "create_from": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatalf("CreateTask(clean1): %v", err)
+	}
+	clean2, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.merge",
+		Title:       "Merge 2 onto feat/shared",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"target_branch": "feat/shared", "create_from": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatalf("CreateTask(clean2): %v", err)
+	}
+	deadline = time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		c1, _ := mgr.GetTaskDetail(ctx, clean1.ID)
+		c2, _ := mgr.GetTaskDetail(ctx, clean2.ID)
+		if c1 != nil && c2 != nil &&
+			c1.Task.Status == TaskStatusCompleted && c2.Task.Status == TaskStatusCompleted &&
+			len(c1.Runs) > 0 && c1.Runs[0].Status == RunStatusCompleted &&
+			len(c2.Runs) > 0 && c2.Runs[0].Status == RunStatusCompleted {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	c1Det, _ := mgr.GetTaskDetail(ctx, clean1.ID)
+	c2Det, _ := mgr.GetTaskDetail(ctx, clean2.ID)
+	if c1Det.Task.Status != TaskStatusCompleted || c2Det.Task.Status != TaskStatusCompleted {
+		t.Fatalf("expected both clean branch_worktree tasks completed, got c1=%s c2=%s", c1Det.Task.Status, c2Det.Task.Status)
+	}
+	mu.Lock()
+	wt1 := wtByTask[clean1.ID]
+	wt2 := wtByTask[clean2.ID]
+	mu.Unlock()
+	if wt1 == "" || wt2 == "" {
+		t.Fatalf("expected worktree paths recorded for clean1 and clean2")
+	}
+	if _, err := os.Stat(wt1); !os.IsNotExist(err) {
+		t.Fatalf("expected clean worktree %s removed immediately on completion", wt1)
+	}
+	if _, err := os.Stat(wt2); !os.IsNotExist(err) {
+		t.Fatalf("expected clean worktree %s removed immediately on completion", wt2)
+	}
+	foundReleaseEvent := false
+	for _, ev := range c1Det.Events {
+		if strings.Contains(ev.Summary, "Released clean branch worktree") {
+			foundReleaseEvent = true
+			break
+		}
+	}
+	if !foundReleaseEvent {
+		t.Fatalf("expected lifecycle event recording clean branch_worktree release, got %+v", c1Det.Events)
+	}
+
+	// 3. Dirty branch_worktree must be retained on disk with a warning lifecycle event.
+	dirtyTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.merge",
+		Title:       "Dirty branch merge",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"target_branch": "feat/dirty", "create_from": "main", "leave_dirty": true},
+	}, "owner")
+	if err != nil {
+		t.Fatalf("CreateTask(dirty): %v", err)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if det, err := mgr.GetTaskDetail(ctx, dirtyTask.ID); err == nil && det.Task.Status == TaskStatusCompleted && len(det.Runs) > 0 && det.Runs[0].Status == RunStatusCompleted {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	dirtyDet, _ := mgr.GetTaskDetail(ctx, dirtyTask.ID)
+	if dirtyDet.Task.Status != TaskStatusCompleted {
+		t.Fatalf("expected dirty task completed, got %s", dirtyDet.Task.Status)
+	}
+	mu.Lock()
+	wtDirty := wtByTask[dirtyTask.ID]
+	mu.Unlock()
+	if _, err := os.Stat(wtDirty); err != nil {
+		t.Fatalf("expected dirty branch_worktree %s to be retained on disk: %v", wtDirty, err)
+	}
+	foundDirtyWarn := false
+	for _, ev := range dirtyDet.Events {
+		if strings.Contains(ev.Summary, "retained dirty branch worktree") {
+			foundDirtyWarn = true
+			break
+		}
+	}
+	if !foundDirtyWarn {
+		t.Fatalf("expected warning lifecycle event for retained dirty branch_worktree, got %+v", dirtyDet.Events)
+	}
+}
+
+func TestTaskGroupWaitingLockApproveCancelAndCancelAbortsActiveRun(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	actrlDir := filepath.Join(repo, ".actrl")
+	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "branch-bot"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(actrlDir, "task-types.yaml"), []byte(`version: 1
+types:
+  branch.merge:
+    description: "Branch merge"
+    fields:
+      target_branch:
+        type: string
+        required: true
+      create_from:
+        type: string
+`), 0o600)
+	_ = os.WriteFile(filepath.Join(actrlDir, "bots", "branch-bot", "bot.yaml"), []byte(`id: branch-bot
+name: "Branch Bot"
+enabled: true
+accepts: ["branch.merge"]
+emits: ["finish"]
+runtime: { cli: "agy", timeout_sec: 120 }
+workspace:
+  mode: "branch_worktree"
+  branch_field: "target_branch"
+  create_from_field: "create_from"
+permissions:
+  cli_permission: "workspace-write"
+  actions: { emit_tasks: true, network: false, notify_owner: true }
+budget:
+  max_concurrency: 2
+  max_retries: 0
+`), 0o600)
+
+	startedCh := make(chan string, 4)
+	cancelledSessCh := make(chan string, 4)
+	frt := &fakeRuntime{
+		onCreate: func(sid, _, _, _ string, _ runtime.ConfigPatch) {
+			startedCh <- sid
+		},
+		onCancelTurn: func(_, sid string) {
+			cancelledSessCh <- sid
+		},
+	}
+
+	mgr := NewManager(cfg, g, st, frt, ManagerOptions{
+		GlobalDir:           globalDir,
+		SchedTick:           30 * time.Millisecond,
+		CronTick:            1 * time.Hour,
+		SessionDrainTimeout: -1,
+	})
+	mgr.RegisterProject(repo)
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "branch-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Draft group cancelled via ApproveTaskGroup(cancel) -> staged task cancelled & group archived.
+	rejGroup, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Reject Me",
+		Draft:       true,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.merge",
+		Title:       "Staged task to reject",
+		ProjectRoot: repo,
+		TaskGroupID: rejGroup.ID,
+		Fields:      map[string]any{"target_branch": "feat/rej", "create_from": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.SubmitTaskGroup(ctx, rejGroup.ID); err != nil {
+		t.Fatal(err)
+	}
+	rejRes, err := mgr.ApproveTaskGroup(ctx, protocol.ApproveTaskGroupRequest{
+		TaskGroupID: rejGroup.ID,
+		Decision:    "cancel",
+		Note:        "not needed",
+	}, "owner")
+	if err != nil {
+		t.Fatalf("ApproveTaskGroup(cancel): %v", err)
+	}
+	if rejRes.Status != TaskGroupStatusArchived || rejRes.Counts.Cancelled != 1 {
+		t.Fatalf("expected archived group with 1 cancelled task, got %+v", rejRes)
+	}
+	if rt, _ := st.GetTask(ctx, rejTask.ID); rt == nil || rt.Status != TaskStatusCancelled {
+		t.Fatalf("expected staged task cancelled, got %+v", rt)
+	}
+
+	// 2. Active group with two branch_worktree tasks targeting the same branch:
+	//    first acquires git-branch:feat/lock-test, second reports waiting_lock:git-branch:feat/lock-test.
+	//    Then CancelTaskGroup aborts the active run and cancels the queued task.
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	lockGroup, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Lock & Cancel Test",
+		Context:     map[string]any{"target_branch": "feat/lock-test", "create_from": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lt1, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.merge",
+		Title:       "Lock holder 1",
+		ProjectRoot: repo,
+		TaskGroupID: lockGroup.ID,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lt2, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.merge",
+		Title:       "Lock waiter 2",
+		ProjectRoot: repo,
+		TaskGroupID: lockGroup.ID,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-startedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for first lock task to start")
+	}
+
+	det, err := mgr.GetTaskGroupDetail(ctx, lockGroup.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundLockWait := false
+	for _, ts := range det.Tasks {
+		if ts.Status == TaskStatusReady && ts.WaitingReason == "waiting_lock:git-branch:feat/lock-test" {
+			foundLockWait = true
+		}
+	}
+	if !foundLockWait {
+		t.Fatalf("expected second ready task to report waiting_lock:git-branch:feat/lock-test, got %+v", det.Tasks)
+	}
+
+	cancelRes, err := mgr.CancelTaskGroup(ctx, protocol.CancelTaskGroupRequest{
+		TaskGroupID: lockGroup.ID,
+		Reason:      "abort rollout",
+	})
+	if err != nil {
+		t.Fatalf("CancelTaskGroup: %v", err)
+	}
+	if cancelRes.Counts.Cancelled != 2 || cancelRes.DerivedStatus != TaskStatusCancelled {
+		t.Fatalf("expected 2 cancelled tasks and derived_status=cancelled, got %+v", cancelRes)
+	}
+	select {
+	case <-cancelledSessCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected CancelTaskGroup to abort active runtime session")
+	}
+	if cur1, _ := st.GetTask(ctx, lt1.ID); cur1 == nil || cur1.Status != TaskStatusCancelled {
+		t.Fatalf("expected lt1 cancelled, got %+v", cur1)
+	}
+	if cur2, _ := st.GetTask(ctx, lt2.ID); cur2 == nil || cur2.Status != TaskStatusCancelled {
+		t.Fatalf("expected lt2 cancelled, got %+v", cur2)
+	}
+}

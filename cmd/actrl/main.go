@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -123,18 +124,25 @@ Global flags (before subcommand):
 
 Commands:
   bot list [--project <path>]
-  bot init --pack <solo|dev-pr-flow|cron-ops|pr-ci-hardened> [--project <path>]
+  bot schema
+  bot init --pack <solo|dev-pr-flow|feature-branch-flow|cron-ops|pr-ci-hardened> [--project <path>]
   bot validate [--project <path>]
   bot memory <bot-id> [--project <path>]
 
   task-type list [--project <path>]
 
-  task create --type <type> --title <title> [--project <path>] [--bot <id>]
+  task-group create --title <title> [--project <path>] [--description <desc>]
+                    [--context k=v]... [--limit bot=n]...
+  task-group submit <tg-id>
+  task-group list [--project <path>] [--scope <all|global|project>] [--status <s>] [--include-archived]
+  task-group status <tg-id>
+
+  task create --type <type> --title <title> [--project <path>] [--task-group <tg-id>] [--bot <id>]
               [--field k=v]... [--body <md> | --body-file <path>]
               [--depends-on <id>]... [--depends-mode <task|chain>] [--depends-on-chain <id>]...
               [--grant-workspace <mode>] [--grant-approval-complete]
               [--model <id>] [--effort <low|medium|high|xhigh>]
-  task list [--project <path>] [--scope <all|global|project>] [--status <s>] [--root <id>]
+  task list [--project <path>] [--scope <all|global|project>] [--task-group <tg-id>] [--status <s>] [--root <id>]
   task status <task-id>
   task trace <task-id>
   task metrics [--project <path>]
@@ -187,6 +195,30 @@ func parseKVStrings(items []string) map[string]string {
 	return out
 }
 
+func parseKVLimits(items []string) (map[string]int, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]int, len(items))
+	for _, kv := range items {
+		idx := strings.IndexByte(kv, '=')
+		if idx <= 0 {
+			return nil, fmt.Errorf("invalid --limit %q (expected bot=n)", kv)
+		}
+		k := strings.TrimSpace(kv[:idx])
+		v := strings.TrimSpace(kv[idx+1:])
+		if k == "" {
+			return nil, fmt.Errorf("invalid --limit %q: bot id must not be empty", kv)
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("invalid --limit %q: limit must be a non-negative integer", kv)
+		}
+		out[k] = n
+	}
+	return out, nil
+}
+
 func main() {
 	globalFS := flag.NewFlagSet("actrl", flag.ContinueOnError)
 	sock := globalFS.String("sock", defaultSockPath(), "Unix socket path")
@@ -235,6 +267,8 @@ func main() {
 		err = runBotCmd(c, args[1], args[2:])
 	case "task-type":
 		err = runTaskTypeCmd(c, args[1], args[2:])
+	case "task-group":
+		err = runTaskGroupCmd(c, args[1], args[2:])
 	case "task":
 		err = runTaskCmd(c, args[1], args[2:])
 	case "worktree":
@@ -291,6 +325,79 @@ func runBotCmd(c *cliClient, sub string, args []string) error {
 		for _, b := range resp.Bots {
 			fmt.Printf("%-16s [%s] trust=%-9s enabled=%-5v cli=%s(%s/%s) accepts=%v emits=%v\n",
 				b.ID, b.ProjectName, b.TrustStatus, b.Enabled, b.Runtime.CLI, b.Runtime.Model, b.Runtime.Effort, b.Accepts, b.Emits)
+		}
+		return nil
+
+	case "schema":
+		fs := flag.NewFlagSet("bot schema", flag.ExitOnError)
+		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+		_ = fs.Parse(args)
+		raw, err := c.doJSON(http.MethodGet, "/v1/bots/schema", nil)
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			printRawJSON(raw)
+			return nil
+		}
+		var schema struct {
+			Version string `json:"version"`
+			WorkspaceModes []struct {
+				Name         string `json:"name"`
+				Description  string `json:"description"`
+				RequiresGit  bool   `json:"requires_git"`
+				ImplicitLock string `json:"implicit_lock"`
+			} `json:"workspace_modes"`
+			CLIPermissions []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"cli_permissions"`
+			LockPlaceholders []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"lock_placeholders"`
+			DependsModes []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"depends_modes"`
+			StarterPacks []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+				RequiresGit bool   `json:"requires_git"`
+			} `json:"starter_packs"`
+		}
+		_ = json.Unmarshal(raw, &schema)
+		fmt.Printf("Bot Schema (version %s)\n\n", schema.Version)
+		fmt.Println("Workspace Modes:")
+		for _, item := range schema.WorkspaceModes {
+			extra := ""
+			if item.RequiresGit {
+				extra += " [git]"
+			}
+			if item.ImplicitLock != "" {
+				extra += " [lock=" + item.ImplicitLock + "]"
+			}
+			fmt.Printf("  %-18s %s%s\n", item.Name, item.Description, extra)
+		}
+		fmt.Println("\nCLI Permissions:")
+		for _, item := range schema.CLIPermissions {
+			fmt.Printf("  %-18s %s\n", item.Name, item.Description)
+		}
+		fmt.Println("\nLock Placeholders:")
+		for _, item := range schema.LockPlaceholders {
+			fmt.Printf("  %-24s %s\n", item.Name, item.Description)
+		}
+		fmt.Println("\nDepends Modes:")
+		for _, item := range schema.DependsModes {
+			fmt.Printf("  %-18s %s\n", item.Name, item.Description)
+		}
+		fmt.Println("\nStarter Packs:")
+		for _, item := range schema.StarterPacks {
+			extra := ""
+			if item.RequiresGit {
+				extra = " [git]"
+			}
+			fmt.Printf("  %-22s %s%s\n", item.Name, item.Description, extra)
 		}
 		return nil
 
@@ -420,6 +527,209 @@ func runTaskTypeCmd(c *cliClient, sub string, args []string) error {
 	return nil
 }
 
+func runTaskGroupCmd(c *cliClient, sub string, args []string) error {
+	switch sub {
+	case "create":
+		fs := flag.NewFlagSet("task-group create", flag.ExitOnError)
+		title := fs.String("title", "", "Task group title")
+		proj := fs.String("project", "", "Project path (empty for Global)")
+		desc := fs.String("description", "", "Optional description")
+		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+		var ctxItems kvList
+		var limitItems kvList
+		fs.Var(&ctxItems, "context", "Shared context k=v (repeatable)")
+		fs.Var(&limitItems, "limit", "Per-bot concurrency limit bot=n (repeatable)")
+		_ = fs.Parse(args)
+
+		limits, err := parseKVLimits(limitItems)
+		if err != nil {
+			return err
+		}
+		payload := map[string]any{
+			"title":        *title,
+			"project_root": *proj,
+			"description":  *desc,
+			"draft":        true,
+		}
+		if len(ctxItems) > 0 {
+			payload["context"] = parseKVFields(ctxItems)
+		}
+		if len(limits) > 0 {
+			payload["bot_limits"] = limits
+		}
+		raw, err := c.doJSON(http.MethodPost, "/v1/task-groups", payload)
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			printRawJSON(raw)
+			return nil
+		}
+		var tg struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+			Title  string `json:"title"`
+		}
+		_ = json.Unmarshal(raw, &tg)
+		fmt.Printf("Created task group %s (status=%s): %s\n", tg.ID, tg.Status, tg.Title)
+		return nil
+
+	case "submit":
+		fs := flag.NewFlagSet("task-group submit", flag.ExitOnError)
+		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+		_ = fs.Parse(args)
+		if fs.NArg() < 1 {
+			return fmt.Errorf("usage: actrl task-group submit <tg-id>")
+		}
+		groupID := fs.Arg(0)
+		if fs.NArg() > 1 {
+			_ = fs.Parse(fs.Args()[1:])
+		}
+		raw, err := c.doJSON(http.MethodPost, "/v1/task-groups/"+url.PathEscape(groupID)+"/submit", nil)
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			printRawJSON(raw)
+			return nil
+		}
+		var tg struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+			Counts struct {
+				Total int `json:"total"`
+			} `json:"counts"`
+		}
+		_ = json.Unmarshal(raw, &tg)
+		fmt.Printf("Submitted task group %s (status=%s tasks=%d)\n", tg.ID, tg.Status, tg.Counts.Total)
+		if tg.Status == "pending_approval" {
+			fmt.Println("Approve in the ACtrls Web Tasks tab (Ed25519 sign-off) to start execution.")
+		}
+		return nil
+
+	case "list":
+		fs := flag.NewFlagSet("task-group list", flag.ExitOnError)
+		proj := fs.String("project", "", "Project path")
+		scope := fs.String("scope", "all", "Scope: all|global|project")
+		status := fs.String("status", "", "Status filter")
+		includeArchived := fs.Bool("include-archived", false, "Include archived task groups")
+		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+		_ = fs.Parse(args)
+		q := url.Values{}
+		if *proj != "" {
+			q.Set("project", *proj)
+		}
+		if *scope != "" {
+			q.Set("scope", *scope)
+		}
+		if *status != "" {
+			q.Set("status", *status)
+		}
+		if *includeArchived {
+			q.Set("include_archived", "true")
+		}
+		raw, err := c.doJSON(http.MethodGet, "/v1/task-groups?"+q.Encode(), nil)
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			printRawJSON(raw)
+			return nil
+		}
+		var resp struct {
+			Groups []struct {
+				ID            string `json:"id"`
+				ProjectName   string `json:"project_name"`
+				Status        string `json:"status"`
+				DerivedStatus string `json:"derived_status"`
+				Title         string `json:"title"`
+				Counts        struct {
+					Total     int `json:"total"`
+					Completed int `json:"completed"`
+					Running   int `json:"running"`
+				} `json:"counts"`
+			} `json:"groups"`
+		}
+		_ = json.Unmarshal(raw, &resp)
+		for _, g := range resp.Groups {
+			fmt.Printf("%-12s %-16s %-10s [%s] %d/%d (run=%d) %s\n",
+				g.ID, g.Status, g.DerivedStatus, g.ProjectName, g.Counts.Completed, g.Counts.Total, g.Counts.Running, g.Title)
+		}
+		return nil
+
+	case "status":
+		fs := flag.NewFlagSet("task-group status", flag.ExitOnError)
+		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+		_ = fs.Parse(args)
+		if fs.NArg() < 1 {
+			return fmt.Errorf("usage: actrl task-group status <tg-id>")
+		}
+		groupID := fs.Arg(0)
+		if fs.NArg() > 1 {
+			_ = fs.Parse(fs.Args()[1:])
+		}
+		raw, err := c.doJSON(http.MethodGet, "/v1/task-groups/"+url.PathEscape(groupID), nil)
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			printRawJSON(raw)
+			return nil
+		}
+		var resp struct {
+			Group struct {
+				ID            string `json:"id"`
+				Title         string `json:"title"`
+				Status        string `json:"status"`
+				DerivedStatus string `json:"derived_status"`
+				ProjectName   string `json:"project_name"`
+				Counts        struct {
+					Total     int `json:"total"`
+					Staged    int `json:"staged"`
+					Ready     int `json:"ready"`
+					Running   int `json:"running"`
+					NeedsYou  int `json:"needs_you"`
+					Completed int `json:"completed"`
+					Failed    int `json:"failed"`
+					Cancelled int `json:"cancelled"`
+				} `json:"counts"`
+			} `json:"group"`
+			Tasks []struct {
+				ID            string `json:"id"`
+				Type          string `json:"type"`
+				Status        string `json:"status"`
+				WaitingReason string `json:"waiting_reason"`
+				AssignedBotID string `json:"assigned_bot_id"`
+				Title         string `json:"title"`
+			} `json:"tasks"`
+		}
+		_ = json.Unmarshal(raw, &resp)
+		g := resp.Group
+		fmt.Printf("%s [%s] status=%s derived=%s total=%d (staged=%d ready=%d running=%d needs_you=%d done=%d failed=%d cancelled=%d)\n  %s\n",
+			g.ID, g.ProjectName, g.Status, g.DerivedStatus,
+			g.Counts.Total, g.Counts.Staged, g.Counts.Ready, g.Counts.Running, g.Counts.NeedsYou, g.Counts.Completed, g.Counts.Failed, g.Counts.Cancelled,
+			g.Title)
+		for _, t := range resp.Tasks {
+			extra := ""
+			if t.WaitingReason != "" {
+				extra = " (" + t.WaitingReason + ")"
+			}
+			fmt.Printf("  %-12s %-16s %-12s %-14s %s%s\n", t.ID, t.Status, t.Type, t.AssignedBotID, t.Title, extra)
+		}
+		return nil
+
+	case "approve", "update", "cancel", "archive":
+		return fmt.Errorf(
+			"task-group %s is a privileged Owner mutation and is intentionally disabled on the unauthenticated local socket.\n"+
+				"Please use the Ed25519-signed controls in the ACtrls Web Tasks tab instead",
+			sub,
+		)
+
+	default:
+		return fmt.Errorf("unknown task-group subcommand %q", sub)
+	}
+}
+
 func runTaskCmd(c *cliClient, sub string, args []string) error {
 	switch sub {
 	case "create":
@@ -427,6 +737,7 @@ func runTaskCmd(c *cliClient, sub string, args []string) error {
 		typ := fs.String("type", "", "Task type")
 		title := fs.String("title", "", "Task title")
 		proj := fs.String("project", "", "Project path")
+		taskGroupID := fs.String("task-group", "", "Optional task group ID")
 		botID := fs.String("bot", "", "Optional target bot ID")
 		body := fs.String("body", "", "Markdown body")
 		bodyFile := fs.String("body-file", "", "Read Markdown body from file")
@@ -474,6 +785,9 @@ func runTaskCmd(c *cliClient, sub string, args []string) error {
 			"body_md":       bodyMD,
 			"depends_on":    effDeps,
 		}
+		if strings.TrimSpace(*taskGroupID) != "" {
+			payload["task_group_id"] = strings.TrimSpace(*taskGroupID)
+		}
 		if effDependsMode != "" {
 			payload["depends_mode"] = effDependsMode
 		}
@@ -511,6 +825,7 @@ func runTaskCmd(c *cliClient, sub string, args []string) error {
 		fs := flag.NewFlagSet("task list", flag.ExitOnError)
 		proj := fs.String("project", "", "Project path")
 		scope := fs.String("scope", "all", "Scope: all|global|project")
+		taskGroupID := fs.String("task-group", "", "Task group ID filter")
 		status := fs.String("status", "", "Status filter")
 		rootID := fs.String("root", "", "Root ID filter")
 		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
@@ -521,6 +836,9 @@ func runTaskCmd(c *cliClient, sub string, args []string) error {
 		}
 		if *scope != "" {
 			q.Set("scope", *scope)
+		}
+		if strings.TrimSpace(*taskGroupID) != "" {
+			q.Set("task_group_id", strings.TrimSpace(*taskGroupID))
 		}
 		if *status != "" {
 			q.Set("status", *status)
@@ -541,13 +859,18 @@ func runTaskCmd(c *cliClient, sub string, args []string) error {
 				ID            string `json:"id"`
 				Type          string `json:"type"`
 				Status        string `json:"status"`
+				WaitingReason string `json:"waiting_reason"`
 				AssignedBotID string `json:"assigned_bot_id"`
 				Title         string `json:"title"`
 			} `json:"tasks"`
 		}
 		_ = json.Unmarshal(raw, &resp)
 		for _, t := range resp.Tasks {
-			fmt.Printf("%-12s %-14s %-12s %-14s %s\n", t.ID, t.Status, t.Type, t.AssignedBotID, t.Title)
+			extra := ""
+			if t.WaitingReason != "" {
+				extra = " (" + t.WaitingReason + ")"
+			}
+			fmt.Printf("%-12s %-14s %-12s %-14s %s%s\n", t.ID, t.Status, t.Type, t.AssignedBotID, t.Title, extra)
 		}
 		return nil
 

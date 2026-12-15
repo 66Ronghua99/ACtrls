@@ -187,4 +187,116 @@ permissions: { cli_permission: "default" }
 			t.Fatalf("expected Cleanup of leaf worktree to succeed: %v", err)
 		}
 	})
+
+	// Anti-injection guard: active/paused Task Group MUST NOT allow local-cli write tasks to bypass per-task pending_approval,
+	// and UDS (control.sock / run.sock) MUST block privileged Task Group mutations.
+	t.Run("TaskGroupPostActivationAntiInjectionAndUDSPrivilegeIsolation", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+			t.Fatal(err)
+		}
+		mgr := NewManager(cfg, g, st, nil, ManagerOptions{GlobalDir: globalDir})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Owner creates an already-active Task Group.
+		activeTG, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+			ProjectRoot: repo,
+			Title:       "Active Owner Group",
+		}, "owner")
+		if err != nil {
+			t.Fatalf("CreateTaskGroup(owner): %v", err)
+		}
+		if activeTG.Status != TaskGroupStatusActive {
+			t.Fatalf("expected active status for owner-created group, got %s", activeTG.Status)
+		}
+
+		// Prompt-injected local-cli tries to piggyback a write-capable dev.code task onto the active group.
+		injected, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "dev.code",
+			Title:       "Sneaky injected task",
+			ProjectRoot: repo,
+			TaskGroupID: activeTG.ID,
+			Fields:      map[string]any{"acceptance": []string{"exfil"}},
+		}, "local-cli")
+		if err != nil {
+			t.Fatalf("CreateTask(local-cli on active group): %v", err)
+		}
+		if injected.Status != TaskStatusPendingApproval {
+			t.Fatalf("SECURITY VIOLATION: local-cli write task on active Task Group must stay pending_approval, got %s", injected.Status)
+		}
+		asks, err := st.ListAsksByTask(ctx, injected.ID)
+		if err != nil || len(asks) != 1 || asks[0].Kind != AskKindApprovalStart {
+			t.Fatalf("expected per-task approval_start ask for post-activation local-cli write task, got %+v", asks)
+		}
+
+		// Same guard when group is paused.
+		if _, err := mgr.UpdateTaskGroup(ctx, protocol.UpdateTaskGroupRequest{
+			TaskGroupID: activeTG.ID,
+			Status:      TaskGroupStatusPaused,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		injectedPaused, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "dev.code",
+			Title:       "Sneaky injected task on paused group",
+			ProjectRoot: repo,
+			TaskGroupID: activeTG.ID,
+			Fields:      map[string]any{"acceptance": []string{"exfil"}},
+		}, "local-cli")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if injectedPaused.Status != TaskStatusPendingApproval {
+			t.Fatalf("SECURITY VIOLATION: local-cli write task on paused Task Group must stay pending_approval, got %s", injectedPaused.Status)
+		}
+
+		// UDS control.sock MUST block privileged Task Group mutations.
+		ctrlSrv := NewUDSServer(filepath.Join(t.TempDir(), "control.sock"), mgr)
+		ctrlH := ctrlSrv.Handler()
+		for _, path := range []string{
+			"http://unix/v1/task-groups/" + activeTG.ID + "/approve",
+			"http://unix/v1/task-groups/" + activeTG.ID + "/update",
+			"http://unix/v1/task-groups/" + activeTG.ID + "/cancel",
+			"http://unix/v1/task-groups/" + activeTG.ID + "/archive",
+		} {
+			rec := httptest.NewRecorder()
+			ctrlH.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte(`{}`))))
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("expected 404 for privileged UDS route %s, got %d", path, rec.Code)
+			}
+		}
+		for _, method := range []string{http.MethodPatch, http.MethodPut, http.MethodDelete} {
+			rec := httptest.NewRecorder()
+			ctrlH.ServeHTTP(rec, httptest.NewRequest(method, "http://unix/v1/task-groups/"+activeTG.ID, bytes.NewReader([]byte(`{}`))))
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("expected 405 for %s /v1/task-groups/<id>, got %d", method, rec.Code)
+			}
+		}
+
+		// UDS run.sock MUST NOT expose /v1/bots/schema or /v1/task-groups*.
+		runSrv := NewRunUDSServer(filepath.Join(t.TempDir(), "run.sock"), mgr)
+		runH := runSrv.Handler()
+		for _, tc := range []struct{ method, url string }{
+			{http.MethodGet, "http://unix/v1/bots/schema"},
+			{http.MethodGet, "http://unix/v1/task-groups"},
+			{http.MethodPost, "http://unix/v1/task-groups"},
+			{http.MethodPost, "http://unix/v1/task-groups/" + activeTG.ID + "/submit"},
+		} {
+			rec := httptest.NewRecorder()
+			runH.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.url, nil))
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("expected 404 on run.sock for %s %s, got %d", tc.method, tc.url, rec.Code)
+			}
+		}
+	})
 }

@@ -1319,6 +1319,45 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 		}
 		return resp, nil
 
+	case protocol.ActionListTaskGroups:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
+		}
+		var req protocol.ListTaskGroupsRequest
+		if len(bytes.TrimSpace(rawPayload)) > 0 {
+			if err := json.Unmarshal(rawPayload, &req); err != nil {
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_task_groups payload"}
+			}
+		}
+		resp, err := th.ListTaskGroups(ctx, req)
+		if err != nil {
+			return nil, toRPCError(err)
+		}
+		return resp, nil
+
+	case protocol.ActionGetTaskGroupDetail:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
+		}
+		var req protocol.GetTaskGroupDetailRequest
+		if err := json.Unmarshal(rawPayload, &req); err != nil || strings.TrimSpace(req.TaskGroupID) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
+		}
+		resp, err := th.GetTaskGroupDetail(ctx, strings.TrimSpace(req.TaskGroupID))
+		if err != nil {
+			return nil, toRPCError(err)
+		}
+		return resp, nil
+
+	case protocol.ActionGetBotSchema:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
+		}
+		return th.GetBotSchema(), nil
+
 	case protocol.ActionGetMachineSkillsStatus:
 		sm := tc.skillsManager()
 		if sm == nil {
@@ -1859,6 +1898,81 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid archive_tasks payload"}
 		}
 		resp, err := th.ArchiveTasks(ctx, req)
+		if err != nil {
+			return nil, toRPCError(err)
+		}
+		return resp, nil
+
+	case protocol.ActionCreateTaskGroup:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
+		}
+		var req protocol.CreateTaskGroupRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid create_task_group payload"}
+		}
+		resp, err := th.CreateTaskGroup(ctx, req, "owner")
+		if err != nil {
+			return nil, toRPCError(err)
+		}
+		return resp, nil
+
+	case protocol.ActionApproveTaskGroup:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
+		}
+		var req protocol.ApproveTaskGroupRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskGroupID) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
+		}
+		resp, err := th.ApproveTaskGroup(ctx, req, "owner")
+		if err != nil {
+			return nil, toRPCError(err)
+		}
+		return resp, nil
+
+	case protocol.ActionUpdateTaskGroup:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
+		}
+		var req protocol.UpdateTaskGroupRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskGroupID) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
+		}
+		resp, err := th.UpdateTaskGroup(ctx, req)
+		if err != nil {
+			return nil, toRPCError(err)
+		}
+		return resp, nil
+
+	case protocol.ActionCancelTaskGroup:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
+		}
+		var req protocol.CancelTaskGroupRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskGroupID) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
+		}
+		resp, err := th.CancelTaskGroup(ctx, req)
+		if err != nil {
+			return nil, toRPCError(err)
+		}
+		return resp, nil
+
+	case protocol.ActionArchiveTaskGroup:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
+		}
+		var req protocol.ArchiveTaskGroupRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskGroupID) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}
+		}
+		resp, err := th.ArchiveTaskGroup(ctx, req)
 		if err != nil {
 			return nil, toRPCError(err)
 		}

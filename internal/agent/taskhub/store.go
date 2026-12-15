@@ -628,6 +628,17 @@ func (s *Store) CountActiveRunsForBot(ctx context.Context, botID, scopeRoot stri
 	return count, err
 }
 
+func (s *Store) CountActiveRunsForBotInGroup(ctx context.Context, botID, taskGroupID string) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM task_runs r
+		JOIN tasks t ON t.id = r.task_id
+		WHERE r.bot_id = ? AND r.status = ? AND t.task_group_id = ?`,
+		botID, RunStatusRunning, taskGroupID,
+	).Scan(&count)
+	return count, err
+}
+
 func (s *Store) CountBotTasksSince(ctx context.Context, botID, scopeRoot string, sinceUnix int64) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, `
@@ -1529,7 +1540,22 @@ func (s *Store) QueueTaskForResume(ctx context.Context, taskID, botID, note stri
 	return &t, nil
 }
 
+type sqlQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// AreDependenciesCompleted reports whether all dependencies for a task are satisfied
+// under the given dependsMode ("task" or "chain").
+func (s *Store) AreDependenciesCompleted(ctx context.Context, deps []string, dependsMode string) (bool, error) {
+	return depsAllCompletedQuery(ctx, s.db, deps, dependsMode)
+}
+
 func depsAllCompletedTx(ctx context.Context, tx *sql.Tx, deps []string, dependsMode string) (bool, error) {
+	return depsAllCompletedQuery(ctx, tx, deps, dependsMode)
+}
+
+func depsAllCompletedQuery(ctx context.Context, q sqlQueryer, deps []string, dependsMode string) (bool, error) {
 	if len(deps) == 0 {
 		return true, nil
 	}
@@ -1537,7 +1563,7 @@ func depsAllCompletedTx(ctx context.Context, tx *sql.Tx, deps []string, dependsM
 	for _, depID := range deps {
 		if !chainMode {
 			var status string
-			err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = ?`, depID).Scan(&status)
+			err := q.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = ?`, depID).Scan(&status)
 			if errors.Is(err, sql.ErrNoRows) {
 				return false, nil
 			}
@@ -1554,7 +1580,7 @@ func depsAllCompletedTx(ctx context.Context, tx *sql.Tx, deps []string, dependsM
 		// reaches successful terminal completion. Superseded staged children cancelled during a
 		// prior retry attempt are ignored, while any active, failed, or non-superseded cancelled
 		// descendant blocks unlocking.
-		rows, err := tx.QueryContext(ctx, `
+		rows, err := q.QueryContext(ctx, `
 			WITH RECURSIVE subtree(id, status, superseded) AS (
 				SELECT id, status, superseded FROM tasks WHERE id = ?
 				UNION ALL

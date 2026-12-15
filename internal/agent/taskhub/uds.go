@@ -80,10 +80,13 @@ func (u *UDSServer) Handler() http.Handler {
 	// Privileged admin actions (trust_bot, set_bot_enabled, save_bot_memory, worktree cleanup, purge)
 	// are intentionally NOT exposed unauthenticated on this socket.
 	mux.HandleFunc("/v1/bots", u.handleBots)
+	mux.HandleFunc("/v1/bots/schema", u.handleBotSchema)
 	mux.HandleFunc("/v1/bots/validate", u.handleValidate)
 	mux.HandleFunc("/v1/bots/init", u.handleInitPack)
 	mux.HandleFunc("/v1/bots/memory", u.handleBotMemoryReadOnly)
 	mux.HandleFunc("/v1/task-types", u.handleTaskTypes)
+	mux.HandleFunc("/v1/task-groups", u.handleTaskGroups)
+	mux.HandleFunc("/v1/task-groups/", u.handleTaskGroupByID)
 	mux.HandleFunc("/v1/tasks", u.handleTasks)
 	mux.HandleFunc("/v1/tasks/metrics", u.handleMetrics)
 	mux.HandleFunc("/v1/tasks/", u.handleTaskByID)
@@ -316,6 +319,89 @@ func (u *UDSServer) handleBotMemoryReadOnly(w http.ResponseWriter, r *http.Reque
 	writeUDSJSON(w, http.StatusOK, resp)
 }
 
+func (u *UDSServer) handleBotSchema(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	writeUDSJSON(w, http.StatusOK, u.mgr.GetBotSchema())
+}
+
+func (u *UDSServer) handleTaskGroups(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		resp, err := u.mgr.ListTaskGroups(r.Context(), protocol.ListTaskGroupsRequest{
+			Scope:           r.URL.Query().Get("scope"),
+			ProjectRoot:     r.URL.Query().Get("project"),
+			Status:          r.URL.Query().Get("status"),
+			IncludeArchived: r.URL.Query().Get("include_archived") == "true",
+		})
+		if err != nil {
+			writeUDSError(w, err)
+			return
+		}
+		writeUDSJSON(w, http.StatusOK, resp)
+	case http.MethodPost:
+		var req protocol.CreateTaskGroupRequest
+		if err := decodeUDSJSON(r, &req); err != nil {
+			writeUDSJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		// Unauthenticated local-cli callers are strictly restricted to draft Task Groups.
+		req.Draft = true
+		tg, err := u.mgr.CreateTaskGroup(r.Context(), req, "local-cli")
+		if err != nil {
+			writeUDSError(w, err)
+			return
+		}
+		writeUDSJSON(w, http.StatusCreated, tg)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (u *UDSServer) handleTaskGroupByID(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/task-groups/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || len(parts) > 2 || parts[0] == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	groupID := parts[0]
+	sub := ""
+	if len(parts) == 2 {
+		sub = parts[1]
+	}
+
+	// Privileged mutations (approve, update, cancel, archive) are intentionally NOT exposed on control.sock.
+	switch sub {
+	case "":
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		detail, err := u.mgr.GetTaskGroupDetail(r.Context(), groupID)
+		if err != nil {
+			writeUDSError(w, err)
+			return
+		}
+		writeUDSJSON(w, http.StatusOK, detail)
+	case "submit":
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		summary, err := u.mgr.SubmitTaskGroup(r.Context(), groupID)
+		if err != nil {
+			writeUDSError(w, err)
+			return
+		}
+		writeUDSJSON(w, http.StatusOK, summary)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
 func (u *UDSServer) handleTasks(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -323,6 +409,7 @@ func (u *UDSServer) handleTasks(w http.ResponseWriter, r *http.Request) {
 			Scope:           r.URL.Query().Get("scope"),
 			ProjectRoot:     r.URL.Query().Get("project"),
 			GroupID:         r.URL.Query().Get("group_id"),
+			TaskGroupID:     r.URL.Query().Get("task_group_id"),
 			BotID:           r.URL.Query().Get("bot_id"),
 			Status:          r.URL.Query().Get("status"),
 			RootID:          r.URL.Query().Get("root_id"),
