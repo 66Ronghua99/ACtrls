@@ -462,6 +462,21 @@ interface DragState {
   captured: boolean;
 }
 
+function targetMatchesSelector(target: EventTarget | null, selector: string): boolean {
+  if (!target) return false;
+  const maybeEl = target as {
+    closest?: (sel: string) => Element | null;
+    parentElement?: { closest?: (sel: string) => Element | null } | null;
+  };
+  if (typeof maybeEl.closest === "function") {
+    return Boolean(maybeEl.closest(selector));
+  }
+  if (typeof maybeEl.parentElement?.closest === "function") {
+    return Boolean(maybeEl.parentElement.closest(selector));
+  }
+  return false;
+}
+
 export function WorkflowGraphPanel({
   machineId,
   tasks,
@@ -505,6 +520,7 @@ export function WorkflowGraphPanel({
     [tasks, groups, hasActiveFilter]
   );
 
+  const isEmpty = tasks.length === 0 && layout.frames.length === 0;
   const compactFx = layout.nodes.length > 60;
 
   const activeNodes = useMemo(
@@ -584,12 +600,12 @@ export function WorkflowGraphPanel({
 
   // Non-passive wheel listener for smooth cursor-anchored zoom
   useEffect(() => {
+    if (isEmpty) return;
     const el = containerRef.current;
     if (!el) return;
 
     const handleWheel = (e: WheelEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('[data-wf-no-wheel="true"]')) return;
+      if (targetMatchesSelector(e.target, '[data-wf-no-wheel="true"]')) return;
       e.preventDefault();
       const rect = el.getBoundingClientRect();
       const offsetX = e.clientX - rect.left;
@@ -603,7 +619,88 @@ export function WorkflowGraphPanel({
 
     el.addEventListener("wheel", handleWheel, { passive: false });
     return () => el.removeEventListener("wheel", handleWheel);
+  }, [isEmpty]);
+
+  const resetDragState = useCallback(() => {
+    const drag = dragRef.current;
+    if (drag) {
+      const el = containerRef.current;
+      if (drag.captured && el && typeof el.releasePointerCapture === "function") {
+        try {
+          el.releasePointerCapture(drag.pointerId);
+        } catch {
+          // Ignore if not captured
+        }
+      }
+      dragRef.current = null;
+    }
+    setIsDragging(false);
+    suppressClickRef.current = false;
+    if (suppressTimerRef.current !== null) {
+      clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = null;
+    }
   }, []);
+
+  // Reset drag state if the graph transitions to empty mid-drag
+  useEffect(() => {
+    if (isEmpty) {
+      resetDragState();
+    }
+  }, [isEmpty, resetDragState]);
+
+  const endDragForPointer = useCallback(
+    (pointerId: number, releaseCapture: boolean, captureEl?: HTMLDivElement | null) => {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== pointerId) return;
+      const el = captureEl ?? containerRef.current;
+      if (
+        drag.captured &&
+        releaseCapture &&
+        el &&
+        typeof el.releasePointerCapture === "function"
+      ) {
+        try {
+          el.releasePointerCapture(pointerId);
+        } catch {
+          // Ignore if not captured
+        }
+      }
+      dragRef.current = null;
+      if (drag.moved) {
+        setIsDragging(false);
+        if (suppressTimerRef.current !== null) {
+          clearTimeout(suppressTimerRef.current);
+          suppressTimerRef.current = null;
+        }
+        if (typeof window !== "undefined") {
+          suppressTimerRef.current = window.setTimeout(() => {
+            suppressClickRef.current = false;
+            suppressTimerRef.current = null;
+          }, 0);
+        } else {
+          suppressClickRef.current = false;
+        }
+      }
+    },
+    []
+  );
+
+  // Fallback for uncaptured pointer gestures released outside the canvas
+  useEffect(() => {
+    if (isEmpty || typeof window === "undefined") return;
+
+    const handleWindowPointerEnd = (e: PointerEvent) => {
+      endDragForPointer(e.pointerId, true);
+    };
+
+    window.addEventListener("pointerup", handleWindowPointerEnd);
+    window.addEventListener("pointercancel", handleWindowPointerEnd);
+    return () => {
+      window.removeEventListener("pointerup", handleWindowPointerEnd);
+      window.removeEventListener("pointercancel", handleWindowPointerEnd);
+    };
+  }, [isEmpty, endDragForPointer]);
 
   const fitBounds = useCallback(
     (bounds: WorkflowGraphBounds) => {
@@ -677,12 +774,16 @@ export function WorkflowGraphPanel({
   );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current) return;
     if (e.button !== 0 && e.pointerType === "mouse") return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest('[data-wf-interactive="true"]')) return;
+    if (targetMatchesSelector(e.target, '[data-wf-interactive="true"]')) return;
 
     suppressClickRef.current = false;
-    const startedOnNode = Boolean(target?.closest("[data-node-id]"));
+    if (suppressTimerRef.current !== null) {
+      clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = null;
+    }
+    const startedOnNode = targetMatchesSelector(e.target, "[data-node-id]");
     let captured = false;
     if (!startedOnNode && typeof e.currentTarget.setPointerCapture === "function") {
       try {
@@ -734,28 +835,11 @@ export function WorkflowGraphPanel({
   };
 
   const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    if (drag.captured && typeof e.currentTarget.releasePointerCapture === "function") {
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {
-        // Ignore if not captured
-      }
-    }
-    dragRef.current = null;
-    if (drag.moved) {
-      setIsDragging(false);
-      if (suppressTimerRef.current !== null) {
-        clearTimeout(suppressTimerRef.current);
-      }
-      if (typeof window !== "undefined") {
-        suppressTimerRef.current = window.setTimeout(() => {
-          suppressClickRef.current = false;
-          suppressTimerRef.current = null;
-        }, 0);
-      }
-    }
+    endDragForPointer(
+      e.pointerId,
+      e.type !== "lostpointercapture",
+      e.currentTarget
+    );
   };
 
   const shouldSuppressClick = useCallback(() => {
@@ -776,7 +860,6 @@ export function WorkflowGraphPanel({
     cursor: isDragging ? "grabbing" : "grab",
   };
 
-  const isEmpty = tasks.length === 0 && layout.frames.length === 0;
   const svgWidth = Math.max(1, layout.bounds.maxX + CANVAS_PAD);
   const svgHeight = Math.max(1, layout.bounds.maxY + CANVAS_PAD);
   const zoomPct = Math.round(viewport.scale * 100);
@@ -793,6 +876,7 @@ export function WorkflowGraphPanel({
       onPointerMove={isEmpty ? undefined : handlePointerMove}
       onPointerUp={isEmpty ? undefined : finishDrag}
       onPointerCancel={isEmpty ? undefined : finishDrag}
+      onLostPointerCapture={isEmpty ? undefined : finishDrag}
       className={`relative w-full h-full min-h-[420px] rounded-2xl overflow-hidden ${
         isEmpty ? "flex items-center justify-center p-6" : "select-none touch-none"
       }`}
@@ -995,6 +1079,7 @@ export function WorkflowGraphPanel({
           <div
             data-testid="workflow-control-dock"
             data-wf-interactive="true"
+            data-wf-no-wheel="true"
             className="absolute bottom-3 left-3 z-30 flex items-center gap-1 rounded-xl px-1.5 py-1"
             style={{
               backgroundColor: "var(--wf-hud-bg)",

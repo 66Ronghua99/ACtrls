@@ -268,9 +268,15 @@ describe("WorkflowGraphPanel rendering", () => {
     expect(html).toContain("Rework");
     expect(html).toContain("Dep / Chain");
     expect(html).toContain('data-testid="workflow-control-dock"');
+    expect(html).toMatch(
+      /<div[^>]*data-testid="workflow-control-dock"[^>]*data-wf-no-wheel="true"/
+    );
     expect(html).toContain("Fit View");
     expect(html).toContain("Focus Active");
     expect(html).toContain('data-testid="workflow-minimap"');
+    expect(html).toMatch(
+      /<div[^>]*data-testid="workflow-minimap"[^>]*data-wf-no-wheel="true"/
+    );
     expect(html).toContain('data-testid="workflow-minimap-viewport"');
   });
 
@@ -516,6 +522,11 @@ describe("WorkflowEdgeLayer spotlight & compactFx", () => {
     expect(html).toContain(">dep<");
     expect(html).toContain("opacity:0.22");
     expect(html).toContain("filter=\"url(#wf-edge-glow-");
+    expect(html).toContain('filterUnits="userSpaceOnUse"');
+    expect(html).toContain('x="-64"');
+    expect(html).toContain('y="-160"');
+    expect(html).toContain('width="1328"');
+    expect(html).toContain('height="824"');
 
     // compactFx disables glow filter on non-active highlighted edges
     const compactHtml = renderToStaticMarkup(
@@ -530,6 +541,31 @@ describe("WorkflowEdgeLayer spotlight & compactFx", () => {
       />
     );
     expect(compactHtml).not.toContain("filter=\"url(#wf-edge-glow-");
+  });
+
+  it("uses userSpaceOnUse glow filter with padded negative-Y bounds so horizontal 0-height edges stay visible", () => {
+    const t1 = makeTask({ id: "h1", status: "completed", created_at: 100 });
+    const t2 = makeTask({
+      id: "h2",
+      parent_id: "h1",
+      status: "running",
+      created_at: 200,
+    });
+    const layout = layoutWorkflowGraph([t1, t2], []);
+    const html = renderToStaticMarkup(
+      <WorkflowEdgeLayer
+        edges={layout.edges}
+        nodeById={layout.nodeById}
+        width={0}
+        height={0}
+      />
+    );
+
+    expect(html).toMatch(
+      /<filter[^>]*filterUnits="userSpaceOnUse"[^>]*x="-64"[^>]*y="-160"[^>]*width="129"[^>]*height="225"/
+    );
+    expect(html).toContain('data-edge-active="true"');
+    expect(html).toContain('filter="url(#wf-edge-glow-');
   });
 });
 
@@ -565,7 +601,25 @@ describe("Viewport & MiniMap geometry helpers", () => {
     expect(panned.y).toBeCloseTo(560 / 2 - 290 * 0.8, 2);
     expect(panned.scale).toBe(0.8);
 
-    // Collapsed MiniMap SSR smoke
+    // Expanded MiniMap marks data-wf-no-wheel="true"
+    const expandedHtml = renderToStaticMarkup(
+      <WorkflowMiniMap
+        frames={[]}
+        nodes={[]}
+        bounds={bounds}
+        viewport={panned}
+        containerWidth={960}
+        containerHeight={560}
+        onPanToWorldPoint={() => {}}
+        defaultCollapsed={false}
+      />
+    );
+    expect(expandedHtml).toMatch(
+      /<div[^>]*data-testid="workflow-minimap"[^>]*data-wf-no-wheel="true"/
+    );
+    expect(expandedHtml).toContain('data-testid="workflow-minimap-svg"');
+
+    // Collapsed MiniMap SSR smoke + data-wf-no-wheel="true"
     const collapsedHtml = renderToStaticMarkup(
       <WorkflowMiniMap
         frames={[]}
@@ -578,8 +632,23 @@ describe("Viewport & MiniMap geometry helpers", () => {
         defaultCollapsed={true}
       />
     );
+    expect(collapsedHtml).toMatch(
+      /<div[^>]*data-testid="workflow-minimap"[^>]*data-wf-no-wheel="true"/
+    );
     expect(collapsedHtml).toContain('aria-label="Expand minimap"');
     expect(collapsedHtml).not.toContain('data-testid="workflow-minimap-svg"');
+  });
+
+  it("enforces wheel isolation and pointer drag lifecycle guards across MiniMap and GraphPanel", () => {
+    // MiniMap relies on data-wf-no-wheel="true" instead of an ineffective React onWheel handler
+    expect(miniMapSource).not.toContain("onWheel=");
+
+    // GraphPanel ignores wheel events when empty, blocks secondary pointer-downs during drag,
+    // wires onLostPointerCapture, and resets drag state when transitioning to empty
+    expect(graphPanelSource).toMatch(/if\s*\(isEmpty\)\s*return;[\s\S]*addEventListener\("wheel"/);
+    expect(graphPanelSource).toContain("if (dragRef.current) return;");
+    expect(graphPanelSource).toContain("onLostPointerCapture={isEmpty ? undefined : finishDrag}");
+    expect(graphPanelSource).toContain("resetDragState()");
   });
 
   it("computes tight bounds for active nodes", () => {

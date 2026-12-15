@@ -124,7 +124,10 @@ export function WorkflowMiniMap({
     if (!draggingRef.current) return;
     e.stopPropagation();
     draggingRef.current = false;
-    if (typeof e.currentTarget.releasePointerCapture === "function") {
+    if (
+      e.type !== "lostpointercapture" &&
+      typeof e.currentTarget.releasePointerCapture === "function"
+    ) {
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {
@@ -138,6 +141,7 @@ export function WorkflowMiniMap({
       <div
         data-testid="workflow-minimap"
         data-wf-interactive="true"
+        data-wf-no-wheel="true"
         className="absolute bottom-3 right-3 z-30"
       >
         <button
@@ -164,7 +168,7 @@ export function WorkflowMiniMap({
     <div
       data-testid="workflow-minimap"
       data-wf-interactive="true"
-      onWheel={(e) => e.stopPropagation()}
+      data-wf-no-wheel="true"
       className="absolute bottom-3 right-3 z-30 rounded-xl overflow-hidden"
       style={{
         backgroundColor: "var(--wf-hud-bg)",
@@ -205,6 +209,7 @@ export function WorkflowMiniMap({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onLostPointerCapture={handlePointerUp}
       >
         {/* Scaled Task Group frames */}
         {frames.map((frame) => (

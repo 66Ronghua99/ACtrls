@@ -212,7 +212,14 @@ export function WorkflowEdgeLayer({
           />
         </marker>
 
-        <filter id={glowFilterId} x="-20%" y="-20%" width="140%" height="140%">
+        <filter
+          id={glowFilterId}
+          filterUnits="userSpaceOnUse"
+          x={-64}
+          y={-160}
+          width={Math.max(1, width) + 128}
+          height={Math.max(1, height) + 224}
+        >
           <feGaussianBlur stdDeviation="2.2" result="blur" />
           <feMerge>
             <feMergeNode in="blur" />
