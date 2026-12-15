@@ -17,8 +17,10 @@ import type {
   AgentSkillsTargetStatus,
   MachineInfo,
   MachineSkillsStatusResponse,
+  NetworkAccelConfigView,
   VaultKeyManager,
 } from "@actrls/protocol";
+import { NetworkAccelCard } from "./NetworkAccelCard.js";
 
 export interface MachineSkillsSectionProps {
   client: ACtrlsClient;
@@ -28,6 +30,7 @@ export interface MachineSkillsSectionProps {
   onRequestUnlock: () => void;
   onStatusUpdated?: (machineId: string, status: MachineSkillsStatusResponse) => void;
   initialStatus?: MachineSkillsStatusResponse | null;
+  initialNetworkConfig?: NetworkAccelConfigView | null;
 }
 
 function statusPillClass(status: string): string {
@@ -84,6 +87,7 @@ export function MachineSkillsSection({
   onRequestUnlock,
   onStatusUpdated,
   initialStatus = null,
+  initialNetworkConfig = null,
 }: MachineSkillsSectionProps) {
   const [status, setStatus] = useState<MachineSkillsStatusResponse | null>(initialStatus);
   const [selectedAgents, setSelectedAgents] = useState<string[]>(() =>
@@ -345,6 +349,17 @@ export function MachineSkillsSection({
             )}
           </div>
         </div>
+
+        {/* Per-Machine Network & Proxy Acceleration */}
+        <NetworkAccelCard
+          key={machine.machine_id}
+          target="machine"
+          client={client}
+          vault={vault}
+          machine={machine}
+          onRequestUnlock={onRequestUnlock}
+          initialConfig={initialNetworkConfig}
+        />
 
         {err && (
           <div

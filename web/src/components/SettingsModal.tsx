@@ -5,6 +5,7 @@ import type {
   FleetUpdateSnapshot,
   MachineInfo,
   MachineSkillsStatusResponse,
+  NetworkAccelConfigView,
   SessionSummary,
   SystemUpdatesResponse,
   VaultKeyManager,
@@ -30,10 +31,13 @@ export interface SettingsModalProps {
   onFleetUpdated?: () => void;
   onClose: () => void;
   initialSkillsStatus?: MachineSkillsStatusResponse | null;
+  initialMachineNetworkConfig?: NetworkAccelConfigView | null;
   initialReleaseData?: SystemUpdatesResponse | null;
   initialDevData?: SystemUpdatesResponse | null;
   initialUpdatesTab?: UpdateTab;
   initialRollout?: FleetUpdateSnapshot | null;
+  initialHubNetworkConfig?: NetworkAccelConfigView | null;
+  initialMachineNetworkConfigs?: Record<string, NetworkAccelConfigView>;
 }
 
 export function SettingsModal({
@@ -52,10 +56,13 @@ export function SettingsModal({
   onFleetUpdated,
   onClose,
   initialSkillsStatus = null,
+  initialMachineNetworkConfig = null,
   initialReleaseData = null,
   initialDevData = null,
   initialUpdatesTab = "release",
   initialRollout = null,
+  initialHubNetworkConfig = null,
+  initialMachineNetworkConfigs,
 }: SettingsModalProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
 
@@ -210,6 +217,7 @@ export function SettingsModal({
                 onRequestUnlock={onRequestUnlock}
                 onStatusUpdated={onSkillsStatusUpdated}
                 initialStatus={initialSkillsStatus}
+                initialNetworkConfig={initialMachineNetworkConfig}
               />
             ) : (
               <SystemUpdatesSection
@@ -224,6 +232,8 @@ export function SettingsModal({
                 initialReleaseData={initialReleaseData}
                 initialDevData={initialDevData}
                 initialRollout={initialRollout}
+                initialHubNetworkConfig={initialHubNetworkConfig}
+                initialMachineNetworkConfigs={initialMachineNetworkConfigs}
               />
             )}
           </div>
