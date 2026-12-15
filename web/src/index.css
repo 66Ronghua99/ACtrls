@@ -36,6 +36,32 @@ body,
   display: none;
 }
 
+.tab-strip-scrollbar {
+  scrollbar-width: none;
+}
+.tab-strip-scrollbar:hover,
+.tab-strip-scrollbar:focus-within {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+.tab-strip-scrollbar::-webkit-scrollbar {
+  height: 3px;
+}
+.tab-strip-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.tab-strip-scrollbar::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 9999px;
+}
+.tab-strip-scrollbar:hover::-webkit-scrollbar-thumb,
+.tab-strip-scrollbar:focus-within::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+}
+.tab-strip-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
 .edge-fade-r {
   mask-image: linear-gradient(to right, black calc(100% - 20px), transparent 100%);
   -webkit-mask-image: linear-gradient(to right, black calc(100% - 20px), transparent 100%);
