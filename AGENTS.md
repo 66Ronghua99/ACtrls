@@ -30,7 +30,8 @@ This repository is maintained as a public open-source project from day one:
   - `PROGRESS.md`, `MEMORY.md`, `NEXT_STEP.md`
   - `docs/superpowers/`, `docs/plans/`, `docs/specs/`, `artifacts/`
   - Local secrets, `.env*`, `*.key`, `*.pem`, `*.db`, `config.local.yaml`
-- **No Unrequested Commits/Pushes**: Agents must never run `git commit`, `git push`, `git reset --hard`, or rewrite git history unless explicitly instructed by a maintainer.
+- **No Unrequested Commits/Pushes**: In interactive sessions, agents must never run `git commit`, `git push`, `git reset --hard`, or rewrite git history unless explicitly instructed by a maintainer. **Autonomous ACtrls Bot exception**: trusted ACtrls Bots executing under `.actrl/bots/<id>/SOUL.md` ARE pre-authorized to run local `git commit` on their assigned isolated task worktree branch (or local non-`main` integration merges explicitly required by `SOUL.md`, such as `merge-bot` merging into `dev`) without asking for confirmation; they must still never run `git push`, `git reset --hard`, rewrite history, touch `main` directly, or stage/commit ignored/secret files.
+- **Autonomous Bot Escalation Protocol**: When running as an autonomous ACtrls Bot, NEVER invoke CLI built-in interactive question tools (`ask_question`, `ask_user_question`, `requestUserInput`, etc.)—those block silently inside the private runtime session and do not surface in the ACtrls Task panel (`Needs You`). Whenever Owner clarification or approval is genuinely required, call `actrl task ask` and stop the turn immediately.
 - **Clean Boundaries**: Keep files focused and small. Do not introduce dead wrappers, compatibility shims, commented-out code, or unrequested abstractions.
 
 ## 4. Development & Verification Commands
