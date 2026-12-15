@@ -29,6 +29,7 @@ import {
   groupReleaseCommits,
   hasFleetUpdateAvailable,
   mergeRolloutSnapshot,
+  reconcileRolloutMachines,
   validateNetworkAccelForm,
   versionMatchesTarget,
 } from "../utils/systemUpdates.js";
@@ -1237,5 +1238,74 @@ describe("Network acceleration validation, Ed25519 signing, and SettingsModal SS
     // Online machine prioritized as default selection, hydrating its initial proxy config
     expect(html).toContain("Machine Acceleration — MacBook Pro");
     expect(html).toContain("socks5://127.0.0.1:1080");
+  });
+
+  it("reconciles restarting agent nodes to completed once live machine reports target version/commit", () => {
+    const rolloutSnap: FleetUpdateSnapshot = {
+      rollout_id: "rollout_dev_1",
+      channel: "dev",
+      version: "dev-20261215-03bf647",
+      commit: "03bf6470857caf4aa7553e3cf25b77d69fb53c14",
+      status: "completed",
+      continue_on_agent_error: false,
+      started_at: 1797321000,
+      updated_at: 1797321020,
+      machines: [
+        {
+          role: "agent",
+          machine_id: "m-mac",
+          name: "Corys-Mac.local",
+          status: "restarting",
+          previous_version: "dev-20261215-6cfb5e1",
+          target_version: "dev-20261215-03bf647",
+          updated_at: 1797321020,
+        },
+      ],
+    };
+
+    // Still on old commit -> remains restarting
+    const oldMac: MachineInfo = {
+      ...mockMachine,
+      version: "dev-20261215-6cfb5e1",
+      commit: "6cfb5e1000000000000000000000000000000000",
+      online: true,
+    };
+    const stillRestarting = reconcileRolloutMachines(rolloutSnap, [oldMac]);
+    expect(stillRestarting?.machines[0].status).toBe("restarting");
+
+    // Offline even with matching commit -> remains restarting
+    const offlineNewMac: MachineInfo = {
+      ...mockMachine,
+      version: "dev-20261215-03bf647",
+      commit: "03bf6470857caf4aa7553e3cf25b77d69fb53c14",
+      online: false,
+    };
+    expect(reconcileRolloutMachines(rolloutSnap, [offlineNewMac])?.machines[0].status).toBe(
+      "restarting"
+    );
+
+    // Online with matching target commit -> promoted to completed
+    const onlineNewMac: MachineInfo = { ...offlineNewMac, online: true };
+    const reconciled = reconcileRolloutMachines(rolloutSnap, [onlineNewMac]);
+    expect(reconciled?.machines[0].status).toBe("completed");
+
+    // SSR rendering of SettingsModal reflects Completed instead of stuck Restarting
+    const html = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault(true)}
+        machines={[onlineNewMac]}
+        activeMachine={onlineNewMac}
+        sessions={[]}
+        initialSection="system_updates"
+        initialUpdatesTab="dev"
+        initialRollout={rolloutSnap}
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(html).toContain('data-testid="fleet-rollout-progress"');
+    expect(html).not.toContain(">Restarting<");
   });
 });

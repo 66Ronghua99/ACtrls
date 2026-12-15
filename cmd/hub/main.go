@@ -194,6 +194,7 @@ func runServe(args []string) {
 		Router:     router,
 		HubUpdater: hubSelfUpdater,
 	})
+	router.SetOnMachineConnected(rolloutCoord.OnMachineConnected)
 	manifestSvc := hubupdater.NewManifestService(hubupdater.ManifestOptions{
 		Repo:          *updateRepo,
 		Store:         st,

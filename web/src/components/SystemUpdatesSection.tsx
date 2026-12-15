@@ -20,6 +20,7 @@ import {
   isNodeSelectable,
   isRolloutInProgress,
   mergeRolloutSnapshot,
+  reconcileRolloutMachines,
   shortCommit,
   type FleetSelection,
   type RolloutSnapshotSource,
@@ -332,6 +333,11 @@ export function SystemUpdatesSection({
     resetReconnect();
   };
 
+  const displayRollout = useMemo(
+    () => reconcileRolloutMachines(rollout, machines),
+    [rollout, machines]
+  );
+
   const releaseUpdateAvail = hasFleetUpdateAvailable(releaseState.data);
   const devUpdateAvail = hasFleetUpdateAvailable(devState.data);
 
@@ -428,9 +434,9 @@ export function SystemUpdatesSection({
         )}
 
         {/* Active / Recent Fleet Rollout Progress */}
-        {rollout && (
+        {displayRollout && (
           <FleetRolloutProgressCard
-            rollout={rollout}
+            rollout={displayRollout}
             reconnectState={reconnectState}
             rolloutRunning={rolloutRunning}
             onDismiss={handleDismissRollout}

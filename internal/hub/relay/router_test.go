@@ -2008,3 +2008,34 @@ func TestNetworkConfigActionGatingAndRelay(t *testing.T) {
 		t.Fatalf("signed write payload was mutated during relay:\ngot:  %s\nwant: %s", gotVerbatim, rawVerbatim)
 	}
 }
+
+func TestRouterOnMachineConnectedCallback(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	machineID, _, machinePriv := env.enrollMachine(t, cookies, "CallbackMac")
+
+	connectedCh := make(chan MachineRuntimeMeta, 1)
+	env.rt.SetOnMachineConnected(func(meta MachineRuntimeMeta) {
+		select {
+		case connectedCh <- meta:
+		default:
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := dialAndAuthAgentWithOpts(t, ctx, env.srv.URL, machineID, machinePriv, nil)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgentWithOpts: %v", err)
+	}
+	defer conn.CloseNow()
+
+	select {
+	case meta := <-connectedCh:
+		if meta.MachineID != machineID || !meta.Online || meta.Name != "CallbackMac" {
+			t.Fatalf("unexpected MachineRuntimeMeta in OnMachineConnected: %+v", meta)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for OnMachineConnected callback")
+	}
+}

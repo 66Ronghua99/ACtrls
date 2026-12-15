@@ -461,26 +461,134 @@ func (c *Coordinator) StartRollout(req protocol.FleetUpdateRequest) (*protocol.F
 	return snapCopy, nil
 }
 
-// Snapshot returns a deep copy of the active or most recent in-memory fleet rollout snapshot.
+// Snapshot returns a deep copy of the active or most recent in-memory fleet rollout snapshot,
+// reconciling any restarting agents that have already reconnected on the target version.
 func (c *Coordinator) Snapshot() *protocol.FleetUpdateSnapshot {
+	var runtimeMeta map[string]relay.MachineRuntimeMeta
+	if c.router != nil {
+		runtimeMeta = c.router.ListMachineRuntimeMeta()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.reconcileMachinesFromMetaLocked(runtimeMeta)
 	return cloneSnapshot(c.current)
 }
 
 // ActiveSnapshot returns a deep copy of the rollout snapshot only while a rollout is actively
 // executing or awaiting imminent Hub restart; returns nil otherwise.
 func (c *Coordinator) ActiveSnapshot() *protocol.FleetUpdateSnapshot {
+	var runtimeMeta map[string]relay.MachineRuntimeMeta
+	if c.router != nil {
+		runtimeMeta = c.router.ListMachineRuntimeMeta()
+	}
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.current == nil {
 		return nil
 	}
+	c.reconcileMachinesFromMetaLocked(runtimeMeta)
 	if c.running || (!c.restartHoldUntil.IsZero() && now.Before(c.restartHoldUntil)) {
 		return cloneSnapshot(c.current)
 	}
 	return nil
+}
+
+// OnMachineConnected transitions a restarting agent node in the current rollout
+// snapshot to "completed" once the restarted agent reconnects reporting the target
+// version/commit, and broadcasts the updated snapshot to WebSocket clients.
+func (c *Coordinator) OnMachineConnected(meta relay.MachineRuntimeMeta) {
+	if !meta.Online || strings.TrimSpace(meta.MachineID) == "" {
+		return
+	}
+	c.broadcastMu.Lock()
+	defer c.broadcastMu.Unlock()
+
+	c.mu.Lock()
+	if c.current == nil {
+		c.mu.Unlock()
+		return
+	}
+	changed := false
+	ts := c.now().Unix()
+	for i := range c.current.Machines {
+		m := &c.current.Machines[i]
+		if m.MachineID != meta.MachineID || m.Status != "restarting" {
+			continue
+		}
+		targetVer := strings.TrimSpace(m.TargetVersion)
+		if targetVer == "" {
+			targetVer = strings.TrimSpace(c.current.Version)
+		}
+		if machineVersionMatchesTarget(meta.Version, meta.Commit, targetVer, c.current.Commit, c.current.Channel) {
+			m.Status = "completed"
+			m.Error = ""
+			m.UpdatedAt = ts
+			c.current.UpdatedAt = ts
+			changed = true
+		}
+	}
+	var snap *protocol.FleetUpdateSnapshot
+	if changed {
+		snap = cloneSnapshot(c.current)
+	}
+	c.mu.Unlock()
+
+	if changed && c.router != nil && snap != nil {
+		c.router.BroadcastEvent(protocol.EventFleetUpdateProgress, snap)
+	}
+}
+
+func (c *Coordinator) reconcileMachinesFromMetaLocked(runtimeMeta map[string]relay.MachineRuntimeMeta) {
+	if c.current == nil || len(runtimeMeta) == 0 {
+		return
+	}
+	ts := c.now().Unix()
+	for i := range c.current.Machines {
+		m := &c.current.Machines[i]
+		if m.Status != "restarting" || strings.TrimSpace(m.MachineID) == "" {
+			continue
+		}
+		meta, ok := runtimeMeta[m.MachineID]
+		if !ok || !meta.Online {
+			continue
+		}
+		targetVer := strings.TrimSpace(m.TargetVersion)
+		if targetVer == "" {
+			targetVer = strings.TrimSpace(c.current.Version)
+		}
+		// Skip fallback promotion when re-installing the identical version so a
+		// pre-restart connection is not prematurely marked completed before OnMachineConnected.
+		if strings.TrimSpace(m.PreviousVersion) != "" &&
+			normalizeVersionTag(m.PreviousVersion) == normalizeVersionTag(targetVer) {
+			continue
+		}
+		if machineVersionMatchesTarget(meta.Version, meta.Commit, targetVer, c.current.Commit, c.current.Channel) {
+			m.Status = "completed"
+			m.Error = ""
+			m.UpdatedAt = ts
+			c.current.UpdatedAt = ts
+		}
+	}
+}
+
+func normalizeVersionTag(v string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v)), "v")
+}
+
+func machineVersionMatchesTarget(actualVersion, actualCommit, targetVersion, targetCommit, targetChannel string) bool {
+	if strings.TrimSpace(targetChannel) == "dev" && strings.TrimSpace(targetCommit) != "" {
+		return commitsMatch(actualCommit, targetCommit)
+	}
+	av := normalizeVersionTag(actualVersion)
+	tv := normalizeVersionTag(targetVersion)
+	if av != "" && tv != "" && av == tv {
+		if strings.TrimSpace(targetCommit) != "" && strings.TrimSpace(actualCommit) != "" {
+			return commitsMatch(actualCommit, targetCommit)
+		}
+		return true
+	}
+	return false
 }
 
 func (c *Coordinator) enrichMachineLabels(items []preparedMachineCmd) {

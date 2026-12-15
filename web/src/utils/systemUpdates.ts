@@ -8,6 +8,7 @@ import {
   type FleetNodeProgress,
   type FleetUpdateRequest,
   type FleetUpdateSnapshot,
+  type MachineInfo,
   type NetworkAccelMode,
   type ReleaseCommit,
   type SelfUpdateRequest,
@@ -301,7 +302,7 @@ export function commitsMatch(a: string | undefined, b: string | undefined): bool
 }
 
 export function versionMatchesTarget(
-  ver: SystemVersionResponse,
+  ver: SystemVersionResponse | { version?: string; commit?: string },
   targetVersion: string,
   targetCommit?: string,
   targetChannel?: string
@@ -309,13 +310,74 @@ export function versionMatchesTarget(
   if (targetChannel === "dev" && targetCommit) {
     return commitsMatch(ver.commit, targetCommit);
   }
-  if (ver.version === targetVersion) {
+  const actualNorm = (ver.version ?? "").trim().toLowerCase().replace(/^v/, "");
+  const targetNorm = targetVersion.trim().toLowerCase().replace(/^v/, "");
+  if (actualNorm && targetNorm && actualNorm === targetNorm) {
     if (targetCommit && ver.commit) {
       return commitsMatch(ver.commit, targetCommit);
     }
     return true;
   }
   return false;
+}
+
+/**
+ * Reconciles restarting agent nodes against live online machine metadata so an
+ * agent that has already restarted and reconnected on the target version renders
+ * as "completed" instead of spinning indefinitely in "restarting".
+ */
+export function reconcileRolloutMachines(
+  rollout: FleetUpdateSnapshot | null,
+  machines: MachineInfo[]
+): FleetUpdateSnapshot | null {
+  if (!rollout || rollout.machines.length === 0 || machines.length === 0) {
+    return rollout;
+  }
+  const byId = new Map<string, MachineInfo>();
+  for (const m of machines) {
+    if (m.machine_id) {
+      byId.set(m.machine_id, m);
+    }
+  }
+  let changed = false;
+  const nextMachines = rollout.machines.map((node) => {
+    if (node.status !== "restarting" || !node.machine_id) {
+      return node;
+    }
+    const live = byId.get(node.machine_id);
+    if (!live || !live.online) {
+      return node;
+    }
+    const targetVer = (node.target_version || rollout.version || "").trim();
+    const prevNorm = (node.previous_version ?? "").trim().toLowerCase().replace(/^v/, "");
+    const targetNorm = targetVer.toLowerCase().replace(/^v/, "");
+    if (prevNorm && targetNorm && prevNorm === targetNorm) {
+      return node;
+    }
+    if (
+      versionMatchesTarget(
+        { version: live.version ?? "", commit: live.commit },
+        targetVer,
+        rollout.commit,
+        rollout.channel
+      )
+    ) {
+      changed = true;
+      return {
+        ...node,
+        status: "completed",
+        error: undefined,
+      };
+    }
+    return node;
+  });
+  if (!changed) {
+    return rollout;
+  }
+  return {
+    ...rollout,
+    machines: nextMachines,
+  };
 }
 
 export async function buildSignedFleetUpdateRequest(params: {

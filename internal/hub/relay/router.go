@@ -203,9 +203,10 @@ type Router struct {
 	notifier      *notify.Dispatcher
 	publicBaseURL string
 
-	mu       sync.RWMutex
-	machines map[string]*machineConn
-	clients  map[string]*clientConn
+	mu                 sync.RWMutex
+	machines           map[string]*machineConn
+	clients            map[string]*clientConn
+	onMachineConnected func(MachineRuntimeMeta)
 
 	// Optional test timing overrides (zero means package defaults).
 	wsPingIntervalOverride    time.Duration
@@ -373,6 +374,14 @@ func (rt *Router) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		"machine_id":   machineID,
 		"owner_pubkey": owner.OwnerPubKey,
 	})
+}
+
+// SetOnMachineConnected registers an optional callback invoked after an agent
+// completes Ed25519 handshake and is registered online. Invoked outside rt.mu.
+func (rt *Router) SetOnMachineConnected(fn func(MachineRuntimeMeta)) {
+	rt.mu.Lock()
+	rt.onMachineConnected = fn
+	rt.mu.Unlock()
 }
 
 // ListMachineRuntimeMeta returns a thread-safe snapshot of in-memory runtime
@@ -759,6 +768,22 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		}(prev.conn)
 	}
 	rt.broadcastMachineStatus(rec.ID, true)
+	rt.mu.RLock()
+	onConn := rt.onMachineConnected
+	rt.mu.RUnlock()
+	if onConn != nil {
+		onConn(MachineRuntimeMeta{
+			MachineID: mc.id,
+			Name:      mc.name,
+			Online:    true,
+			Mode:      mc.mode,
+			Version:   mc.version,
+			Channel:   mc.channel,
+			Commit:    mc.commit,
+			OS:        mc.osName,
+			Arch:      mc.arch,
+		})
+	}
 
 	defer func() {
 		mc.markClosed()

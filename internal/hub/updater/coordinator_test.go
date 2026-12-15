@@ -1419,3 +1419,170 @@ func TestCoordinatorRolloutTimeoutsAndVerifier(t *testing.T) {
 		t.Fatalf("expected nil Coordinator.Verifier() to return nil")
 	}
 }
+
+func TestCoordinatorReconcilesRestartingAgentOnReconnect(t *testing.T) {
+	env := newTestEnv(t)
+	env.registerMachine(t, "m-mac", "Corys-Mac.local", "darwin")
+	env.router.mu.Lock()
+	env.router.meta["m-mac"] = relay.MachineRuntimeMeta{
+		MachineID: "m-mac",
+		Name:      "Corys-Mac.local",
+		Online:    true,
+		Mode:      "control",
+		Version:   "dev-20261215-6cfb5e1",
+		Channel:   "dev",
+		Commit:    "6cfb5e1000000000000000000000000000000000",
+		OS:        "darwin",
+		Arch:      "arm64",
+	}
+	env.router.mu.Unlock()
+
+	env.router.mu.Lock()
+	env.router.rpcFn = func(_ context.Context, machineID, action string, _ json.RawMessage) (protocol.WireFrame, error) {
+		payload, _ := json.Marshal(protocol.SelfUpdateResponse{
+			Status:          "restarting",
+			PreviousVersion: "dev-20261215-6cfb5e1",
+			TargetVersion:   "dev-20261215-03bf647",
+		})
+		return protocol.WireFrame{
+			Type:      protocol.FrameTypeRPCResponse,
+			MachineID: machineID,
+			Action:    action,
+			Payload:   payload,
+		}, nil
+	}
+	env.router.mu.Unlock()
+
+	coord := NewCoordinator(CoordinatorOptions{
+		Store:          env.st,
+		Router:         env.router,
+		HubUpdater:     env.hubApplier,
+		CurrentVersion: env.versionInfo,
+		Now:            env.now,
+	})
+
+	targetCommit := "03bf6470857caf4aa7553e3cf25b77d69fb53c14"
+	machineCmd := signEnvelope(t, env.ownerPriv, "m-mac", protocol.ActionSelfUpdate, "nonce-reconcile-1", env.now().Unix(), protocol.SelfUpdateRequest{
+		Channel:  "dev",
+		Version:  "dev-20261215-03bf647",
+		Commit:   targetCommit,
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/actrls-agent-darwin-arm64.tar.gz",
+		SHA256:   testSHA256,
+	})
+
+	if _, rpcErr := coord.StartRollout(protocol.FleetUpdateRequest{
+		Channel: "dev",
+		Version: "dev-20261215-03bf647",
+		Commit:  targetCommit,
+		MachineCommands: []protocol.FleetMachineCommand{
+			{MachineID: "m-mac", Command: machineCmd},
+		},
+	}); rpcErr != nil {
+		t.Fatalf("StartRollout: %v", rpcErr)
+	}
+
+	waitForCondition(t, 3*time.Second, "rollout completion", func() bool {
+		snap := coord.Snapshot()
+		return snap != nil && snap.Status == "completed" && len(snap.Machines) == 1
+	})
+
+	// Before reconnect on new version, machine stays restarting (still reports old commit).
+	if snap := coord.Snapshot(); snap.Machines[0].Status != "restarting" {
+		t.Fatalf("expected machine status restarting before reconnect, got %q", snap.Machines[0].Status)
+	}
+
+	// Reconnect still on old commit must NOT mark completed.
+	coord.OnMachineConnected(relay.MachineRuntimeMeta{
+		MachineID: "m-mac",
+		Online:    true,
+		Version:   "dev-20261215-6cfb5e1",
+		Channel:   "dev",
+		Commit:    "6cfb5e1000000000000000000000000000000000",
+	})
+	if snap := coord.Snapshot(); snap.Machines[0].Status != "restarting" {
+		t.Fatalf("expected machine to stay restarting on old commit, got %q", snap.Machines[0].Status)
+	}
+
+	env.router.mu.Lock()
+	broadcastsBefore := len(env.router.broadcasts)
+	env.router.mu.Unlock()
+
+	// Reconnect on target commit transitions machine to completed and broadcasts WS event.
+	coord.OnMachineConnected(relay.MachineRuntimeMeta{
+		MachineID: "m-mac",
+		Online:    true,
+		Version:   "dev-20261215-03bf647",
+		Channel:   "dev",
+		Commit:    targetCommit,
+	})
+
+	snap := coord.Snapshot()
+	if snap.Machines[0].Status != "completed" {
+		t.Fatalf("expected machine status completed after reconnect, got %q", snap.Machines[0].Status)
+	}
+	env.router.mu.Lock()
+	broadcastsAfter := len(env.router.broadcasts)
+	env.router.mu.Unlock()
+	if broadcastsAfter <= broadcastsBefore {
+		t.Fatalf("expected EventFleetUpdateProgress broadcast on machine reconnect completion")
+	}
+}
+
+func TestCoordinatorSnapshotReconcilesFromRouterMetaAndSkipsSameVersionReinstall(t *testing.T) {
+	env := newTestEnv(t)
+	coord := NewCoordinator(CoordinatorOptions{
+		Store:          env.st,
+		Router:         env.router,
+		HubUpdater:     env.hubApplier,
+		CurrentVersion: env.versionInfo,
+		Now:            env.now,
+	})
+
+	// Case 1: Normal upgrade (v0.1.0 -> v0.2.0) reconciles via Snapshot() when router already has v0.2.0.
+	env.router.mu.Lock()
+	env.router.meta["m-up"] = relay.MachineRuntimeMeta{
+		MachineID: "m-up",
+		Online:    true,
+		Version:   "v0.2.0",
+		Channel:   "release",
+	}
+	env.router.meta["m-same"] = relay.MachineRuntimeMeta{
+		MachineID: "m-same",
+		Online:    true,
+		Version:   "v0.2.0",
+		Channel:   "release",
+	}
+	env.router.mu.Unlock()
+
+	coord.mu.Lock()
+	coord.current = &protocol.FleetUpdateSnapshot{
+		RolloutID: "rollout_reconcile",
+		Channel:   "release",
+		Version:   "v0.2.0",
+		Status:    "completed",
+		Machines: []protocol.FleetNodeProgress{
+			{Role: "agent", MachineID: "m-up", Name: "Upgraded", Status: "restarting", PreviousVersion: "v0.1.0", TargetVersion: "v0.2.0"},
+			{Role: "agent", MachineID: "m-same", Name: "Reinstalled", Status: "restarting", PreviousVersion: "v0.2.0", TargetVersion: "v0.2.0"},
+		},
+	}
+	coord.mu.Unlock()
+
+	snap := coord.Snapshot()
+	if snap.Machines[0].Status != "completed" {
+		t.Fatalf("expected upgraded machine m-up to reconcile to completed, got %q", snap.Machines[0].Status)
+	}
+	if snap.Machines[1].Status != "restarting" {
+		t.Fatalf("expected same-version reinstall m-same to remain restarting until OnMachineConnected, got %q", snap.Machines[1].Status)
+	}
+
+	// Genuine reconnect event promotes same-version reinstall as well.
+	coord.OnMachineConnected(relay.MachineRuntimeMeta{
+		MachineID: "m-same",
+		Online:    true,
+		Version:   "v0.2.0",
+		Channel:   "release",
+	})
+	if snap2 := coord.Snapshot(); snap2.Machines[1].Status != "completed" {
+		t.Fatalf("expected m-same to complete after OnMachineConnected, got %q", snap2.Machines[1].Status)
+	}
+}
