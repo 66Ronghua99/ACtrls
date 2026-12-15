@@ -600,3 +600,57 @@ func TestOMPParseCacheConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestOMPAskToolResultSurfacesUserRepliesAndStripsOtherTools(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "s-ask.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session","id":"omp-ask","cwd":"/tmp/app"}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:00Z","message":{"role":"user","content":"Configure storage"}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:01Z","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"ask"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:02Z","message":{"role":"toolResult","toolName":"ask","isError":false,"content":[{"type":"text","text":"User selected: SQLite"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:03Z","message":{"role":"toolResult","toolName":"read","isError":false,"content":[{"type":"text","text":"SECRET_FILE_BYTES"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:04Z","message":{"role":"toolResult","toolName":"ask","isError":false,"content":[{"type":"text","text":"User provided custom input: Store in ~/.actrl/state.db"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:05Z","message":{"role":"toolResult","toolName":"ask","isError":false,"content":[{"type":"text","text":"User answers:\n1. Mode: WAL\n2. Backup: Daily"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:06Z","message":{"role":"toolResult","toolName":"ask","isError":false,"content":[],"details":{"selectedOptions":["Yes"]}}}`,
+		// Error and cancelled ask results must be skipped.
+		`{"type":"message","timestamp":"2026-12-15T10:00:07Z","message":{"role":"toolResult","toolName":"ask","isError":true,"content":[{"type":"text","text":"User selected: Should not appear"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:08Z","message":{"role":"toolResult","toolName":"ask","isError":false,"content":[{"type":"text","text":"User cancelled"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:09Z","message":{"role":"toolResult","toolName":"ask","isError":false,"content":[{"type":"text","text":"User selected: Cancelled by details"}],"details":{"cancelled":true}}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:10Z","message":{"role":"bashExecution","command":"ls","content":"SECRET_BASH"}}`,
+	}, "\n") + "\n"
+	writeFile(t, fpath, fixture)
+
+	a := New(dir, "omp")
+	rec, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if rec.Status != "running" {
+		t.Fatalf("expected status=running while waiting for assistant after toolResult, got %q", rec.Status)
+	}
+	if rec.Title != "Configure storage" {
+		t.Fatalf("unexpected title: %q", rec.Title)
+	}
+	if rec.LatestAssistantSeq != 0 {
+		t.Fatalf("ask toolResult must never advance LatestAssistantSeq, got %d", rec.LatestAssistantSeq)
+	}
+	want := []string{
+		"Configure storage",
+		"SQLite",
+		"Store in ~/.actrl/state.db",
+		"1. Mode: WAL\n2. Backup: Daily",
+		"Yes",
+	}
+	if len(rec.Messages) != len(want) {
+		t.Fatalf("expected %d user messages, got %d: %+v", len(want), len(rec.Messages), rec.Messages)
+	}
+	for i, w := range want {
+		if rec.Messages[i].Role != "user" || rec.Messages[i].Markdown != w {
+			t.Fatalf("msg[%d] got=(role=%q md=%q) want=(role=user md=%q)", i, rec.Messages[i].Role, rec.Messages[i].Markdown, w)
+		}
+	}
+	if rec.LatestUserSeq != int64(len(want)) {
+		t.Fatalf("expected LatestUserSeq=%d, got %d", len(want), rec.LatestUserSeq)
+	}
+}
