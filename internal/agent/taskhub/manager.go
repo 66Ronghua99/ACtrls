@@ -373,7 +373,7 @@ func (m *Manager) Start(ctx context.Context) {
 	m.started = true
 	m.mu.Unlock()
 
-	keepRunIDs, keepTokenFiles, rehydratedWatchdogs := m.rehydrateSurvivingRuns(ctx)
+	keepRunIDs, keepTaskIDs, keepTokenFiles, rehydratedWatchdogs := m.rehydrateSurvivingRuns(ctx)
 	m.cleanupStaleTokenFilesExcept(keepTokenFiles)
 
 	if stale, err := m.store.RecoverInterruptedRunsExcept(ctx, keepRunIDs); err == nil {
@@ -384,6 +384,9 @@ func (m *Manager) Start(ctx context.Context) {
 				Kind:    "error",
 				Summary: "Run interrupted by agent-server restart",
 			})
+			if keepTaskIDs[r.TaskID] {
+				continue
+			}
 			_ = m.store.CancelStagedChildren(ctx, r.TaskID)
 			if !m.isReadOnly() {
 				if task, tErr := m.store.GetTask(ctx, r.TaskID); tErr == nil && task != nil && task.Status == TaskStatusFailed {
@@ -2376,17 +2379,37 @@ func (m *Manager) notifyChainDependentsBlocked(ctx context.Context, task Task, t
 }
 
 func (m *Manager) startRunTimeoutWatchdog(runCtx context.Context, task Task, run TaskRun, bot BotSpec, rc *RunTokenContext, timeoutSec int) {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
 	m.wg.Add(1)
+	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
 		<-runCtx.Done()
+		if !errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return
+		}
 		m.mu.Lock()
 		active := !m.shuttingDown && m.runsByID[run.ID] == rc && rc.State != runStateClosed
 		m.mu.Unlock()
-		if active && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			m.abortActiveRun(m.baseCtx, run.ID, RunStatusInterrupted, "run timed out")
-			m.failRunAndMaybeRetryWithStatus(m.baseCtx, task, run, bot, RunStatusInterrupted, true, fmt.Sprintf("run exceeded timeout (%ds)", timeoutSec))
+		if !active {
+			return
 		}
+		cli, sessID, existed, ok := m.revokeRunInternal(run.ID, false, true)
+		if !ok || !existed {
+			return
+		}
+		commitCtx := context.WithoutCancel(m.baseCtx)
+		if sessID != "" && m.rt != nil {
+			_ = m.rt.CancelTurn(commitCtx, cli, sessID)
+			m.rt.CloseSession(commitCtx, cli, sessID)
+		}
+		m.releaseBranchWorktreeIfClean(commitCtx, task.ID, run.ID)
+		_ = m.store.FinishRun(commitCtx, run.ID, RunStatusInterrupted, "run timed out")
+		m.finalizeFailedRun(commitCtx, task, run, bot, RunStatusInterrupted, false, fmt.Sprintf("run exceeded timeout (%ds)", timeoutSec))
 	}()
 }
 
@@ -2998,7 +3021,8 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 		return nil, nil, err
 	}
 
-	// Atomically claim the single completing slot on this run.
+	// Atomically claim the single completing slot on this run and register in m.wg
+	// under m.mu so DetachShutdown/Shutdown waits for any in-flight completion.
 	gateCtx, gateCancel := context.WithCancel(m.baseCtx)
 	m.mu.Lock()
 	if m.shuttingDown {
@@ -3006,7 +3030,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 		gateCancel()
 		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}
 	}
-	if rc.State != runStateActive {
+	if m.runsByID[rc.RunID] != rc || rc.State != runStateActive {
 		m.mu.Unlock()
 		gateCancel()
 		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task completion already in progress or closed"}
@@ -3018,13 +3042,21 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	baseHEAD := rc.BaselineGitHEAD
 	baseStatus := rc.BaselineGitStatus
 	gates := append([]CommandGateSpec(nil), rc.GateCommands...)
+	m.wg.Add(1)
 	m.mu.Unlock()
+	defer m.wg.Done()
 	defer gateCancel()
 
 	task, err := m.store.GetTask(m.baseCtx, rc.TaskID)
 	if err != nil {
+		if m.isShuttingDown() {
+			return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}
+		}
 		m.revokeRun(rc.RunID, true)
 		return nil, nil, mapStoreErr(err)
+	}
+	if m.isShuttingDown() {
+		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}
 	}
 	if task.Status == TaskStatusCancelled {
 		m.revokeRun(rc.RunID, true)
@@ -3092,8 +3124,11 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	if shuttingDown {
 		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}
 	}
+	// Once past the post-gate shuttingDown check, commit finalization using a non-cancelled
+	// context so a concurrent DetachShutdown (waiting in m.wg.Wait) never leaves partial DB state.
+	commitCtx := context.WithoutCancel(m.baseCtx)
 	if !stillCompleting || m.isReadOnly() {
-		updated, _ := m.store.GetTask(context.WithoutCancel(m.baseCtx), task.ID)
+		updated, _ := m.store.GetTask(commitCtx, task.ID)
 		return updated, gateResults, nil
 	}
 
@@ -3101,33 +3136,33 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 		lastGate := gateResults[len(gateResults)-1]
 		reason := fmt.Sprintf("command gate %q failed (exit=%d): %s", lastGate.Name, lastGate.ExitCode, truncateUTF8(lastGate.OutputTail, 300))
 		m.revokeRun(rc.RunID, true)
-		m.releaseBranchWorktreeIfClean(m.baseCtx, task.ID, rc.RunID)
-		_ = m.store.FinishRun(m.baseCtx, rc.RunID, RunStatusFailed, reason)
-		_ = m.store.CancelStagedChildren(m.baseCtx, task.ID)
+		m.releaseBranchWorktreeIfClean(commitCtx, task.ID, rc.RunID)
+		_ = m.store.FinishRun(commitCtx, rc.RunID, RunStatusFailed, reason)
+		_ = m.store.CancelStagedChildren(commitCtx, task.ID)
 
 		if rc.Attempt <= rc.MaxRetries {
-			ok, _ := m.store.QueueTaskForRetry(m.baseCtx, task.ID, TaskStatusGateChecking, "")
+			ok, _ := m.store.QueueTaskForRetry(commitCtx, task.ID, TaskStatusGateChecking, "")
 			if ok {
-				_, _ = m.store.AppendEvent(m.baseCtx, TaskEvent{
+				_, _ = m.store.AppendEvent(commitCtx, TaskEvent{
 					TaskID:  task.ID,
 					RunID:   rc.RunID,
 					Kind:    "lifecycle",
 					Summary: fmt.Sprintf("Auto-retrying task (attempt %d/%d) after gate failure", rc.Attempt+1, rc.MaxRetries+1),
 				})
-				updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+				updated, _ := m.store.GetTask(commitCtx, task.ID)
 				if updated != nil {
 					m.emitTaskUpdated(*updated)
 				}
 				m.triggerSchedule()
 				return updated, gateResults, nil
 			}
-			updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+			updated, _ := m.store.GetTask(commitCtx, task.ID)
 			return updated, gateResults, nil
 		}
 
-		ok, _ := m.store.UpdateTaskResultIfStatus(m.baseCtx, task.ID, TaskStatusGateChecking, TaskStatusNeedsYou, "", nil)
+		ok, _ := m.store.UpdateTaskResultIfStatus(commitCtx, task.ID, TaskStatusGateChecking, TaskStatusNeedsYou, "", nil)
 		if ok {
-			ask, _ := m.store.CreateAsk(m.baseCtx, TaskAsk{
+			ask, _ := m.store.CreateAsk(commitCtx, TaskAsk{
 				TaskID:  task.ID,
 				RunID:   rc.RunID,
 				Kind:    AskKindGateExhausted,
@@ -3135,7 +3170,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 				Options: []string{"Retry", "Cancel"},
 				Context: map[string]any{"gate": lastGate.Name, "output_tail": truncateUTF8(lastGate.OutputTail, 800)},
 			})
-			updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+			updated, _ := m.store.GetTask(commitCtx, task.ID)
 			if updated != nil {
 				m.emitTaskUpdated(*updated)
 				if ask != nil {
@@ -3146,7 +3181,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 			return updated, gateResults, nil
 		}
 		m.triggerSchedule()
-		updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+		updated, _ := m.store.GetTask(commitCtx, task.ID)
 		return updated, gateResults, nil
 	}
 
@@ -3154,11 +3189,11 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 		m.revokeRunGraceful(rc.RunID)
 		// Release clean branch_worktree BEFORE FinishRun frees the git-branch lock so queued
 		// follow-ups or Reject/Cancel resolutions never hit ErrBranchCheckedOut.
-		m.releaseBranchWorktreeIfClean(m.baseCtx, task.ID, rc.RunID)
-		_ = m.store.FinishRun(m.baseCtx, rc.RunID, RunStatusCompleted, "")
-		ok, _ := m.store.UpdateTaskResultIfStatus(m.baseCtx, task.ID, TaskStatusGateChecking, TaskStatusNeedsYou, summary, deliverables)
+		m.releaseBranchWorktreeIfClean(commitCtx, task.ID, rc.RunID)
+		_ = m.store.FinishRun(commitCtx, rc.RunID, RunStatusCompleted, "")
+		ok, _ := m.store.UpdateTaskResultIfStatus(commitCtx, task.ID, TaskStatusGateChecking, TaskStatusNeedsYou, summary, deliverables)
 		if ok {
-			ask, _ := m.store.CreateAsk(m.baseCtx, TaskAsk{
+			ask, _ := m.store.CreateAsk(commitCtx, TaskAsk{
 				TaskID:  task.ID,
 				RunID:   rc.RunID,
 				Kind:    AskKindApprovalComplete,
@@ -3171,7 +3206,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 					"gates":        gateResults,
 				},
 			})
-			updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+			updated, _ := m.store.GetTask(commitCtx, task.ID)
 			if updated != nil {
 				m.emitTaskUpdated(*updated)
 				if ask != nil {
@@ -3182,12 +3217,12 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 			return updated, gateResults, nil
 		}
 		m.triggerSchedule()
-		updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+		updated, _ := m.store.GetTask(commitCtx, task.ID)
 		return updated, gateResults, nil
 	}
 
-	m.finalizeTaskCompleted(m.baseCtx, task.ID, rc.RunID, TaskStatusGateChecking, summary, deliverables)
-	updated, _ := m.store.GetTask(m.baseCtx, task.ID)
+	m.finalizeTaskCompleted(commitCtx, task.ID, rc.RunID, TaskStatusGateChecking, summary, deliverables)
+	updated, _ := m.store.GetTask(commitCtx, task.ID)
 	return updated, gateResults, nil
 }
 
@@ -3509,8 +3544,15 @@ func (m *Manager) failRunAndMaybeRetryWithStatus(ctx context.Context, task Task,
 	if !willRetry || bot.Budget.EffectiveRetryStrategy() == RetryStrategyFresh {
 		closeSession = true
 	}
-	m.revokeRun(run.ID, closeSession)
-	if closeSession {
+	if _, _, _, ok := m.revokeRunInternal(run.ID, closeSession, true); !ok {
+		return
+	}
+	m.finalizeFailedRun(context.WithoutCancel(ctx), task, run, bot, runStatus, closeSession, reason)
+}
+
+func (m *Manager) finalizeFailedRun(ctx context.Context, task Task, run TaskRun, bot BotSpec, runStatus string, releaseCleanBranchWT bool, reason string) {
+	willRetry := run.Attempt <= bot.Budget.MaxRetries
+	if releaseCleanBranchWT {
 		// Release clean branch_worktree BEFORE FinishRun frees the git-branch lock on any
 		// non-resumable failure (CreateSession error, retry_strategy=fresh, exhausted retries, etc.).
 		if curRun, rErr := m.store.GetRun(ctx, run.ID); rErr == nil && curRun != nil && curRun.Status == RunStatusRunning {
@@ -3549,7 +3591,7 @@ func (m *Manager) failRunAndMaybeRetryWithStatus(ctx context.Context, task Task,
 }
 
 func (m *Manager) abortActiveRun(ctx context.Context, runID, runStatus, reason string) {
-	cli, sessID, existed := m.revokeRunInternal(runID, false)
+	cli, sessID, existed, _ := m.revokeRunInternal(runID, false, false)
 	if existed && sessID != "" && m.rt != nil {
 		_ = m.rt.CancelTurn(ctx, cli, sessID)
 		m.rt.CloseSession(ctx, cli, sessID)
@@ -3563,11 +3605,15 @@ func (m *Manager) abortActiveRun(ctx context.Context, runID, runStatus, reason s
 }
 
 func (m *Manager) revokeRun(runID string, closeSession bool) {
-	_, _, _ = m.revokeRunInternal(runID, closeSession)
+	_, _, _, _ = m.revokeRunInternal(runID, closeSession, false)
 }
 
-func (m *Manager) revokeRunInternal(runID string, closeSession bool) (string, string, bool) {
+func (m *Manager) revokeRunInternal(runID string, closeSession bool, skipIfShuttingDown bool) (string, string, bool, bool) {
 	m.mu.Lock()
+	if skipIfShuttingDown && m.shuttingDown {
+		m.mu.Unlock()
+		return "", "", false, false
+	}
 	rc := m.runsByID[runID]
 	var cli, sessID, tokFile, ephDir, wtDir string
 	existed := rc != nil
@@ -3605,7 +3651,7 @@ func (m *Manager) revokeRunInternal(runID string, closeSession bool) (string, st
 	if closeSession && sessID != "" && m.rt != nil {
 		m.rt.CloseSession(context.WithoutCancel(m.baseCtx), cli, sessID)
 	}
-	return cli, sessID, existed
+	return cli, sessID, existed, true
 }
 
 func (m *Manager) finishDrainingSession(ctx context.Context, key runtime.SessionKey, ds *drainingSession, cancelTurn bool) {
@@ -3810,12 +3856,6 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 		m.mu.Unlock()
 		return
 	}
-	alreadyReminded := rc.ReminderSent
-	persistReminder := false
-	if !alreadyReminded && turnErr == nil {
-		rc.ReminderSent = true
-		persistReminder = true
-	}
 	taskID := rc.TaskID
 	runID := rc.RunID
 	botID := rc.BotID
@@ -3824,13 +3864,11 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 	sessID := rc.SessionID
 	workDir := rc.WorkDir
 	tokenFile := rc.TokenFile
+	m.wg.Add(1)
 	m.mu.Unlock()
+	defer m.wg.Done()
 
-	if persistReminder {
-		m.persistRunCheckpointForContext(m.baseCtx, rc)
-	}
-
-	if m.isReadOnly() {
+	if m.isReadOnly() || m.isShuttingDown() {
 		return
 	}
 	task, err := m.store.GetTask(m.baseCtx, taskID)
@@ -3838,6 +3876,9 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 		return
 	}
 	if turnErr != nil {
+		if m.isShuttingDown() {
+			return
+		}
 		_, bot, _, _ := m.resolveBotForTask(m.baseCtx, task.ProjectRoot, task.Type, botID)
 		var bSpec BotSpec
 		if bot != nil {
@@ -3848,17 +3889,31 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 		m.failRunAndMaybeRetryWithStatus(m.baseCtx, *task, TaskRun{ID: runID, TaskID: taskID, BotID: botID, Attempt: attempt}, bSpec, RunStatusInterrupted, false, errMsg)
 		return
 	}
-	if !alreadyReminded && m.rt != nil && sessID != "" {
+
+	m.mu.Lock()
+	if m.shuttingDown || m.runsBySession[key] != rc || rc.State != runStateActive {
+		m.mu.Unlock()
+		return
+	}
+	if !rc.ReminderSent && m.rt != nil && sessID != "" {
+		rc.ReminderSent = true
+		m.wg.Add(1)
+		m.mu.Unlock()
+		m.persistRunCheckpointForContext(m.baseCtx, rc)
 		prefix := m.runCLIPrefix(tokenFile)
 		reminder := fmt.Sprintf("Reminder: your turn ended without finalizing the task. Please run `%s task complete --summary \"...\"` or `%s task ask --prompt \"...\"`.", prefix, prefix)
-		m.wg.Add(1)
 		go func() {
 			defer m.wg.Done()
-			if m.isReadOnly() {
+			if m.isReadOnly() || m.isShuttingDown() {
 				return
 			}
 			_ = m.rt.SendPrompt(m.baseCtx, cli, sessID, workDir, runtime.PromptInput{Text: reminder}, runtime.ConfigPatch{})
 		}()
+		return
+	}
+	m.mu.Unlock()
+
+	if m.isShuttingDown() {
 		return
 	}
 	_, bot, _, _ := m.resolveBotForTask(m.baseCtx, task.ProjectRoot, task.Type, botID)
@@ -5200,20 +5255,20 @@ type rehydratedWatchdog struct {
 
 // rehydrateSurvivingRuns selectively re-attaches broker-backed Bot runs that
 // survived an agent-server restart, restoring their in-memory RunTokenContext,
-// active worktree reservation, and timeout watchdogs while enforcing ModeReadOnly
-// and token integrity checks.
-func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, map[string]bool, []rehydratedWatchdog) {
+// active worktree reservation, and timeout watchdogs while enforcing ModeReadOnly,
+// effective policy, workspace validation, and token integrity checks.
+func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, map[string]bool, map[string]bool, []rehydratedWatchdog) {
 	if m.store == nil || m.rt == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	checker, ok := m.rt.(LiveSessionChecker)
 	if !ok {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	runs, err := m.store.ListRunningRuns(ctx)
 	if err != nil || len(runs) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	// Emergency ModeReadOnly enforcement: never rehydrate runs; close any live Bot sessions
@@ -5227,10 +5282,11 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 				m.rt.CloseSession(ctx, run.AgentType, run.SessionID)
 			}
 		}
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	keepRunIDs := make(map[string]bool)
+	keepTaskIDs := make(map[string]bool)
 	keepTokenFiles := make(map[string]bool)
 	var watchdogs []rehydratedWatchdog
 	cleanTokenDir := filepath.Clean(strings.TrimSpace(m.opts.TokenDir))
@@ -5267,17 +5323,26 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 			closeOrphan()
 			continue
 		}
-		if task.Status != TaskStatusRunning && task.Status != TaskStatusGateChecking {
-			closeOrphan()
-			continue
-		}
-		if task.ActiveRunID != "" && task.ActiveRunID != run.ID {
+		switch task.Status {
+		case TaskStatusRunning, TaskStatusGateChecking:
+			if task.ActiveRunID != "" && task.ActiveRunID != run.ID {
+				closeOrphan()
+				continue
+			}
+		case TaskStatusNeedsYou:
+			// Only preserve live Bot runs paused on RaiseAsk or max_hops escalation, where
+			// run.Status is still running and task.ActiveRunID is bound to this exact run.
+			if task.ActiveRunID != run.ID {
+				closeOrphan()
+				continue
+			}
+		default:
 			closeOrphan()
 			continue
 		}
 
-		// Fail closed if the Bot definition cannot be resolved or is no longer trusted/enabled:
-		// never bypass command gates or trust unfiltered emit lists from SQLite.
+		// Fail closed if the Bot definition cannot be resolved, is no longer trusted/enabled,
+		// or fails effective policy / CLI checks.
 		_, b, _, bErr := m.resolveBotForTask(ctx, task.ProjectRoot, task.Type, run.BotID)
 		if bErr != nil || b == nil {
 			closeOrphan()
@@ -5289,39 +5354,139 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 			continue
 		}
 		botSpec := *b
-		gateCommands := append([]CommandGateSpec(nil), b.Gates.Commands...)
-		botEmitSet := make(map[string]bool, len(b.Emits))
-		for _, e := range b.Emits {
-			botEmitSet[e] = true
+		eff, polErr := ResolveEffectivePolicy(m.cfg, botSpec, task.PermissionGrant, task.RuntimeOverride)
+		if polErr != nil || eff.CLI != run.AgentType {
+			closeOrphan()
+			continue
 		}
-		allowedEmits := make(map[string]bool, len(cp.AllowedEmits))
-		for _, et := range cp.AllowedEmits {
-			if et != "" && botEmitSet[et] {
-				allowedEmits[et] = true
+		if cp.WorkspaceMode != "" && cp.WorkspaceMode != eff.WorkspaceMode {
+			closeOrphan()
+			continue
+		}
+
+		// Derive and validate workDir strictly by effective WorkspaceMode rather than trusting cp.WorkDir.
+		var (
+			workDir      string
+			ephemeralDir string
+			canonWT      string
+		)
+		switch eff.WorkspaceMode {
+		case WorkspaceWorktree, WorkspaceBranchWorktree, WorkspaceInheritWorktree:
+			wtPath := strings.TrimSpace(run.WorktreePath)
+			if task.ProjectRoot == "" || !m.isPathAllowed(task.ProjectRoot) ||
+				wtPath == "" || strings.TrimSpace(m.opts.WorktreeDir) == "" ||
+				m.validateResumableWorktree(wtPath) != nil ||
+				!isValidGitWorktree(ctx, wtPath) {
+				closeOrphan()
+				continue
+			}
+			workDir = filepath.Clean(wtPath)
+			canonWT = normalizeWorktreeKey(workDir)
+		case WorkspaceNone:
+			ephemeralDir = validateEphemeralDir(cp.EphemeralDir)
+			if ephemeralDir == "" {
+				closeOrphan()
+				continue
+			}
+			workDir = ephemeralDir
+		case WorkspaceReadOnly, WorkspaceDirect:
+			if task.ProjectRoot != "" {
+				if !m.isPathAllowed(task.ProjectRoot) {
+					closeOrphan()
+					continue
+				}
+				if fi, statErr := os.Stat(task.ProjectRoot); statErr != nil || !fi.IsDir() {
+					closeOrphan()
+					continue
+				}
+				workDir = task.ProjectRoot
+			} else {
+				ephemeralDir = validateEphemeralDir(cp.EphemeralDir)
+				if ephemeralDir == "" {
+					closeOrphan()
+					continue
+				}
+				workDir = ephemeralDir
+			}
+		default:
+			closeOrphan()
+			continue
+		}
+		if strings.TrimSpace(cp.WorkDir) != "" && normalizeWorktreeKey(cp.WorkDir) != normalizeWorktreeKey(workDir) {
+			closeOrphan()
+			continue
+		}
+
+		// Fail closed if a readonly/inherit_worktree git worktree lacks its clean-tree verification baseline.
+		verifyCleanTree := false
+		baselineGitHEAD := ""
+		baselineGitStatus := ""
+		if eff.WorkspaceMode == WorkspaceReadOnly || eff.WorkspaceMode == WorkspaceInheritWorktree {
+			if isValidGitWorktree(ctx, workDir) {
+				if !cp.VerifyCleanTree || strings.TrimSpace(cp.BaselineGitHEAD) == "" {
+					closeOrphan()
+					continue
+				}
+				verifyCleanTree = true
+				baselineGitHEAD = strings.TrimSpace(cp.BaselineGitHEAD)
+				baselineGitStatus = cp.BaselineGitStatus
 			}
 		}
 
-		maxHops := cp.MaxHops
+		// Constrain all capability and budget flags from eff / botSpec (never widen from SQLite checkpoint).
+		gateCommands := append([]CommandGateSpec(nil), botSpec.Gates.Commands...)
+		canEmit := eff.EmitTasks && cp.CanEmit
+		canNotify := eff.NotifyOwner && cp.CanNotify
+		approvalOnComplete := eff.ApprovalOnComplete || cp.ApprovalOnComplete
+		maxRetries := botSpec.Budget.MaxRetries
+		if maxRetries < 0 {
+			maxRetries = 0
+		}
+		if cp.MaxRetries > 0 && cp.MaxRetries < maxRetries {
+			maxRetries = cp.MaxRetries
+		}
+
+		allowedEmits := make(map[string]bool)
+		if canEmit {
+			botEmitSet := make(map[string]bool, len(botSpec.Emits))
+			for _, e := range botSpec.Emits {
+				botEmitSet[e] = true
+			}
+			for _, et := range cp.AllowedEmits {
+				if et != "" && botEmitSet[et] {
+					allowedEmits[et] = true
+				}
+			}
+		}
+
+		maxHops := botSpec.Budget.MaxHops
 		if maxHops <= 0 {
 			maxHops = defaultMaxHops
 		}
-		workDir := cp.WorkDir
-		if workDir == "" {
-			workDir = run.WorktreePath
+		if asks, aErr := m.store.ListAsksByTask(ctx, task.ID); aErr == nil {
+			for _, ask := range asks {
+				if ask.RunID == run.ID && ask.Kind == AskKindBotQuestion && ask.Status == AskStatusResolved {
+					if _, isHop := ask.Context["hop_limit"]; isHop {
+						if dec, _ := ask.Resolution["decision"].(string); dec == "approve" {
+							maxHops += 2
+						}
+					}
+				}
+			}
 		}
-		projectRoot := cp.ProjectRoot
-		if projectRoot == "" {
-			projectRoot = task.ProjectRoot
-		}
-		rootID := cp.RootID
+
+		rootID := task.RootID
 		if rootID == "" {
-			rootID = task.RootID
+			rootID = task.ID
 		}
-		branchName := cp.BranchName
-		if branchName == "" {
-			branchName = run.BranchName
+
+		deadlineUnix := cp.DeadlineUnix
+		if eff.TimeoutSec > 0 && run.StartedAt > 0 {
+			policyDeadline := run.StartedAt + int64(eff.TimeoutSec)
+			if deadlineUnix <= 0 || deadlineUnix > policyDeadline {
+				deadlineUnix = policyDeadline
+			}
 		}
-		ephemeralDir := validateEphemeralDir(cp.EphemeralDir)
 
 		var (
 			runCtx        context.Context
@@ -5329,13 +5494,13 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 			armWatchdog   bool
 			timeoutSec    int
 		)
-		if cp.DeadlineUnix > 0 {
+		if deadlineUnix > 0 {
 			armWatchdog = true
-			remaining := time.Duration(cp.DeadlineUnix-m.nowFunc().Unix()) * time.Second
-			if run.StartedAt > 0 && cp.DeadlineUnix > run.StartedAt {
-				timeoutSec = int(cp.DeadlineUnix - run.StartedAt)
-			} else if botSpec.Runtime.TimeoutSec > 0 {
-				timeoutSec = botSpec.Runtime.TimeoutSec
+			remaining := time.Duration(deadlineUnix-m.nowFunc().Unix()) * time.Second
+			if run.StartedAt > 0 && deadlineUnix > run.StartedAt {
+				timeoutSec = int(deadlineUnix - run.StartedAt)
+			} else if eff.TimeoutSec > 0 {
+				timeoutSec = eff.TimeoutSec
 			}
 			if remaining <= 0 {
 				runCtx, cancelTimeout = context.WithDeadline(m.baseCtx, time.Now().Add(-time.Second))
@@ -5347,10 +5512,6 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 		}
 
 		sKey := runtime.SessionKey{AgentType: run.AgentType, SessionID: run.SessionID}
-		canonWT := ""
-		if strings.TrimSpace(run.WorktreePath) != "" {
-			canonWT = normalizeWorktreeKey(run.WorktreePath)
-		}
 
 		rc := &RunTokenContext{
 			Token:              rawToken,
@@ -5359,30 +5520,30 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 			RunID:              run.ID,
 			TaskID:             run.TaskID,
 			BotID:              run.BotID,
-			ScopeRoot:          cp.ScopeRoot,
+			ScopeRoot:          botSpec.ScopeRoot,
 			RootID:             rootID,
-			HopCount:           cp.HopCount,
+			HopCount:           task.HopCount,
 			MaxHops:            maxHops,
-			CanEmit:            cp.CanEmit,
+			CanEmit:            canEmit,
 			AllowedEmits:       allowedEmits,
-			CanNotify:          cp.CanNotify,
+			CanNotify:          canNotify,
 			WorkDir:            workDir,
-			WorkspaceMode:      cp.WorkspaceMode,
-			WorktreeInherited:  cp.WorktreeInherited || run.WorktreeInherited,
-			VerifyCleanTree:    cp.VerifyCleanTree,
-			BaselineGitHEAD:    cp.BaselineGitHEAD,
-			BaselineGitStatus:  cp.BaselineGitStatus,
-			ProjectRoot:        projectRoot,
-			BranchName:         branchName,
+			WorkspaceMode:      eff.WorkspaceMode,
+			WorktreeInherited:  run.WorktreeInherited,
+			VerifyCleanTree:    verifyCleanTree,
+			BaselineGitHEAD:    baselineGitHEAD,
+			BaselineGitStatus:  baselineGitStatus,
+			ProjectRoot:        task.ProjectRoot,
+			BranchName:         run.BranchName,
 			CLI:                run.AgentType,
 			SessionID:          run.SessionID,
 			State:              runStateActive,
 			GateCommands:       gateCommands,
-			ApprovalOnComplete: cp.ApprovalOnComplete,
-			MaxRetries:         cp.MaxRetries,
+			ApprovalOnComplete: approvalOnComplete,
+			MaxRetries:         maxRetries,
 			Attempt:            run.Attempt,
 			ReminderSent:       cp.ReminderSent,
-			DeadlineUnix:       cp.DeadlineUnix,
+			DeadlineUnix:       deadlineUnix,
 			CancelTimeout:      cancelTimeout,
 		}
 
@@ -5427,6 +5588,7 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 		}
 
 		keepRunIDs[run.ID] = true
+		keepTaskIDs[run.TaskID] = true
 		keepTokenFiles[tokBaseName] = true
 
 		if armWatchdog {
@@ -5441,7 +5603,7 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 		}
 	}
 
-	return keepRunIDs, keepTokenFiles, watchdogs
+	return keepRunIDs, keepTaskIDs, keepTokenFiles, watchdogs
 }
 
 // validateEphemeralDir verifies that raw resolves to a real, non-symlink
