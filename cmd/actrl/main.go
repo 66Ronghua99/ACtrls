@@ -15,9 +15,17 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cory/actrls/internal/version"
+)
+
+const (
+	defaultDialRetryMaxWait = 15 * time.Second
+	maxDialRetryMaxWait     = 60 * time.Second
+	initialDialRetryBackoff = 100 * time.Millisecond
+	maxDialRetryBackoff     = 500 * time.Millisecond
 )
 
 type kvList []string
@@ -43,7 +51,69 @@ func defaultSockPath() string {
 	return filepath.Join(home, ".actrl", "run", "control.sock")
 }
 
+func dialRetryMaxWait() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("ACTRL_DIAL_RETRY_MS"))
+	if raw == "" {
+		return defaultDialRetryMaxWait
+	}
+	ms, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || ms < 0 {
+		return defaultDialRetryMaxWait
+	}
+	if ms == 0 {
+		return 0
+	}
+	maxMs := int64(maxDialRetryMaxWait / time.Millisecond)
+	if ms > maxMs {
+		ms = maxMs
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func isTransientUnixDialErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EAGAIN)
+}
+
+func dialUnixWithRetry(ctx context.Context, sockPath string, maxWait time.Duration) (net.Conn, error) {
+	var d net.Dialer
+	deadline := time.Now().Add(maxWait)
+	backoff := initialDialRetryBackoff
+
+	for {
+		conn, err := d.DialContext(ctx, "unix", sockPath)
+		if err == nil {
+			return conn, nil
+		}
+		if maxWait <= 0 || ctx.Err() != nil || !isTransientUnixDialErr(err) {
+			return nil, err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, err
+		}
+		wait := backoff
+		if wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > maxDialRetryBackoff {
+			backoff = maxDialRetryBackoff
+		}
+	}
+}
+
 func newCLIClient(sockPath, token string, asJSON bool) *cliClient {
+	maxWait := dialRetryMaxWait()
 	return &cliClient{
 		sockPath: sockPath,
 		token:    token,
@@ -52,8 +122,7 @@ func newCLIClient(sockPath, token string, asJSON bool) *cliClient {
 			Timeout: 10 * time.Minute,
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					var d net.Dialer
-					return d.DialContext(ctx, "unix", sockPath)
+					return dialUnixWithRetry(ctx, sockPath, maxWait)
 				},
 			},
 		},
