@@ -461,6 +461,7 @@ type bufferStats struct {
 	endSeq         uint64
 	droppedFrames  uint64
 	bufferedBytes  int
+	bufferedFrames int
 	nextRPCIDFloor int64
 	pending        []PendingServerRequest
 }
@@ -477,11 +478,19 @@ func (b *tieredBuffer) stats() bufferStats {
 		startSeq = b.critical[0].Seq
 	}
 
+	bufferedFrames := len(b.critical)
+	for _, f := range b.ring {
+		if _, dup := b.criticalSeqs[f.Seq]; !dup {
+			bufferedFrames++
+		}
+	}
+
 	return bufferStats{
 		startSeq:       startSeq,
 		endSeq:         b.nextSeq,
 		droppedFrames:  b.droppedFrames,
 		bufferedBytes:  b.ringBytes,
+		bufferedFrames: bufferedFrames,
 		nextRPCIDFloor: b.nextRPCIDFloor,
 		pending:        b.copyPendingLocked(),
 	}
