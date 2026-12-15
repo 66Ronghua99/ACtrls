@@ -325,43 +325,86 @@ func (s *Server) terminateAllProcs(ctx context.Context) {
 }
 
 type queuedEvent struct {
-	msg  wireMessage
-	size int
+	msg           wireMessage
+	size          int
+	onUndelivered func()
 }
 
 type serverConn struct {
-	conn       net.Conn
-	writeMu    sync.Mutex
-	eventMu    sync.Mutex
-	eventBytes int
-	eventCh    chan queuedEvent
-	done       chan struct{}
-	closeOnce  sync.Once
-	writerDone chan struct{}
+	conn         net.Conn
+	writeMu      sync.Mutex
+	eventMu      sync.Mutex
+	eventBytes   int
+	eventsClosed bool
+	eventCh      chan queuedEvent
+	eventSpaceCh chan struct{}
+	done         chan struct{}
+	closeOnce    sync.Once
+	writerDone   chan struct{}
 }
 
 func newServerConn(conn net.Conn) *serverConn {
 	return &serverConn{
-		conn:       conn,
-		eventCh:    make(chan queuedEvent, eventChannelSize),
-		done:       make(chan struct{}),
-		writerDone: make(chan struct{}),
+		conn:         conn,
+		eventCh:      make(chan queuedEvent, eventChannelSize),
+		eventSpaceCh: make(chan struct{}, 1),
+		done:         make(chan struct{}),
+		writerDone:   make(chan struct{}),
 	}
 }
 
 func (sc *serverConn) Close() {
 	sc.closeOnce.Do(func() {
+		sc.eventMu.Lock()
+		sc.eventsClosed = true
+		sc.eventMu.Unlock()
 		close(sc.done)
 		_ = sc.conn.Close()
+		sc.drainUndeliveredEvents()
 	})
+}
+
+func (sc *serverConn) signalEventSpace() {
+	select {
+	case sc.eventSpaceCh <- struct{}{}:
+	default:
+	}
+}
+
+func (sc *serverConn) drainUndeliveredEvents() {
+	var undelivered []queuedEvent
+	sc.eventMu.Lock()
+	for {
+		select {
+		case ev := <-sc.eventCh:
+			sc.eventBytes -= ev.size
+			if ev.onUndelivered != nil {
+				undelivered = append(undelivered, ev)
+			}
+		default:
+			goto drained
+		}
+	}
+drained:
+	if sc.eventBytes < 0 {
+		sc.eventBytes = 0
+	}
+	sc.eventMu.Unlock()
+
+	for _, ev := range undelivered {
+		ev.onUndelivered()
+	}
 }
 
 func (sc *serverConn) writeSync(msg wireMessage) error {
 	sc.writeMu.Lock()
-	defer sc.writeMu.Unlock()
 	_ = sc.conn.SetWriteDeadline(time.Now().Add(connWriteTimeout))
 	err := writeWireFrame(sc.conn, msg)
 	_ = sc.conn.SetWriteDeadline(time.Time{})
+	sc.writeMu.Unlock()
+	if err != nil && !isWireEncodeError(err) {
+		sc.Close()
+	}
 	return err
 }
 
@@ -382,88 +425,75 @@ func (sc *serverConn) writeResp(reqID uint64, payload any, respErr error) error 
 			msg.Payload = raw
 		}
 	}
-	err := sc.writeSync(msg)
-	if err != nil && msg.Error == "" && msg.Payload != nil {
-		// Fallback to a compact error response if framing failed (e.g. frame size cap).
-		_ = sc.writeSync(wireMessage{
-			Type:  msgTypeResp,
-			ReqID: reqID,
-			Error: fmt.Sprintf("send response failed: %v", err),
-		})
-	}
-	return err
+	return sc.writeSync(msg)
 }
 
 func (sc *serverConn) enqueueEvent(msg wireMessage) bool {
+	return sc.enqueueEventWithCallback(msg, nil)
+}
+
+func (sc *serverConn) enqueueEventWithCallback(msg wireMessage, onUndelivered func()) bool {
 	size := len(msg.Payload) + 64
-	reserve := func() bool {
+	ev := queuedEvent{
+		msg:           msg,
+		size:          size,
+		onUndelivered: onUndelivered,
+	}
+
+	tryEnqueue := func() (enqueued bool, closed bool) {
 		sc.eventMu.Lock()
 		defer sc.eventMu.Unlock()
+		if sc.eventsClosed {
+			return false, true
+		}
 		// Always allow at least one in-flight event (e.g., a single up-to-16 MiB frame),
 		// otherwise enforce maxEventQueueBytes strictly.
-		if sc.eventBytes > 0 && sc.eventBytes+size > maxEventQueueBytes {
-			return false
+		if (sc.eventBytes > 0 && sc.eventBytes+size > maxEventQueueBytes) || len(sc.eventCh) >= cap(sc.eventCh) {
+			return false, false
 		}
 		sc.eventBytes += size
-		return true
-	}
-	release := func() {
-		sc.eventMu.Lock()
-		sc.eventBytes -= size
-		if sc.eventBytes < 0 {
-			sc.eventBytes = 0
-		}
-		sc.eventMu.Unlock()
+		// Safe non-blocking send: only callers holding sc.eventMu ever send to sc.eventCh,
+		// and len(sc.eventCh) < cap(sc.eventCh) was verified under sc.eventMu.
+		sc.eventCh <- ev
+		return true, false
 	}
 
 	deadline := time.Now().Add(eventEnqueueWait)
 	for {
-		select {
-		case <-sc.done:
-			return false
-		default:
-		}
-		if reserve() {
-			ev := queuedEvent{msg: msg, size: size}
-			select {
-			case <-sc.done:
-				release()
-				return false
-			case sc.eventCh <- ev:
-				return true
-			default:
-				remaining := time.Until(deadline)
-				if remaining <= 0 {
-					release()
-					sc.Close()
-					return false
-				}
-				timer := time.NewTimer(remaining)
-				select {
-				case <-sc.done:
-					timer.Stop()
-					release()
-					return false
-				case sc.eventCh <- ev:
-					timer.Stop()
-					return true
-				case <-timer.C:
-					release()
-					sc.Close()
-					return false
-				}
+		if ok, closed := tryEnqueue(); ok {
+			return true
+		} else if closed {
+			if onUndelivered != nil {
+				onUndelivered()
 			}
-		}
-		if time.Now().After(deadline) {
-			sc.Close()
 			return false
 		}
-		timer := time.NewTimer(10 * time.Millisecond)
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			sc.Close()
+			if onUndelivered != nil {
+				onUndelivered()
+			}
+			return false
+		}
+
+		timer := time.NewTimer(remaining)
 		select {
 		case <-sc.done:
 			timer.Stop()
+			if onUndelivered != nil {
+				onUndelivered()
+			}
 			return false
+		case <-sc.eventSpaceCh:
+			timer.Stop()
 		case <-timer.C:
+			sc.Close()
+			if onUndelivered != nil {
+				onUndelivered()
+			}
+			return false
 		}
 	}
 }
@@ -474,6 +504,7 @@ func (sc *serverConn) startEventWriter() {
 		for {
 			select {
 			case <-sc.done:
+				sc.drainUndeliveredEvents()
 				return
 			case ev := <-sc.eventCh:
 				sc.eventMu.Lock()
@@ -482,9 +513,27 @@ func (sc *serverConn) startEventWriter() {
 					sc.eventBytes = 0
 				}
 				sc.eventMu.Unlock()
-				if err := sc.writeSync(ev.msg); err != nil {
-					sc.Close()
+				sc.signalEventSpace()
+
+				select {
+				case <-sc.done:
+					if ev.onUndelivered != nil {
+						ev.onUndelivered()
+					}
+					sc.drainUndeliveredEvents()
 					return
+				default:
+				}
+
+				if err := sc.writeSync(ev.msg); err != nil {
+					if ev.onUndelivered != nil {
+						ev.onUndelivered()
+					}
+					if !isWireEncodeError(err) {
+						sc.Close()
+						sc.drainUndeliveredEvents()
+						return
+					}
 				}
 			}
 		}
@@ -551,7 +600,11 @@ func (s *Server) handleConn(raw net.Conn) {
 	}
 
 	if err := sc.writeResp(firstMsg.ReqID, welcome, nil); err != nil {
+		// Close sc and drain any events queued while welcome was in flight so any
+		// queued proc.exited records its ExitedTombstone via onUndelivered.
+		sc.Close()
 		// Restore undelivered tombstones and clear activeConn if still ours.
+		now := time.Now()
 		s.mu.Lock()
 		if len(tombstones) > 0 {
 			combined := append(tombstones, s.tombstones...)
@@ -562,7 +615,10 @@ func (s *Server) handleConn(raw net.Conn) {
 		}
 		if s.activeConn == sc {
 			s.activeConn = nil
-			s.disconnectedAt = time.Now()
+			s.disconnectedAt = now
+			if len(s.procs) == 0 {
+				s.zeroProcsSince = now
+			}
 		}
 		s.mu.Unlock()
 		return
@@ -589,25 +645,30 @@ func (s *Server) handleConn(raw net.Conn) {
 		if err != nil {
 			return
 		}
-		s.dispatchMessage(sc, msg)
+		if !s.dispatchMessage(sc, msg) {
+			return
+		}
 	}
 }
 
-func (s *Server) dispatchMessage(sc *serverConn, msg wireMessage) {
+func (s *Server) dispatchMessage(sc *serverConn, msg wireMessage) bool {
+	checkResp := func(err error) bool {
+		return err == nil || isWireEncodeError(err)
+	}
+
 	switch msg.Type {
 	case msgTypeProcEnsure:
 		var req EnsureProcRequest
 		if err := json.Unmarshal(msg.Payload, &req); err != nil {
-			_ = sc.writeResp(msg.ReqID, nil, fmt.Errorf("decode proc.ensure: %w", err))
-			return
+			return checkResp(sc.writeResp(msg.ReqID, nil, fmt.Errorf("decode proc.ensure: %w", err)))
 		}
 		snap, err := s.handleEnsureProc(req)
-		_ = sc.writeResp(msg.ReqID, snap, err)
+		return checkResp(sc.writeResp(msg.ReqID, snap, err))
 
 	case msgTypeProcSetInit:
 		var req setInitResultPayload
 		if err := json.Unmarshal(msg.Payload, &req); err != nil {
-			return
+			return true
 		}
 		if p := s.getProc(req.ProcID); p != nil {
 			p.setInitResult(req.InitResult)
@@ -616,7 +677,7 @@ func (s *Server) dispatchMessage(sc *serverConn, msg wireMessage) {
 	case msgTypeProcStdin:
 		var req stdinPayload
 		if err := json.Unmarshal(msg.Payload, &req); err != nil {
-			return
+			return true
 		}
 		if p := s.getProc(req.ProcID); p != nil {
 			rawLine := []byte(req.Line)
@@ -629,21 +690,19 @@ func (s *Server) dispatchMessage(sc *serverConn, msg wireMessage) {
 	case msgTypeProcReplay:
 		var req replayRequestPayload
 		if err := json.Unmarshal(msg.Payload, &req); err != nil {
-			_ = sc.writeResp(msg.ReqID, nil, fmt.Errorf("decode proc.replay: %w", err))
-			return
+			return checkResp(sc.writeResp(msg.ReqID, nil, fmt.Errorf("decode proc.replay: %w", err)))
 		}
 		p := s.getProc(req.ProcID)
 		if p == nil {
-			_ = sc.writeResp(msg.ReqID, nil, fmt.Errorf("unknown proc_id %q", req.ProcID))
-			return
+			return checkResp(sc.writeResp(msg.ReqID, nil, fmt.Errorf("unknown proc_id %q", req.ProcID)))
 		}
 		res := p.buf.ReplaySince(req.AfterSeq)
-		_ = sc.writeResp(msg.ReqID, res, nil)
+		return checkResp(sc.writeResp(msg.ReqID, res, nil))
 
 	case msgTypeProcAck:
 		var req ackPayload
 		if err := json.Unmarshal(msg.Payload, &req); err != nil {
-			return
+			return true
 		}
 		if p := s.getProc(req.ProcID); p != nil {
 			p.buf.Ack(req.Seq)
@@ -652,10 +711,10 @@ func (s *Server) dispatchMessage(sc *serverConn, msg wireMessage) {
 	case msgTypeProcUpsertSess:
 		var req upsertSessionPayload
 		if err := json.Unmarshal(msg.Payload, &req); err != nil {
-			return
+			return true
 		}
 		if strings.TrimSpace(req.SessionID) == "" {
-			return
+			return true
 		}
 		if p := s.getProc(req.ProcID); p != nil {
 			p.upsertSession(req.SessionID, req.Meta)
@@ -664,7 +723,7 @@ func (s *Server) dispatchMessage(sc *serverConn, msg wireMessage) {
 	case msgTypeProcDeleteSess:
 		var req deleteSessionPayload
 		if err := json.Unmarshal(msg.Payload, &req); err != nil {
-			return
+			return true
 		}
 		if p := s.getProc(req.ProcID); p != nil {
 			p.deleteSession(req.SessionID)
@@ -673,8 +732,7 @@ func (s *Server) dispatchMessage(sc *serverConn, msg wireMessage) {
 	case msgTypeProcKill:
 		var req procIDPayload
 		if err := json.Unmarshal(msg.Payload, &req); err != nil {
-			_ = sc.writeResp(msg.ReqID, nil, fmt.Errorf("decode proc.kill: %w", err))
-			return
+			return checkResp(sc.writeResp(msg.ReqID, nil, fmt.Errorf("decode proc.kill: %w", err)))
 		}
 		s.connWG.Add(1)
 		go func(reqID uint64, procID string) {
@@ -692,14 +750,13 @@ func (s *Server) dispatchMessage(sc *serverConn, msg wireMessage) {
 			Procs:           s.snapshotProcsLocked(),
 		}
 		s.mu.Unlock()
-		_ = sc.writeResp(msg.ReqID, status, nil)
+		return checkResp(sc.writeResp(msg.ReqID, status, nil))
 
 	case msgTypeBrokerKillAll:
 		var req killAllPayload
 		if len(msg.Payload) > 0 {
 			if err := json.Unmarshal(msg.Payload, &req); err != nil {
-				_ = sc.writeResp(msg.ReqID, nil, fmt.Errorf("decode broker.kill_all: %w", err))
-				return
+				return checkResp(sc.writeResp(msg.ReqID, nil, fmt.Errorf("decode broker.kill_all: %w", err)))
 			}
 		}
 		s.connWG.Add(1)
@@ -714,9 +771,10 @@ func (s *Server) dispatchMessage(sc *serverConn, msg wireMessage) {
 
 	default:
 		if msg.ReqID > 0 {
-			_ = sc.writeResp(msg.ReqID, nil, fmt.Errorf("unknown broker message type %q", msg.Type))
+			return checkResp(sc.writeResp(msg.ReqID, nil, fmt.Errorf("unknown broker message type %q", msg.Type)))
 		}
 	}
+	return true
 }
 
 func (s *Server) getProc(procID string) *managedProc {
@@ -816,6 +874,13 @@ func (s *Server) handleKillProc(procID string) error {
 
 func (s *Server) onProcExited(p *managedProc, exitErrStr string) {
 	sessionIDs, intentional := p.exitMetadata()
+	tombstone := ExitedTombstone{
+		ProcID:     p.procID,
+		AgentType:  p.agentType,
+		SessionIDs: sessionIDs,
+		ExitErr:    exitErrStr,
+		ExitedAt:   time.Now().Unix(),
+	}
 
 	s.mu.Lock()
 	if s.procs[p.procID] == p {
@@ -830,13 +895,7 @@ func (s *Server) onProcExited(p *managedProc, exitErrStr string) {
 		return
 	}
 	if sc == nil {
-		s.recordTombstoneLocked(ExitedTombstone{
-			ProcID:     p.procID,
-			AgentType:  p.agentType,
-			SessionIDs: sessionIDs,
-			ExitErr:    exitErrStr,
-			ExitedAt:   time.Now().Unix(),
-		})
+		s.recordTombstoneLocked(tombstone)
 		s.mu.Unlock()
 		return
 	}
@@ -849,22 +908,21 @@ func (s *Server) onProcExited(p *managedProc, exitErrStr string) {
 		ExitErr:    exitErrStr,
 	})
 	if err != nil {
+		s.recordTombstone(tombstone)
 		return
 	}
-	if err := sc.writeSync(wireMessage{
+	sc.enqueueEventWithCallback(wireMessage{
 		Type:    msgTypeEventProcExited,
 		Payload: payload,
-	}); err != nil {
-		s.mu.Lock()
-		s.recordTombstoneLocked(ExitedTombstone{
-			ProcID:     p.procID,
-			AgentType:  p.agentType,
-			SessionIDs: sessionIDs,
-			ExitErr:    exitErrStr,
-			ExitedAt:   time.Now().Unix(),
-		})
-		s.mu.Unlock()
-	}
+	}, func() {
+		s.recordTombstone(tombstone)
+	})
+}
+
+func (s *Server) recordTombstone(ts ExitedTombstone) {
+	s.mu.Lock()
+	s.recordTombstoneLocked(ts)
+	s.mu.Unlock()
 }
 
 func (s *Server) recordTombstoneLocked(ts ExitedTombstone) {
@@ -970,7 +1028,15 @@ func (p *managedProc) writeStdin(cancelCh <-chan struct{}, line []byte) error {
 	copied := make([]byte, len(trimmed))
 	copy(copied, trimmed)
 
-	p.buf.NoteClientStdin(copied)
+	select {
+	case <-p.done:
+		return fmt.Errorf("process %s exited", p.procID)
+	case <-p.stdinStopCh:
+		return fmt.Errorf("process %s closing", p.procID)
+	case <-cancelCh:
+		return fmt.Errorf("controller disconnected")
+	default:
+	}
 
 	select {
 	case <-p.done:
@@ -980,6 +1046,7 @@ func (p *managedProc) writeStdin(cancelCh <-chan struct{}, line []byte) error {
 	case <-cancelCh:
 		return fmt.Errorf("controller disconnected")
 	case p.stdinCh <- copied:
+		p.buf.NoteClientStdin(copied)
 		return nil
 	default:
 	}
@@ -994,6 +1061,7 @@ func (p *managedProc) writeStdin(cancelCh <-chan struct{}, line []byte) error {
 	case <-cancelCh:
 		return fmt.Errorf("controller disconnected")
 	case p.stdinCh <- copied:
+		p.buf.NoteClientStdin(copied)
 		return nil
 	case <-timer.C:
 		return fmt.Errorf("process %s stdin queue full", p.procID)

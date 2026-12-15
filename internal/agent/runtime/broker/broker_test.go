@@ -2,14 +2,18 @@ package broker
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -152,6 +156,26 @@ func TestHelperFakeCLI(t *testing.T) {
 				_, _ = fmt.Fprintln(os.Stderr, "simulated fatal crash")
 				os.Exit(1)
 			}()
+
+		case "burst_and_exit":
+			var p struct {
+				Count int `json:"count"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			for i := 0; i < p.Count; i++ {
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "item/delta",
+					"params":  map[string]int{"i": i},
+				})
+			}
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"final_marker": true, "count": p.Count},
+			})
+			_, _ = fmt.Fprintln(os.Stderr, "final-stderr-before-exit")
+			os.Exit(1)
 		}
 	}
 	os.Exit(0)
@@ -1099,4 +1123,560 @@ func TestDialOrSpawnAndConcurrentSerialization(t *testing.T) {
 	if err := c.KillAll(context.Background(), true); err != nil {
 		t.Fatalf("KillAll spawned broker: %v", err)
 	}
+}
+
+type failingWriteConn struct {
+	net.Conn
+	writeErr      error
+	partialBytes  int
+	writeCalls    atomic.Int32
+	closeCalls    atomic.Int32
+	writtenMu     sync.Mutex
+	writtenBuffer bytes.Buffer
+}
+
+func (c *failingWriteConn) Write(p []byte) (int, error) {
+	c.writeCalls.Add(1)
+	if c.writeErr != nil {
+		n := c.partialBytes
+		if n > len(p) {
+			n = len(p)
+		}
+		if n > 0 {
+			c.writtenMu.Lock()
+			c.writtenBuffer.Write(p[:n])
+			c.writtenMu.Unlock()
+		}
+		return n, c.writeErr
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *failingWriteConn) Close() error {
+	c.closeCalls.Add(1)
+	if c.Conn != nil {
+		return c.Conn.Close()
+	}
+	return nil
+}
+
+func TestStdoutBeforeExitedOrderingAndWelcomeHandshakeSerialization(t *testing.T) {
+	t.Run("end_to_end_stdout_before_exited", func(t *testing.T) {
+		root := makeShortTempDir(t)
+		cfgDir := filepath.Join(root, "cfg")
+		fakeBin := writeFakeCLIWrapper(t, root, "fake.sh")
+		writeTestBrokerConfig(t, cfgDir, fakeBin, nil)
+
+		_, sockPath, _, _ := startTestServer(t, Options{ConfigDir: cfgDir})
+
+		const burstCount = 40
+		var mu sync.Mutex
+		stdoutCount := 0
+		sawFinalMarker := false
+		sawStdoutAfterExit := false
+		exited := false
+		exitedCh := make(chan struct{}, 1)
+
+		c, _, err := Dial(context.Background(), sockPath, ClientHandlers{
+			OnStdout: func(procID string, seq uint64, line []byte, replayed bool) {
+				mu.Lock()
+				if exited {
+					sawStdoutAfterExit = true
+				}
+				stdoutCount++
+				if strings.Contains(string(line), `"final_marker":true`) {
+					sawFinalMarker = true
+				}
+				mu.Unlock()
+			},
+			OnProcExited: func(procID, agentType string, sessionIDs []string, exitErr string) {
+				mu.Lock()
+				exited = true
+				mu.Unlock()
+				select {
+				case exitedCh <- struct{}{}:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer c.Close()
+
+		snap, err := c.EnsureProc(context.Background(), EnsureProcRequest{AgentType: "agy"})
+		if err != nil {
+			t.Fatalf("EnsureProc: %v", err)
+		}
+		cmd := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"burst_and_exit","params":{"count":%d}}`, burstCount)
+		if err := c.SendStdin(snap.ProcID, []byte(cmd)); err != nil {
+			t.Fatalf("SendStdin burst_and_exit: %v", err)
+		}
+
+		select {
+		case <-exitedCh:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for proc.exited")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if sawStdoutAfterExit {
+			t.Fatalf("proc.stdout arrived AFTER proc.exited")
+		}
+		if !sawFinalMarker {
+			t.Fatalf("expected final_marker stdout frame before proc.exited (got %d stdout frames)", stdoutCount)
+		}
+		if stdoutCount != burstCount+1 {
+			t.Fatalf("expected %d stdout frames before proc.exited, got %d", burstCount+1, stdoutCount)
+		}
+	})
+
+	t.Run("welcome_precedes_queued_stdout_and_exited", func(t *testing.T) {
+		srvConn, cliConn := net.Pipe()
+		defer cliConn.Close()
+
+		sc := newServerConn(srvConn)
+		defer sc.Close()
+
+		// Queue stdout and exited BEFORE writeResp(welcome) and BEFORE startEventWriter().
+		stdoutPayload, _ := json.Marshal(stdoutEventPayload{
+			ProcID: "agy:",
+			Seq:    1,
+			Line:   json.RawMessage(`{"jsonrpc":"2.0","method":"item/delta"}`),
+		})
+		exitedPayload, _ := json.Marshal(procExitedEventPayload{
+			ProcID:    "agy:",
+			AgentType: "agy",
+			ExitErr:   "exit status 1",
+		})
+		if !sc.enqueueEvent(wireMessage{Type: msgTypeEventStdout, Payload: stdoutPayload}) {
+			t.Fatalf("enqueue stdout failed")
+		}
+		if !sc.enqueueEventWithCallback(wireMessage{Type: msgTypeEventProcExited, Payload: exitedPayload}, func() {
+			t.Errorf("unexpected onUndelivered for delivered proc.exited")
+		}) {
+			t.Fatalf("enqueue proc.exited failed")
+		}
+
+		framesCh := make(chan []string, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			var got []string
+			for i := 0; i < 3; i++ {
+				msg, err := readWireFrame(cliConn)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				got = append(got, msg.Type)
+			}
+			framesCh <- got
+		}()
+
+		if err := sc.writeResp(1, WelcomePayload{ProtocolVersion: ProtocolVersion}, nil); err != nil {
+			t.Fatalf("writeResp welcome: %v", err)
+		}
+		sc.startEventWriter()
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("readWireFrame failed: %v", err)
+		case got := <-framesCh:
+			want := []string{msgTypeResp, msgTypeEventStdout, msgTypeEventProcExited}
+			if strings.Join(got, ",") != strings.Join(want, ",") {
+				t.Fatalf("frame order = %v, want %v", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out reading ordered frames")
+		}
+
+		sc.Close()
+		<-sc.writerDone
+	})
+}
+
+func TestUndeliveredProcExitedTombstoneFallback(t *testing.T) {
+	newDummyProc := func(procID, agentType, sessID string) *managedProc {
+		return &managedProc{
+			procID:    procID,
+			agentType: agentType,
+			sessions: map[string]json.RawMessage{
+				sessID: json.RawMessage(`{"active_turn":true}`),
+			},
+		}
+	}
+
+	t.Run("drained_when_closed_before_event_writer_starts", func(t *testing.T) {
+		srv, err := NewServer(Options{ConfigDir: makeShortTempDir(t)})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		sc := newServerConn(c1)
+
+		p := newDummyProc("agy:", "agy", "sess-welcome-fail")
+		srv.mu.Lock()
+		srv.activeConn = sc
+		srv.procs[p.procID] = p
+		srv.mu.Unlock()
+
+		// Simulate proc exiting while welcome write is still in flight (startEventWriter not started).
+		srv.onProcExited(p, "crashed-during-welcome")
+
+		// Simulate failed welcome closing sc and draining eventCh.
+		sc.Close()
+
+		srv.mu.Lock()
+		tombstones := append([]ExitedTombstone(nil), srv.tombstones...)
+		srv.mu.Unlock()
+		if len(tombstones) != 1 {
+			t.Fatalf("expected 1 tombstone after drain, got %+v", tombstones)
+		}
+		if tombstones[0].ProcID != "agy:" || tombstones[0].ExitErr != "crashed-during-welcome" || len(tombstones[0].SessionIDs) != 1 || tombstones[0].SessionIDs[0] != "sess-welcome-fail" {
+			t.Fatalf("unexpected tombstone: %+v", tombstones[0])
+		}
+	})
+
+	t.Run("enqueue_on_closed_conn_records_tombstone_immediately", func(t *testing.T) {
+		srv, err := NewServer(Options{ConfigDir: makeShortTempDir(t)})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		sc := newServerConn(c1)
+		sc.Close()
+
+		p := newDummyProc("codex:", "codex", "thr-closed")
+		srv.mu.Lock()
+		srv.activeConn = sc
+		srv.procs[p.procID] = p
+		srv.mu.Unlock()
+
+		srv.onProcExited(p, "crashed-after-close")
+
+		srv.mu.Lock()
+		tombstones := append([]ExitedTombstone(nil), srv.tombstones...)
+		srv.mu.Unlock()
+		if len(tombstones) != 1 || tombstones[0].ExitErr != "crashed-after-close" {
+			t.Fatalf("expected immediate tombstone fallback, got %+v", tombstones)
+		}
+	})
+
+	t.Run("writeSync_io_failure_records_tombstone", func(t *testing.T) {
+		srv, err := NewServer(Options{ConfigDir: makeShortTempDir(t)})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		fc := &failingWriteConn{Conn: c1, writeErr: syscall.EPIPE, partialBytes: 2}
+		sc := newServerConn(fc)
+		sc.startEventWriter()
+
+		p := newDummyProc("omp:", "omp", "sess-write-fail")
+		srv.mu.Lock()
+		srv.activeConn = sc
+		srv.procs[p.procID] = p
+		srv.mu.Unlock()
+
+		srv.onProcExited(p, "crashed-on-broken-pipe")
+
+		select {
+		case <-sc.writerDone:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for event writer exit after write error")
+		}
+		select {
+		case <-sc.done:
+		default:
+			t.Fatalf("expected sc to be closed after writeSync I/O error")
+		}
+
+		srv.mu.Lock()
+		tombstones := append([]ExitedTombstone(nil), srv.tombstones...)
+		srv.mu.Unlock()
+		if len(tombstones) != 1 || tombstones[0].ProcID != "omp:" || tombstones[0].ExitErr != "crashed-on-broken-pipe" {
+			t.Fatalf("expected tombstone after writeSync failure, got %+v", tombstones)
+		}
+	})
+}
+
+func TestWriteErrorsCloseConnWithoutFallbackFrame(t *testing.T) {
+	t.Run("serverConn_writeResp_closes_on_partial_write_without_second_write", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		fc := &failingWriteConn{Conn: c1, writeErr: syscall.EPIPE, partialBytes: 2}
+		sc := newServerConn(fc)
+
+		err := sc.writeResp(42, map[string]string{"hello": "world"}, nil)
+		if err == nil {
+			t.Fatalf("expected writeResp error on failing conn")
+		}
+		if got := fc.writeCalls.Load(); got != 1 {
+			t.Fatalf("writeCalls = %d, want 1 (must not write fallback frame on partial write)", got)
+		}
+		if fc.closeCalls.Load() == 0 {
+			t.Fatalf("expected underlying conn to be closed on socket I/O write error")
+		}
+		select {
+		case <-sc.done:
+		default:
+			t.Fatalf("expected sc.done to be closed on socket I/O write error")
+		}
+	})
+
+	t.Run("client_writeFrameWithTimeout_closes_on_io_error_not_encode_error", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		fc := &failingWriteConn{Conn: c1, writeErr: syscall.EPIPE, partialBytes: 1}
+		cli := &Client{
+			conn:        fc,
+			pending:     make(map[uint64]chan wireMessage),
+			pendingAcks: make(map[string]uint64),
+			ackWakeCh:   make(chan struct{}, 1),
+			ackStopCh:   make(chan struct{}),
+			ackDoneCh:   make(chan struct{}),
+			done:        make(chan struct{}),
+		}
+
+		// Pre-write size error must NOT close the connection or write any bytes.
+		oversized := make([]byte, MaxFrameBytes+10)
+		for i := range oversized {
+			oversized[i] = 'a'
+		}
+		encErr := cli.writeFrameWithTimeout(wireMessage{
+			Type:    msgTypeProcStdin,
+			Payload: json.RawMessage(`"` + string(oversized) + `"`),
+		}, time.Second)
+		if encErr == nil || !isWireEncodeError(encErr) {
+			t.Fatalf("expected wireEncodeError for oversized frame, got %v", encErr)
+		}
+		if fc.writeCalls.Load() != 0 {
+			t.Fatalf("expected 0 writes on pre-write encode error, got %d", fc.writeCalls.Load())
+		}
+		if fc.closeCalls.Load() != 0 {
+			t.Fatalf("pre-write encode error must not close client conn, got %d closes", fc.closeCalls.Load())
+		}
+
+		// Actual socket I/O write error MUST close the connection.
+		ioErr := cli.writeFrameWithTimeout(wireMessage{
+			Type:    msgTypeBrokerStatus,
+			ReqID:   2,
+			Payload: json.RawMessage(`{}`),
+		}, time.Second)
+		if ioErr == nil || isWireEncodeError(ioErr) {
+			t.Fatalf("expected socket I/O write error, got %v", ioErr)
+		}
+		if fc.closeCalls.Load() != 1 {
+			t.Fatalf("expected client conn closed on I/O write error, closeCalls=%d", fc.closeCalls.Load())
+		}
+	})
+}
+
+func TestReadWireFrameRejectsOversizedUint32Length(t *testing.T) {
+	lengths := []uint32{
+		0,
+		uint32(MaxFrameBytes + 1),
+		0x80000000,
+		0xffffffff,
+	}
+	for _, n := range lengths {
+		t.Run(fmt.Sprintf("len_0x%x", n), func(t *testing.T) {
+			var hdr [4]byte
+			binary.BigEndian.PutUint32(hdr[:], n)
+			_, err := readWireFrame(bytes.NewReader(hdr[:]))
+			if err == nil {
+				t.Fatalf("expected error for frame length 0x%x (%d)", n, n)
+			}
+			if !strings.Contains(err.Error(), "invalid wire frame length") {
+				t.Fatalf("unexpected error for frame length 0x%x: %v", n, err)
+			}
+		})
+	}
+}
+
+func TestDialOrSpawnSymlinkLockPathFailsFast(t *testing.T) {
+	t.Run("symlink_lock_path", func(t *testing.T) {
+		root := makeShortTempDir(t)
+		cfgDir := filepath.Join(root, "cfg")
+		runDir := filepath.Join(cfgDir, "run")
+		if err := os.MkdirAll(runDir, 0o700); err != nil {
+			t.Fatalf("mkdir runDir: %v", err)
+		}
+		target := filepath.Join(root, "victim.txt")
+		if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+			t.Fatalf("write target: %v", err)
+		}
+		lockPath := filepath.Join(runDir, "runtime-broker-v1.lock")
+		if err := os.Symlink(target, lockPath); err != nil {
+			t.Fatalf("symlink lockPath: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		_, _, err := DialOrSpawn(ctx, SpawnOptions{
+			ConfigDir:  cfgDir,
+			SocketPath: filepath.Join(runDir, "nonexistent.sock"),
+			LockPath:   lockPath,
+			Executable: "/nonexistent/broker",
+		}, ClientHandlers{})
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatalf("expected DialOrSpawn to reject symlink lockPath")
+		}
+		if errors.Is(err, context.DeadlineExceeded) || elapsed > time.Second {
+			t.Fatalf("DialOrSpawn stalled instead of failing fast on symlink lockPath (elapsed=%v, err=%v)", elapsed, err)
+		}
+	})
+
+	t.Run("non_regular_dir_lock_path", func(t *testing.T) {
+		root := makeShortTempDir(t)
+		cfgDir := filepath.Join(root, "cfg")
+		runDir := filepath.Join(cfgDir, "run")
+		lockPath := filepath.Join(runDir, "runtime-broker-v1.lock")
+		if err := os.MkdirAll(lockPath, 0o700); err != nil {
+			t.Fatalf("mkdir lockPath dir: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		_, _, err := DialOrSpawn(ctx, SpawnOptions{
+			ConfigDir:  cfgDir,
+			SocketPath: filepath.Join(runDir, "nonexistent.sock"),
+			LockPath:   lockPath,
+			Executable: "/nonexistent/broker",
+		}, ClientHandlers{})
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatalf("expected DialOrSpawn to reject directory lockPath")
+		}
+		if errors.Is(err, context.DeadlineExceeded) || elapsed > time.Second {
+			t.Fatalf("DialOrSpawn stalled instead of failing fast on directory lockPath (elapsed=%v, err=%v)", elapsed, err)
+		}
+	})
+}
+
+func TestWriteStdinNoteClientStdinOnlyAfterEnqueueAndFailedWelcomeZeroProcsSince(t *testing.T) {
+	t.Run("writeStdin_only_notes_after_successful_enqueue", func(t *testing.T) {
+		buf := newTieredBuffer(
+			DefaultRingMaxBytes,
+			DefaultRingMaxFrames,
+			DefaultMaxSingleRingBytes,
+			DefaultCriticalMaxFrames,
+			DefaultPendingMaxReqs,
+		)
+		buf.AppendStdout([]byte(`{"jsonrpc":"2.0","id":"srv-99","method":"approval/request","params":{}}`))
+
+		doneCh := make(chan struct{})
+		close(doneCh)
+		pExited := &managedProc{
+			procID:      "agy:",
+			buf:         buf,
+			stdinCh:     make(chan []byte, 1),
+			stdinStopCh: make(chan struct{}),
+			done:        doneCh,
+		}
+		cancelCh := make(chan struct{})
+
+		// Failed enqueue on exited proc must NOT advance nextRPCIDFloor or clear pending server request.
+		if err := pExited.writeStdin(cancelCh, []byte(`{"jsonrpc":"2.0","id":77,"method":"ping"}`)); err == nil {
+			t.Fatalf("expected error writing to exited proc")
+		}
+		if err := pExited.writeStdin(cancelCh, []byte(`{"jsonrpc":"2.0","id":"srv-99","result":{"ok":true}}`)); err == nil {
+			t.Fatalf("expected error writing response to exited proc")
+		}
+		st := buf.stats()
+		if st.nextRPCIDFloor != 0 {
+			t.Fatalf("nextRPCIDFloor mutated on failed enqueue: got %d, want 0", st.nextRPCIDFloor)
+		}
+		if len(st.pending) != 1 {
+			t.Fatalf("pending server request cleared on failed enqueue: got %+v", st.pending)
+		}
+
+		// Live proc with space in stdinCh MUST update both after enqueue succeeds.
+		pLive := &managedProc{
+			procID:      "agy:",
+			buf:         buf,
+			stdinCh:     make(chan []byte, 2),
+			stdinStopCh: make(chan struct{}),
+			done:        make(chan struct{}),
+		}
+		if err := pLive.writeStdin(cancelCh, []byte(`{"jsonrpc":"2.0","id":77,"method":"ping"}`)); err != nil {
+			t.Fatalf("live writeStdin request failed: %v", err)
+		}
+		if err := pLive.writeStdin(cancelCh, []byte(`{"jsonrpc":"2.0","id":"srv-99","result":{"ok":true}}`)); err != nil {
+			t.Fatalf("live writeStdin response failed: %v", err)
+		}
+		stAfter := buf.stats()
+		if stAfter.nextRPCIDFloor != 78 {
+			t.Fatalf("nextRPCIDFloor = %d, want 78", stAfter.nextRPCIDFloor)
+		}
+		if len(stAfter.pending) != 0 {
+			t.Fatalf("expected pending server request cleared after successful enqueue, got %+v", stAfter.pending)
+		}
+	})
+
+	t.Run("failed_welcome_refreshes_zeroProcsSince_and_restores_tombstones", func(t *testing.T) {
+		root := makeShortTempDir(t)
+		cfgDir := filepath.Join(root, "cfg")
+		fakeBin := writeFakeCLIWrapper(t, root, "fake.sh")
+		writeTestBrokerConfig(t, cfgDir, fakeBin, nil)
+
+		srv, sockPath, _, _ := startTestServer(t, Options{
+			ConfigDir:      cfgDir,
+			IdleExitTTL:    time.Minute,
+			OrphanEvictTTL: time.Minute,
+		})
+
+		// Hold srv.mu while client sends hello and closes its end so handleConn's
+		// writeResp(welcome) deterministically fails with EPIPE.
+		srv.mu.Lock()
+		srv.zeroProcsSince = time.Time{}
+		srv.tombstones = []ExitedTombstone{{
+			ProcID:    "agy:",
+			AgentType: "agy",
+			ExitErr:   "prior-tombstone",
+			ExitedAt:  time.Now().Unix(),
+		}}
+
+		rawConn, err := net.Dial("unix", sockPath)
+		if err != nil {
+			srv.mu.Unlock()
+			t.Fatalf("raw dial: %v", err)
+		}
+		helloRaw, _ := json.Marshal(helloPayload{ProtocolVersion: ProtocolVersion, ClientPID: os.Getpid()})
+		if err := writeWireFrame(rawConn, wireMessage{Type: msgTypeHello, ReqID: 1, Payload: helloRaw}); err != nil {
+			_ = rawConn.Close()
+			srv.mu.Unlock()
+			t.Fatalf("write hello: %v", err)
+		}
+		if err := rawConn.Close(); err != nil {
+			srv.mu.Unlock()
+			t.Fatalf("close rawConn: %v", err)
+		}
+		// Release srv.mu so handleConn runs welcome write against the already-closed peer socket.
+		srv.mu.Unlock()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			srv.mu.Lock()
+			active := srv.activeConn
+			zps := srv.zeroProcsSince
+			tombCount := len(srv.tombstones)
+			srv.mu.Unlock()
+			if active == nil && !zps.IsZero() && tombCount == 1 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		srv.mu.Lock()
+		t.Fatalf("expected failed welcome to clear activeConn, refresh zeroProcsSince, and restore tombstones (active=%v zeroProcsSince=%v tombstones=%+v)",
+			srv.activeConn != nil, srv.zeroProcsSince, srv.tombstones)
+		srv.mu.Unlock()
+	})
 }

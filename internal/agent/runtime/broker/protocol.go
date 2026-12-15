@@ -3,6 +3,7 @@ package broker
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -251,13 +252,27 @@ type procExitedEventPayload struct {
 	ExitErr    string   `json:"exit_err,omitempty"`
 }
 
+// wireEncodeError marks a pre-write framing error (marshal or frame-size check)
+// where zero bytes were written to the underlying io.Writer.
+type wireEncodeError struct {
+	err error
+}
+
+func (e *wireEncodeError) Error() string { return e.err.Error() }
+func (e *wireEncodeError) Unwrap() error { return e.err }
+
+func isWireEncodeError(err error) bool {
+	var encErr *wireEncodeError
+	return errors.As(err, &encErr)
+}
+
 func writeWireFrame(w io.Writer, msg wireMessage) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
-		return fmt.Errorf("marshal wire frame: %w", err)
+		return &wireEncodeError{err: fmt.Errorf("marshal wire frame: %w", err)}
 	}
 	if len(data) == 0 || len(data) > MaxFrameBytes {
-		return fmt.Errorf("wire frame size %d exceeds limit %d", len(data), MaxFrameBytes)
+		return &wireEncodeError{err: fmt.Errorf("wire frame size %d exceeds limit %d", len(data), MaxFrameBytes)}
 	}
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
@@ -274,7 +289,7 @@ func readWireFrame(r io.Reader) (wireMessage, error) {
 		return wireMessage{}, err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
-	if n == 0 || int(n) > MaxFrameBytes {
+	if n == 0 || n > uint32(MaxFrameBytes) {
 		return wireMessage{}, fmt.Errorf("invalid wire frame length %d (max %d)", n, MaxFrameBytes)
 	}
 	buf := make([]byte, n)

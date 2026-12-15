@@ -48,6 +48,7 @@ type Client struct {
 	done           chan struct{}
 	closedByClient atomic.Bool
 	closeOnce      sync.Once
+	connCloseOnce  sync.Once
 	disconnectOnce sync.Once
 }
 
@@ -189,7 +190,11 @@ func DialOrSpawn(ctx context.Context, spawnOpts SpawnOptions, handlers ClientHan
 	// Check whether a broker already holds LockPath and is still binding the socket.
 	brokerAlreadyStarting := false
 	if probe, err := acquireExclusiveLockFile(lockPath, false); err != nil {
-		brokerAlreadyStarting = true
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			brokerAlreadyStarting = true
+		} else {
+			return nil, nil, fmt.Errorf("probe broker lock %s: %w", lockPath, err)
+		}
 	} else {
 		_ = funlock(probe)
 		_ = probe.Close()
@@ -396,9 +401,17 @@ func (c *Client) Close() error {
 		<-c.ackDoneCh
 		c.flushAcksWithTimeout(closeAckFlushTimeout)
 		c.failAllPending()
-		closeErr = c.conn.Close()
+		closeErr = c.closeConn()
 	})
 	return closeErr
+}
+
+func (c *Client) closeConn() error {
+	var err error
+	c.connCloseOnce.Do(func() {
+		err = c.conn.Close()
+	})
+	return err
 }
 
 func (c *Client) call(ctx context.Context, msgType string, payload any, out any) error {
@@ -484,10 +497,13 @@ func (c *Client) writeFrame(msg wireMessage) error {
 
 func (c *Client) writeFrameWithTimeout(msg wireMessage, timeout time.Duration) error {
 	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
 	err := writeWireFrame(c.conn, msg)
 	_ = c.conn.SetWriteDeadline(time.Time{})
+	c.writeMu.Unlock()
+	if err != nil && !isWireEncodeError(err) {
+		_ = c.closeConn()
+	}
 	return err
 }
 
