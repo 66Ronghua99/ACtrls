@@ -354,6 +354,7 @@ export function DesktopWorkbench({
     const counts: Record<string, number> = {};
     for (const s of sessions) {
       if (
+        !s.is_bot &&
         !s.is_automated &&
         (s.has_unread || s.status === "waiting_input" || s.status === "error")
       ) {
@@ -413,9 +414,11 @@ export function DesktopWorkbench({
 
   const openProject = useCallback(
     (machineId: string, projectId: string) => {
-      const sample = sessions.find(
-        (s) => s.machine_id === machineId && s.project_id === projectId
-      );
+      const sample =
+        sessions.find(
+          (s) => s.machine_id === machineId && s.project_id === projectId && !s.is_bot
+        ) ??
+        sessions.find((s) => s.machine_id === machineId && s.project_id === projectId);
       const tab = projectTab({
         machineId,
         projectId,
@@ -565,6 +568,7 @@ export function DesktopWorkbench({
                 status: opts.status ?? "idle",
                 control_mode: "managed",
                 is_automated: true,
+                is_bot: true,
                 last_content_seq: 0,
                 last_read_seq: 0,
                 has_unread: false,

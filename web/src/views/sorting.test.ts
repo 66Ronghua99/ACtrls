@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { SessionSummary } from "@actrls/protocol";
 import { classifyMarkdownHref, MarkdownContent } from "../components/MarkdownContent.js";
 import { buildBreadcrumbs, isPathWithinAnyRoot } from "../components/DirectoryPicker.js";
+import { ProjectDetailView } from "./ProjectDetailView.js";
 import {
   ACTIVE_WINDOW_SEC,
   filterActionableInbox,
@@ -350,5 +351,187 @@ describe("30-day active window filtering", () => {
     expect(isPathWithinAnyRoot("/Users/cory/codes", ["/Users/cory/codes"])).toBe(true);
     expect(isPathWithinAnyRoot("/Users/cory/codes-evil", ["/Users/cory/codes"])).toBe(false);
     expect(isPathWithinAnyRoot("/Users/cory/codes/ACtrls", ["/Users/cory/codes"])).toBe(true);
+  });
+});
+
+describe("Bot session filtering (is_bot)", () => {
+  const nowSec = 1_800_000_000;
+  const recentTs = nowSec - 60;
+  const staleTs = nowSec - ACTIVE_WINDOW_SEC - 60;
+
+  it("omits Bot-only worktree projects from groupProjectsForMachine (neither active nor inactive)", () => {
+    const sessions = [
+      base({
+        project_id: "p-human",
+        project_name: "ACtrls",
+        project_path: "/Users/cory/codes/ACtrls",
+        session_id: "h1",
+        last_completed_at: recentTs,
+      }),
+      base({
+        project_id: "p-auto-nonbot",
+        project_name: "AutoNonBot",
+        project_path: "/Users/cory/codes/AutoNonBot",
+        session_id: "a1",
+        is_automated: true,
+        last_completed_at: recentTs,
+      }),
+      base({
+        project_id: "p-bot-wt-active",
+        project_name: "tsk-1234",
+        project_path: "/Users/cory/.actrl/worktrees/abc/tsk-1234",
+        session_id: "bot-active",
+        status: "running",
+        is_automated: true,
+        is_bot: true,
+        last_completed_at: recentTs,
+      }),
+      base({
+        project_id: "p-bot-wt-stale",
+        project_name: "branch-dev",
+        project_path: "/Users/cory/.actrl/worktrees/abc/branch-dev",
+        session_id: "bot-stale",
+        is_automated: true,
+        is_bot: true,
+        last_completed_at: staleTs,
+      }),
+    ];
+
+    const groups = groupProjectsForMachine(sessions, "m1", 5, nowSec);
+    const { active, inactive } = splitProjectsByActivity(groups);
+    expect(groups.map((g) => g.projectId)).toEqual(["p-human", "p-auto-nonbot"]);
+    expect(active.map((g) => g.projectId)).toEqual(["p-human", "p-auto-nonbot"]);
+    expect(inactive).toEqual([]);
+  });
+
+  it("excludes Bot sessions sharing a real project_id from ProjectGroup and filterProjectSessions even with showAutomated=true", () => {
+    const sessions = [
+      base({
+        project_id: "p1",
+        project_name: "ACtrls",
+        agent_type: "codex",
+        session_id: "human-1",
+        last_completed_at: recentTs - 100,
+      }),
+      base({
+        project_id: "p1",
+        project_name: "ACtrls",
+        agent_type: "kimi-code",
+        session_id: "nonbot-auto-1",
+        is_automated: true,
+        last_completed_at: recentTs - 50,
+      }),
+      base({
+        project_id: "p1",
+        project_name: "ACtrls",
+        agent_type: "omp",
+        session_id: "bot-repo-1",
+        is_automated: true,
+        is_bot: true,
+        status: "running",
+        has_unread: true,
+        last_completed_at: recentTs,
+      }),
+    ];
+
+    const groups = groupProjectsForMachine(sessions, "m1", 5, nowSec);
+    expect(groups).toHaveLength(1);
+    const g = groups[0];
+    expect(g.humanSessions.map((s) => s.session_id)).toEqual(["human-1"]);
+    expect(g.automatedSessions.map((s) => s.session_id)).toEqual(["nonbot-auto-1"]);
+    expect(g.allSessions.map((s) => s.session_id)).toEqual(["nonbot-auto-1", "human-1"]);
+    expect(g.agents).toEqual(["codex"]);
+    expect(g.runningCount).toBe(0);
+    expect(g.unreadCount).toBe(0);
+
+    // Non-Bot automated hidden when showAutomated=false
+    expect(
+      filterProjectSessions(sessions, {
+        machineId: "m1",
+        projectId: "p1",
+        agentFilter: "all",
+        showAutomated: false,
+        nowSec,
+      }).map((s) => s.session_id)
+    ).toEqual(["human-1"]);
+
+    // Non-Bot automated shown when showAutomated=true, while is_bot remains excluded
+    expect(
+      filterProjectSessions(sessions, {
+        machineId: "m1",
+        projectId: "p1",
+        agentFilter: "all",
+        showAutomated: true,
+        nowSec,
+      }).map((s) => s.session_id)
+    ).toEqual(["human-1", "nonbot-auto-1"]);
+
+    // ProjectDetailView excludes is_bot from Auto (N) badge, agent pills, and session list
+    const html = renderToStaticMarkup(
+      React.createElement(ProjectDetailView, {
+        machine: {
+          machine_id: "m1",
+          name: "dev-box",
+          os: "darwin",
+          online: true,
+          last_seen_at: nowSec,
+          mode: "control",
+        },
+        sessions,
+        machineId: "m1",
+        projectId: "p1",
+        agentFilter: "all",
+        showAutomated: true,
+        activeSessionKey: null,
+        onBack: () => {},
+        onChangeAgentFilter: () => {},
+        onToggleShowAutomated: () => {},
+        onSelectSession: () => {},
+        onTogglePin: () => {},
+        onOpenNewSession: () => {},
+      })
+    );
+    expect(html).toContain("Auto (1)");
+    expect(html).not.toContain("Auto (2)");
+    expect(html).toContain("kimi-code");
+    expect(html).not.toContain("omp");
+    expect(html).not.toContain("bot-repo-1");
+  });
+
+  it("excludes is_bot sessions from Actionable Inbox and Pinned even if pinned, unread, running, or errored", () => {
+    const sessions = [
+      base({
+        session_id: "bot-running-pinned",
+        status: "running",
+        pinned: true,
+        has_unread: true,
+        is_automated: true,
+        is_bot: true,
+        last_completed_at: 999,
+      }),
+      base({
+        session_id: "bot-error-unflagged-auto",
+        status: "error",
+        pinned: true,
+        has_unread: true,
+        is_automated: false,
+        is_bot: true,
+        last_completed_at: 998,
+      }),
+      base({
+        session_id: "human-pinned-unread",
+        status: "idle",
+        pinned: true,
+        has_unread: true,
+        last_completed_at: 500,
+      }),
+    ];
+
+    expect(filterActionableInbox(sessions).map((s) => s.session_id)).toEqual([
+      "human-pinned-unread",
+    ]);
+    expect(filterPinnedSessions(sessions).map((s) => s.session_id)).toEqual([
+      "human-pinned-unread",
+    ]);
   });
 });
