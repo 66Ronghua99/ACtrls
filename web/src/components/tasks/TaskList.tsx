@@ -91,7 +91,7 @@ export function TaskList({ tasks, causalMode, onSelectTask }: TaskListProps) {
     return (
       <div className="rounded-xl border border-dashed border-white/[0.08] p-8 text-center text-xs text-zinc-500">
         No tasks match this filter yet. Click <strong>New Task</strong> or dispatch from any
-        coding session via <code className="font-mono text-zinc-300">actrl task create</code>.
+        coding session via <code className="font-mono text-zinc-300">hydra task create</code>.
       </div>
     );
   }

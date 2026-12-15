@@ -370,7 +370,7 @@ export function TasksView({
 
   const copyInitPrompt = () => {
     const text =
-      "Use the actrl-bot-init skill to inspect this repository, ask me 2-3 preferences, and generate .actrl/task-types.yaml and .actrl/bots/*/bot.yaml + SOUL.md validated with `actrl bot validate`.";
+      "Use the hydra-bot-init skill to inspect this repository, ask me 2-3 preferences, and generate .hydra/task-types.yaml and .hydra/bots/*/bot.yaml + SOUL.md validated with `hydra bot validate`.";
     if (typeof navigator !== "undefined" && navigator.clipboard) {
       void navigator.clipboard.writeText(text);
     }

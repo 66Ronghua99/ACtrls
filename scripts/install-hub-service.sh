@@ -12,9 +12,9 @@ PUBLIC_URL="${PUBLIC_URL:-https://localhost:8080}"
 SECURE_COOKIES="${SECURE_COOKIES:-true}"
 TLS_CERT="${TLS_CERT:-}"
 TLS_KEY="${TLS_KEY:-}"
-LOG_DIR="${LOG_DIR:-${HOME}/.actrl/logs}"
-SERVICE_LABEL="${SERVICE_LABEL:-com.actrls.hub}"
-SERVICE_NAME="${SERVICE_NAME:-actrls-hub}"
+LOG_DIR="${LOG_DIR:-${HOME}/.hydra/logs}"
+SERVICE_LABEL="${SERVICE_LABEL:-com.hydra.hub}"
+SERVICE_NAME="${SERVICE_NAME:-hydra-hub}"
 SYSTEM_MODE=0
 RUN_USER="${RUN_USER:-}"
 DO_BUILD=0
@@ -24,7 +24,7 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-Install a persistent OS-managed ACtrls Hub service:
+Install a persistent OS-managed Hydra Hub service:
   - macOS: LaunchAgent (~/Library/LaunchAgents/${SERVICE_LABEL}.plist)
   - Linux: systemd user unit (~/.config/systemd/user/${SERVICE_NAME}.service)
            or system unit (/etc/systemd/system/${SERVICE_NAME}.service with --system)
@@ -393,7 +393,7 @@ EOF
 
       cat > "${TMP_UNIT}" <<EOF
 [Unit]
-Description=ACtrls Pure Relay Hub
+Description=Hydra Pure Relay Hub
 After=network-online.target
 Wants=network-online.target
 
@@ -443,7 +443,7 @@ EOF
 
       cat > "${TMP_UNIT}" <<EOF
 [Unit]
-Description=ACtrls Pure Relay Hub
+Description=Hydra Pure Relay Hub
 After=network-online.target
 Wants=network-online.target
 

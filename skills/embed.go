@@ -22,7 +22,7 @@ type BundledSkill struct {
 	SHA256      string
 }
 
-// List returns all bundled ACtrls platform skills in deterministic alphabetical order
+// List returns all bundled Hydra platform skills in deterministic alphabetical order
 // along with an overall bundle SHA-256 hash.
 func List() ([]BundledSkill, string, error) {
 	entries, err := fs.ReadDir(embeddedFS, ".")

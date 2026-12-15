@@ -32,16 +32,14 @@ func TestBundledSkillsEmbedded(t *testing.T) {
 	if hash == "" {
 		t.Fatalf("expected non-empty bundle hash")
 	}
-	wantSuffixes := map[string]bool{
-		"dispatch": false,
-		"bot-init": false,
-		"task-ops": false,
+	wantNames := map[string]bool{
+		"hydra-dispatch": false,
+		"hydra-bot-init": false,
+		"hydra-task-ops": false,
 	}
 	for _, sk := range list {
-		for suffix := range wantSuffixes {
-			if sk.Name == "hydra-"+suffix || sk.Name == "actrl-"+suffix {
-				wantSuffixes[suffix] = true
-			}
+		if _, ok := wantNames[sk.Name]; ok {
+			wantNames[sk.Name] = true
 		}
 		if sk.Description == "" {
 			t.Errorf("skill %s missing frontmatter description", sk.Name)
@@ -50,9 +48,9 @@ func TestBundledSkillsEmbedded(t *testing.T) {
 			t.Errorf("skill %s missing content or hash", sk.Name)
 		}
 	}
-	for suffix, seen := range wantSuffixes {
+	for name, seen := range wantNames {
 		if !seen {
-			t.Errorf("expected bundled skill hydra-%s (or legacy actrl-%s) to be embedded", suffix, suffix)
+			t.Errorf("expected bundled skill %s to be embedded", name)
 		}
 	}
 }
@@ -210,7 +208,7 @@ func TestSyncUpdateSharedSymlinkDirAndUninstall(t *testing.T) {
 
 func TestConflictPreservationNeverOverwritesUserFiles(t *testing.T) {
 	home := t.TempDir()
-	codexConflictDir := filepath.Join(home, ".codex", "skills", "actrl-dispatch")
+	codexConflictDir := filepath.Join(home, ".codex", "skills", "hydra-dispatch")
 	if err := os.MkdirAll(codexConflictDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +219,7 @@ func TestConflictPreservationNeverOverwritesUserFiles(t *testing.T) {
 	mgr := NewManager(&config.Config{EnabledCLIs: []string{"codex"}}, Options{
 		HomeDir: home,
 		ListSkills: func() ([]bundledskills.BundledSkill, string, error) {
-			return []bundledskills.BundledSkill{makeSkill("actrl-dispatch", "bundled")}, "h1", nil
+			return []bundledskills.BundledSkill{makeSkill("hydra-dispatch", "bundled")}, "h1", nil
 		},
 	})
 
