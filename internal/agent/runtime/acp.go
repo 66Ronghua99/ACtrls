@@ -23,6 +23,7 @@ type ACPDriverOptions struct {
 	DefaultBinary  string
 	ACPArgs        []string // defaults to []string{"acp"}
 	ExtraEnv       []string
+	EnvProvider    func() []string
 	GeminiDir      string // optional override for ~/.gemini base when computing relative --app-data-dir (primarily for tests)
 	InitTimeout    time.Duration
 	RequestTimeout time.Duration
@@ -107,6 +108,19 @@ func NewACPDriver(opts ACPDriverOptions) *ACPDriver {
 }
 
 func (d *ACPDriver) AgentType() string { return d.opts.AgentType }
+
+func (d *ACPDriver) spawnEnv() []string {
+	var extra []string
+	if len(d.opts.ExtraEnv) > 0 {
+		extra = append(extra, d.opts.ExtraEnv...)
+	}
+	if d.opts.EnvProvider != nil {
+		if dyn := d.opts.EnvProvider(); len(dyn) > 0 {
+			extra = append(extra, dyn...)
+		}
+	}
+	return extra
+}
 
 func (d *ACPDriver) resolveBinary(policy config.CLIPolicy) string {
 	if p := strings.TrimSpace(policy.BinaryPath); p != "" {
@@ -251,7 +265,7 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 	}
 
 	connDirKey := dirKey
-	conn, err := startJSONRPCProcess(d.baseCtx, bin, args, "", d.opts.ExtraEnv, rpcHandlers{
+	conn, err := startJSONRPCProcess(d.baseCtx, bin, args, "", d.spawnEnv(), rpcHandlers{
 		OnRequest:      d.handleServerRequest,
 		OnNotification: d.handleNotification,
 		OnStderrLine:   func(line string) { d.handleStderrLineForDir(connDirKey, line) },
@@ -574,7 +588,11 @@ func (d *ACPDriver) probeAgyModelsCLI(ctx context.Context, policy config.CLIPoli
 	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	bin := d.resolveBinary(policy)
-	out, err := exec.CommandContext(pCtx, bin, "models").Output()
+	cmd := exec.CommandContext(pCtx, bin, "models")
+	if env := d.spawnEnv(); len(env) > 0 {
+		cmd.Env = mergeEnv(os.Environ(), env)
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,11 +14,30 @@ import (
 
 	"github.com/cory/actrls/internal/agent/config"
 	"github.com/cory/actrls/internal/protocol"
+	"github.com/cory/actrls/internal/updater"
 )
 
 func TestHelperCodexAppServer(t *testing.T) {
 	if os.Getenv("GO_WANT_CODEX_HELPER") != "1" {
 		return
+	}
+	if envLogFile := strings.TrimSpace(os.Getenv("CODEX_ENV_LOG")); envLogFile != "" {
+		snapshot := map[string]string{
+			"HTTP_PROXY":  os.Getenv("HTTP_PROXY"),
+			"http_proxy":  os.Getenv("http_proxy"),
+			"HTTPS_PROXY": os.Getenv("HTTPS_PROXY"),
+			"https_proxy": os.Getenv("https_proxy"),
+			"ALL_PROXY":   os.Getenv("ALL_PROXY"),
+			"all_proxy":   os.Getenv("all_proxy"),
+			"NO_PROXY":    os.Getenv("NO_PROXY"),
+			"no_proxy":    os.Getenv("no_proxy"),
+		}
+		if b, err := json.Marshal(snapshot); err == nil {
+			if f, err := os.OpenFile(envLogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+				_, _ = f.Write(append(b, '\n'))
+				_ = f.Close()
+			}
+		}
 	}
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -790,4 +810,83 @@ func TestCodexDriverSuppressesTrailingUpdatesAfterCancelOrIdle(t *testing.T) {
 		t.Fatalf("expected turn-2 delta delivered and late turn-1 delta suppressed, got %+v", deltas)
 	}
 	mu.Unlock()
+}
+
+func TestCodexDriverDynamicEnvProvider(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://stale-host-proxy:2222")
+	envLog := filepath.Join(t.TempDir(), "codex-env.jsonl")
+
+	var envMu sync.RWMutex
+	curNetCfg := updater.NetworkConfig{
+		Mode:            updater.NetworkModeProxy,
+		ProxyURL:        "http://127.0.0.1:7890",
+		NoProxy:         "internal.corp",
+		ApplyToRuntimes: true,
+	}
+
+	drv := NewCodexDriver(CodexDriverOptions{
+		DefaultBinary: os.Args[0],
+		Args:          []string{"-test.run=^TestHelperCodexAppServer$"},
+		ExtraEnv:      []string{"GO_WANT_CODEX_HELPER=1", "CODEX_ENV_LOG=" + envLog},
+		EnvProvider: func() []string {
+			envMu.RLock()
+			cfg := curNetCfg
+			envMu.RUnlock()
+			return config.BuildRuntimeProxyEnv(cfg, "https://hub.example.com")
+		},
+		InitTimeout:    5 * time.Second,
+		RequestTimeout: 5 * time.Second,
+	})
+	defer drv.Shutdown(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	policy := config.CLIPolicy{DefaultPermission: "workspace-write", AllowFullAccess: true}
+
+	snap1, err := drv.OpenSession(ctx, OpenSessionRequest{ProjectPath: t.TempDir(), CreateNew: true, Policy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession #1: %v", err)
+	}
+	if err := drv.CloseSession(ctx, snap1.SessionID); err != nil {
+		t.Fatalf("CloseSession #1: %v", err)
+	}
+	drv.EvictIdleProcess(ctx, 0)
+
+	envMu.Lock()
+	curNetCfg = updater.NetworkConfig{
+		Mode:            updater.NetworkModeProxy,
+		ProxyURL:        "http://127.0.0.1:8888",
+		NoProxy:         "next.corp",
+		ApplyToRuntimes: true,
+	}
+	envMu.Unlock()
+
+	snap2, err := drv.OpenSession(ctx, OpenSessionRequest{ProjectPath: t.TempDir(), CreateNew: true, Policy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession #2: %v", err)
+	}
+	_ = drv.CloseSession(ctx, snap2.SessionID)
+
+	raw, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatalf("read env log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 spawned codex env snapshots, got %d (%q)", len(lines), string(raw))
+	}
+	var first, second map[string]string
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("unmarshal snapshot #1: %v", err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatalf("unmarshal snapshot #2: %v", err)
+	}
+
+	if first["HTTPS_PROXY"] != "http://127.0.0.1:7890" || first["NO_PROXY"] != "127.0.0.1,localhost,::1,hub.example.com,internal.corp" {
+		t.Fatalf("unexpected first codex proxy env: %+v", first)
+	}
+	if second["HTTPS_PROXY"] != "http://127.0.0.1:8888" || second["ALL_PROXY"] != "http://127.0.0.1:8888" || second["NO_PROXY"] != "127.0.0.1,localhost,::1,hub.example.com,next.corp" {
+		t.Fatalf("unexpected second codex proxy env: %+v", second)
+	}
 }
