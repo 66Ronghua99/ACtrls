@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cory/actrls/internal/crypto"
+	"github.com/cory/actrls/internal/updater"
 	"gopkg.in/yaml.v3"
 )
 
@@ -77,9 +78,10 @@ type Config struct {
 	SecretDenyGlobs     []string             `yaml:"secret_deny_globs"`
 	RuntimeIdleEvictSec int                  `yaml:"runtime_idle_evict_sec,omitempty"`
 	Checkpoints         CheckpointConfig     `yaml:"checkpoints,omitempty"`
-	UpdateRepo          string               `yaml:"update_repo,omitempty"`
-	ServiceLabel        string               `yaml:"service_label,omitempty"`
-	ServiceName         string               `yaml:"service_name,omitempty"`
+	UpdateRepo          string                `yaml:"update_repo,omitempty"`
+	ServiceLabel        string                `yaml:"service_label,omitempty"`
+	ServiceName         string                `yaml:"service_name,omitempty"`
+	Network             updater.NetworkConfig `yaml:"network,omitempty"`
 }
 
 // EffectiveCheckpoints returns checkpoint settings with safe defaults applied.
@@ -118,6 +120,117 @@ func (c *Config) EffectiveRuntimeIdleEvictSec() int {
 		return DefaultRuntimeIdleEvictSec
 	}
 	return c.RuntimeIdleEvictSec
+}
+
+// EffectiveNetworkConfig resolves the effective machine network acceleration config
+// and its source using precedence: config > flag > env > default.
+func (c *Config) EffectiveNetworkConfig(cliOverride *updater.NetworkConfig) (updater.NetworkConfig, string) {
+	if c != nil && strings.TrimSpace(string(c.Network.Mode)) != "" {
+		return normalizeIfValidNetworkConfig(c.Network), "config"
+	}
+	if cliOverride != nil && hasNetworkConfigOverride(*cliOverride) {
+		return normalizeIfValidNetworkConfig(*cliOverride), "flag"
+	}
+	envCfg := updater.NetworkConfig{
+		Mode:      updater.NetworkMode(os.Getenv("ACTRLS_UPDATE_MODE")),
+		ProxyURL:  os.Getenv("ACTRLS_UPDATE_PROXY"),
+		MirrorURL: os.Getenv("ACTRLS_UPDATE_MIRROR"),
+		NoProxy:   os.Getenv("ACTRLS_NO_PROXY"),
+	}
+	if hasNetworkConfigOverride(envCfg) {
+		return normalizeIfValidNetworkConfig(envCfg), "env"
+	}
+	return updater.NetworkConfig{Mode: updater.NetworkModeDirect}, "default"
+}
+
+func hasNetworkConfigOverride(cfg updater.NetworkConfig) bool {
+	return strings.TrimSpace(string(cfg.Mode)) != "" ||
+		strings.TrimSpace(cfg.ProxyURL) != "" ||
+		strings.TrimSpace(cfg.MirrorURL) != "" ||
+		strings.TrimSpace(cfg.NoProxy) != "" ||
+		cfg.ApplyToRuntimes
+}
+
+func normalizeIfValidNetworkConfig(raw updater.NetworkConfig) updater.NetworkConfig {
+	if strings.TrimSpace(string(raw.Mode)) == "" {
+		proxyTrim := strings.TrimSpace(raw.ProxyURL)
+		mirrorTrim := strings.TrimSpace(raw.MirrorURL)
+		switch {
+		case proxyTrim != "" && mirrorTrim == "":
+			raw.Mode = updater.NetworkModeProxy
+		case mirrorTrim != "" && proxyTrim == "":
+			raw.Mode = updater.NetworkModeMirror
+		}
+	}
+	if updater.ValidateNetworkConfig(raw, false) == nil {
+		return updater.NormalizeNetworkConfig(raw)
+	}
+	return raw
+}
+
+// BuildRuntimeProxyEnv returns uppercase and lowercase proxy environment variables
+// for spawned CLI runtime child processes when proxy mode is active and enabled for
+// runtimes. Loopback addresses and the Hub hostname are always added to NO_PROXY.
+func BuildRuntimeProxyEnv(netCfg updater.NetworkConfig, hubURL string) []string {
+	if updater.NetworkMode(strings.TrimSpace(string(netCfg.Mode))) != updater.NetworkModeProxy {
+		return nil
+	}
+	if !netCfg.ApplyToRuntimes {
+		return nil
+	}
+	if strings.TrimSpace(netCfg.ProxyURL) == "" {
+		return nil
+	}
+	if err := updater.ValidateNetworkConfig(netCfg, false); err != nil {
+		return nil
+	}
+	norm := updater.NormalizeNetworkConfig(netCfg)
+
+	var noProxyEntries []string
+	seen := make(map[string]struct{})
+	addNoProxy := func(entry string) {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			return
+		}
+		key := strings.ToLower(trimmed)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		noProxyEntries = append(noProxyEntries, trimmed)
+	}
+
+	addNoProxy("127.0.0.1")
+	addNoProxy("localhost")
+	addNoProxy("::1")
+
+	if rawHub := strings.TrimSpace(hubURL); rawHub != "" {
+		if u, err := url.Parse(rawHub); err == nil && u.Host != "" {
+			if host := strings.TrimSpace(u.Hostname()); host != "" {
+				addNoProxy(strings.ToLower(host))
+			}
+		}
+	}
+
+	if norm.NoProxy != "" {
+		for _, item := range strings.Split(norm.NoProxy, ",") {
+			addNoProxy(item)
+		}
+	}
+
+	noProxy := strings.Join(noProxyEntries, ",")
+	proxyURL := norm.ProxyURL
+	return []string{
+		"HTTP_PROXY=" + proxyURL,
+		"http_proxy=" + proxyURL,
+		"HTTPS_PROXY=" + proxyURL,
+		"https_proxy=" + proxyURL,
+		"ALL_PROXY=" + proxyURL,
+		"all_proxy=" + proxyURL,
+		"NO_PROXY=" + noProxy,
+		"no_proxy=" + noProxy,
+	}
 }
 
 func DefaultAllowedRoots() []string {
@@ -390,6 +503,15 @@ func validateAndApplyDefaults(cfg *Config) error {
 	if cfg.ServiceName == "" {
 		cfg.ServiceName = DefaultServiceName
 	}
+	if err := updater.ValidateNetworkConfig(cfg.Network, false); err != nil {
+		return err
+	}
+	// Preserve empty Network.Mode so omitted YAML falls back to CLI/env defaults,
+	// while explicit mode: direct takes precedence over env/CLI defaults.
+	cfg.Network.Mode = updater.NetworkMode(strings.TrimSpace(string(cfg.Network.Mode)))
+	cfg.Network.ProxyURL = strings.TrimSpace(cfg.Network.ProxyURL)
+	cfg.Network.MirrorURL = strings.TrimRight(strings.TrimSpace(cfg.Network.MirrorURL), "/")
+	cfg.Network.NoProxy = strings.TrimSpace(cfg.Network.NoProxy)
 	return nil
 }
 

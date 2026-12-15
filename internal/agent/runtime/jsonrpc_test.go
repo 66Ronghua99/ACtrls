@@ -157,3 +157,61 @@ func TestJSONRPCConnCallServerRequestAndCrash(t *testing.T) {
 		t.Fatalf("expected stderr tail in crash error, got: %v", err)
 	}
 }
+
+func TestMergeEnvDeduplicatesAndPreservesCase(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		"HTTP_PROXY=http://old-proxy:1111",
+		"http_proxy=http://old-proxy:1111",
+		"NO_PROXY=old.local",
+		"HOME=/Users/test",
+	}
+	overrides := []string{
+		"INVALID_NO_EQUALS",
+		"=emptykey",
+		"ACTRL_SOCK=/tmp/control.sock",
+		"HTTP_PROXY=http://127.0.0.1:7890",
+		"http_proxy=http://127.0.0.1:7890",
+		"HTTPS_PROXY=http://127.0.0.1:7890",
+		"https_proxy=http://127.0.0.1:7890",
+		"ALL_PROXY=http://127.0.0.1:7890",
+		"all_proxy=http://127.0.0.1:7890",
+		"NO_PROXY=127.0.0.1,localhost,::1,hub.example.com",
+		"no_proxy=127.0.0.1,localhost,::1,hub.example.com",
+		"HTTP_PROXY=http://127.0.0.1:9999",
+	}
+	merged := mergeEnv(base, overrides)
+	counts := make(map[string]int, len(merged))
+	values := make(map[string]string, len(merged))
+	for _, kv := range merged {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			t.Fatalf("unexpected malformed entry %q", kv)
+		}
+		counts[k]++
+		values[k] = v
+	}
+	for k, n := range counts {
+		if n != 1 {
+			t.Fatalf("duplicate env key %q appeared %d times in %v", k, n, merged)
+		}
+	}
+	if values["PATH"] != "/usr/bin" || values["HOME"] != "/Users/test" {
+		t.Fatalf("base env lost: %v", values)
+	}
+	if values["HTTP_PROXY"] != "http://127.0.0.1:9999" {
+		t.Fatalf("HTTP_PROXY = %q, want latest override http://127.0.0.1:9999", values["HTTP_PROXY"])
+	}
+	if values["http_proxy"] != "http://127.0.0.1:7890" {
+		t.Fatalf("http_proxy = %q, want http://127.0.0.1:7890", values["http_proxy"])
+	}
+	if values["HTTPS_PROXY"] != "http://127.0.0.1:7890" || values["ALL_PROXY"] != "http://127.0.0.1:7890" {
+		t.Fatalf("unexpected HTTPS_PROXY/ALL_PROXY: %v", values)
+	}
+	if values["NO_PROXY"] != "127.0.0.1,localhost,::1,hub.example.com" || values["no_proxy"] != "127.0.0.1,localhost,::1,hub.example.com" {
+		t.Fatalf("unexpected NO_PROXY/no_proxy: %v", values)
+	}
+	if values["ACTRL_SOCK"] != "/tmp/control.sock" {
+		t.Fatalf("ACTRL_SOCK = %q, want /tmp/control.sock", values["ACTRL_SOCK"])
+	}
+}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/cory/actrls/internal/agent/config"
 	"github.com/cory/actrls/internal/protocol"
+	"github.com/cory/actrls/internal/updater"
 )
 
 func TestHelperACPServer(t *testing.T) {
@@ -30,6 +31,24 @@ func TestHelperACPServer(t *testing.T) {
 		if err == nil {
 			_, _ = f.WriteString(appDirFlag + "\n")
 			_ = f.Close()
+		}
+	}
+	if envLogFile := strings.TrimSpace(os.Getenv("ACP_ENV_LOG")); envLogFile != "" {
+		snapshot := map[string]string{
+			"HTTP_PROXY":  os.Getenv("HTTP_PROXY"),
+			"http_proxy":  os.Getenv("http_proxy"),
+			"HTTPS_PROXY": os.Getenv("HTTPS_PROXY"),
+			"https_proxy": os.Getenv("https_proxy"),
+			"ALL_PROXY":   os.Getenv("ALL_PROXY"),
+			"all_proxy":   os.Getenv("all_proxy"),
+			"NO_PROXY":    os.Getenv("NO_PROXY"),
+			"no_proxy":    os.Getenv("no_proxy"),
+		}
+		if b, err := json.Marshal(snapshot); err == nil {
+			if f, err := os.OpenFile(envLogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+				_, _ = f.Write(append(b, '\n'))
+				_ = f.Close()
+			}
 		}
 	}
 	flavor := os.Getenv("ACP_FLAVOR") // "agy" | "kimi" | "omp"
@@ -903,4 +922,92 @@ func TestACPDriverSuppressesTrailingUpdatesWhenInactiveOrCancelled(t *testing.T)
 		t.Fatalf("expected fresh turn delta delivered, got %+v", deltas)
 	}
 	mu.Unlock()
+}
+
+func TestACPDriverDynamicEnvProvider(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://stale-host-proxy:1111")
+	envLog := filepath.Join(t.TempDir(), "acp-env.jsonl")
+
+	var envMu sync.RWMutex
+	curNetCfg := updater.NetworkConfig{
+		Mode:            updater.NetworkModeProxy,
+		ProxyURL:        "http://127.0.0.1:7890",
+		NoProxy:         "corp.local",
+		ApplyToRuntimes: true,
+	}
+
+	drv := NewACPDriver(ACPDriverOptions{
+		AgentType:     "agy",
+		DefaultBinary: os.Args[0],
+		ACPArgs:       []string{"-test.run=^TestHelperACPServer$"},
+		ExtraEnv:      []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy", "ACP_ENV_LOG=" + envLog},
+		EnvProvider: func() []string {
+			envMu.RLock()
+			cfg := curNetCfg
+			envMu.RUnlock()
+			return config.BuildRuntimeProxyEnv(cfg, "https://hub.example.com:8443")
+		},
+		InitTimeout:    5 * time.Second,
+		RequestTimeout: 5 * time.Second,
+	})
+	defer drv.Shutdown(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	policy := config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true}
+
+	// First spawn receives initial dynamic proxy env.
+	snap1, err := drv.OpenSession(ctx, OpenSessionRequest{ProjectPath: t.TempDir(), CreateNew: true, Policy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession #1: %v", err)
+	}
+	if err := drv.CloseSession(ctx, snap1.SessionID); err != nil {
+		t.Fatalf("CloseSession #1: %v", err)
+	}
+	drv.EvictIdleProcess(ctx, 0)
+
+	// Dynamically update proxy config before spawning next process.
+	envMu.Lock()
+	curNetCfg = updater.NetworkConfig{
+		Mode:            updater.NetworkModeProxy,
+		ProxyURL:        "socks5://127.0.0.1:1080",
+		NoProxy:         "updated.local",
+		ApplyToRuntimes: true,
+	}
+	envMu.Unlock()
+
+	snap2, err := drv.OpenSession(ctx, OpenSessionRequest{ProjectPath: t.TempDir(), CreateNew: true, Policy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession #2: %v", err)
+	}
+	_ = drv.CloseSession(ctx, snap2.SessionID)
+
+	raw, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatalf("read env log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 spawned process env snapshots, got %d (%q)", len(lines), string(raw))
+	}
+	var first, second map[string]string
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("unmarshal snapshot #1: %v", err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatalf("unmarshal snapshot #2: %v", err)
+	}
+
+	if first["HTTP_PROXY"] != "http://127.0.0.1:7890" || first["HTTPS_PROXY"] != "http://127.0.0.1:7890" || first["ALL_PROXY"] != "http://127.0.0.1:7890" {
+		t.Fatalf("unexpected first proxy env: %+v", first)
+	}
+	if first["NO_PROXY"] != "127.0.0.1,localhost,::1,hub.example.com,corp.local" {
+		t.Fatalf("unexpected first NO_PROXY: %q", first["NO_PROXY"])
+	}
+	if second["HTTP_PROXY"] != "socks5://127.0.0.1:1080" || second["http_proxy"] != "socks5://127.0.0.1:1080" || second["ALL_PROXY"] != "socks5://127.0.0.1:1080" {
+		t.Fatalf("unexpected second proxy env: %+v", second)
+	}
+	if second["NO_PROXY"] != "127.0.0.1,localhost,::1,hub.example.com,updated.local" || second["no_proxy"] != second["NO_PROXY"] {
+		t.Fatalf("unexpected second NO_PROXY: %+v", second)
+	}
 }

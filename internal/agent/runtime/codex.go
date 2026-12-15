@@ -22,6 +22,7 @@ type CodexDriverOptions struct {
 	DefaultBinary  string
 	Args           []string // defaults to []string{"app-server", "--stdio"}
 	ExtraEnv       []string
+	EnvProvider    func() []string
 	InitTimeout    time.Duration
 	RequestTimeout time.Duration
 }
@@ -107,6 +108,19 @@ func NewCodexDriver(opts CodexDriverOptions) *CodexDriver {
 
 func (d *CodexDriver) AgentType() string { return "codex" }
 
+func (d *CodexDriver) spawnEnv() []string {
+	var extra []string
+	if len(d.opts.ExtraEnv) > 0 {
+		extra = append(extra, d.opts.ExtraEnv...)
+	}
+	if d.opts.EnvProvider != nil {
+		if dyn := d.opts.EnvProvider(); len(dyn) > 0 {
+			extra = append(extra, dyn...)
+		}
+	}
+	return extra
+}
+
 func (d *CodexDriver) resolveBinary(policy config.CLIPolicy) string {
 	if p := strings.TrimSpace(policy.BinaryPath); p != "" {
 		return p
@@ -157,7 +171,7 @@ func (d *CodexDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (
 	}
 	d.mu.Unlock()
 
-	conn, err := startJSONRPCProcess(d.baseCtx, bin, d.opts.Args, "", d.opts.ExtraEnv, rpcHandlers{
+	conn, err := startJSONRPCProcess(d.baseCtx, bin, d.opts.Args, "", d.spawnEnv(), rpcHandlers{
 		OnRequest:      d.handleServerRequest,
 		OnNotification: d.handleNotification,
 		OnExit:         d.handleConnExit,

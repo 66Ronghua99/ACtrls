@@ -29,6 +29,7 @@ import (
 	"github.com/cory/actrls/internal/hub/relay"
 	hubstore "github.com/cory/actrls/internal/hub/store"
 	"github.com/cory/actrls/internal/protocol"
+	"github.com/cory/actrls/internal/updater"
 	"github.com/cory/actrls/internal/version"
 )
 
@@ -2134,4 +2135,319 @@ func TestTunnelCompressionLargePayloadHeartbeatAndBackwardCompat(t *testing.T) {
 			t.Fatalf("TunnelClient.Run did not exit cleanly")
 		}
 	})
+}
+
+func TestTunnelSelfUpdateTimeoutAndHubHTTPClientProxyBypass(t *testing.T) {
+	if selfUpdateRPCTimeout != 6*time.Minute {
+		t.Fatalf("selfUpdateRPCTimeout = %s, want %s", selfUpdateRPCTimeout, 6*time.Minute)
+	}
+
+	tc := NewTunnelClient(&config.Config{HubURL: "https://hub.example.com", MachineID: "m-proxy-bypass"}, nil, nil, nil, nil, nil, nil)
+	hc := tc.hubHTTPClient()
+	if hc == nil {
+		t.Fatalf("hubHTTPClient() returned nil")
+	}
+	if hc != tc.hubHTTPClient() {
+		t.Fatalf("hubHTTPClient() should reuse the same client instance")
+	}
+	tr, ok := hc.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected *http.Transport, got %T", hc.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatalf("expected Hub transport Proxy == nil so local proxies never break the WSS tunnel")
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != 0x0303 { // tls.VersionTLS12
+		t.Fatalf("expected TLSClientConfig MinVersion TLS 1.2, got %+v", tr.TLSClientConfig)
+	}
+
+	// Prove hubHTTPClient ignores hostile HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env vars.
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")
+	t.Setenv("NO_PROXY", "")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("direct-ok"))
+	}))
+	defer srv.Close()
+
+	resp, err := hc.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("hubHTTPClient().Get(%s) failed despite Proxy:nil: %v", srv.URL, err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
+	}
+}
+
+func TestMachineNetworkConfigRPCsSecurityRedactionAndPersistence(t *testing.T) {
+	ctx := context.Background()
+	ownerPub, ownerPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, machinePriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	auditPath := filepath.Join(dir, "audit.jsonl")
+
+	const initialSecret = "super-secret-pass-42"
+	cfg := &config.Config{
+		HubURL:       "https://hub.example.com:8443",
+		MachineID:    "m-netcfg",
+		MachineName:  "net-box",
+		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+		Mode:         config.ModeControl,
+		AllowedRoots: []string{dir},
+		EnabledCLIs:  []string{"codex"},
+		Network: updater.NetworkConfig{
+			Mode:            updater.NetworkModeProxy,
+			ProxyURL:        "http://alice:" + initialSecret + "@127.0.0.1:7890",
+			NoProxy:         "corp.local",
+			ApplyToRuntimes: true,
+		},
+	}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save initial config: %v", err)
+	}
+	g, err := guard.New(cfg, auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var cfgMu sync.Mutex
+	persistedCfg := *cfg
+	upd := updater.New(updater.Options{
+		Role:          updater.RoleAgent,
+		NetworkConfig: cfg.Network,
+	})
+	netMgr := NewMachineNetworkManager(
+		cfg.HubURL,
+		cfg.Network,
+		"config",
+		func(next updater.NetworkConfig) error {
+			cfgMu.Lock()
+			defer cfgMu.Unlock()
+			c := persistedCfg
+			c.Network = next
+			if err := config.Save(cfgPath, &c); err != nil {
+				return err
+			}
+			persistedCfg = c
+			return nil
+		},
+		upd.SetNetworkConfig,
+	)
+
+	tc := NewTunnelClient(cfg, machinePriv, g, nil, nil, files.NewService(g, nil), nil)
+	tc.SetUpdater(upd)
+	tc.SetNetworkConfigHandlers(netMgr.View, netMgr.Update)
+
+	// 1. get_machine_network_config returns redacted proxy_url + has_proxy_credentials=true.
+	gotAny, rpcErr := tc.dispatch(ctx, protocol.ActionGetMachineNetworkConfig, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("get_machine_network_config failed: %+v", rpcErr)
+	}
+	gotView, ok := gotAny.(protocol.NetworkAccelConfigView)
+	if !ok {
+		t.Fatalf("expected NetworkAccelConfigView, got %T", gotAny)
+	}
+	if gotView.Mode != "proxy" || gotView.ProxyURL != "http://alice:***@127.0.0.1:7890" || !gotView.HasProxyCredentials || !gotView.ApplyToRuntimes || gotView.EffectiveSource != "config" {
+		t.Fatalf("unexpected initial NetworkAccelConfigView: %+v", gotView)
+	}
+	if strings.Contains(gotView.ProxyURL, initialSecret) {
+		t.Fatalf("plaintext proxy password leaked in get_machine_network_config: %q", gotView.ProxyURL)
+	}
+
+	// 2. Security negative tests: unsigned payload rejected.
+	rawUnsigned, _ := json.Marshal(protocol.SetMachineNetworkConfigPayload{Mode: "direct"})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionSetMachineNetworkConfig, rawUnsigned); rpcErr == nil {
+		t.Fatalf("expected unsigned set_machine_network_config to be rejected")
+	}
+
+	// 3. Forged signature -> ERR_INVALID_SIGNATURE.
+	forgedEnv := signUpdateEnvelope(t, otherPriv, cfg.MachineID, protocol.ActionSetMachineNetworkConfig, "n-forged", protocol.SetMachineNetworkConfigPayload{
+		Mode: "direct",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionSetMachineNetworkConfig, forgedEnv); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected ERR_INVALID_SIGNATURE, got %+v", rpcErr)
+	}
+
+	// 4. Preserve credentials when preserve_proxy_credentials=true and proxy_url is empty.
+	preserveEmptyEnv := signUpdateEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionSetMachineNetworkConfig, "n-preserve-empty", protocol.SetMachineNetworkConfigPayload{
+		Mode:                     "proxy",
+		ProxyURL:                 "",
+		PreserveProxyCredentials: true,
+		NoProxy:                  "corp.local, extra.internal",
+		ApplyToRuntimes:          true,
+	})
+	respAny, rpcErr := tc.dispatch(ctx, protocol.ActionSetMachineNetworkConfig, preserveEmptyEnv)
+	if rpcErr != nil {
+		t.Fatalf("preserve_proxy_credentials with empty proxy_url failed: %+v", rpcErr)
+	}
+	respView := respAny.(protocol.NetworkAccelConfigView)
+	if respView.ProxyURL != "http://alice:***@127.0.0.1:7890" || !respView.HasProxyCredentials || respView.NoProxy != "corp.local, extra.internal" {
+		t.Fatalf("unexpected preserved view: %+v", respView)
+	}
+	if upd.NetworkConfig().ProxyURL != "http://alice:"+initialSecret+"@127.0.0.1:7890" {
+		t.Fatalf("live updater lost preserved credentials: %+v", upd.NetworkConfig())
+	}
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload config.yaml: %v", err)
+	}
+	if reloaded.Network.ProxyURL != "http://alice:"+initialSecret+"@127.0.0.1:7890" || reloaded.Network.NoProxy != "corp.local, extra.internal" {
+		t.Fatalf("persisted config.yaml mismatch: %+v", reloaded.Network)
+	}
+
+	// 5. Replayed nonce -> ERR_REPLAY_NONCE.
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionSetMachineNetworkConfig, preserveEmptyEnv); rpcErr == nil || rpcErr.Code != protocol.ErrReplayNonce {
+		t.Fatalf("expected ERR_REPLAY_NONCE on replay, got %+v", rpcErr)
+	}
+
+	// 6. Preserve credentials when proxy_url matches the redacted display URL.
+	preserveRedactedEnv := signUpdateEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionSetMachineNetworkConfig, "n-preserve-redacted", protocol.SetMachineNetworkConfigPayload{
+		Mode:                     "proxy",
+		ProxyURL:                 "http://alice:***@127.0.0.1:7890",
+		PreserveProxyCredentials: true,
+		NoProxy:                  "corp.local",
+		ApplyToRuntimes:          false,
+	})
+	respAny, rpcErr = tc.dispatch(ctx, protocol.ActionSetMachineNetworkConfig, preserveRedactedEnv)
+	if rpcErr != nil {
+		t.Fatalf("preserve_proxy_credentials with redacted proxy_url failed: %+v", rpcErr)
+	}
+	if respView = respAny.(protocol.NetworkAccelConfigView); respView.ApplyToRuntimes || !respView.HasProxyCredentials {
+		t.Fatalf("unexpected view after redacted preserve: %+v", respView)
+	}
+	if upd.NetworkConfig().ProxyURL != "http://alice:"+initialSecret+"@127.0.0.1:7890" {
+		t.Fatalf("live updater should retain original credentials when redacted URL submitted: %+v", upd.NetworkConfig())
+	}
+	if env := netMgr.RuntimeProxyEnv(); env != nil {
+		t.Fatalf("expected nil runtime proxy env when apply_to_runtimes=false, got %v", env)
+	}
+
+	// 7. Set new proxy credentials and verify live updater + runtime env + config.yaml update.
+	const rotatedSecret = "rotated-secret-99"
+	rotateEnv := signUpdateEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionSetMachineNetworkConfig, "n-rotate", protocol.SetMachineNetworkConfigPayload{
+		Mode:            "proxy",
+		ProxyURL:        "socks5://bob:" + rotatedSecret + "@127.0.0.1:1080",
+		NoProxy:         "team.internal",
+		ApplyToRuntimes: true,
+	})
+	respAny, rpcErr = tc.dispatch(ctx, protocol.ActionSetMachineNetworkConfig, rotateEnv)
+	if rpcErr != nil {
+		t.Fatalf("set rotated proxy credentials failed: %+v", rpcErr)
+	}
+	respView = respAny.(protocol.NetworkAccelConfigView)
+	if respView.ProxyURL != "socks5://bob:***@127.0.0.1:1080" || !respView.HasProxyCredentials || respView.UpdatedAt == 0 {
+		t.Fatalf("unexpected rotated view: %+v", respView)
+	}
+	if upd.NetworkConfig().ProxyURL != "socks5://bob:"+rotatedSecret+"@127.0.0.1:1080" {
+		t.Fatalf("live updater not updated: %+v", upd.NetworkConfig())
+	}
+	rtEnv := netMgr.RuntimeProxyEnv()
+	if len(rtEnv) != 8 || !strings.Contains(strings.Join(rtEnv, "\n"), "ALL_PROXY=socks5://bob:"+rotatedSecret+"@127.0.0.1:1080") {
+		t.Fatalf("unexpected runtime proxy env: %v", rtEnv)
+	}
+
+	// 8. Readonly mode rejects set_machine_network_config -> ERR_MACHINE_READONLY.
+	if err := g.SetMode(config.ModeReadOnly); err != nil {
+		t.Fatal(err)
+	}
+	roEnv := signUpdateEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionSetMachineNetworkConfig, "n-readonly", protocol.SetMachineNetworkConfigPayload{
+		Mode: "direct",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionSetMachineNetworkConfig, roEnv); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+		t.Fatalf("expected ERR_MACHINE_READONLY in readonly mode, got %+v", rpcErr)
+	}
+	if err := g.SetMode(config.ModeControl); err != nil {
+		t.Fatal(err)
+	}
+
+	// 9. Switch to direct (clearing stored credentials), then preserve_proxy_credentials with empty proxy_url must be rejected.
+	directEnv := signUpdateEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionSetMachineNetworkConfig, "n-direct", protocol.SetMachineNetworkConfigPayload{
+		Mode: "direct",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionSetMachineNetworkConfig, directEnv); rpcErr != nil {
+		t.Fatalf("switch to direct failed: %+v", rpcErr)
+	}
+	if upd.NetworkConfig().Mode != updater.NetworkModeDirect || upd.NetworkConfig().ProxyURL != "" {
+		t.Fatalf("expected updater switched to direct without proxy, got %+v", upd.NetworkConfig())
+	}
+	preserveMissingEnv := signUpdateEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionSetMachineNetworkConfig, "n-preserve-missing", protocol.SetMachineNetworkConfigPayload{
+		Mode:                     "proxy",
+		ProxyURL:                 "",
+		PreserveProxyCredentials: true,
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionSetMachineNetworkConfig, preserveMissingEnv); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST when preserving non-existent credentials, got %+v", rpcErr)
+	}
+
+	// 10. Invalid proxy with credentials must fail cleanly without leaking secret to audit.jsonl.
+	const leakedCandidateSecret = "never-log-this-token-777"
+	badProxyEnv := signUpdateEnvelope(t, ownerPriv, cfg.MachineID, protocol.ActionSetMachineNetworkConfig, "n-bad-proxy", protocol.SetMachineNetworkConfigPayload{
+		Mode:     "proxy",
+		ProxyURL: "ftp://carol:" + leakedCandidateSecret + "@127.0.0.1:7890",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionSetMachineNetworkConfig, badProxyEnv); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for unsupported proxy scheme, got %+v", rpcErr)
+	} else if strings.Contains(rpcErr.Message, leakedCandidateSecret) {
+		t.Fatalf("RPC error leaked proxy secret: %q", rpcErr.Message)
+	}
+
+	// 11. Inspect audit.jsonl: credentials MUST NEVER appear in plaintext, and redacted ok/failed/rejected records exist.
+	auditRaw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit.jsonl: %v", err)
+	}
+	auditText := string(auditRaw)
+	for _, secret := range []string{initialSecret, rotatedSecret, leakedCandidateSecret} {
+		if strings.Contains(auditText, secret) {
+			t.Fatalf("audit.jsonl leaked plaintext proxy secret %q:\n%s", secret, auditText)
+		}
+	}
+	var sawRedactedOK, sawFailed, sawReadOnly, sawReplay bool
+	sc := bufio.NewScanner(bytes.NewReader(auditRaw))
+	for sc.Scan() {
+		var rec map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
+			t.Fatalf("corrupt audit JSONL: %v", err)
+		}
+		if rec["action"] != protocol.ActionSetMachineNetworkConfig {
+			continue
+		}
+		status, _ := rec["status"].(string)
+		detail, _ := rec["detail"].(string)
+		switch status {
+		case "ok":
+			if strings.Contains(detail, "socks5://bob:***@127.0.0.1:1080") {
+				sawRedactedOK = true
+			}
+		case "failed":
+			sawFailed = true
+		case "rejected":
+			if detail == "machine_readonly" {
+				sawReadOnly = true
+			}
+			if detail == "replay_nonce" {
+				sawReplay = true
+			}
+		}
+	}
+	if !sawRedactedOK || !sawFailed || !sawReadOnly || !sawReplay {
+		t.Fatalf("missing expected network config audit entries: redactedOK=%v failed=%v readonly=%v replay=%v\n%s",
+			sawRedactedOK, sawFailed, sawReadOnly, sawReplay, auditText)
+	}
 }

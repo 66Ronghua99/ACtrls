@@ -113,7 +113,7 @@ func startJSONRPCProcess(
 		cmd.Dir = dir
 	}
 	if len(env) > 0 {
-		cmd.Env = append(os.Environ(), env...)
+		cmd.Env = mergeEnv(os.Environ(), env)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
@@ -170,6 +170,33 @@ func startJSONRPCProcess(
 	}()
 
 	return c, nil
+}
+
+// mergeEnv merges override KEY=VALUE entries onto base, replacing any existing
+// entries with the exact same key so child processes never receive duplicate
+// environment variable keys (while keeping distinct-case keys like HTTP_PROXY
+// and http_proxy intact).
+func mergeEnv(base, overrides []string) []string {
+	result := make([]string, 0, len(base)+len(overrides))
+	indexByKey := make(map[string]int, len(base)+len(overrides))
+	apply := func(entries []string) {
+		for _, kv := range entries {
+			idx := strings.IndexByte(kv, '=')
+			if idx <= 0 {
+				continue
+			}
+			key := kv[:idx]
+			if pos, exists := indexByKey[key]; exists {
+				result[pos] = kv
+			} else {
+				indexByKey[key] = len(result)
+				result = append(result, kv)
+			}
+		}
+	}
+	apply(base)
+	apply(overrides)
+	return result
 }
 
 func (c *jsonrpcConn) Done() <-chan struct{} {

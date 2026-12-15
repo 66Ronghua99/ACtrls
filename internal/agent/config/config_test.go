@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/cory/actrls/internal/crypto"
+	"github.com/cory/actrls/internal/updater"
 )
 
 func TestEnrollVerifiesPinnedOwnerFingerprintAndPermissions(t *testing.T) {
@@ -554,5 +555,211 @@ func TestSelfUpdateConfigDefaultsAndCustomOverrides(t *testing.T) {
 	}
 	if reloaded.UpdateRepo != "example/custom-actrls" || reloaded.ServiceLabel != "com.example.actrls.agent" || reloaded.ServiceName != "custom-actrls-agent" {
 		t.Fatalf("unexpected custom update config: repo=%q label=%q service=%q", reloaded.UpdateRepo, reloaded.ServiceLabel, reloaded.ServiceName)
+	}
+}
+
+func TestNetworkConfigYAMLRoundTripAndValidation(t *testing.T) {
+	// 1. Omitted Network preserves empty Mode on Save/Load so fallback still works.
+	cfgPath := filepath.Join(t.TempDir(), "unset.yaml")
+	if err := Save(cfgPath, &Config{
+		HubURL:    "https://hub.example.com",
+		MachineID: "m_net_unset",
+	}); err != nil {
+		t.Fatalf("Save unset network config: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load unset network config: %v", err)
+	}
+	if loaded.Network.Mode != "" {
+		t.Fatalf("expected omitted Network.Mode to stay empty, got %q", loaded.Network.Mode)
+	}
+
+	// 2. Explicit proxy config round-trips cleanly.
+	proxyCfg := updater.NetworkConfig{
+		Mode:            updater.NetworkModeProxy,
+		ProxyURL:        "http://alice:s3cr3t@127.0.0.1:7890",
+		NoProxy:         "corp.local, .internal",
+		ApplyToRuntimes: true,
+	}
+	loaded.Network = proxyCfg
+	if err := Save(cfgPath, loaded); err != nil {
+		t.Fatalf("Save proxy network config: %v", err)
+	}
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load proxy network config: %v", err)
+	}
+	if reloaded.Network != proxyCfg {
+		t.Fatalf("proxy NetworkConfig round-trip mismatch: got %+v, want %+v", reloaded.Network, proxyCfg)
+	}
+
+	// 3. Explicit mirror config trims trailing slash and round-trips.
+	reloaded.Network = updater.NetworkConfig{
+		Mode:      updater.NetworkModeMirror,
+		MirrorURL: "https://mirror.example.com/gh/",
+	}
+	if err := Save(cfgPath, reloaded); err != nil {
+		t.Fatalf("Save mirror network config: %v", err)
+	}
+	mirrorLoaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load mirror network config: %v", err)
+	}
+	if mirrorLoaded.Network.Mode != updater.NetworkModeMirror || mirrorLoaded.Network.MirrorURL != "https://mirror.example.com/gh" {
+		t.Fatalf("unexpected mirror NetworkConfig: %+v", mirrorLoaded.Network)
+	}
+
+	// 4. Explicit direct mode persists as "direct".
+	mirrorLoaded.Network = updater.NetworkConfig{Mode: updater.NetworkModeDirect}
+	if err := Save(cfgPath, mirrorLoaded); err != nil {
+		t.Fatalf("Save explicit direct network config: %v", err)
+	}
+	directLoaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load explicit direct network config: %v", err)
+	}
+	if directLoaded.Network.Mode != updater.NetworkModeDirect {
+		t.Fatalf("expected explicit direct mode to persist, got %q", directLoaded.Network.Mode)
+	}
+
+	// 5. Invalid NetworkConfig values must be rejected by Save and Load.
+	badConfigs := []updater.NetworkConfig{
+		{Mode: "bogus"},
+		{Mode: updater.NetworkModeProxy, ProxyURL: ""},
+		{Mode: updater.NetworkModeProxy, ProxyURL: "ftp://127.0.0.1:7890"},
+		{Mode: updater.NetworkModeProxy, ProxyURL: "http://127.0.0.1:7890?bad=1"},
+		{Mode: updater.NetworkModeMirror, MirrorURL: ""},
+		{Mode: updater.NetworkModeMirror, MirrorURL: "http://mirror.example.com"},
+		{Mode: updater.NetworkModeMirror, MirrorURL: "https://127.0.0.1/mirror"},
+		{Mode: updater.NetworkModeDirect, NoProxy: "foo\nbar"},
+	}
+	for i, bad := range badConfigs {
+		err := Save(filepath.Join(t.TempDir(), "bad.yaml"), &Config{
+			HubURL:    "https://hub.example.com",
+			MachineID: "m_bad",
+			Network:   bad,
+		})
+		if err == nil {
+			t.Fatalf("case %d: expected Save to reject invalid network config %+v", i, bad)
+		}
+	}
+
+	badYAMLPath := filepath.Join(t.TempDir(), "bad_load.yaml")
+	if err := os.WriteFile(badYAMLPath, []byte("hub_url: https://hub.example.com\nmachine_id: m_bad\nnetwork:\n  mode: mirror\n  mirror_url: http://insecure.example.com\n"), 0o600); err != nil {
+		t.Fatalf("write bad yaml: %v", err)
+	}
+	if _, err := Load(badYAMLPath); err == nil {
+		t.Fatalf("expected Load to reject invalid network config in YAML")
+	}
+}
+
+func TestEffectiveNetworkConfigPrecedence(t *testing.T) {
+	t.Setenv("ACTRLS_UPDATE_MODE", "")
+	t.Setenv("ACTRLS_UPDATE_PROXY", "")
+	t.Setenv("ACTRLS_UPDATE_MIRROR", "")
+	t.Setenv("ACTRLS_NO_PROXY", "")
+
+	// 1. Default when nothing is set.
+	cfg := &Config{HubURL: "https://hub.example.com"}
+	got, src := cfg.EffectiveNetworkConfig(nil)
+	if src != "default" || got.Mode != updater.NetworkModeDirect {
+		t.Fatalf("expected default direct, got (%+v, %q)", got, src)
+	}
+
+	// 2. Env overrides default.
+	t.Setenv("ACTRLS_UPDATE_MODE", "mirror")
+	t.Setenv("ACTRLS_UPDATE_MIRROR", "https://env-mirror.example.com/")
+	t.Setenv("ACTRLS_NO_PROXY", "env.local")
+	got, src = cfg.EffectiveNetworkConfig(nil)
+	if src != "env" || got.Mode != updater.NetworkModeMirror || got.MirrorURL != "https://env-mirror.example.com" || got.NoProxy != "env.local" {
+		t.Fatalf("expected env mirror config, got (%+v, %q)", got, src)
+	}
+
+	// 3. Flag overrides env.
+	cliFlag := &updater.NetworkConfig{
+		Mode:     updater.NetworkModeProxy,
+		ProxyURL: "socks5://127.0.0.1:1080",
+		NoProxy:  "flag.local",
+	}
+	got, src = cfg.EffectiveNetworkConfig(cliFlag)
+	if src != "flag" || got.Mode != updater.NetworkModeProxy || got.ProxyURL != "socks5://127.0.0.1:1080" || got.NoProxy != "flag.local" {
+		t.Fatalf("expected flag proxy config, got (%+v, %q)", got, src)
+	}
+
+	// 4. Persisted config (including explicit mode: direct) overrides flag and env.
+	cfg.Network = updater.NetworkConfig{Mode: updater.NetworkModeDirect}
+	got, src = cfg.EffectiveNetworkConfig(cliFlag)
+	if src != "config" || got.Mode != updater.NetworkModeDirect {
+		t.Fatalf("expected explicit config direct to beat flag/env, got (%+v, %q)", got, src)
+	}
+
+	// 5. Env proxy without explicit mode infers proxy mode.
+	t.Setenv("ACTRLS_UPDATE_MODE", "")
+	t.Setenv("ACTRLS_UPDATE_MIRROR", "")
+	t.Setenv("ACTRLS_UPDATE_PROXY", "http://127.0.0.1:7890")
+	unsetCfg := &Config{HubURL: "https://hub.example.com"}
+	got, src = unsetCfg.EffectiveNetworkConfig(nil)
+	if src != "env" || got.Mode != updater.NetworkModeProxy || got.ProxyURL != "http://127.0.0.1:7890" {
+		t.Fatalf("expected env inferred proxy mode, got (%+v, %q)", got, src)
+	}
+}
+
+func TestBuildRuntimeProxyEnv(t *testing.T) {
+	// Disabled when ApplyToRuntimes is false.
+	if env := BuildRuntimeProxyEnv(updater.NetworkConfig{
+		Mode:            updater.NetworkModeProxy,
+		ProxyURL:        "http://127.0.0.1:7890",
+		ApplyToRuntimes: false,
+	}, "https://hub.example.com:8443"); env != nil {
+		t.Fatalf("expected nil when apply_to_runtimes=false, got %v", env)
+	}
+
+	// Disabled when mode != proxy.
+	for _, mode := range []updater.NetworkMode{"", updater.NetworkModeDirect, updater.NetworkModeMirror} {
+		if env := BuildRuntimeProxyEnv(updater.NetworkConfig{
+			Mode:            mode,
+			ProxyURL:        "http://127.0.0.1:7890",
+			MirrorURL:       "https://mirror.example.com",
+			ApplyToRuntimes: true,
+		}, "https://hub.example.com"); env != nil {
+			t.Fatalf("expected nil for mode=%q, got %v", mode, env)
+		}
+	}
+
+	// Disabled when ProxyURL is empty.
+	if env := BuildRuntimeProxyEnv(updater.NetworkConfig{
+		Mode:            updater.NetworkModeProxy,
+		ApplyToRuntimes: true,
+	}, "https://hub.example.com"); env != nil {
+		t.Fatalf("expected nil when proxy_url is empty, got %v", env)
+	}
+
+	// Enabled: includes loopback, hub host, deduplicated trimmed NoProxy, both cases.
+	env := BuildRuntimeProxyEnv(updater.NetworkConfig{
+		Mode:            updater.NetworkModeProxy,
+		ProxyURL:        "http://127.0.0.1:7890",
+		NoProxy:         " LOCALHOST , .corp.local , HUB.EXAMPLE.COM , 10.0.0.0/8 , ",
+		ApplyToRuntimes: true,
+	}, "https://HUB.example.com:8443/path")
+	if len(env) != 8 {
+		t.Fatalf("expected 8 proxy env vars, got %d: %v", len(env), env)
+	}
+	kv := make(map[string]string, len(env))
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			t.Fatalf("malformed env entry %q", entry)
+		}
+		kv[k] = v
+	}
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+		if kv[k] != "http://127.0.0.1:7890" {
+			t.Fatalf("%s = %q, want http://127.0.0.1:7890", k, kv[k])
+		}
+	}
+	wantNoProxy := "127.0.0.1,localhost,::1,hub.example.com,.corp.local,10.0.0.0/8"
+	if kv["NO_PROXY"] != wantNoProxy || kv["no_proxy"] != wantNoProxy {
+		t.Fatalf("NO_PROXY=%q no_proxy=%q, want %q", kv["NO_PROXY"], kv["no_proxy"], wantNoProxy)
 	}
 }

@@ -216,6 +216,10 @@ func runMode(args []string) {
 func runServe(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	dir := fs.String("config-dir", config.DefaultConfigDir(), "Config directory")
+	updateMode := fs.String("update-mode", "", "Update network acceleration mode (direct|proxy|mirror; env ACTRLS_UPDATE_MODE)")
+	updateProxy := fs.String("update-proxy", "", "Proxy URL for updates (http|https|socks5|socks5h; env ACTRLS_UPDATE_PROXY)")
+	updateMirror := fs.String("update-mirror", "", "HTTPS mirror base URL for GitHub releases (env ACTRLS_UPDATE_MIRROR)")
+	noProxy := fs.String("no-proxy", "", "Comma-separated NO_PROXY hosts (env ACTRLS_NO_PROXY)")
 	if err := fs.Parse(args); err != nil {
 		log.Fatalf("parse flags: %v", err)
 	}
@@ -224,6 +228,32 @@ func runServe(args []string) {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
+	}
+	var cliNetOverride *updater.NetworkConfig
+	if strings.TrimSpace(*updateMode) != "" ||
+		strings.TrimSpace(*updateProxy) != "" ||
+		strings.TrimSpace(*updateMirror) != "" ||
+		strings.TrimSpace(*noProxy) != "" {
+		cliNetOverride = &updater.NetworkConfig{
+			Mode:      updater.NetworkMode(*updateMode),
+			ProxyURL:  *updateProxy,
+			MirrorURL: *updateMirror,
+			NoProxy:   *noProxy,
+		}
+		effMode := updater.NetworkMode(strings.TrimSpace(string(cliNetOverride.Mode)))
+		if effMode == updater.NetworkModeProxy && strings.TrimSpace(cliNetOverride.ProxyURL) == "" {
+			cliNetOverride.ProxyURL = os.Getenv("ACTRLS_UPDATE_PROXY")
+		}
+		if effMode == updater.NetworkModeMirror && strings.TrimSpace(cliNetOverride.MirrorURL) == "" {
+			cliNetOverride.MirrorURL = os.Getenv("ACTRLS_UPDATE_MIRROR")
+		}
+		if strings.TrimSpace(cliNetOverride.NoProxy) == "" {
+			cliNetOverride.NoProxy = os.Getenv("ACTRLS_NO_PROXY")
+		}
+	}
+	effectiveNetCfg, netSource := cfg.EffectiveNetworkConfig(cliNetOverride)
+	if err := updater.ValidateNetworkConfig(effectiveNetCfg, false); err != nil {
+		log.Fatalf("invalid network config (%s): %v", netSource, err)
 	}
 	_, priv, err := config.LoadMachineKey(filepath.Join(*dir, "machine.key"))
 	if err != nil {
@@ -246,6 +276,31 @@ func runServe(args []string) {
 		persistedCfg = next
 		return nil
 	})
+	upd := updater.New(updater.Options{
+		Role:          updater.RoleAgent,
+		Repo:          cfg.UpdateRepo,
+		ServiceLabel:  cfg.ServiceLabel,
+		ServiceName:   cfg.ServiceName,
+		LogPath:       filepath.Join(*dir, "logs", "self-update.log"),
+		NetworkConfig: effectiveNetCfg,
+	})
+	netMgr := client.NewMachineNetworkManager(
+		cfg.HubURL,
+		effectiveNetCfg,
+		netSource,
+		func(nextNet updater.NetworkConfig) error {
+			cfgMu.Lock()
+			defer cfgMu.Unlock()
+			next := persistedCfg
+			next.Network = nextNet
+			if err := config.Save(cfgPath, &next); err != nil {
+				return err
+			}
+			persistedCfg = next
+			return nil
+		},
+		upd.SetNetworkConfig,
+	)
 	st, err := store.Open(filepath.Join(*dir, "state.db"))
 	if err != nil {
 		log.Fatalf("open state db: %v", err)
@@ -272,10 +327,10 @@ func runServe(args []string) {
 	runSockPath := filepath.Join(*dir, "run", "run.sock")
 	driverExtraEnv := []string{"ACTRL_SOCK=" + sockPath}
 	rtDrivers := []runtime.Driver{
-		runtime.NewCodexDriver(runtime.CodexDriverOptions{DefaultBinary: "codex", ExtraEnv: driverExtraEnv}),
-		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy", ExtraEnv: driverExtraEnv}),
-		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp", ExtraEnv: driverExtraEnv}),
-		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi", ExtraEnv: driverExtraEnv}),
+		runtime.NewCodexDriver(runtime.CodexDriverOptions{DefaultBinary: "codex", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
 	}
 	rtMgr := runtime.NewManager(cfg, st, rtDrivers, runtime.ManagerCallbacks{
 		OnSessionUpdated: func(evCtx context.Context, agentType, sessionID string) {
@@ -327,13 +382,8 @@ func runServe(args []string) {
 	tc.SetSkillsManager(skillsmgr.NewManager(cfg, skillsmgr.Options{
 		ManagedDir: filepath.Join(*dir, "skills"),
 	}))
-	tc.SetUpdater(updater.New(updater.Options{
-		Role:         updater.RoleAgent,
-		Repo:         cfg.UpdateRepo,
-		ServiceLabel: cfg.ServiceLabel,
-		ServiceName:  cfg.ServiceName,
-		LogPath:      filepath.Join(*dir, "logs", "self-update.log"),
-	}))
+	tc.SetUpdater(upd)
+	tc.SetNetworkConfigHandlers(netMgr.View, netMgr.Update)
 	udsSrv := taskhub.NewUDSServer(sockPath, thMgr)
 	runUdsSrv := taskhub.NewRunUDSServer(runSockPath, thMgr)
 

@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +37,7 @@ const (
 	handshakeTimeout     = 10 * time.Second
 	writeTimeout         = 20 * time.Second
 	rpcTimeout           = 25 * time.Second
-	selfUpdateRPCTimeout = 120 * time.Second
+	selfUpdateRPCTimeout = 6 * time.Minute
 	pingInterval         = 25 * time.Second
 	pingTimeout          = 20 * time.Second
 	rpcDrainTimeout      = 100 * time.Millisecond
@@ -71,6 +75,211 @@ type SessionProvider interface {
 type SelfUpdater interface {
 	Eligible() (bool, string)
 	Apply(ctx context.Context, params updater.ApplyParams) (*updater.Result, error)
+}
+
+// NetworkConfigGetter returns the redacted machine network acceleration view.
+type NetworkConfigGetter func() protocol.NetworkAccelConfigView
+
+// NetworkConfigSetter validates, persists, hot-applies, and returns the redacted network view.
+type NetworkConfigSetter func(req protocol.SetMachineNetworkConfigPayload) (protocol.NetworkAccelConfigView, *protocol.RPCError)
+
+// MachineNetworkManager holds the live machine network acceleration config and
+// coordinates credential preservation, validation, atomic persistence, updater
+// hot-reload, and runtime proxy env generation.
+type MachineNetworkManager struct {
+	mu        sync.RWMutex
+	hubURL    string
+	cfg       updater.NetworkConfig
+	source    string
+	updatedAt int64
+	persist   func(updater.NetworkConfig) error
+	onApply   func(updater.NetworkConfig) error
+}
+
+// NewMachineNetworkManager constructs a thread-safe machine network config manager.
+func NewMachineNetworkManager(
+	hubURL string,
+	initial updater.NetworkConfig,
+	source string,
+	persist func(updater.NetworkConfig) error,
+	onApply func(updater.NetworkConfig) error,
+) *MachineNetworkManager {
+	norm := updater.NormalizeNetworkConfig(initial)
+	src := strings.TrimSpace(source)
+	if src == "" {
+		src = "default"
+	}
+	return &MachineNetworkManager{
+		hubURL:  strings.TrimSpace(hubURL),
+		cfg:     norm,
+		source:  src,
+		persist: persist,
+		onApply: onApply,
+	}
+}
+
+// View returns a safe, credential-redacted snapshot of the current network config.
+func (m *MachineNetworkManager) View() protocol.NetworkAccelConfigView {
+	m.mu.RLock()
+	cfg := m.cfg
+	source := m.source
+	updatedAt := m.updatedAt
+	m.mu.RUnlock()
+	return buildNetworkConfigView(cfg, source, updatedAt)
+}
+
+// RuntimeProxyEnv returns proxy environment variables for newly spawned CLI runtimes.
+func (m *MachineNetworkManager) RuntimeProxyEnv() []string {
+	m.mu.RLock()
+	cfg := m.cfg
+	hubURL := m.hubURL
+	m.mu.RUnlock()
+	return config.BuildRuntimeProxyEnv(cfg, hubURL)
+}
+
+// Current returns the normalized live NetworkConfig.
+func (m *MachineNetworkManager) Current() updater.NetworkConfig {
+	m.mu.RLock()
+	cfg := m.cfg
+	m.mu.RUnlock()
+	return cfg
+}
+
+// Update validates, resolves PreserveProxyCredentials, persists, and hot-applies a new config.
+func (m *MachineNetworkManager) Update(req protocol.SetMachineNetworkConfigPayload) (protocol.NetworkAccelConfigView, *protocol.RPCError) {
+	if strings.ContainsAny(req.Mode, "\r\n\x00") ||
+		strings.ContainsAny(req.ProxyURL, "\r\n\x00") ||
+		strings.ContainsAny(req.MirrorURL, "\r\n\x00") ||
+		strings.ContainsAny(req.NoProxy, "\r\n\x00") {
+		return protocol.NetworkAccelConfigView{}, &protocol.RPCError{
+			Code:    protocol.ErrBadRequest,
+			Message: "network config fields must not contain control characters",
+		}
+	}
+
+	mode := updater.NetworkMode(strings.TrimSpace(req.Mode))
+	switch mode {
+	case updater.NetworkModeDirect, updater.NetworkModeProxy, updater.NetworkModeMirror:
+	default:
+		return protocol.NetworkAccelConfigView{}, &protocol.RPCError{
+			Code:    protocol.ErrBadRequest,
+			Message: fmt.Sprintf("invalid network mode %q (must be direct, proxy, or mirror)", req.Mode),
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	existingProxy := strings.TrimSpace(m.cfg.ProxyURL)
+	existingMasked, existingHasCreds := updater.RedactProxyURL(existingProxy)
+	submittedProxy := strings.TrimSpace(req.ProxyURL)
+
+	resolvedProxy := req.ProxyURL
+	if req.PreserveProxyCredentials {
+		switch {
+		case submittedProxy == "":
+			if !existingHasCreds || existingProxy == "" {
+				return protocol.NetworkAccelConfigView{}, &protocol.RPCError{
+					Code:    protocol.ErrBadRequest,
+					Message: "cannot preserve proxy credentials: no existing proxy credentials stored",
+				}
+			}
+			resolvedProxy = existingProxy
+		case existingProxy != "" && submittedProxy == existingMasked:
+			resolvedProxy = existingProxy
+		}
+	}
+
+	candidate := updater.NetworkConfig{
+		Mode:            updater.NetworkMode(req.Mode),
+		ProxyURL:        resolvedProxy,
+		MirrorURL:       req.MirrorURL,
+		NoProxy:         req.NoProxy,
+		ApplyToRuntimes: req.ApplyToRuntimes,
+	}
+	if err := updater.ValidateNetworkConfig(candidate, false); err != nil {
+		return protocol.NetworkAccelConfigView{}, &protocol.RPCError{
+			Code:    protocol.ErrBadRequest,
+			Message: redactSecretFromText(err.Error(), resolvedProxy),
+		}
+	}
+	nextCfg := updater.NormalizeNetworkConfig(candidate)
+
+	if m.persist != nil {
+		if err := m.persist(nextCfg); err != nil {
+			return protocol.NetworkAccelConfigView{}, &protocol.RPCError{
+				Code:    protocol.ErrInternal,
+				Message: redactSecretFromText(fmt.Sprintf("persist network config: %v", err), resolvedProxy),
+			}
+		}
+	}
+	if m.onApply != nil {
+		if err := m.onApply(nextCfg); err != nil {
+			if m.persist != nil && m.source == "config" {
+				_ = m.persist(m.cfg)
+			}
+			return protocol.NetworkAccelConfigView{}, &protocol.RPCError{
+				Code:    protocol.ErrInternal,
+				Message: redactSecretFromText(fmt.Sprintf("apply network config: %v", err), resolvedProxy),
+			}
+		}
+	}
+
+	m.cfg = nextCfg
+	m.source = "config"
+	m.updatedAt = time.Now().Unix()
+	return buildNetworkConfigView(m.cfg, m.source, m.updatedAt), nil
+}
+
+func buildNetworkConfigView(cfg updater.NetworkConfig, source string, updatedAt int64) protocol.NetworkAccelConfigView {
+	norm := updater.NormalizeNetworkConfig(cfg)
+	maskedProxy, hasCreds := updater.RedactProxyURL(norm.ProxyURL)
+	return protocol.NetworkAccelConfigView{
+		Mode:                string(norm.Mode),
+		ProxyURL:            maskedProxy,
+		HasProxyCredentials: hasCreds,
+		MirrorURL:           norm.MirrorURL,
+		NoProxy:             norm.NoProxy,
+		ApplyToRuntimes:     norm.ApplyToRuntimes,
+		EffectiveSource:     source,
+		UpdatedAt:           updatedAt,
+	}
+}
+
+func redactSecretFromText(msg, rawProxy string) string {
+	trimmed := strings.TrimSpace(rawProxy)
+	if trimmed == "" || msg == "" {
+		return msg
+	}
+	masked, hasCreds := updater.RedactProxyURL(trimmed)
+	if !hasCreds {
+		return msg
+	}
+	out := strings.ReplaceAll(msg, trimmed, masked)
+	if u, err := url.Parse(trimmed); err == nil && u.User != nil {
+		out = strings.ReplaceAll(out, u.String(), masked)
+		if pass, ok := u.User.Password(); ok && pass != "" {
+			out = strings.ReplaceAll(out, pass, "***")
+		}
+	}
+	return out
+}
+
+func formatNetworkAuditDetail(mode, maskedProxy, mirrorURL string, applyToRuntimes bool, errMsg string) string {
+	parts := []string{
+		"mode=" + strings.TrimSpace(mode),
+		fmt.Sprintf("apply_to_runtimes=%t", applyToRuntimes),
+	}
+	if p := strings.TrimSpace(maskedProxy); p != "" {
+		parts = append(parts, "proxy="+p)
+	}
+	if m := strings.TrimSpace(mirrorURL); m != "" {
+		parts = append(parts, "mirror="+m)
+	}
+	if e := strings.TrimSpace(errMsg); e != "" {
+		parts = append(parts, "err="+e)
+	}
+	return strings.Join(parts, " ")
 }
 
 type stateChangeNotifier interface {
@@ -145,6 +354,11 @@ type TunnelClient struct {
 	tasks    *taskhub.Manager
 	skills   *skillsmgr.Manager
 	updater  SelfUpdater
+	netGet   NetworkConfigGetter
+	netSet   NetworkConfigSetter
+
+	hubClientOnce sync.Once
+	hubClient     *http.Client
 
 	mu     sync.Mutex
 	active *activeConn
@@ -280,6 +494,53 @@ func (tc *TunnelClient) selfUpdater() SelfUpdater {
 	return upd
 }
 
+// SetNetworkConfigHandlers binds or replaces the machine network acceleration
+// config read/write callbacks safely at runtime.
+func (tc *TunnelClient) SetNetworkConfigHandlers(get NetworkConfigGetter, set NetworkConfigSetter) {
+	tc.spMu.Lock()
+	tc.netGet = get
+	tc.netSet = set
+	tc.spMu.Unlock()
+}
+
+func (tc *TunnelClient) networkConfigGetter() NetworkConfigGetter {
+	tc.spMu.RLock()
+	get := tc.netGet
+	tc.spMu.RUnlock()
+	return get
+}
+
+func (tc *TunnelClient) networkConfigSetter() NetworkConfigSetter {
+	tc.spMu.RLock()
+	set := tc.netSet
+	tc.spMu.RUnlock()
+	return set
+}
+
+// hubHTTPClient returns a dedicated HTTP client for dialing the outbound Hub WSS
+// tunnel with Proxy explicitly disabled so local proxy settings never break
+// connectivity to the Hub.
+func (tc *TunnelClient) hubHTTPClient() *http.Client {
+	tc.hubClientOnce.Do(func() {
+		tc.hubClient = &http.Client{
+			Transport: &http.Transport{
+				Proxy: nil,
+				DialContext: (&net.Dialer{
+					Timeout:   dialTimeout,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				TLSHandshakeTimeout:   15 * time.Second,
+				ResponseHeaderTimeout: 15 * time.Second,
+				IdleConnTimeout:       30 * time.Second,
+				TLSClientConfig: &tls.Config{
+					MinVersion: tls.VersionTLS12,
+				},
+			},
+		}
+	})
+	return tc.hubClient
+}
+
 func toRPCError(err error) *protocol.RPCError {
 	if err == nil {
 		return nil
@@ -398,6 +659,7 @@ func (tc *TunnelClient) writeFrameTo(ctx context.Context, ac *activeConn, f prot
 func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
 	conn, _, err := websocket.Dial(dialCtx, tc.wsURL(), &websocket.DialOptions{
+		HTTPClient:      tc.hubHTTPClient(),
 		CompressionMode: websocket.CompressionNoContextTakeover,
 	})
 	dialCancel()
@@ -1033,6 +1295,13 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 		}
 		return resp, nil
 
+	case protocol.ActionGetMachineNetworkConfig:
+		get := tc.networkConfigGetter()
+		if get == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "network config not configured"}
+		}
+		return get(), nil
+
 	default:
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "unknown action: " + action}
 	}
@@ -1644,6 +1913,37 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 			PreviousVersion: res.PreviousVersion,
 			TargetVersion:   res.TargetVersion,
 		}, nil
+
+	case protocol.ActionSetMachineNetworkConfig:
+		set := tc.networkConfigSetter()
+		if set == nil {
+			tc.guard.RecordAudit(protocol.ActionSetMachineNetworkConfig, "rejected", "network_config_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "network config not configured"}
+		}
+		var req protocol.SetMachineNetworkConfigPayload
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(protocol.ActionSetMachineNetworkConfig, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid set_machine_network_config payload"}
+		}
+		view, rpcErr := set(req)
+		if rpcErr != nil {
+			maskedProxy, _ := updater.RedactProxyURL(req.ProxyURL)
+			safeErr := redactSecretFromText(rpcErr.Message, req.ProxyURL)
+			safeRPCErr := &protocol.RPCError{Code: rpcErr.Code, Message: safeErr}
+			tc.guard.RecordAudit(
+				protocol.ActionSetMachineNetworkConfig,
+				"failed",
+				formatNetworkAuditDetail(req.Mode, maskedProxy, req.MirrorURL, req.ApplyToRuntimes, safeErr),
+			)
+			return nil, safeRPCErr
+		}
+		maskedProxy, _ := updater.RedactProxyURL(view.ProxyURL)
+		tc.guard.RecordAudit(
+			protocol.ActionSetMachineNetworkConfig,
+			"ok",
+			formatNetworkAuditDetail(view.Mode, maskedProxy, view.MirrorURL, view.ApplyToRuntimes, ""),
+		)
+		return view, nil
 
 	default:
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "unsupported write action"}
