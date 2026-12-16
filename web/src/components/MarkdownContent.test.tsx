@@ -33,6 +33,41 @@ describe("MarkdownContent", () => {
     expect(html).toContain("<table");
   });
 
+  it("renders mermaid fenced blocks with diagram toolbar and raw fallback without affecting other code blocks", () => {
+    const md = [
+      "```mermaid",
+      "graph TD",
+      "  A --> B",
+      "```",
+      "",
+      "```ts",
+      "const x = 1;",
+      "```",
+      "",
+      "Inline `mermaid` stays inline.",
+    ].join("\n");
+
+    const html = renderToStaticMarkup(
+      React.createElement(MarkdownContent, {
+        markdown: md,
+        projectPath: "/tmp/proj",
+        isStreaming: true,
+        onOpenFileLink: () => {},
+      })
+    );
+
+    expect(html).toContain(">mermaid</span>");
+    expect(html).toContain('aria-pressed="true"');
+    expect(html).toContain("Diagram");
+    expect(html).toContain("Source");
+    expect(html).toContain("Copy");
+    expect(html).toContain("Expand");
+    expect(html).toContain("overflow-x-auto overscroll-x-contain");
+    expect(html).toContain("graph TD");
+    expect(html).toContain("ts (1 lines)");
+    expect(html).not.toContain("mermaid-parse-error");
+  });
+
   it("classifies file links, external links, and rejects unsafe schemes", () => {
     expect(classifyMarkdownHref("https://example.com", "/tmp/proj")).toEqual({
       kind: "external",
