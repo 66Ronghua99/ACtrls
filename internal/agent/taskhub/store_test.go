@@ -1381,3 +1381,219 @@ func TestArchiveTaskGroupRejectsEveryNonTerminalAndCascadesTerminal(t *testing.T
 		}
 	}
 }
+
+func TestArchiveTasksOperatesAtTaskGroupUnitAndCleansPreGuttedGroups(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	const proj = "/repo/group-archive"
+	const otherProj = "/repo/other"
+
+	// 1. Fully terminal active group -> must be archived as a whole (group + all tasks).
+	doneGrp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: proj,
+		Title:       "Done Group",
+		Status:      TaskGroupStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneT1, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Done T1",
+		ProjectRoot: proj,
+		TaskGroupID: doneGrp.ID,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneT2, err := st.CreateTask(ctx, Task{
+		Type:        "code.review",
+		Title:       "Done T2",
+		ProjectRoot: proj,
+		TaskGroupID: doneGrp.ID,
+		Status:      TaskStatusCancelled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Partially completed active group -> neither the group NOR its completed subtask may be archived.
+	partialGrp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: proj,
+		Title:       "Partial Group",
+		Status:      TaskGroupStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialDone, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Partial Done Subtask",
+		ProjectRoot: proj,
+		TaskGroupID: partialGrp.ID,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialRunning, err := st.CreateTask(ctx, Task{
+		Type:        "code.review",
+		Title:       "Partial Running Subtask",
+		ProjectRoot: proj,
+		TaskGroupID: partialGrp.ID,
+		Status:      TaskStatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Empty active group & draft group -> must NOT be archived by ArchiveTasks.
+	emptyGrp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: proj,
+		Title:       "Empty Active Group",
+		Status:      TaskGroupStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draftGrp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: proj,
+		Title:       "Draft Group",
+		Status:      TaskGroupStatusDraft,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draftDoneTask, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Draft cancelled task",
+		ProjectRoot: proj,
+		TaskGroupID: draftGrp.ID,
+		Status:      TaskStatusCancelled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Legacy pre-gutted group (active status, all member tasks already archived=1 & completed).
+	legacyGrp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: proj,
+		Title:       "Legacy Gutted Group",
+		Status:      TaskGroupStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyTask, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Legacy already-archived completed task",
+		ProjectRoot: proj,
+		TaskGroupID: legacyGrp.ID,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, `UPDATE tasks SET archived = 1 WHERE id = ?`, legacyTask.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Standalone terminal task in target project + done group in another project.
+	standaloneDone, err := st.CreateTask(ctx, Task{
+		Type:        "general.task",
+		Title:       "Standalone done",
+		ProjectRoot: proj,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherProjGrp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: otherProj,
+		Title:       "Other Project Done Group",
+		Status:      TaskGroupStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherProjTask, err := st.CreateTask(ctx, Task{
+		Type:        "general.task",
+		Title:       "Other project done task",
+		ProjectRoot: otherProj,
+		TaskGroupID: otherProjGrp.ID,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	archived, purged, err := st.ArchiveTasks(ctx, proj, 0, false)
+	if err != nil {
+		t.Fatalf("ArchiveTasks(%s): %v", proj, err)
+	}
+	if purged != 0 {
+		t.Fatalf("expected purged=0, got %d", purged)
+	}
+	// Expected archived tasks: doneT1, doneT2 (from doneGrp) + standaloneDone = 3.
+	// legacyTask was already archived=1, partialDone & draftDoneTask must stay unarchived.
+	if archived != 3 {
+		t.Fatalf("expected archived=3 (doneGrp 2 + standalone 1), got %d", archived)
+	}
+
+	// Done group & legacy pre-gutted group must now be archived and hidden from default ListTaskGroups.
+	for _, gid := range []string{doneGrp.ID, legacyGrp.ID} {
+		g, err := st.GetTaskGroup(ctx, gid)
+		if err != nil || g.Status != TaskGroupStatusArchived {
+			t.Fatalf("expected group %s archived, got %+v err=%v", gid, g, err)
+		}
+	}
+	for _, tid := range []string{doneT1.ID, doneT2.ID, standaloneDone.ID} {
+		tk, err := st.GetTask(ctx, tid)
+		if err != nil || !tk.Archived {
+			t.Fatalf("expected task %s archived=true, got %+v err=%v", tid, tk, err)
+		}
+	}
+
+	// Partial group, empty active group, draft group, and other-project group must remain active/unarchived.
+	for _, want := range []struct {
+		id     string
+		status string
+	}{
+		{partialGrp.ID, TaskGroupStatusActive},
+		{emptyGrp.ID, TaskGroupStatusActive},
+		{draftGrp.ID, TaskGroupStatusDraft},
+		{otherProjGrp.ID, TaskGroupStatusActive},
+	} {
+		g, err := st.GetTaskGroup(ctx, want.id)
+		if err != nil || g.Status != want.status {
+			t.Fatalf("expected group %s status=%s, got %+v err=%v", want.id, want.status, g, err)
+		}
+	}
+
+	// Completed subtask inside partial group (and draft/other-project tasks) must remain unarchived!
+	for _, keepID := range []string{partialDone.ID, partialRunning.ID, draftDoneTask.ID, otherProjTask.ID} {
+		tk, err := st.GetTask(ctx, keepID)
+		if err != nil || tk.Archived {
+			t.Fatalf("expected task %s to remain archived=false, got %+v err=%v", keepID, tk, err)
+		}
+	}
+
+	// 6. Cutoff check (olderThanHours > 0): recently updated done group in otherProj must NOT be archived yet.
+	archivedCutoff, _, err := st.ArchiveTasks(ctx, otherProj, 24, false)
+	if err != nil {
+		t.Fatalf("ArchiveTasks(otherProj, 24h): %v", err)
+	}
+	if archivedCutoff != 0 {
+		t.Fatalf("expected 0 archived with 24h cutoff on fresh group, got %d", archivedCutoff)
+	}
+	stillActive, err := st.GetTaskGroup(ctx, otherProjGrp.ID)
+	if err != nil || stillActive.Status != TaskGroupStatusActive {
+		t.Fatalf("expected otherProjGrp to stay active under 24h cutoff, got %+v err=%v", stillActive, err)
+	}
+}

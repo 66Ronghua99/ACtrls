@@ -367,8 +367,9 @@ type ArchiveTasksRequest struct {
 }
 
 type ArchiveTasksResponse struct {
-	Archived int `json:"archived"`
-	Purged   int `json:"purged"`
+	Archived       int `json:"archived"`
+	ArchivedGroups int `json:"archived_groups,omitempty"`
+	Purged         int `json:"purged"`
 }
 
 // TaskAskOpenedEvent is emitted ephemerally over WSS (and optionally pushed offline via Hub notifier).

@@ -5119,11 +5119,48 @@ func (m *Manager) ArchiveTasks(ctx context.Context, req protocol.ArchiveTasksReq
 			proj = canon
 		}
 	}
-	archived, purged, err := m.store.ArchiveTasks(ctx, proj, req.OlderThanHours, req.PurgeArchived)
+
+	groupIDs, err := m.store.ListArchivableTaskGroupIDs(ctx, proj, req.OlderThanHours)
 	if err != nil {
 		return nil, err
 	}
-	return &protocol.ArchiveTasksResponse{Archived: archived, Purged: purged}, nil
+
+	archivedTasks := 0
+	archivedGroups := 0
+	for _, gid := range groupIDs {
+		var (
+			updatedTG *TaskGroup
+			nTasks    int
+			ok        bool
+			gErr      error
+		)
+		func(groupID string) {
+			unlockGroup := m.lockTaskGroup(groupID)
+			defer unlockGroup()
+			updatedTG, nTasks, ok, gErr = m.store.ArchiveDoneTaskGroup(ctx, groupID, req.OlderThanHours)
+			if gErr == nil && ok && updatedTG != nil {
+				summary := m.buildTaskGroupSummary(ctx, *updatedTG)
+				m.emitTaskGroupUpdated(summary)
+			}
+		}(gid)
+		if gErr != nil {
+			return nil, gErr
+		}
+		if ok {
+			archivedGroups++
+			archivedTasks += nTasks
+		}
+	}
+
+	standaloneArchived, purged, err := m.store.ArchiveStandaloneTasks(ctx, proj, req.OlderThanHours, req.PurgeArchived)
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.ArchiveTasksResponse{
+		Archived:       archivedTasks + standaloneArchived,
+		ArchivedGroups: archivedGroups,
+		Purged:         purged,
+	}, nil
 }
 
 // --- Helpers ---

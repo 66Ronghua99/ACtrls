@@ -2726,13 +2726,158 @@ func (s *Store) GetMetrics(ctx context.Context, machineID, projectRoot string, w
 	return resp, nil
 }
 
-func (s *Store) ArchiveTasks(ctx context.Context, projectRoot string, olderThanHours int, purgeArchived bool) (int, int, error) {
-	cutoff := time.Now().Unix()
+func archiveCutoff(olderThanHours int) (int64, bool) {
 	if olderThanHours > 0 {
-		cutoff = time.Now().Add(-time.Duration(olderThanHours) * time.Hour).Unix()
+		return time.Now().Add(-time.Duration(olderThanHours) * time.Hour).Unix(), true
 	}
-	args := []any{cutoff, TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled}
-	where := `archived = 0 AND updated_at <= ? AND status IN (?, ?, ?)`
+	return 0, false
+}
+
+// ListArchivableTaskGroupIDs returns IDs of non-archived, non-draft, non-pending_approval
+// task groups in scope that have at least one task, zero non-terminal tasks, and (when
+// olderThanHours > 0) whose group and member tasks were all last updated at or before the cutoff.
+func (s *Store) ListArchivableTaskGroupIDs(ctx context.Context, projectRoot string, olderThanHours int) ([]string, error) {
+	cutoff, applyCutoff := archiveCutoff(olderThanHours)
+	args := []any{
+		TaskGroupStatusArchived,
+		TaskGroupStatusDraft,
+		TaskGroupStatusPendingApproval,
+		TaskStatusCompleted,
+		TaskStatusFailed,
+		TaskStatusCancelled,
+	}
+	where := `g.status NOT IN (?, ?, ?)
+		AND EXISTS (SELECT 1 FROM tasks t WHERE t.task_group_id = g.id)
+		AND NOT EXISTS (
+			SELECT 1 FROM tasks t
+			WHERE t.task_group_id = g.id
+			  AND t.status NOT IN (?, ?, ?)
+		)`
+	if projectRoot != "" {
+		where += ` AND g.project_root = ?`
+		args = append(args, projectRoot)
+	}
+	if applyCutoff {
+		where += ` AND g.updated_at <= ? AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.task_group_id = g.id AND t.updated_at > ?)`
+		args = append(args, cutoff, cutoff)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT g.id FROM task_groups g WHERE `+where+` ORDER BY g.created_at ASC, g.id ASC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	ids := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids, rows.Err()
+}
+
+// ArchiveDoneTaskGroup atomically verifies that groupID is a non-archived active/paused task group
+// with at least one task, zero non-terminal tasks, and (when olderThanHours > 0) all timestamps
+// at or before the cutoff, then archives the group and cascade-archives all unarchived terminal
+// member tasks in the same transaction.
+func (s *Store) ArchiveDoneTaskGroup(ctx context.Context, groupID string, olderThanHours int) (*TaskGroup, int, bool, error) {
+	if strings.TrimSpace(groupID) == "" {
+		return nil, 0, false, nil
+	}
+	cutoff, applyCutoff := archiveCutoff(olderThanHours)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT `+taskGroupSelectCols+` FROM task_groups WHERE id = ?`, groupID)
+	existing, err := scanTaskGroup(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, false, nil
+	}
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if existing.Status == TaskGroupStatusArchived ||
+		existing.Status == TaskGroupStatusDraft ||
+		existing.Status == TaskGroupStatusPendingApproval {
+		return nil, 0, false, nil
+	}
+
+	var totalCount, nonTerminalCount int
+	var maxUpdatedAt int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN status NOT IN (?, ?, ?) THEN 1 ELSE 0 END), 0),
+			COALESCE(MAX(updated_at), 0)
+		FROM tasks
+		WHERE task_group_id = ?`,
+		TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled, groupID,
+	).Scan(&totalCount, &nonTerminalCount, &maxUpdatedAt); err != nil {
+		return nil, 0, false, err
+	}
+	if totalCount == 0 || nonTerminalCount > 0 {
+		return nil, 0, false, nil
+	}
+	if applyCutoff && (existing.UpdatedAt > cutoff || maxUpdatedAt > cutoff) {
+		return nil, 0, false, nil
+	}
+
+	now := time.Now().Unix()
+	existing.Status = TaskGroupStatusArchived
+	existing.UpdatedAt = now
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE task_groups SET status = ?, updated_at = ?
+		WHERE id = ?`,
+		existing.Status, existing.UpdatedAt, existing.ID,
+	); err != nil {
+		return nil, 0, false, err
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET archived = 1, updated_at = ?
+		WHERE task_group_id = ? AND archived = 0 AND status IN (?, ?, ?)`,
+		now, existing.ID,
+		TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled,
+	)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	archivedTasks, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return nil, 0, false, err
+	}
+	return &existing, int(archivedTasks), true, nil
+}
+
+// ArchiveStandaloneTasks archives terminal standalone tasks (and any orphaned terminal tasks
+// belonging to already-archived or missing task groups) without touching subtasks of any
+// non-archived task group, then optionally purges dependency-unreferenced archived tasks.
+func (s *Store) ArchiveStandaloneTasks(ctx context.Context, projectRoot string, olderThanHours int, purgeArchived bool) (int, int, error) {
+	cutoff, applyCutoff := archiveCutoff(olderThanHours)
+	args := []any{
+		TaskStatusCompleted,
+		TaskStatusFailed,
+		TaskStatusCancelled,
+		TaskGroupStatusArchived,
+	}
+	where := `archived = 0 AND status IN (?, ?, ?) AND (
+		task_group_id = ''
+		OR NOT EXISTS (
+			SELECT 1 FROM task_groups g
+			WHERE g.id = tasks.task_group_id AND g.status != ?
+		)
+	)`
+	if applyCutoff {
+		where += ` AND updated_at <= ?`
+		args = append(args, cutoff)
+	}
 	if projectRoot != "" {
 		where += ` AND project_root = ?`
 		args = append(args, projectRoot)
@@ -2812,6 +2957,30 @@ func (s *Store) ArchiveTasks(ctx context.Context, projectRoot string, olderThanH
 		}
 	}
 	return int(archived), int(purged), nil
+}
+
+// ArchiveTasks archives fully terminal task groups as atomic units (never stripping individual
+// subtasks from in-progress groups) plus terminal standalone tasks, then optionally purges.
+func (s *Store) ArchiveTasks(ctx context.Context, projectRoot string, olderThanHours int, purgeArchived bool) (int, int, error) {
+	groupIDs, err := s.ListArchivableTaskGroupIDs(ctx, projectRoot, olderThanHours)
+	if err != nil {
+		return 0, 0, err
+	}
+	totalArchived := 0
+	for _, gid := range groupIDs {
+		_, nTasks, ok, err := s.ArchiveDoneTaskGroup(ctx, gid, olderThanHours)
+		if err != nil {
+			return totalArchived, 0, err
+		}
+		if ok {
+			totalArchived += nTasks
+		}
+	}
+	standaloneArchived, purged, err := s.ArchiveStandaloneTasks(ctx, projectRoot, olderThanHours, purgeArchived)
+	if err != nil {
+		return totalArchived, 0, err
+	}
+	return totalArchived + standaloneArchived, purged, nil
 }
 
 func boolToInt(b bool) int {

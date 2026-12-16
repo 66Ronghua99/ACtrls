@@ -4414,3 +4414,135 @@ budget: { max_concurrency: 1, max_retries: 0 }
 		t.Fatalf("Manager.CountNeedsYou after approve: got (%d, %v), want (0, nil)", cnt, err)
 	}
 }
+
+func TestManagerArchiveTasksArchivesCompletedTaskGroupsAtomicallyAndEmitsEvents(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var (
+		evMu           sync.Mutex
+		archivedEvents []protocol.TaskGroupSummary
+	)
+	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: filepath.Join(globalDir, "worktrees"),
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		RunSockPath: filepath.Join(globalDir, "run.sock"),
+		OnEvent: func(action string, payload any) {
+			if action != protocol.EventTaskGroupUpdated {
+				return
+			}
+			if summary, ok := payload.(protocol.TaskGroupSummary); ok && summary.Status == TaskGroupStatusArchived {
+				evMu.Lock()
+				archivedEvents = append(archivedEvents, summary)
+				evMu.Unlock()
+			}
+		},
+	})
+
+	doneGrp, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Completed Sprint",
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Finished subtask",
+		ProjectRoot: repo,
+		TaskGroupID: doneGrp.ID,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, doneTask.ID, TaskStatusCompleted); err != nil {
+		t.Fatal(err)
+	}
+
+	inProgressGrp, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "In-Progress Sprint",
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inProgDone, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Already done subtask inside active group",
+		ProjectRoot: repo,
+		TaskGroupID: inProgressGrp.ID,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, inProgDone.ID, TaskStatusCompleted); err != nil {
+		t.Fatal(err)
+	}
+	inProgReady, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Still ready subtask inside active group",
+		ProjectRoot: repo,
+		TaskGroupID: inProgressGrp.ID,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	standaloneDone, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Standalone done task",
+		ProjectRoot: repo,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, standaloneDone.ID, TaskStatusCompleted); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := mgr.ArchiveTasks(ctx, protocol.ArchiveTasksRequest{
+		ProjectRoot: repo,
+	})
+	if err != nil {
+		t.Fatalf("Manager.ArchiveTasks: %v", err)
+	}
+	if resp.ArchivedGroups != 1 || resp.Archived != 2 || resp.Purged != 0 {
+		t.Fatalf("unexpected ArchiveTasksResponse: %+v (want ArchivedGroups=1, Archived=2, Purged=0)", resp)
+	}
+
+	// Default ListTaskGroups must omit doneGrp and keep inProgressGrp.
+	groupsResp, err := mgr.ListTaskGroups(ctx, protocol.ListTaskGroupsRequest{ProjectRoot: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groupsResp.Groups) != 1 || groupsResp.Groups[0].ID != inProgressGrp.ID {
+		t.Fatalf("expected only inProgressGrp remaining, got %+v", groupsResp.Groups)
+	}
+
+	// Default ListTasks must retain BOTH subtasks of inProgressGrp (including the completed one!) and omit doneTask & standaloneDone.
+	tasksResp, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remaining := make(map[string]bool, len(tasksResp.Tasks))
+	for _, tk := range tasksResp.Tasks {
+		remaining[tk.ID] = true
+	}
+	if !remaining[inProgDone.ID] || !remaining[inProgReady.ID] || len(remaining) != 2 {
+		t.Fatalf("expected only inProgressGrp subtasks (%s, %s) remaining, got %+v", inProgDone.ID, inProgReady.ID, remaining)
+	}
+
+	evMu.Lock()
+	defer evMu.Unlock()
+	if len(archivedEvents) != 1 || archivedEvents[0].ID != doneGrp.ID {
+		t.Fatalf("expected 1 archived task_group.updated event for %s, got %+v", doneGrp.ID, archivedEvents)
+	}
+}

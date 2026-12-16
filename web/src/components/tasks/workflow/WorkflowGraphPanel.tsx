@@ -61,6 +61,41 @@ export function zoomViewportAtPoint(
   };
 }
 
+export interface PinchPoint {
+  x: number;
+  y: number;
+}
+
+export function pinchViewportTransform(
+  startViewport: ViewportTransform,
+  startP1: PinchPoint,
+  startP2: PinchPoint,
+  currP1: PinchPoint,
+  currP2: PinchPoint
+): ViewportTransform {
+  const startMidX = (startP1.x + startP2.x) / 2;
+  const startMidY = (startP1.y + startP2.y) / 2;
+  const currMidX = (currP1.x + currP2.x) / 2;
+  const currMidY = (currP1.y + currP2.y) / 2;
+
+  const startDist = Math.hypot(startP2.x - startP1.x, startP2.y - startP1.y);
+  const currDist = Math.hypot(currP2.x - currP1.x, currP2.y - currP1.y);
+
+  const nextScale =
+    startDist > 0.5 && currDist > 0
+      ? clampWorkflowScale(startViewport.scale * (currDist / startDist))
+      : startViewport.scale;
+
+  const startWorldX = (startMidX - startViewport.x) / startViewport.scale;
+  const startWorldY = (startMidY - startViewport.y) / startViewport.scale;
+
+  return {
+    x: Math.round((currMidX - startWorldX * nextScale) * 100) / 100,
+    y: Math.round((currMidY - startWorldY * nextScale) * 100) / 100,
+    scale: nextScale,
+  };
+}
+
 export function panViewportToWorldPoint(
   viewport: ViewportTransform,
   worldX: number,
@@ -454,12 +489,26 @@ export interface WorkflowGraphPanelProps {
 
 interface DragState {
   pointerId: number;
+  pointerType: string;
   startClientX: number;
   startClientY: number;
   startViewportX: number;
   startViewportY: number;
   moved: boolean;
   captured: boolean;
+}
+
+interface TouchPointerEntry {
+  clientX: number;
+  clientY: number;
+  captured: boolean;
+}
+
+interface PinchState {
+  pointerIds: [number, number];
+  startP1: PinchPoint;
+  startP2: PinchPoint;
+  startViewport: ViewportTransform;
 }
 
 function targetMatchesSelector(target: EventTarget | null, selector: string): boolean {
@@ -502,7 +551,11 @@ export function WorkflowGraphPanel({
 
   const hasAutoFitRef = useRef(false);
   const lastMachineIdRef = useRef(machineId);
+  const viewportRef = useRef<ViewportTransform>(viewport);
+  viewportRef.current = viewport;
   const dragRef = useRef<DragState | null>(null);
+  const activeTouchPointersRef = useRef<Map<number, TouchPointerEntry>>(new Map());
+  const pinchRef = useRef<PinchState | null>(null);
   const suppressClickRef = useRef(false);
   const suppressTimerRef = useRef<number | null>(null);
 
@@ -594,11 +647,13 @@ export function WorkflowGraphPanel({
     const { width, height } = measureContainer();
     if (width <= 0 || height <= 0) return;
 
-    setViewport(computeFitViewport(layout.bounds, width, height, CANVAS_PAD));
+    const fitted = computeFitViewport(layout.bounds, width, height, CANVAS_PAD);
+    viewportRef.current = fitted;
+    setViewport(fitted);
     hasAutoFitRef.current = true;
   }, [machineId, layout.nodes.length, layout.bounds, measureContainer]);
 
-  // Non-passive wheel listener for smooth cursor-anchored zoom
+  // Non-passive wheel & multi-touch/gesture listeners for smooth cursor-anchored & pinch zoom
   useEffect(() => {
     if (isEmpty) return;
     const el = containerRef.current;
@@ -612,35 +667,126 @@ export function WorkflowGraphPanel({
       const offsetY = e.clientY - rect.top;
       const sensitivity = e.ctrlKey ? 0.01 : 0.0015;
       const factor = Math.exp(-e.deltaY * sensitivity);
-      setViewport((prev) =>
-        zoomViewportAtPoint(prev, offsetX, offsetY, prev.scale * factor)
-      );
+      setViewport((prev) => {
+        const next = zoomViewportAtPoint(prev, offsetX, offsetY, prev.scale * factor);
+        viewportRef.current = next;
+        return next;
+      });
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      if (e.touches.length < 2) return;
+      if (targetMatchesSelector(e.target, '[data-wf-interactive="true"]')) return;
+      e.preventDefault();
+    };
+
+    const handleGesture = (e: Event) => {
+      if (targetMatchesSelector(e.target, '[data-wf-interactive="true"]')) return;
+      e.preventDefault();
     };
 
     el.addEventListener("wheel", handleWheel, { passive: false });
-    return () => el.removeEventListener("wheel", handleWheel);
+    el.addEventListener("touchmove", handleTouchMove, { passive: false });
+    el.addEventListener("gesturestart", handleGesture, { passive: false });
+    el.addEventListener("gesturechange", handleGesture, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", handleWheel);
+      el.removeEventListener("touchmove", handleTouchMove);
+      el.removeEventListener("gesturestart", handleGesture);
+      el.removeEventListener("gesturechange", handleGesture);
+    };
   }, [isEmpty]);
 
-  const resetDragState = useCallback(() => {
-    const drag = dragRef.current;
-    if (drag) {
-      const el = containerRef.current;
-      if (drag.captured && el && typeof el.releasePointerCapture === "function") {
+  const scheduleClearSuppressClick = useCallback(() => {
+    if (suppressTimerRef.current !== null) {
+      clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = null;
+    }
+    if (typeof window !== "undefined") {
+      suppressTimerRef.current = window.setTimeout(() => {
+        suppressClickRef.current = false;
+        suppressTimerRef.current = null;
+      }, 0);
+    } else {
+      suppressClickRef.current = false;
+    }
+  }, []);
+
+  const releaseCaptureSafe = useCallback(
+    (pointerId: number, captureEl?: HTMLDivElement | null) => {
+      const el = captureEl ?? containerRef.current;
+      if (el && typeof el.releasePointerCapture === "function") {
         try {
-          el.releasePointerCapture(drag.pointerId);
+          el.releasePointerCapture(pointerId);
         } catch {
           // Ignore if not captured
         }
       }
+    },
+    []
+  );
+
+  const startPinchFromActiveTouches = useCallback((el: HTMLDivElement) => {
+    const entries = Array.from(activeTouchPointersRef.current.entries());
+    if (entries.length < 2) return;
+    const [[id1, p1], [id2, p2]] = entries;
+
+    if (typeof el.setPointerCapture === "function") {
+      for (const [pid, entry] of [
+        [id1, p1],
+        [id2, p2],
+      ] as const) {
+        if (!entry.captured) {
+          try {
+            el.setPointerCapture(pid);
+            entry.captured = true;
+          } catch {
+            // Ignore synthetic events
+          }
+        }
+      }
+    }
+
+    dragRef.current = null;
+    suppressClickRef.current = true;
+    if (suppressTimerRef.current !== null) {
+      clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = null;
+    }
+    setIsDragging(true);
+
+    const rect = el.getBoundingClientRect();
+    pinchRef.current = {
+      pointerIds: [id1, id2],
+      startP1: { x: p1.clientX - rect.left, y: p1.clientY - rect.top },
+      startP2: { x: p2.clientX - rect.left, y: p2.clientY - rect.top },
+      startViewport: { ...viewportRef.current },
+    };
+  }, []);
+
+  const resetDragState = useCallback(() => {
+    const el = containerRef.current;
+    const drag = dragRef.current;
+    if (drag) {
+      if (drag.captured) {
+        releaseCaptureSafe(drag.pointerId, el);
+      }
       dragRef.current = null;
     }
+    for (const [pid, entry] of activeTouchPointersRef.current.entries()) {
+      if (entry.captured) {
+        releaseCaptureSafe(pid, el);
+      }
+    }
+    activeTouchPointersRef.current.clear();
+    pinchRef.current = null;
     setIsDragging(false);
     suppressClickRef.current = false;
     if (suppressTimerRef.current !== null) {
       clearTimeout(suppressTimerRef.current);
       suppressTimerRef.current = null;
     }
-  }, []);
+  }, [releaseCaptureSafe]);
 
   // Reset drag state if the graph transitions to empty mid-drag
   useEffect(() => {
@@ -651,39 +797,55 @@ export function WorkflowGraphPanel({
 
   const endDragForPointer = useCallback(
     (pointerId: number, releaseCapture: boolean, captureEl?: HTMLDivElement | null) => {
+      const el = captureEl ?? containerRef.current;
+      const touchEntry = activeTouchPointersRef.current.get(pointerId);
+      if (touchEntry) {
+        if (touchEntry.captured && releaseCapture) {
+          releaseCaptureSafe(pointerId, el);
+        }
+        activeTouchPointersRef.current.delete(pointerId);
+      }
+
+      const pinch = pinchRef.current;
+      if (pinch && (pinch.pointerIds[0] === pointerId || pinch.pointerIds[1] === pointerId)) {
+        pinchRef.current = null;
+        if (activeTouchPointersRef.current.size >= 2 && el) {
+          startPinchFromActiveTouches(el);
+          return;
+        }
+        if (activeTouchPointersRef.current.size === 1) {
+          const [[remId, remEntry]] = Array.from(activeTouchPointersRef.current.entries());
+          dragRef.current = {
+            pointerId: remId,
+            pointerType: "touch",
+            startClientX: remEntry.clientX,
+            startClientY: remEntry.clientY,
+            startViewportX: viewportRef.current.x,
+            startViewportY: viewportRef.current.y,
+            moved: true,
+            captured: remEntry.captured,
+          };
+          suppressClickRef.current = true;
+          return;
+        }
+        dragRef.current = null;
+        setIsDragging(false);
+        scheduleClearSuppressClick();
+        return;
+      }
+
       const drag = dragRef.current;
       if (!drag || drag.pointerId !== pointerId) return;
-      const el = captureEl ?? containerRef.current;
-      if (
-        drag.captured &&
-        releaseCapture &&
-        el &&
-        typeof el.releasePointerCapture === "function"
-      ) {
-        try {
-          el.releasePointerCapture(pointerId);
-        } catch {
-          // Ignore if not captured
-        }
+      if (drag.captured && releaseCapture && !touchEntry) {
+        releaseCaptureSafe(pointerId, el);
       }
       dragRef.current = null;
       if (drag.moved) {
         setIsDragging(false);
-        if (suppressTimerRef.current !== null) {
-          clearTimeout(suppressTimerRef.current);
-          suppressTimerRef.current = null;
-        }
-        if (typeof window !== "undefined") {
-          suppressTimerRef.current = window.setTimeout(() => {
-            suppressClickRef.current = false;
-            suppressTimerRef.current = null;
-          }, 0);
-        } else {
-          suppressClickRef.current = false;
-        }
+        scheduleClearSuppressClick();
       }
     },
-    []
+    [releaseCaptureSafe, scheduleClearSuppressClick, startPinchFromActiveTouches]
   );
 
   // Fallback for uncaptured pointer gestures released outside the canvas
@@ -705,7 +867,9 @@ export function WorkflowGraphPanel({
   const fitBounds = useCallback(
     (bounds: WorkflowGraphBounds) => {
       const { width, height } = measureContainer();
-      setViewport(computeFitViewport(bounds, width, height, CANVAS_PAD));
+      const fitted = computeFitViewport(bounds, width, height, CANVAS_PAD);
+      viewportRef.current = fitted;
+      setViewport(fitted);
       hasAutoFitRef.current = true;
     },
     [measureContainer]
@@ -751,32 +915,88 @@ export function WorkflowGraphPanel({
   const handleZoomBy = useCallback(
     (factor: number) => {
       const { width, height } = measureContainer();
-      setViewport((prev) =>
-        zoomViewportAtPoint(prev, width / 2, height / 2, prev.scale * factor)
-      );
+      setViewport((prev) => {
+        const next = zoomViewportAtPoint(prev, width / 2, height / 2, prev.scale * factor);
+        viewportRef.current = next;
+        return next;
+      });
     },
     [measureContainer]
   );
 
   const handleResetZoom = useCallback(() => {
     const { width, height } = measureContainer();
-    setViewport((prev) => zoomViewportAtPoint(prev, width / 2, height / 2, 1));
+    setViewport((prev) => {
+      const next = zoomViewportAtPoint(prev, width / 2, height / 2, 1);
+      viewportRef.current = next;
+      return next;
+    });
   }, [measureContainer]);
 
   const handlePanToWorldPoint = useCallback(
     (worldX: number, worldY: number) => {
       const { width, height } = measureContainer();
-      setViewport((prev) =>
-        panViewportToWorldPoint(prev, worldX, worldY, width, height)
-      );
+      setViewport((prev) => {
+        const next = panViewportToWorldPoint(prev, worldX, worldY, width, height);
+        viewportRef.current = next;
+        return next;
+      });
     },
     [measureContainer]
   );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragRef.current) return;
     if (e.button !== 0 && e.pointerType === "mouse") return;
     if (targetMatchesSelector(e.target, '[data-wf-interactive="true"]')) return;
+
+    if (e.pointerType === "touch") {
+      if (activeTouchPointersRef.current.has(e.pointerId)) return;
+      if (dragRef.current && dragRef.current.pointerType !== "touch") return;
+
+      const startedOnNode = targetMatchesSelector(e.target, "[data-node-id]");
+      const willPinch = activeTouchPointersRef.current.size >= 1;
+      let captured = false;
+      if ((willPinch || !startedOnNode) && typeof e.currentTarget.setPointerCapture === "function") {
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          captured = true;
+        } catch {
+          // Ignore synthetic events
+        }
+      }
+
+      activeTouchPointersRef.current.set(e.pointerId, {
+        clientX: e.clientX,
+        clientY: e.clientY,
+        captured,
+      });
+
+      if (activeTouchPointersRef.current.size >= 2) {
+        if (!pinchRef.current) {
+          startPinchFromActiveTouches(e.currentTarget);
+        }
+        return;
+      }
+
+      suppressClickRef.current = false;
+      if (suppressTimerRef.current !== null) {
+        clearTimeout(suppressTimerRef.current);
+        suppressTimerRef.current = null;
+      }
+      dragRef.current = {
+        pointerId: e.pointerId,
+        pointerType: "touch",
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startViewportX: viewportRef.current.x,
+        startViewportY: viewportRef.current.y,
+        moved: false,
+        captured,
+      };
+      return;
+    }
+
+    if (dragRef.current || pinchRef.current) return;
 
     suppressClickRef.current = false;
     if (suppressTimerRef.current !== null) {
@@ -796,16 +1016,42 @@ export function WorkflowGraphPanel({
 
     dragRef.current = {
       pointerId: e.pointerId,
+      pointerType: e.pointerType,
       startClientX: e.clientX,
       startClientY: e.clientY,
-      startViewportX: viewport.x,
-      startViewportY: viewport.y,
+      startViewportX: viewportRef.current.x,
+      startViewportY: viewportRef.current.y,
       moved: false,
       captured,
     };
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const touchEntry = activeTouchPointersRef.current.get(e.pointerId);
+    if (touchEntry) {
+      touchEntry.clientX = e.clientX;
+      touchEntry.clientY = e.clientY;
+    }
+
+    const pinch = pinchRef.current;
+    if (pinch) {
+      if (e.pointerId !== pinch.pointerIds[0] && e.pointerId !== pinch.pointerIds[1]) return;
+      const p1 = activeTouchPointersRef.current.get(pinch.pointerIds[0]);
+      const p2 = activeTouchPointersRef.current.get(pinch.pointerIds[1]);
+      if (!p1 || !p2) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      const next = pinchViewportTransform(
+        pinch.startViewport,
+        pinch.startP1,
+        pinch.startP2,
+        { x: p1.clientX - rect.left, y: p1.clientY - rect.top },
+        { x: p2.clientX - rect.left, y: p2.clientY - rect.top }
+      );
+      viewportRef.current = next;
+      setViewport(next);
+      return;
+    }
+
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
 
@@ -821,17 +1067,20 @@ export function WorkflowGraphPanel({
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
           drag.captured = true;
+          if (touchEntry) touchEntry.captured = true;
         } catch {
           // Ignore synthetic events
         }
       }
     }
 
-    setViewport((prev) => ({
-      ...prev,
+    const next: ViewportTransform = {
+      ...viewportRef.current,
       x: Math.round((drag.startViewportX + dx) * 100) / 100,
       y: Math.round((drag.startViewportY + dy) * 100) / 100,
-    }));
+    };
+    viewportRef.current = next;
+    setViewport(next);
   };
 
   const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {

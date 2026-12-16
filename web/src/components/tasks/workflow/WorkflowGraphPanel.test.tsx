@@ -11,6 +11,7 @@ import { WorkflowEdgeLayer } from "./WorkflowEdgeLayer.js";
 import {
   computeBoundsForNodes,
   panViewportToWorldPoint,
+  pinchViewportTransform,
   WorkflowGraphPanel,
   WorkflowGroupFrameCard,
   zoomViewportAtPoint,
@@ -588,6 +589,56 @@ describe("Viewport & MiniMap geometry helpers", () => {
     expect(zoomViewportAtPoint(start, cursorX, cursorY, 5.0).scale).toBe(1.8);
   });
 
+  it("pinch-to-zoom scales around finger midpoint, supports simultaneous pan, clamps bounds, and guards zero distance", () => {
+    const start = { x: 100, y: 50, scale: 1 };
+    const startP1 = { x: 200, y: 200 };
+    const startP2 = { x: 400, y: 200 }; // midpoint (300, 200), dist 200 -> world (200, 150)
+
+    // Spread 1.5x around same midpoint
+    const zoomedIn = pinchViewportTransform(
+      start,
+      startP1,
+      startP2,
+      { x: 150, y: 200 },
+      { x: 450, y: 200 }
+    );
+    expect(zoomedIn.scale).toBe(1.5);
+    expect((300 - zoomedIn.x) / zoomedIn.scale).toBeCloseTo(200, 2);
+    expect((200 - zoomedIn.y) / zoomedIn.scale).toBeCloseTo(150, 2);
+
+    // Pinch in 0.5x while simultaneously panning midpoint by (+40, -20) to (340, 180)
+    const pinchPan = pinchViewportTransform(
+      start,
+      startP1,
+      startP2,
+      { x: 290, y: 180 },
+      { x: 390, y: 180 }
+    );
+    expect(pinchPan.scale).toBe(0.5);
+    expect((340 - pinchPan.x) / pinchPan.scale).toBeCloseTo(200, 2);
+    expect((180 - pinchPan.y) / pinchPan.scale).toBeCloseTo(150, 2);
+
+    // Clamp to [0.35, 1.8]
+    expect(
+      pinchViewportTransform(start, startP1, startP2, { x: 299, y: 200 }, { x: 301, y: 200 }).scale
+    ).toBe(0.35);
+    expect(
+      pinchViewportTransform(start, startP1, startP2, { x: 0, y: 200 }, { x: 1000, y: 200 }).scale
+    ).toBe(1.8);
+
+    // Zero initial distance safely preserves scale without NaN
+    const degenerate = pinchViewportTransform(
+      start,
+      { x: 300, y: 200 },
+      { x: 300, y: 200 },
+      { x: 320, y: 210 },
+      { x: 340, y: 210 }
+    );
+    expect(degenerate.scale).toBe(1);
+    expect(Number.isFinite(degenerate.x)).toBe(true);
+    expect(Number.isFinite(degenerate.y)).toBe(true);
+  });
+
   it("maps MiniMap coordinates round-trip and pans viewport to clicked world coordinate", () => {
     const bounds = { minX: 40, minY: 40, maxX: 1040, maxY: 540, width: 1000, height: 500 };
     const mapping = computeMiniMapMapping(bounds);
@@ -643,10 +694,14 @@ describe("Viewport & MiniMap geometry helpers", () => {
     // MiniMap relies on data-wf-no-wheel="true" instead of an ineffective React onWheel handler
     expect(miniMapSource).not.toContain("onWheel=");
 
-    // GraphPanel ignores wheel events when empty, blocks secondary pointer-downs during drag,
+    // GraphPanel ignores wheel events when empty, blocks non-touch secondary pointer-downs during drag/pinch,
+    // supports multi-touch pinch-to-zoom with mobile browser gesture prevention,
     // wires onLostPointerCapture, and resets drag state when transitioning to empty
     expect(graphPanelSource).toMatch(/if\s*\(isEmpty\)\s*return;[\s\S]*addEventListener\("wheel"/);
-    expect(graphPanelSource).toContain("if (dragRef.current) return;");
+    expect(graphPanelSource).toContain('addEventListener("touchmove", handleTouchMove, { passive: false })');
+    expect(graphPanelSource).toContain('addEventListener("gesturestart", handleGesture, { passive: false })');
+    expect(graphPanelSource).toContain("if (dragRef.current || pinchRef.current) return;");
+    expect(graphPanelSource).toContain("pinchViewportTransform(");
     expect(graphPanelSource).toContain("onLostPointerCapture={isEmpty ? undefined : finishDrag}");
     expect(graphPanelSource).toContain("resetDragState()");
   });

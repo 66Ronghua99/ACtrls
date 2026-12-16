@@ -582,7 +582,7 @@ export function TasksView({
             <div className="inline-flex items-center gap-1 rounded-md border border-warning-line bg-warning-subtle px-2 py-0.5 text-[11px] text-warning">
               <span className="sm:hidden">Archive?</span>
               <span className="hidden sm:inline">
-                {isGlobalView ? "Archive ALL projects?" : "Archive done?"}
+                {isGlobalView ? "Archive done groups (all projects)?" : "Archive done groups?"}
               </span>
               <button
                 type="button"
@@ -612,7 +612,7 @@ export function TasksView({
               disabled={busyAction}
               onClick={() => setConfirmArchive(true)}
               aria-label="Archive done tasks"
-              title="Archive completed/failed/cancelled tasks"
+              title="Archive finished task groups and standalone done tasks"
               className="h-7 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-xs text-fg-secondary"
             >
               <Archive className="h-3.5 w-3.5" />

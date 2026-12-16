@@ -781,6 +781,7 @@ export interface TaskMetricsResponse {
 
 export interface ArchiveTasksResponse {
   archived: number;
+  archived_groups?: number;
   purged: number;
 }
 
