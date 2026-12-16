@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "./theme/themes.css";
+@import "./styles/theme-tokens.css";
 
 @custom-variant dark (&:where([data-appearance="dark"], [data-appearance="dark"] *));
 
