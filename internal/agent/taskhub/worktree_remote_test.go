@@ -7,8 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -529,6 +531,183 @@ func TestWorktreeRemoteSecurityGuards(t *testing.T) {
 	}
 	if _, _, err := wtMgr.Provision(ctx, link, "dev-bot", "tsk-escape", "main", nil); err == nil {
 		t.Fatal("expected symlink escape to be rejected")
+	}
+}
+
+// installSurvivingChildGitShim installs a fake `git` on PATH that delegates to realGit
+// unless HYDRA_TEST_GIT_HANG=1 and the invocation is a remote fetch/ls-remote. In that
+// case it spawns a child that inherits stdout/stderr, records its PID, and either waits
+// (HYDRA_TEST_GIT_EXIT=0) or exits immediately (HYDRA_TEST_GIT_EXIT=1) while the child
+// keeps the output pipes open.
+func installSurvivingChildGitShim(t *testing.T, realGit string) string {
+	t.Helper()
+	binDir := t.TempDir()
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$HYDRA_TEST_GIT_HANG" = "1" ]; then
+  case " $* " in
+    *" ls-remote "*|*" fetch "*)
+      sleep 30 &
+      echo $! >> "$HYDRA_TEST_GIT_CHILD_PID"
+      if [ "$HYDRA_TEST_GIT_EXIT" = "1" ]; then
+        exit 0
+      fi
+      wait
+      ;;
+  esac
+fi
+exec %s "$@"
+`, strconv.Quote(realGit))
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HYDRA_TEST_GIT_CHILD_PID", pidFile)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Cleanup(func() {
+		for _, pid := range readSurvivingChildPIDs(t, pidFile) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	return pidFile
+}
+
+func readSurvivingChildPIDs(t *testing.T, pidFile string) []int {
+	t.Helper()
+	data, err := os.ReadFile(pidFile)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pids []int
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(line))
+		if err != nil {
+			t.Fatalf("invalid child pid %q: %v", line, err)
+		}
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+func assertChildProcessesGone(t *testing.T, pidFile string) {
+	t.Helper()
+	pids := readSurvivingChildPIDs(t, pidFile)
+	if len(pids) == 0 {
+		t.Fatalf("expected git shim to record a spawned child pid in %s", pidFile)
+	}
+	for _, pid := range pids {
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			err := syscall.Kill(pid, 0)
+			if errors.Is(err, syscall.ESRCH) {
+				break
+			}
+			// A killed orphan may briefly remain as a zombie until PID 1 reaps it.
+			if out, psErr := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output(); psErr == nil && strings.HasPrefix(strings.TrimSpace(string(out)), "Z") {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("spawned child process %d survived remote git timeout", pid)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+func TestRunGitRemoteBoundsSurvivingChildPipes(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile := installSurvivingChildGitShim(t, realGit)
+	repo, _ := setupRemoteRepo(t, "main")
+
+	t.Run("parent killed on timeout", func(t *testing.T) {
+		t.Setenv("HYDRA_TEST_GIT_HANG", "1")
+		t.Setenv("HYDRA_TEST_GIT_EXIT", "0")
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, err := runGitRemote(ctx, repo, "ls-remote", "origin")
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if elapsed > 5*time.Second {
+			t.Fatalf("runGitRemote blocked for %s after timeout on surviving child pipes", elapsed)
+		}
+		assertChildProcessesGone(t, pidFile)
+	})
+
+	t.Run("parent exits while child holds pipes", func(t *testing.T) {
+		t.Setenv("HYDRA_TEST_GIT_HANG", "1")
+		t.Setenv("HYDRA_TEST_GIT_EXIT", "1")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		_, err := runGitRemote(ctx, repo, "ls-remote", "origin")
+		elapsed := time.Since(start)
+		if !errors.Is(err, exec.ErrWaitDelay) {
+			t.Fatalf("expected exec.ErrWaitDelay when parent exits with open pipes, got %v", err)
+		}
+		if elapsed > 5*time.Second {
+			t.Fatalf("runGitRemote blocked for %s waiting on exited parent's pipes", elapsed)
+		}
+		assertChildProcessesGone(t, pidFile)
+	})
+}
+
+func TestWorktreeProvisionRemoteTimeoutReleasesRepoLock(t *testing.T) {
+	repo, origin := setupRemoteRepo(t, "main")
+	gitRun(t, repo, "checkout", "-b", "dev")
+	commitFile(t, repo, "dev.txt", "dev\n", "dev")
+	gitRun(t, repo, "push", "-u", "origin", "dev")
+	remoteDev := advanceRemoteBranch(t, origin, "dev", "remote-dev\n")
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile := installSurvivingChildGitShim(t, realGit)
+	t.Setenv("HYDRA_TEST_GIT_HANG", "1")
+	t.Setenv("HYDRA_TEST_GIT_EXIT", "0")
+	wtMgr := newTestWorktreeManager(t, repo)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, _, err = wtMgr.Provision(ctx, repo, "dev-bot", "tsk-hang", "dev", nil)
+	if elapsed := time.Since(start); elapsed > 6*time.Second {
+		t.Fatalf("Provision blocked for %s after remote git timeout", elapsed)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	var fetchErr *ErrRemoteFetchFailed
+	if errors.As(err, &fetchErr) {
+		t.Fatalf("caller deadline must not be classified as ErrRemoteFetchFailed: %v", err)
+	}
+	assertChildProcessesGone(t, pidFile)
+
+	// A subsequent provision on the same repo must acquire lockRepo and succeed.
+	t.Setenv("HYDRA_TEST_GIT_HANG", "0")
+	var base ResolvedBase
+	wtDir, _, err := wtMgr.Provision(context.Background(), repo, "dev-bot", "tsk-after-timeout", "dev", nil, WithResolvedBase(&base))
+	if err != nil {
+		t.Fatalf("subsequent Provision after timeout failed (repo lock leaked?): %v", err)
+	}
+	if got := worktreeHead(t, wtDir); got != remoteDev {
+		t.Fatalf("subsequent Provision HEAD = %s, want %s", got, remoteDev)
+	}
+	if base.Ref != "origin/dev" || base.Commit != remoteDev {
+		t.Fatalf("unexpected subsequent resolved base: %+v", base)
 	}
 }
 

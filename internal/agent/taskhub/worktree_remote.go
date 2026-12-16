@@ -9,10 +9,14 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
-const remoteGitTimeout = 30 * time.Second
+const (
+	remoteGitTimeout   = 30 * time.Second
+	remoteGitWaitDelay = time.Second
+)
 
 // ErrRemoteFetchFailed indicates that fetching a ref from a configured remote failed
 // due to a transport, authentication, or timeout error rather than the ref being absent.
@@ -119,10 +123,25 @@ func runGitRemote(ctx context.Context, resolvedRepo string, args ...string) (str
 	defer cancel()
 	cmd := exec.CommandContext(rctx, "git", append([]string{"-C", resolvedRepo}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return os.ErrProcessDone
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = remoteGitWaitDelay
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if errors.Is(err, exec.ErrWaitDelay) && cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("%w: %w", ctx.Err(), err)
 		}
