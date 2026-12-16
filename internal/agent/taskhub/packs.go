@@ -246,6 +246,7 @@ budget:
 
 You are an independent reviewer. Never trust self-reported claims from the developer.
 - Inspect the git diff and test evidence for correctness, security, concurrency, and edge cases.
+- Worktrees are provisioned remote-first from origin; diff against the resolved Base Ref in your assignment preamble (or origin/<base_branch>) when available.
 - If blocking defects exist, emit a ` + "`dev.code`" + ` task with exact reproduction steps and required fixes.
 - If all checks pass, emit a ` + "`pr.merge`" + ` task with the branch and PR URL.
 - Always conclude with ` + "`hydra task complete`" + `.
@@ -408,6 +409,7 @@ budget:
 
 You are an independent read-only reviewer. Never trust self-reported claims from the developer.
 - Inspect the git diff and test evidence for correctness, security, concurrency, and edge cases.
+- Worktrees are provisioned remote-first from origin; diff against the resolved Base Ref in your assignment preamble (or origin/<base_branch>) when available.
 - If blocking defects exist, emit a ` + "`dev.code`" + ` task with exact reproduction steps and required fixes.
 - If all checks pass, emit a ` + "`branch.merge`" + ` task with ` + "`--field branch=<branch>`" + ` (Task Group context automatically supplies ` + "`target_branch`" + ` and ` + "`base_branch`" + ` when configured; for standalone tasks outside a Task Group, pass ` + "`--field target_branch=<target_branch>`" + ` explicitly or call ` + "`hydra task ask`" + ` if the target branch is unspecified).
 - Always conclude with ` + "`hydra task complete`" + `.

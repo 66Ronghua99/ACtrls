@@ -5,13 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 var safeRefRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
@@ -32,6 +32,8 @@ func (e *ErrBranchCheckedOut) Error() string {
 type WorktreeManager struct {
 	baseDir     string
 	pathAllowed func(string) bool
+	mu          sync.Mutex
+	repoMu      map[string]*sync.Mutex
 }
 
 func NewWorktreeManager(baseDir string, pathAllowed func(string) bool) *WorktreeManager {
@@ -152,6 +154,7 @@ func (w *WorktreeManager) Provision(
 	taskID string,
 	baseBranch string,
 	sharedPaths []string,
+	opts ...WorktreeOption,
 ) (string, string, error) {
 	resolvedRepo, err := filepath.EvalSymlinks(repoRoot)
 	if err != nil {
@@ -162,6 +165,14 @@ func (w *WorktreeManager) Provision(
 		return "", "", fmt.Errorf("repo root %q outside allowed_roots", resolvedRepo)
 	}
 
+	unlock := w.lockRepo(resolvedRepo)
+	defer unlock()
+
+	var options worktreeOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+
 	if err := os.MkdirAll(w.baseDir, 0o700); err != nil {
 		return "", "", fmt.Errorf("mkdir worktree base: %w", err)
 	}
@@ -170,9 +181,8 @@ func (w *WorktreeManager) Provision(
 		resolvedBase = filepath.Clean(eval)
 	}
 
-	if strings.TrimSpace(baseBranch) == "" {
-		baseBranch = "HEAD"
-	} else if err := validateGitRef(baseBranch); err != nil {
+	res, err := w.resolveStartRef(ctx, resolvedRepo, baseBranch, options)
+	if err != nil {
 		return "", "", err
 	}
 
@@ -202,7 +212,7 @@ func (w *WorktreeManager) Provision(
 		return "", "", err
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", "-b", branchName, wtDir, baseBranch)
+	cmd := exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", "--no-track", "-b", branchName, wtDir, res.Ref)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", "", fmt.Errorf("git worktree add failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -210,6 +220,7 @@ func (w *WorktreeManager) Provision(
 	if err := w.linkSharedPaths(ctx, resolvedRepo, wtDir, sharedPaths); err != nil {
 		return "", "", err
 	}
+	options.recordBase(&ResolvedBase{Ref: res.DisplayRef, Commit: res.Commit})
 	return wtDir, branchName, nil
 }
 
@@ -221,6 +232,7 @@ func (w *WorktreeManager) ProvisionDetached(
 	taskID string,
 	targetRef string,
 	sharedPaths []string,
+	opts ...WorktreeOption,
 ) (string, error) {
 	resolvedRepo, err := filepath.EvalSymlinks(repoRoot)
 	if err != nil {
@@ -231,6 +243,14 @@ func (w *WorktreeManager) ProvisionDetached(
 		return "", fmt.Errorf("repo root %q outside allowed_roots", resolvedRepo)
 	}
 
+	unlock := w.lockRepo(resolvedRepo)
+	defer unlock()
+
+	var options worktreeOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+
 	if err := os.MkdirAll(w.baseDir, 0o700); err != nil {
 		return "", fmt.Errorf("mkdir worktree base: %w", err)
 	}
@@ -239,9 +259,8 @@ func (w *WorktreeManager) ProvisionDetached(
 		resolvedBase = filepath.Clean(eval)
 	}
 
-	if strings.TrimSpace(targetRef) == "" {
-		targetRef = "HEAD"
-	} else if err := validateGitRef(targetRef); err != nil {
+	res, err := w.resolveStartRef(ctx, resolvedRepo, targetRef, options)
+	if err != nil {
 		return "", err
 	}
 
@@ -258,13 +277,14 @@ func (w *WorktreeManager) ProvisionDetached(
 		return "", err
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", "--detach", wtDir, targetRef)
+	cmd := exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", "--detach", wtDir, res.Ref)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("git worktree add --detach failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	if err := w.linkSharedPaths(ctx, resolvedRepo, wtDir, sharedPaths); err != nil {
 		return "", err
 	}
+	options.recordBase(&ResolvedBase{Ref: res.DisplayRef, Commit: res.Commit})
 	return wtDir, nil
 }
 
@@ -278,6 +298,7 @@ func (w *WorktreeManager) ProvisionBranch(
 	targetBranch string,
 	createFromRef string,
 	sharedPaths []string,
+	opts ...WorktreeOption,
 ) (string, string, error) {
 	resolvedRepo, err := filepath.EvalSymlinks(repoRoot)
 	if err != nil {
@@ -286,6 +307,14 @@ func (w *WorktreeManager) ProvisionBranch(
 	resolvedRepo = filepath.Clean(resolvedRepo)
 	if !w.isPathAllowed(resolvedRepo) {
 		return "", "", fmt.Errorf("repo root %q outside allowed_roots", resolvedRepo)
+	}
+
+	unlock := w.lockRepo(resolvedRepo)
+	defer unlock()
+
+	var options worktreeOptions
+	for _, opt := range opts {
+		opt(&options)
 	}
 
 	if err := validateGitRef(targetBranch); err != nil {
@@ -322,21 +351,18 @@ func (w *WorktreeManager) ProvisionBranch(
 		return "", "", &ErrBranchCheckedOut{Branch: targetBranch, Path: checkedOutPath}
 	}
 
-	// Check whether refs/heads/<targetBranch> exists locally.
-	showRefCmd := exec.CommandContext(ctx, "git", "-C", resolvedRepo, "show-ref", "--verify", "--quiet", "refs/heads/"+targetBranch)
-	showRefOut, showRefErr := showRefCmd.CombinedOutput()
+	localBranchRef := "refs/heads/" + targetBranch
 	branchExists := false
+	showRefOut, showRefErr := runGitLocal(ctx, resolvedRepo, "show-ref", "--verify", "--quiet", localBranchRef)
 	if showRefErr == nil {
 		branchExists = true
-	} else {
-		var exitErr *exec.ExitError
-		if !errors.As(showRefErr, &exitErr) || exitErr.ExitCode() != 1 {
-			return "", "", fmt.Errorf("git show-ref failed: %w (%s)", showRefErr, strings.TrimSpace(string(showRefOut)))
-		}
+	} else if gitExitCode(showRefErr) != 1 {
+		return "", "", fmt.Errorf("git show-ref failed: %w (%s)", showRefErr, strings.TrimSpace(showRefOut))
 	}
 
-	if !branchExists && createFromRef == "" {
-		return "", "", fmt.Errorf("branch %q does not exist and no create_from ref was provided", targetBranch)
+	plan, err := w.planBranchWorktree(ctx, resolvedRepo, targetBranch, createFromRef, branchExists, options)
+	if err != nil {
+		return "", "", err
 	}
 
 	repoDir := filepath.Dir(wtDir)
@@ -351,11 +377,21 @@ func (w *WorktreeManager) ProvisionBranch(
 		return "", "", err
 	}
 
-	var addCmd *exec.Cmd
-	if branchExists {
+	var (
+		addCmd *exec.Cmd
+		base   ResolvedBase
+	)
+	switch plan.Mode {
+	case branchPlanExistingLocal:
 		addCmd = exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", wtDir, targetBranch)
-	} else {
-		addCmd = exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", "-b", targetBranch, wtDir, createFromRef)
+		base.Ref = targetBranch
+	case branchPlanTrackRemote:
+		addCmd = exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", "-b", targetBranch, "--track", wtDir, plan.Tracking)
+		base.Ref = options.remoteName() + "/" + targetBranch
+	case branchPlanCreateFrom:
+		addCmd = exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", "--no-track", "-b", targetBranch, wtDir, plan.CreateFrom.Ref)
+		base.Ref = plan.CreateFrom.DisplayRef
+		base.Commit = plan.CreateFrom.Commit
 	}
 	if out, err := addCmd.CombinedOutput(); err != nil {
 		if checkedOutPath, checkedOut, listErr := findCheckedOutBranchWorktree(ctx, resolvedRepo, targetBranch); listErr == nil && checkedOut {
@@ -367,6 +403,10 @@ func (w *WorktreeManager) ProvisionBranch(
 	if err := w.linkSharedPaths(ctx, resolvedRepo, wtDir, sharedPaths); err != nil {
 		return "", "", err
 	}
+	if base.Commit == "" {
+		base.Commit, _ = revParseCommit(ctx, resolvedRepo, localBranchRef)
+	}
+	options.recordBase(&base)
 	return wtDir, targetBranch, nil
 }
 

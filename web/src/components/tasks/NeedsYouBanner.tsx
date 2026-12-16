@@ -190,6 +190,8 @@ function renderNeedsYouBody({
         <div className="space-y-1.5">
           {asks.map((ask) => {
             const t = taskById.get(ask.task_id);
+            const isRemoteFetchAsk =
+              ask.kind === "bot_question" && ask.context?.reason === "remote_fetch_failed";
             return (
               <div
                 key={ask.id}
@@ -214,63 +216,109 @@ function renderNeedsYouBody({
                   <p className="text-xs text-fg-secondary truncate mt-0.5">{ask.prompt}</p>
                 </button>
                 <div className="flex flex-wrap items-center justify-end sm:justify-start gap-1.5 shrink-0">
-                  {ask.kind === "gate_exhausted" ? (
-                    <button
-                      type="button"
-                      disabled={busyAction}
-                      onClick={() =>
-                        void onSignedAction("resolve_task_ask", {
-                          ask_id: ask.id,
-                          decision: "retry",
-                        })
-                      }
-                      className="h-6 rounded-md bg-success-solid hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-fg disabled:opacity-50"
-                    >
-                      Retry
-                    </button>
+                  {isRemoteFetchAsk ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        onClick={() =>
+                          void onSignedAction("resolve_task_ask", {
+                            ask_id: ask.id,
+                            decision: "retry",
+                          })
+                        }
+                        className="h-6 rounded-md bg-success-solid hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-fg disabled:opacity-50"
+                      >
+                        Retry Remote
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        onClick={() =>
+                          void onSignedAction("resolve_task_ask", {
+                            ask_id: ask.id,
+                            decision: "approve",
+                          })
+                        }
+                        className="h-6 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-text disabled:opacity-50"
+                      >
+                        Use Local Branch
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        onClick={() =>
+                          void onSignedAction("resolve_task_ask", {
+                            ask_id: ask.id,
+                            decision: "cancel",
+                          })
+                        }
+                        className="h-6 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[11px] text-danger disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                    </>
                   ) : (
-                    <button
-                      type="button"
-                      disabled={busyAction}
-                      onClick={() =>
-                        void onSignedAction("resolve_task_ask", {
-                          ask_id: ask.id,
-                          decision: ask.kind === "human_finish" ? "acknowledge" : "approve",
-                        })
-                      }
-                      className="h-6 rounded-md bg-success-solid hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-fg disabled:opacity-50"
-                    >
-                      {ask.kind === "human_finish" ? "Acknowledge" : "Approve"}
-                    </button>
+                    <>
+                      {ask.kind === "gate_exhausted" ? (
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() =>
+                            void onSignedAction("resolve_task_ask", {
+                              ask_id: ask.id,
+                              decision: "retry",
+                            })
+                          }
+                          className="h-6 rounded-md bg-success-solid hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-fg disabled:opacity-50"
+                        >
+                          Retry
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() =>
+                            void onSignedAction("resolve_task_ask", {
+                              ask_id: ask.id,
+                              decision: ask.kind === "human_finish" ? "acknowledge" : "approve",
+                            })
+                          }
+                          className="h-6 rounded-md bg-success-solid hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-fg disabled:opacity-50"
+                        >
+                          {ask.kind === "human_finish" ? "Acknowledge" : "Approve"}
+                        </button>
+                      )}
+                      {(ask.kind === "approval_complete" || ask.kind === "bot_question") && (
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() =>
+                            void onSignedAction("resolve_task_ask", {
+                              ask_id: ask.id,
+                              decision: "reject",
+                            })
+                          }
+                          className="h-6 rounded-md border border-warning-line bg-warning-subtle hover:opacity-90 px-2 text-[11px] text-warning disabled:opacity-50"
+                        >
+                          Reject
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        onClick={() =>
+                          void onSignedAction("resolve_task_ask", {
+                            ask_id: ask.id,
+                            decision: "cancel",
+                          })
+                        }
+                        className="h-6 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[11px] text-danger disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                    </>
                   )}
-                  {(ask.kind === "approval_complete" || ask.kind === "bot_question") && (
-                    <button
-                      type="button"
-                      disabled={busyAction}
-                      onClick={() =>
-                        void onSignedAction("resolve_task_ask", {
-                          ask_id: ask.id,
-                          decision: "reject",
-                        })
-                      }
-                      className="h-6 rounded-md border border-warning-line bg-warning-subtle hover:opacity-90 px-2 text-[11px] text-warning disabled:opacity-50"
-                    >
-                      Reject
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={busyAction}
-                    onClick={() =>
-                      void onSignedAction("resolve_task_ask", {
-                        ask_id: ask.id,
-                        decision: "cancel",
-                      })
-                    }
-                    className="h-6 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[11px] text-danger disabled:opacity-50"
-                  >
-                    Cancel
-                  </button>
                 </div>
               </div>
             );
