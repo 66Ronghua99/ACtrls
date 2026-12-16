@@ -7,7 +7,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/cory/actrls/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
 )
 
 func TestValidateLockTemplate(t *testing.T) {

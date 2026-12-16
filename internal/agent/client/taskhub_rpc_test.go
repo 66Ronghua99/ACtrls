@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/files"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/agent/taskhub"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/files"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/taskhub"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func signTestEnvelope(t *testing.T, priv ed25519.PrivateKey, machineID, action string, payload any) json.RawMessage {

@@ -1,11 +1,48 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark" data-appearance="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <title>Hydra — Remote Coding Agent Control</title>
+    <script>
+      (function () {
+        var THEMES = { dark: "dark", light: "light" };
+        var hasOwn = Object.prototype.hasOwnProperty;
+        var root = document.documentElement;
+        var sys = "dark";
+        try {
+          if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+            sys = "light";
+          }
+        } catch (_) {}
+        var themeId = sys;
+        var appearance = sys;
+        try {
+          var raw = window.localStorage && window.localStorage.getItem("hydra.theme.v1");
+          if (raw) {
+            var pref = JSON.parse(raw);
+            if (pref && typeof pref === "object") {
+              if (pref.mode === "fixed" && typeof pref.themeId === "string" && hasOwn.call(THEMES, pref.themeId)) {
+                themeId = pref.themeId;
+                appearance = THEMES[themeId];
+              } else if (pref.mode !== "fixed") {
+                var key = sys === "light" ? "lightThemeId" : "darkThemeId";
+                var pair = pref[key];
+                if (typeof pair === "string" && hasOwn.call(THEMES, pair) && THEMES[pair] === sys) {
+                  themeId = pair;
+                  appearance = sys;
+                }
+              }
+            }
+          }
+        } catch (_) {}
+        root.dataset.theme = themeId;
+        root.dataset.appearance = appearance;
+        root.style.colorScheme = appearance;
+      })();
+    </script>
   </head>
-  <body class="bg-[#090A0D] text-zinc-100 antialiased">
+  <body class="antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

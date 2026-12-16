@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func TestPolicyIntersectionAndEscalationRejection(t *testing.T) {
@@ -124,7 +124,7 @@ func TestWorktreeProvisionSharedPathsEscapeAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Provision: %v", err)
 	}
-	if branch != "actrl/dev-bot/tsk-123" {
+	if branch != "hydra/dev-bot/tsk-123" {
 		t.Fatalf("unexpected branch %q", branch)
 	}
 	if data, err := os.ReadFile(filepath.Join(wtPath, "node_modules", "marker.txt")); err != nil || string(data) != "ok" {

@@ -154,7 +154,7 @@ esac
 		t.Fatalf("expected at least 4 tmux calls, got %v", lines)
 	}
 	// Verify SendPrompt call sequence and matching unique buffer name.
-	if !strings.HasPrefix(lines[0], "load-buffer -b actrl_") || !strings.HasSuffix(lines[0], " -") {
+	if !strings.HasPrefix(lines[0], "load-buffer -b hydra_") || !strings.HasSuffix(lines[0], " -") {
 		t.Fatalf("unexpected load-buffer call: %q", lines[0])
 	}
 	fields := strings.Fields(lines[0])

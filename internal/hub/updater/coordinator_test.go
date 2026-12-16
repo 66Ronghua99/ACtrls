@@ -16,13 +16,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/hub/auth"
-	"github.com/cory/actrls/internal/hub/relay"
-	"github.com/cory/actrls/internal/hub/store"
-	"github.com/cory/actrls/internal/protocol"
-	selfupdater "github.com/cory/actrls/internal/updater"
-	"github.com/cory/actrls/internal/version"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/hub/auth"
+	"github.com/66Ronghua99/Hydra/internal/hub/relay"
+	"github.com/66Ronghua99/Hydra/internal/hub/store"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
+	selfupdater "github.com/66Ronghua99/Hydra/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 const testSHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -425,9 +425,9 @@ func TestManifestCachingDevFreshCommitsAndEligibilityMatrix(t *testing.T) {
 				BuiltAt:       "2026-12-14T10:00:00Z",
 				Notes:         "## v0.2.0",
 				Artifacts: map[string]protocol.ReleaseArtifact{
-					"hub-linux-amd64":   {Filename: "actrls-hub-linux-amd64.tar.gz", URL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256, Size: 1000},
-					"agent-linux-amd64": {Filename: "actrls-agent-linux-amd64.tar.gz", URL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz", SHA256: testSHA256, Size: 2000},
-					"agent-darwin-arm64": {Filename: "actrls-agent-darwin-arm64.tar.gz", URL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-darwin-arm64.tar.gz", SHA256: testSHA256, Size: 2100},
+					"hub-linux-amd64":   {Filename: "hydra-hub-linux-amd64.tar.gz", URL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz", SHA256: testSHA256, Size: 1000},
+					"agent-linux-amd64": {Filename: "hydra-agent-linux-amd64.tar.gz", URL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz", SHA256: testSHA256, Size: 2000},
+					"agent-darwin-arm64": {Filename: "hydra-agent-darwin-arm64.tar.gz", URL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-darwin-arm64.tar.gz", SHA256: testSHA256, Size: 2100},
 				},
 			})
 		case "/66Ronghua99/Hydra/releases/download/dev-latest/manifest.json":
@@ -447,7 +447,7 @@ func TestManifestCachingDevFreshCommitsAndEligibilityMatrix(t *testing.T) {
 					{SHA: "9999000", Type: "chore", Subject: "chore: older", Date: "2026-12-14T08:00:00Z"},
 				},
 				Artifacts: map[string]protocol.ReleaseArtifact{
-					"hub-linux-amd64": {Filename: "actrls-hub-linux-amd64.tar.gz", URL: "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256, Size: 1000},
+					"hub-linux-amd64": {Filename: "hydra-hub-linux-amd64.tar.gz", URL: "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-hub-linux-amd64.tar.gz", SHA256: testSHA256, Size: 1000},
 				},
 			})
 		default:
@@ -800,14 +800,14 @@ func TestFleetUpdateSignatureAndValidationGuards(t *testing.T) {
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "2222222",
-		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz",
 		SHA256:   testSHA256,
 	}
 	agentPayload := protocol.SelfUpdateRequest{
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "2222222",
-		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz",
 		SHA256:   testSHA256,
 	}
 	nowUnix := env.now().Unix()
@@ -1063,14 +1063,14 @@ func TestFleetRolloutHappyPathAgentsFirstThenHubLast(t *testing.T) {
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "2222222",
-		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz",
 		SHA256:   testSHA256,
 	}
 	agentPayload := protocol.SelfUpdateRequest{
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "2222222",
-		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz",
 		SHA256:   testSHA256,
 	}
 
@@ -1180,10 +1180,10 @@ func TestFleetRolloutPartialFailureAbortAndContinue(t *testing.T) {
 
 		nowUnix := env.now().Unix()
 		hubPayload := protocol.SelfUpdateRequest{
-			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256,
+			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz", SHA256: testSHA256,
 		}
 		agentPayload := protocol.SelfUpdateRequest{
-			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz", SHA256: testSHA256,
+			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz", SHA256: testSHA256,
 		}
 
 		_, rpcErr := coord.StartRollout(protocol.FleetUpdateRequest{
@@ -1235,10 +1235,10 @@ func TestFleetRolloutPartialFailureAbortAndContinue(t *testing.T) {
 
 		nowUnix := env.now().Unix()
 		hubPayload := protocol.SelfUpdateRequest{
-			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256,
+			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz", SHA256: testSHA256,
 		}
 		agentPayload := protocol.SelfUpdateRequest{
-			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz", SHA256: testSHA256,
+			Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz", SHA256: testSHA256,
 		}
 
 		_, rpcErr := coord.StartRollout(protocol.FleetUpdateRequest{
@@ -1313,10 +1313,10 @@ func TestFleetRolloutConcurrentConflictAndDetachedContext(t *testing.T) {
 	cookies := env.loginOwner(t, srv.URL)
 	nowUnix := env.now().Unix()
 	hubPayload := protocol.SelfUpdateRequest{
-		Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz", SHA256: testSHA256,
+		Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz", SHA256: testSHA256,
 	}
 	agentPayload := protocol.SelfUpdateRequest{
-		Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz", SHA256: testSHA256,
+		Channel: "release", Version: "v0.2.0", AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz", SHA256: testSHA256,
 	}
 
 	// Launch rollout #1 with a cancellable HTTP request context.
@@ -1466,7 +1466,7 @@ func TestCoordinatorReconcilesRestartingAgentOnReconnect(t *testing.T) {
 		Channel:  "dev",
 		Version:  "dev-20261215-03bf647",
 		Commit:   targetCommit,
-		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/actrls-agent-darwin-arm64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-agent-darwin-arm64.tar.gz",
 		SHA256:   testSHA256,
 	})
 

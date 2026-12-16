@@ -12,8 +12,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
 )
 
@@ -183,7 +183,7 @@ func (d *CodexDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (
 	initCtx, cancel := context.WithTimeout(ctx, d.opts.InitTimeout)
 	defer cancel()
 	initParams := map[string]any{
-		"clientInfo":   map[string]any{"name": "actrls", "version": "0.2.0"},
+		"clientInfo":   map[string]any{"name": "hydra", "version": "0.2.0"},
 		"capabilities": map[string]any{"experimentalApi": true},
 	}
 	var initRes json.RawMessage

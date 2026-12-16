@@ -16,8 +16,8 @@ PUBLIC_URL="${PUBLIC_URL:-}"
 SECURE_COOKIES="${SECURE_COOKIES:-}"
 INSTALL_DIR="${INSTALL_DIR:-}"
 DB_PATH="${DB_PATH:-}"
-SERVICE_NAME="${SERVICE_NAME:-actrls-hub}"
-SERVICE_LABEL="${SERVICE_LABEL:-com.actrls.hub}"
+SERVICE_NAME="${SERVICE_NAME:-hydra-hub}"
+SERVICE_LABEL="${SERVICE_LABEL:-com.hydra.hub}"
 CADDYFILE="${CADDYFILE:-/etc/caddy/Caddyfile}"
 INSTALL_CADDY=1
 SYSTEM_MODE=""
@@ -43,7 +43,7 @@ Options:
                             Release channel: 'auto' uses latest stable release or falls back to dev-latest (default: ${CHANNEL})
   --version <tag>           Install a specific GitHub Release tag (e.g. v0.1.0 or dev-latest)
   --repo <owner/repo>       GitHub repository slug (default: ${REPO})
-  --install-dir <dir>       Installation directory (default: /opt/actrls for system, ~/.actrl/hub-install for user)
+  --install-dir <dir>       Installation directory (default: /opt/hydra for system, ~/.hydra/hub-install for user)
   --db <path>               SQLite database path (default: <install-dir>/data/hub.db)
   --addr <host:port>        Hub listen address (default: ${ADDR})
   --public-url <url>        External Hub URL (default: https://<domain> or http://${ADDR})
@@ -313,9 +313,9 @@ fi
 
 if [[ -z "${INSTALL_DIR}" ]]; then
   if [[ "${SYSTEM_MODE}" == "1" ]]; then
-    INSTALL_DIR="/opt/actrls"
+    INSTALL_DIR="/opt/hydra"
   else
-    INSTALL_DIR="${HOME}/.actrl/hub-install"
+    INSTALL_DIR="${HOME}/.hydra/hub-install"
   fi
 fi
 
@@ -335,7 +335,7 @@ if [[ -z "${DB_PATH}" ]]; then
 else
   DB_PATH="$(abs_path "${DB_PATH}")"
 fi
-LOG_DIR="${HOME}/.actrl/logs"
+LOG_DIR="${HOME}/.hydra/logs"
 
 echo "=============================================="
 echo "  Hydra Pure Relay Hub Installer"
@@ -386,10 +386,10 @@ if [[ -z "${TAG}" ]]; then
   fi
 fi
 
-TARBALL="actrls-hub-${GOOS}-${GOARCH}.tar.gz"
+TARBALL="hydra-hub-${GOOS}-${GOARCH}.tar.gz"
 BASE_DL="https://github.com/${REPO}/releases/download/${TAG}"
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/actrls-hub-install.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hydra-hub-install.XXXXXX")"
 cleanup() {
   rm -rf "${TMP_DIR}"
 }
@@ -489,11 +489,11 @@ fi
 if [[ "${NEED_INIT}" == "1" ]]; then
   echo
   echo "3. Initializing Hydra Hub Owner account..."
-  OWNER_PASS="${ACTRLS_PASSWORD:-}"
-  VAULT_PASS="${ACTRLS_VAULT_PASSPHRASE:-}"
+  OWNER_PASS="${HYDRA_PASSWORD:-${ACTRLS_PASSWORD:-}}"
+  VAULT_PASS="${HYDRA_VAULT_PASSPHRASE:-${ACTRLS_VAULT_PASSPHRASE:-}}"
   if [[ -z "${OWNER_PASS}" || -z "${VAULT_PASS}" ]]; then
     if ! has_tty; then
-      echo "Error: interactive terminal (/dev/tty) unavailable. Set ACTRLS_PASSWORD and ACTRLS_VAULT_PASSPHRASE env vars for headless init." >&2
+      echo "Error: interactive terminal (/dev/tty) unavailable. Set HYDRA_PASSWORD and HYDRA_VAULT_PASSPHRASE env vars for headless init." >&2
       exit 1
     fi
     if [[ -z "${OWNER_PASS}" ]]; then
@@ -511,13 +511,13 @@ if [[ "${NEED_INIT}" == "1" ]]; then
     TMP_ENV="${TMP_DIR}/init-secrets.env"
     (
       umask 077
-      printf 'ACTRLS_PASSWORD=%q\nACTRLS_VAULT_PASSPHRASE=%q\n' "${OWNER_PASS}" "${VAULT_PASS}" > "${TMP_ENV}"
+      printf 'HYDRA_PASSWORD=%q\nHYDRA_VAULT_PASSPHRASE=%q\n' "${OWNER_PASS}" "${VAULT_PASS}" > "${TMP_ENV}"
     )
-    run_priv bash -c 'set -euo pipefail; source "$1"; rm -f "$1"; export ACTRLS_PASSWORD ACTRLS_VAULT_PASSPHRASE; exec "$2" init --db "$3"' _ "${TMP_ENV}" "${HUB_BIN}" "${DB_PATH}"
+    run_priv bash -c 'set -euo pipefail; source "$1"; rm -f "$1"; export HYDRA_PASSWORD HYDRA_VAULT_PASSPHRASE; exec "$2" init --db "$3"' _ "${TMP_ENV}" "${HUB_BIN}" "${DB_PATH}"
     rm -f "${TMP_ENV}"
     run_priv chmod 0600 "${DB_PATH}"
   else
-    ACTRLS_PASSWORD="${OWNER_PASS}" ACTRLS_VAULT_PASSPHRASE="${VAULT_PASS}" \
+    HYDRA_PASSWORD="${OWNER_PASS}" HYDRA_VAULT_PASSPHRASE="${VAULT_PASS}" \
       "${HUB_BIN}" init --db "${DB_PATH}"
     chmod 0600 "${DB_PATH}"
   fi
@@ -571,15 +571,15 @@ if [[ "${INSTALL_CADDY}" == "1" ]]; then
   TMP_CADDY="${TMP_DIR}/Caddyfile"
   if [[ -f "${CADDYFILE}" ]]; then
     awk '
-      /^# BEGIN ACTRLS$/ { skip=1; next }
-      /^# END ACTRLS$/ { skip=0; next }
+      /^# BEGIN (HYDRA|ACTRLS)$/ { skip=1; next }
+      /^# END (HYDRA|ACTRLS)$/ { skip=0; next }
       !skip { print }
     ' "${CADDYFILE}" > "${TMP_CADDY}"
     echo "" >> "${TMP_CADDY}"
   fi
 
   cat >> "${TMP_CADDY}" <<EOF
-# BEGIN ACTRLS
+# BEGIN HYDRA
 ${DOMAIN} {
 	encode gzip zstd
 
@@ -596,7 +596,7 @@ ${DOMAIN} {
 		flush_interval -1
 	}
 }
-# END ACTRLS
+# END HYDRA
 EOF
 
   caddy validate --config "${TMP_CADDY}" --adapter caddyfile

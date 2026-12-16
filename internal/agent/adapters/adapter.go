@@ -17,8 +17,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 const (
@@ -330,7 +330,7 @@ type managedWorktreeDirKey struct{}
 
 // WithManagedWorktreeDir attaches the daemon's canonical managed worktree base
 // directory to ctx so adapter discovery can recognize Bot worktree sessions
-// without relaxing global sensitive-directory protections on ~/.actrl.
+// without relaxing global sensitive-directory protections on ~/.hydra or ~/.actrl.
 func WithManagedWorktreeDir(ctx context.Context, dir string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -382,8 +382,8 @@ func IsProjectPathAllowedInContext(ctx context.Context, path string, roots []str
 // IsManagedWorktreePath reports whether path is a valid managed Bot worktree
 // directory (<worktreeDir>/<repoKey>/<taskSlug>[/...]) without symlink escape,
 // dangling symlinks, or sensitive subdirectories inside the worktree. It allows
-// worktreeDir itself to reside under ~/.actrl/worktrees while continuing to
-// block sibling sensitive files/directories in ~/.actrl.
+// worktreeDir itself to reside under ~/.hydra/worktrees (or legacy ~/.actrl/worktrees) while continuing to
+// block sibling sensitive files/directories in ~/.hydra and ~/.actrl.
 func IsManagedWorktreePath(path, worktreeDir string) bool {
 	trimmed := strings.TrimSpace(path)
 	wt := strings.TrimSpace(worktreeDir)

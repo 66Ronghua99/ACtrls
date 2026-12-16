@@ -1,0 +1,155 @@
+/*
+ * Semantic Theme Token Definitions
+ *
+ * Adding a new theme only requires adding a `[data-theme="<id>"]` block here
+ * and a matching entry in `THEME_REGISTRY` (`./registry.ts`).
+ */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg-canvas: #090a0d;
+  --bg-surface-subtle: #0d0f14;
+  --bg-surface: #111318;
+  --bg-elevated: #171a21;
+  --bg-input: #0b0d12;
+  --bg-hover: rgba(255, 255, 255, 0.05);
+  --bg-active: rgba(255, 255, 255, 0.09);
+  --bg-overlay: rgba(0, 0, 0, 0.75);
+
+  /* Borders */
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-default: rgba(255, 255, 255, 0.10);
+  --border-strong: rgba(255, 255, 255, 0.20);
+  --border-hairline: var(--border-subtle);
+
+  /* Text / Foreground */
+  --text-primary: #f4f4f6;
+  --text-secondary: #d4d4d8;
+  --text-muted: #a1a1aa;
+  --text-faint: #71717a;
+
+  /* Accent */
+  --accent-bg: #7c8aff;
+  --accent-hover: #8e9bff;
+  --accent-fg: #090a0d;
+  --accent-text: #a5b4fc;
+  --accent-subtle: rgba(124, 138, 255, 0.14);
+  --accent-border: rgba(124, 138, 255, 0.30);
+
+  /* Semantic Statuses */
+  --status-success-fg: #6ee7b7;
+  --status-success-solid: #34d399;
+  --status-success-bg: rgba(16, 185, 129, 0.14);
+  --status-success-border: rgba(52, 211, 153, 0.28);
+
+  --status-warning-fg: #fcd34d;
+  --status-warning-solid: #fbbf24;
+  --status-warning-bg: rgba(245, 158, 11, 0.14);
+  --status-warning-border: rgba(251, 191, 36, 0.30);
+
+  --status-danger-fg: #fda4af;
+  --status-danger-solid: #fb7185;
+  --status-danger-bg: rgba(244, 63, 94, 0.14);
+  --status-danger-border: rgba(251, 113, 133, 0.30);
+
+  --status-info-fg: #7dd3fc;
+  --status-info-solid: #38bdf8;
+  --status-info-bg: rgba(14, 165, 233, 0.14);
+  --status-info-border: rgba(56, 189, 248, 0.30);
+
+  /* Code & Diff */
+  --code-bg: #0c0e13;
+  --code-header-bg: #141720;
+  --code-inline-bg: rgba(255, 255, 255, 0.08);
+  --code-fg: #e4e4e7;
+
+  --diff-add-fg: #86efac;
+  --diff-add-bg: rgba(16, 185, 129, 0.14);
+  --diff-del-fg: #fda4af;
+  --diff-del-bg: rgba(244, 63, 94, 0.14);
+  --diff-hunk-fg: #93c5fd;
+  --diff-hunk-bg: rgba(59, 130, 246, 0.12);
+
+  /* Scrollbars */
+  --scrollbar-thumb: rgba(255, 255, 255, 0.10);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.22);
+  --tab-scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --tab-scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-canvas: #f8fafc;
+  --bg-surface-subtle: #f1f5f9;
+  --bg-surface: #ffffff;
+  --bg-elevated: #eef2f6;
+  --bg-input: #ffffff;
+  --bg-hover: rgba(15, 23, 42, 0.05);
+  --bg-active: rgba(15, 23, 42, 0.09);
+  --bg-overlay: rgba(15, 23, 42, 0.45);
+
+  /* Borders */
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-default: rgba(15, 23, 42, 0.14);
+  --border-strong: rgba(15, 23, 42, 0.26);
+  --border-hairline: var(--border-subtle);
+
+  /* Text / Foreground */
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --text-faint: #94a3b8;
+
+  /* Accent */
+  --accent-bg: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-fg: #ffffff;
+  --accent-text: #4338ca;
+  --accent-subtle: rgba(79, 70, 229, 0.10);
+  --accent-border: rgba(79, 70, 229, 0.28);
+
+  /* Semantic Statuses */
+  --status-success-fg: #047857;
+  --status-success-solid: #10b981;
+  --status-success-bg: rgba(16, 185, 129, 0.12);
+  --status-success-border: rgba(5, 150, 105, 0.28);
+
+  --status-warning-fg: #b45309;
+  --status-warning-solid: #d97706;
+  --status-warning-bg: rgba(245, 158, 11, 0.13);
+  --status-warning-border: rgba(217, 119, 6, 0.30);
+
+  --status-danger-fg: #be123c;
+  --status-danger-solid: #e11d48;
+  --status-danger-bg: rgba(225, 29, 72, 0.10);
+  --status-danger-border: rgba(225, 29, 72, 0.28);
+
+  --status-info-fg: #0369a1;
+  --status-info-solid: #0284c7;
+  --status-info-bg: rgba(2, 132, 199, 0.10);
+  --status-info-border: rgba(2, 132, 199, 0.28);
+
+  /* Code & Diff */
+  --code-bg: #f1f5f9;
+  --code-header-bg: #e2e8f0;
+  --code-inline-bg: rgba(15, 23, 42, 0.07);
+  --code-fg: #0f172a;
+
+  --diff-add-fg: #166534;
+  --diff-add-bg: rgba(22, 163, 74, 0.12);
+  --diff-del-fg: #9f1239;
+  --diff-del-bg: rgba(225, 29, 72, 0.11);
+  --diff-hunk-fg: #1d4ed8;
+  --diff-hunk-bg: rgba(37, 99, 235, 0.10);
+
+  /* Scrollbars */
+  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.30);
+  --tab-scrollbar-thumb: rgba(15, 23, 42, 0.18);
+  --tab-scrollbar-thumb-hover: rgba(15, 23, 42, 0.34);
+}

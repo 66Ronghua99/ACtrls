@@ -4,16 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
 )
 
@@ -29,8 +32,17 @@ type ACPDriverOptions struct {
 	RequestTimeout time.Duration
 }
 
+type acpPendingReqKind string
+
+const (
+	acpPendingPermission  acpPendingReqKind = "permission"
+	acpPendingElicitation acpPendingReqKind = "elicitation"
+)
+
 type acpPendingReq struct {
 	sessionID string
+	kind      acpPendingReqKind
+	elicit    *acpParsedElicitation
 	ch        chan InteractionResponse
 }
 
@@ -278,10 +290,14 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 	initCtx, cancel := context.WithTimeout(ctx, d.opts.InitTimeout)
 	defer cancel()
 	initParams := map[string]any{
-		"protocolVersion":    1,
-		"clientCapabilities": map[string]any{},
+		"protocolVersion": 1,
+		"clientCapabilities": map[string]any{
+			"elicitation": map[string]any{
+				"form": map[string]any{},
+			},
+		},
 		"clientInfo": map[string]any{
-			"name":    "actrls",
+			"name":    "hydra",
 			"version": "0.2.0",
 		},
 	}
@@ -1640,9 +1656,17 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 }
 
 func (d *ACPDriver) handleServerRequest(ctx context.Context, method string, params json.RawMessage) (any, error) {
-	if method != "session/request_permission" {
+	switch method {
+	case "session/request_permission":
+		return d.handlePermissionRequest(ctx, params)
+	case "elicitation/create":
+		return d.handleElicitationRequest(ctx, params)
+	default:
 		return nil, ErrRPCMethodNotFound
 	}
+}
+
+func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.RawMessage) (any, error) {
 
 	var req struct {
 		SessionID string `json:"sessionId"`
@@ -1724,7 +1748,11 @@ func (d *ACPDriver) handleServerRequest(ctx context.Context, method string, para
 		d.mu.Unlock()
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
-	d.pending[interactionID] = &acpPendingReq{sessionID: req.SessionID, ch: ch}
+	d.pending[interactionID] = &acpPendingReq{
+		sessionID: req.SessionID,
+		kind:      acpPendingPermission,
+		ch:        ch,
+	}
 	d.mu.Unlock()
 
 	defer func() {
@@ -1964,4 +1992,793 @@ func summarizeACPRawInput(raw json.RawMessage) string {
 		s = s[:300] + "..."
 	}
 	return s
+}
+
+// --- ACP Elicitation (mode="form") ---
+
+type acpElicitationParams struct {
+	SessionID       string                `json:"sessionId"`
+	SessionIDSnake  string                `json:"session_id"`
+	ToolCallID      string                `json:"toolCallId"`
+	Mode            string                `json:"mode"`
+	Message         string                `json:"message"`
+	RequestedSchema *acpElicitationSchema `json:"requestedSchema"`
+}
+
+type acpElicitationSchema struct {
+	Type             string                       `json:"type"`
+	Properties       map[string]acpElicitProperty `json:"properties"`
+	Required         []string                     `json:"required"`
+	PropertyOrdering []string                     `json:"propertyOrdering"`
+}
+
+type acpElicitEnumOption struct {
+	Const       string `json:"const"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+}
+
+type acpElicitItemsSchema struct {
+	Type      string                `json:"type"`
+	Enum      []string              `json:"enum"`
+	EnumNames []string              `json:"enumNames"`
+	OneOf     []acpElicitEnumOption `json:"oneOf"`
+	AnyOf     []acpElicitEnumOption `json:"anyOf"`
+}
+
+type acpElicitProperty struct {
+	Type        string                `json:"type"`
+	Title       string                `json:"title"`
+	Description string                `json:"description"`
+	Enum        []string              `json:"enum"`
+	EnumNames   []string              `json:"enumNames"`
+	OneOf       []acpElicitEnumOption `json:"oneOf"`
+	AnyOf       []acpElicitEnumOption `json:"anyOf"`
+	Items       *acpElicitItemsSchema `json:"items"`
+	Default     any                   `json:"default"`
+}
+
+type acpElicitFieldKind int
+
+const (
+	acpElicitFieldFreeText acpElicitFieldKind = iota
+	acpElicitFieldSingleSelect
+	acpElicitFieldMultiSelect
+	acpElicitFieldBoolean
+	acpElicitFieldInteger
+	acpElicitFieldNumber
+	acpElicitFieldStringArray
+)
+
+type acpElicitField struct {
+	questionID      string
+	kind            acpElicitFieldKind
+	selectKey       string
+	writeInKey      string
+	selectRequired  bool
+	writeInRequired bool
+	validOptions    map[string]struct{}
+	otherSentinel   string
+}
+
+type acpParsedElicitation struct {
+	questions []protocol.InteractionQuestion
+	fields    []acpElicitField
+}
+
+func (d *ACPDriver) handleElicitationRequest(ctx context.Context, params json.RawMessage) (any, error) {
+	var req acpElicitationParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, &JSONRPCError{
+			Code:    -32602,
+			Message: fmt.Sprintf("invalid elicitation/create params: %v", err),
+		}
+	}
+
+	// Only form mode is advertised and supported; reject url or unknown modes cleanly without blocking.
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode != "" && mode != "form" {
+		return map[string]any{"action": "decline"}, nil
+	}
+	if req.RequestedSchema != nil {
+		if st := strings.ToLower(strings.TrimSpace(req.RequestedSchema.Type)); st != "" && st != "object" {
+			return nil, &JSONRPCError{
+				Code:    -32602,
+				Message: fmt.Sprintf("unsupported elicitation requestedSchema.type %q", req.RequestedSchema.Type),
+			}
+		}
+	}
+
+	sessionID := strings.TrimSpace(firstNonEmpty(req.SessionID, req.SessionIDSnake))
+	parsed := parseACPElicitationForm(req.Message, req.RequestedSchema)
+
+	interactionID := "acp-elicit-" + uuid.NewString()
+	ch := make(chan InteractionResponse, 1)
+
+	// Never auto-answer elicitation/create under any permission or tool-approval mode.
+	d.mu.Lock()
+	cur := d.sessions[sessionID]
+	if cur == nil || (cur.cancelledTurnID != "" && cur.cancelledTurnID == cur.turnID) || (!cur.activeTurn && cur.turnID != "") {
+		d.mu.Unlock()
+		return map[string]any{"action": "cancel"}, nil
+	}
+	pendingReq := &acpPendingReq{
+		sessionID: sessionID,
+		kind:      acpPendingElicitation,
+		elicit:    parsed,
+		ch:        ch,
+	}
+	d.pending[interactionID] = pendingReq
+	cb := d.cb
+	d.mu.Unlock()
+
+	answered := false
+	defer func() {
+		d.mu.Lock()
+		delete(d.pending, interactionID)
+		resolveCB := d.cb.OnInteractionResolved
+		d.mu.Unlock()
+		if !answered && resolveCB != nil {
+			resolveCB(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, interactionID)
+		}
+	}()
+
+	title, summary := deriveElicitationTitleAndSummary(req.Message, parsed.questions)
+	pendingItem := protocol.PendingInteraction{
+		InteractionID: interactionID,
+		AgentType:     d.opts.AgentType,
+		SessionID:     sessionID,
+		Kind:          "question",
+		Title:         title,
+		Summary:       summary,
+		Questions:     parsed.questions,
+		CreatedAt:     time.Now().Unix(),
+	}
+	if len(parsed.questions) == 0 {
+		pendingItem.Options = []protocol.InteractionOption{
+			{ID: "accept", Label: "Accept", Style: "primary"},
+			{ID: "decline", Label: "Decline", Style: "danger"},
+			{ID: "cancel", Label: "Cancel", Style: "secondary"},
+		}
+	}
+
+	if cb.OnInteractionRequested != nil {
+		cb.OnInteractionRequested(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, pendingItem)
+	}
+
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return map[string]any{"action": "cancel"}, nil
+		}
+		answered = true
+		return encodeACPElicitationResponse(pendingReq.elicit, resp), nil
+	case <-ctx.Done():
+		return map[string]any{"action": "cancel"}, nil
+	}
+}
+
+type classifiedElicitProp struct {
+	key             string
+	prop            acpElicitProperty
+	kind            acpElicitFieldKind
+	options         []protocol.InteractionOption
+	fullBase        string
+	strippedBase    string
+	hasSelectMarker bool
+}
+
+func parseACPElicitationForm(message string, schema *acpElicitationSchema) *acpParsedElicitation {
+	if schema == nil || len(schema.Properties) == 0 {
+		return &acpParsedElicitation{}
+	}
+
+	orderedKeys := orderedElicitationKeys(schema)
+	requiredSet := make(map[string]bool, len(schema.Required))
+	for _, r := range schema.Required {
+		requiredSet[r] = true
+	}
+
+	classified := make(map[string]classifiedElicitProp, len(orderedKeys))
+	var selectProps []classifiedElicitProp
+	for _, k := range orderedKeys {
+		prop := schema.Properties[k]
+		kind, opts := classifyElicitProperty(prop)
+		tokens := splitKeyTokens(k)
+		fullBase, strippedBase, hasSelMarker := extractSelectKeyBases(tokens)
+		cp := classifiedElicitProp{
+			key:             k,
+			prop:            prop,
+			kind:            kind,
+			options:         opts,
+			fullBase:        fullBase,
+			strippedBase:    strippedBase,
+			hasSelectMarker: hasSelMarker,
+		}
+		classified[k] = cp
+		if kind == acpElicitFieldSingleSelect || kind == acpElicitFieldMultiSelect {
+			selectProps = append(selectProps, cp)
+		}
+	}
+
+	// Fold paired select + write-in/other free-text fields into a single InteractionQuestion.
+	pairedWriteIn := make(map[string]string) // selectKey -> writeInKey
+	consumedWriteIn := make(map[string]bool)
+	for _, k := range orderedKeys {
+		cp := classified[k]
+		if cp.kind != acpElicitFieldFreeText {
+			continue
+		}
+		wBase, isStrict, isWeak := extractWriteInKeyBase(splitKeyTokens(k))
+		if !isStrict && !isWeak {
+			continue
+		}
+
+		matchedSelectKey := ""
+		if wBase != "" {
+			var matches []string
+			for _, sp := range selectProps {
+				if _, already := pairedWriteIn[sp.key]; already {
+					continue
+				}
+				if isStrict && (sp.fullBase == wBase || (sp.hasSelectMarker && sp.strippedBase == wBase)) {
+					matches = append(matches, sp.key)
+				} else if isWeak && sp.hasSelectMarker && sp.strippedBase == wBase {
+					matches = append(matches, sp.key)
+				}
+			}
+			if len(matches) == 1 {
+				matchedSelectKey = matches[0]
+			}
+		} else if isStrict && len(selectProps) == 1 {
+			if _, already := pairedWriteIn[selectProps[0].key]; !already {
+				matchedSelectKey = selectProps[0].key
+			}
+		}
+
+		if matchedSelectKey != "" {
+			pairedWriteIn[matchedSelectKey] = k
+			consumedWriteIn[k] = true
+		}
+	}
+
+	remainingCount := 0
+	for _, k := range orderedKeys {
+		if !consumedWriteIn[k] {
+			remainingCount++
+		}
+	}
+	singleQuestion := remainingCount == 1
+
+	questions := make([]protocol.InteractionQuestion, 0, remainingCount)
+	fields := make([]acpElicitField, 0, remainingCount)
+
+	for _, k := range orderedKeys {
+		if consumedWriteIn[k] {
+			continue
+		}
+		cp := classified[k]
+		header, prompt := buildElicitQuestionHeaderPrompt(k, cp.prop.Title, cp.prop.Description, message, singleQuestion)
+
+		opts := cp.options
+		if opts == nil {
+			opts = []protocol.InteractionOption{}
+		}
+		validOpts := make(map[string]struct{}, len(opts))
+		for _, o := range opts {
+			validOpts[o.ID] = struct{}{}
+		}
+
+		q := protocol.InteractionQuestion{
+			ID:      k,
+			Header:  header,
+			Prompt:  prompt,
+			Options: opts,
+		}
+		f := acpElicitField{
+			questionID:   k,
+			kind:         cp.kind,
+			validOptions: validOpts,
+		}
+
+		switch cp.kind {
+		case acpElicitFieldSingleSelect:
+			f.selectKey = k
+			f.selectRequired = requiredSet[k]
+			if wKey, ok := pairedWriteIn[k]; ok {
+				q.AllowCustomText = true
+				f.writeInKey = wKey
+				f.writeInRequired = requiredSet[wKey]
+				f.otherSentinel = findOtherSentinelOption(opts)
+			}
+		case acpElicitFieldMultiSelect:
+			q.MultiSelect = true
+			f.selectKey = k
+			f.selectRequired = requiredSet[k]
+			if wKey, ok := pairedWriteIn[k]; ok {
+				q.AllowCustomText = true
+				f.writeInKey = wKey
+				f.writeInRequired = requiredSet[wKey]
+				f.otherSentinel = findOtherSentinelOption(opts)
+			}
+		case acpElicitFieldBoolean:
+			f.selectKey = k
+			f.selectRequired = requiredSet[k]
+		case acpElicitFieldStringArray:
+			q.AllowCustomText = true
+			f.selectKey = k
+			f.selectRequired = requiredSet[k]
+		default: // FreeText, Integer, Number
+			q.AllowCustomText = true
+			f.writeInKey = k
+			f.writeInRequired = requiredSet[k]
+		}
+
+		questions = append(questions, q)
+		fields = append(fields, f)
+	}
+
+	return &acpParsedElicitation{
+		questions: questions,
+		fields:    fields,
+	}
+}
+
+func encodeACPElicitationResponse(parsed *acpParsedElicitation, resp InteractionResponse) map[string]any {
+	switch strings.ToLower(strings.TrimSpace(resp.Decision)) {
+	case "cancel", "cancelled", "canceled":
+		return map[string]any{"action": "cancel"}
+	case "decline", "declined", "reject", "rejected":
+		return map[string]any{"action": "decline"}
+	}
+
+	content := make(map[string]any)
+	if parsed != nil {
+		for _, f := range parsed.fields {
+			customText := strings.TrimSpace(resp.CustomTexts[f.questionID])
+			switch f.kind {
+			case acpElicitFieldSingleSelect:
+				validVals := filterValidSelectValues(resp.Answers[f.questionID], f.validOptions)
+				if len(validVals) > 0 {
+					content[f.selectKey] = validVals[0]
+				} else if customText != "" && f.writeInKey == "" {
+					if _, ok := f.validOptions[customText]; ok {
+						content[f.selectKey] = customText
+					}
+				} else if customText != "" && f.selectRequired && f.otherSentinel != "" {
+					content[f.selectKey] = f.otherSentinel
+				}
+				if f.writeInKey != "" && customText != "" {
+					content[f.writeInKey] = customText
+				}
+
+			case acpElicitFieldMultiSelect:
+				validVals := filterValidSelectValues(resp.Answers[f.questionID], f.validOptions)
+				if len(validVals) > 0 {
+					content[f.selectKey] = validVals
+				} else if customText != "" && f.selectRequired && f.otherSentinel != "" {
+					content[f.selectKey] = []string{f.otherSentinel}
+				} else if f.selectRequired {
+					content[f.selectKey] = []string{}
+				}
+				if f.writeInKey != "" && customText != "" {
+					content[f.writeInKey] = customText
+				}
+
+			case acpElicitFieldFreeText:
+				val := customText
+				if val == "" {
+					if raw := filterValidSelectValues(resp.Answers[f.questionID], nil); len(raw) > 0 {
+						val = strings.Join(raw, ", ")
+					}
+				}
+				if val != "" {
+					content[f.writeInKey] = val
+				}
+
+			case acpElicitFieldBoolean:
+				raw := ""
+				if ans := filterValidSelectValues(resp.Answers[f.questionID], nil); len(ans) > 0 {
+					raw = strings.ToLower(ans[0])
+				} else if customText != "" {
+					raw = strings.ToLower(customText)
+				}
+				switch raw {
+				case "true", "yes", "1":
+					content[f.selectKey] = true
+				case "false", "no", "0":
+					content[f.selectKey] = false
+				}
+
+			case acpElicitFieldInteger:
+				raw := customText
+				if raw == "" {
+					if ans := filterValidSelectValues(resp.Answers[f.questionID], nil); len(ans) > 0 {
+						raw = ans[0]
+					}
+				}
+				if raw != "" {
+					if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+						content[f.writeInKey] = n
+					}
+				}
+
+			case acpElicitFieldNumber:
+				raw := customText
+				if raw == "" {
+					if ans := filterValidSelectValues(resp.Answers[f.questionID], nil); len(ans) > 0 {
+						raw = ans[0]
+					}
+				}
+				if raw != "" {
+					if n, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
+						content[f.writeInKey] = n
+					}
+				}
+
+			case acpElicitFieldStringArray:
+				if ans := filterValidSelectValues(resp.Answers[f.questionID], nil); len(ans) > 0 {
+					content[f.selectKey] = ans
+				} else if customText != "" {
+					content[f.selectKey] = []string{customText}
+				} else if f.selectRequired {
+					content[f.selectKey] = []string{}
+				}
+			}
+		}
+	}
+
+	return map[string]any{
+		"action":  "accept",
+		"content": content,
+	}
+}
+
+func classifyElicitProperty(prop acpElicitProperty) (acpElicitFieldKind, []protocol.InteractionOption) {
+	switch strings.ToLower(strings.TrimSpace(prop.Type)) {
+	case "array":
+		if prop.Items != nil {
+			if opts := extractElicitOptions(prop.Items.OneOf, prop.Items.AnyOf, prop.Items.Enum, prop.Items.EnumNames); len(opts) > 0 {
+				return acpElicitFieldMultiSelect, opts
+			}
+		}
+		return acpElicitFieldStringArray, []protocol.InteractionOption{}
+	case "boolean":
+		return acpElicitFieldBoolean, []protocol.InteractionOption{
+			{ID: "true", Label: "Yes"},
+			{ID: "false", Label: "No"},
+		}
+	case "integer":
+		return acpElicitFieldInteger, []protocol.InteractionOption{}
+	case "number":
+		return acpElicitFieldNumber, []protocol.InteractionOption{}
+	default:
+		if opts := extractElicitOptions(prop.OneOf, prop.AnyOf, prop.Enum, prop.EnumNames); len(opts) > 0 {
+			return acpElicitFieldSingleSelect, opts
+		}
+		return acpElicitFieldFreeText, []protocol.InteractionOption{}
+	}
+}
+
+func extractElicitOptions(oneOf, anyOf []acpElicitEnumOption, enum, enumNames []string) []protocol.InteractionOption {
+	titled := oneOf
+	if len(titled) == 0 {
+		titled = anyOf
+	}
+	if len(titled) > 0 {
+		opts := make([]protocol.InteractionOption, 0, len(titled))
+		seen := make(map[string]struct{}, len(titled))
+		for _, o := range titled {
+			if o.Const == "" {
+				continue
+			}
+			if _, dup := seen[o.Const]; dup {
+				continue
+			}
+			seen[o.Const] = struct{}{}
+			label := strings.TrimSpace(o.Title)
+			if label == "" {
+				label = o.Const
+			}
+			opts = append(opts, protocol.InteractionOption{
+				ID:          o.Const,
+				Label:       label,
+				Description: strings.TrimSpace(o.Description),
+			})
+		}
+		return opts
+	}
+	if len(enum) > 0 {
+		opts := make([]protocol.InteractionOption, 0, len(enum))
+		seen := make(map[string]struct{}, len(enum))
+		for i, val := range enum {
+			if val == "" {
+				continue
+			}
+			if _, dup := seen[val]; dup {
+				continue
+			}
+			seen[val] = struct{}{}
+			label := val
+			if i < len(enumNames) {
+				if name := strings.TrimSpace(enumNames[i]); name != "" {
+					label = name
+				}
+			}
+			opts = append(opts, protocol.InteractionOption{
+				ID:    val,
+				Label: label,
+			})
+		}
+		return opts
+	}
+	return []protocol.InteractionOption{}
+}
+
+func orderedElicitationKeys(schema *acpElicitationSchema) []string {
+	if schema == nil || len(schema.Properties) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(schema.Properties))
+	ordered := make([]string, 0, len(schema.Properties))
+	for _, k := range schema.PropertyOrdering {
+		if _, exists := schema.Properties[k]; !exists {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		ordered = append(ordered, k)
+	}
+	var remaining []string
+	for k := range schema.Properties {
+		if _, already := seen[k]; !already {
+			remaining = append(remaining, k)
+		}
+	}
+	sort.Slice(remaining, func(i, j int) bool {
+		return compareNaturalKeys(remaining[i], remaining[j]) < 0
+	})
+	return append(ordered, remaining...)
+}
+
+func compareNaturalKeys(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		da := a[ia] >= '0' && a[ia] <= '9'
+		db := b[ib] >= '0' && b[ib] <= '9'
+		if da && db {
+			ea := ia
+			for ea < len(a) && a[ea] >= '0' && a[ea] <= '9' {
+				ea++
+			}
+			eb := ib
+			for eb < len(b) && b[eb] >= '0' && b[eb] <= '9' {
+				eb++
+			}
+			na := strings.TrimLeft(a[ia:ea], "0")
+			nb := strings.TrimLeft(b[ib:eb], "0")
+			if len(na) != len(nb) {
+				if len(na) < len(nb) {
+					return -1
+				}
+				return 1
+			}
+			if na != nb {
+				if na < nb {
+					return -1
+				}
+				return 1
+			}
+			ia, ib = ea, eb
+			continue
+		}
+		if a[ia] != b[ib] {
+			if a[ia] < b[ib] {
+				return -1
+			}
+			return 1
+		}
+		ia++
+		ib++
+	}
+	if len(a)-ia != len(b)-ib {
+		if len(a)-ia < len(b)-ib {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+func splitKeyTokens(key string) []string {
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	runes := []rune(key)
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if len(cur) > 0 {
+			prev := cur[len(cur)-1]
+			prevDigit := unicode.IsDigit(prev)
+			curDigit := unicode.IsDigit(r)
+			if prevDigit != curDigit {
+				flush()
+			} else if unicode.IsLower(prev) && unicode.IsUpper(r) {
+				flush()
+			} else if unicode.IsUpper(prev) && unicode.IsUpper(r) && i+1 < len(runes) && unicode.IsLower(runes[i+1]) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return tokens
+}
+
+func isSelectKeyMarker(tok string) bool {
+	switch tok {
+	case "select", "selected", "selection", "choice", "choices", "option", "options", "answer", "answers":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractSelectKeyBases(tokens []string) (fullBase, strippedBase string, hasMarker bool) {
+	fullBase = strings.Join(tokens, "_")
+	if len(tokens) == 0 {
+		return "", "", false
+	}
+	end := len(tokens)
+	for end > 0 && isSelectKeyMarker(tokens[end-1]) {
+		end--
+	}
+	if end < len(tokens) {
+		return fullBase, strings.Join(tokens[:end], "_"), true
+	}
+	start := 0
+	for start < len(tokens) && isSelectKeyMarker(tokens[start]) {
+		start++
+	}
+	if start > 0 {
+		return fullBase, strings.Join(tokens[start:], "_"), true
+	}
+	return fullBase, "", false
+}
+
+func extractWriteInKeyBase(tokens []string) (base string, isStrict bool, isWeak bool) {
+	n := len(tokens)
+	if n == 0 {
+		return "", false, false
+	}
+	if n >= 3 && tokens[n-3] == "write" && tokens[n-2] == "in" && (tokens[n-1] == "text" || tokens[n-1] == "answer" || tokens[n-1] == "input") {
+		return strings.Join(tokens[:n-3], "_"), true, false
+	}
+	if n >= 2 {
+		t1, t2 := tokens[n-2], tokens[n-1]
+		if (t1 == "write" && t2 == "in") ||
+			(t1 == "free" && (t2 == "text" || t2 == "form")) ||
+			((t1 == "other" || t1 == "custom") && (t2 == "text" || t2 == "answer" || t2 == "input" || t2 == "option" || t2 == "value" || t2 == "response")) {
+			return strings.Join(tokens[:n-2], "_"), true, false
+		}
+	}
+	switch tokens[n-1] {
+	case "writein", "other", "custom", "freetext", "freeform":
+		return strings.Join(tokens[:n-1], "_"), true, false
+	}
+	if n >= 2 {
+		t1, t2 := tokens[0], tokens[1]
+		if (t1 == "write" && t2 == "in") ||
+			(t1 == "free" && (t2 == "text" || t2 == "form")) ||
+			((t1 == "other" || t1 == "custom") && (t2 == "text" || t2 == "answer" || t2 == "input")) {
+			return strings.Join(tokens[2:], "_"), true, false
+		}
+	}
+	switch tokens[0] {
+	case "writein", "other", "custom", "freetext", "freeform":
+		return strings.Join(tokens[1:], "_"), true, false
+	}
+	if tokens[n-1] == "text" || tokens[n-1] == "input" {
+		return strings.Join(tokens[:n-1], "_"), false, true
+	}
+	return "", false, false
+}
+
+func findOtherSentinelOption(opts []protocol.InteractionOption) string {
+	for _, o := range opts {
+		switch strings.ToLower(strings.TrimSpace(o.ID)) {
+		case "__other__", "other", "__custom__", "custom", "__write_in__", "write_in", "writein":
+			return o.ID
+		}
+	}
+	return ""
+}
+
+func buildElicitQuestionHeaderPrompt(key, title, desc, fallbackMsg string, singleQuestion bool) (string, string) {
+	title = strings.TrimSpace(title)
+	desc = strings.TrimSpace(desc)
+	if title != "" && desc != "" && title != desc {
+		if len([]rune(title)) <= 48 && !strings.HasSuffix(title, "?") && !strings.HasSuffix(title, "？") {
+			return title, desc
+		}
+		return "", title + " — " + desc
+	}
+	if title != "" {
+		return "", title
+	}
+	if desc != "" {
+		return "", desc
+	}
+	if singleQuestion {
+		if msg := strings.TrimSpace(fallbackMsg); msg != "" {
+			return "", msg
+		}
+	}
+	return "", key
+}
+
+func deriveElicitationTitleAndSummary(message string, questions []protocol.InteractionQuestion) (string, string) {
+	summary := strings.TrimSpace(message)
+	title := ""
+	if summary != "" {
+		for _, line := range strings.Split(summary, "\n") {
+			if l := strings.TrimSpace(line); l != "" {
+				title = truncateRunes(l, 140)
+				break
+			}
+		}
+	}
+	if title == "" {
+		if len(questions) > 0 && strings.TrimSpace(questions[0].Header) != "" {
+			title = truncateRunes(questions[0].Header, 140)
+		} else {
+			title = "Agent question"
+		}
+	}
+	if summary == "" && len(questions) > 0 {
+		summary = strings.TrimSpace(questions[0].Prompt)
+	}
+	return title, summary
+}
+
+func filterValidSelectValues(vals []string, valid map[string]struct{}) []string {
+	if len(vals) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(vals))
+	out := make([]string, 0, len(vals))
+	for _, v := range vals {
+		chosen := v
+		if len(valid) > 0 {
+			if _, ok := valid[chosen]; !ok {
+				trimmed := strings.TrimSpace(v)
+				if _, okTrim := valid[trimmed]; okTrim {
+					chosen = trimmed
+				} else {
+					continue
+				}
+			}
+		} else {
+			chosen = strings.TrimSpace(v)
+			if chosen == "" {
+				continue
+			}
+		}
+		if _, dup := seen[chosen]; dup {
+			continue
+		}
+		seen[chosen] = struct{}{}
+		out = append(out, chosen)
+	}
+	return out
 }
