@@ -1124,6 +1124,99 @@ func TestStoreTaskGroupAtomicChecksAndCAS(t *testing.T) {
 	}
 }
 
+func TestStoreCountNeedsYou(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	// Empty store -> 0
+	cnt, err := st.CountNeedsYou(ctx)
+	if err != nil || cnt != 0 {
+		t.Fatalf("empty CountNeedsYou: got (%d, %v), want (0, nil)", cnt, err)
+	}
+
+	// Active tasks vs archived task
+	activeTask, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Active task",
+		ProjectRoot: "/repo/ny",
+		Status:      TaskStatusNeedsYou,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask(active): %v", err)
+	}
+	archivedTask, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Archived task",
+		ProjectRoot: "/repo/ny",
+		Status:      TaskStatusNeedsYou,
+		Archived:    true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask(archived): %v", err)
+	}
+
+	// 2 open asks on active task, 1 open ask on archived task, 1 resolved ask, 1 expired ask.
+	if _, err := st.CreateAsk(ctx, TaskAsk{TaskID: activeTask.ID, Kind: AskKindBotQuestion, Prompt: "Q1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateAsk(ctx, TaskAsk{TaskID: activeTask.ID, Kind: AskKindApprovalStart, Prompt: "Q2"}); err != nil {
+		t.Fatal(err)
+	}
+	resolvedAsk, err := st.CreateAsk(ctx, TaskAsk{TaskID: activeTask.ID, Kind: AskKindBotQuestion, Prompt: "Q3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ResolveAsk(ctx, resolvedAsk.ID, "owner", map[string]any{"decision": "approve"}); err != nil {
+		t.Fatal(err)
+	}
+	expiredTask, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Expired ask task",
+		ProjectRoot: "/repo/ny",
+		Status:      TaskStatusCancelled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateAsk(ctx, TaskAsk{TaskID: expiredTask.ID, Kind: AskKindBotQuestion, Prompt: "Q-exp"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ExpireOpenAsksForTask(ctx, expiredTask.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateAsk(ctx, TaskAsk{TaskID: archivedTask.ID, Kind: AskKindBotQuestion, Prompt: "Q-arch"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Task groups: 2 pending_approval + 1 each of draft, active, paused, archived.
+	for _, stVal := range []string{
+		TaskGroupStatusPendingApproval,
+		TaskGroupStatusPendingApproval,
+		TaskGroupStatusDraft,
+		TaskGroupStatusActive,
+		TaskGroupStatusPaused,
+		TaskGroupStatusArchived,
+	} {
+		if _, err := st.CreateTaskGroup(ctx, TaskGroup{
+			ProjectRoot: "/repo/ny",
+			Title:       "Group " + stVal,
+			Status:      stVal,
+		}); err != nil {
+			t.Fatalf("CreateTaskGroup(%s): %v", stVal, err)
+		}
+	}
+
+	// Expected: 2 open asks on active task + 2 pending_approval task groups = 4.
+	cnt, err = st.CountNeedsYou(ctx)
+	if err != nil || cnt != 4 {
+		t.Fatalf("CountNeedsYou: got (%d, %v), want (4, nil)", cnt, err)
+	}
+}
+
 func TestArchiveTaskGroupRejectsEveryNonTerminalAndCascadesTerminal(t *testing.T) {
 	ctx := context.Background()
 	st, err := OpenStore(filepath.Join(t.TempDir(), "tasks.db"))

@@ -2317,6 +2317,29 @@ func (s *Store) ListAsksByTask(ctx context.Context, taskID string) ([]TaskAsk, e
 	return out, rows.Err()
 }
 
+func (s *Store) CountNeedsYou(ctx context.Context) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	var openAsks int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM task_asks a
+		JOIN tasks t ON t.id = a.task_id
+		WHERE a.status = ? AND t.archived = 0`,
+		AskStatusOpen,
+	).Scan(&openAsks); err != nil {
+		return 0, err
+	}
+	var pendingGroups int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM task_groups WHERE status = ?`,
+		TaskGroupStatusPendingApproval,
+	).Scan(&pendingGroups); err != nil {
+		return 0, err
+	}
+	return openAsks + pendingGroups, nil
+}
+
 func (s *Store) ListOpenAsks(ctx context.Context, projectRoot string) ([]TaskAsk, error) {
 	query := `
 		SELECT a.id, a.task_id, a.run_id, a.kind, a.prompt, a.options_json, a.context_json, a.status, a.resolution_json, a.resolved_by, a.created_at, a.resolved_at

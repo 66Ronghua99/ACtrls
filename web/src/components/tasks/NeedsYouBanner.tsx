@@ -1,5 +1,5 @@
-import React from "react";
-import { Layers, ShieldAlert } from "lucide-react";
+import React, { useState } from "react";
+import { ChevronDown, ChevronUp, Layers, ShieldAlert } from "lucide-react";
 import {
   ActionApproveTaskGroup,
   type TaskAskItem,
@@ -16,9 +16,22 @@ export interface NeedsYouBannerProps {
   busyAction: boolean;
   onSelectTask: (taskId: string) => void;
   onSignedAction: (action: string, payload: unknown) => void | Promise<void>;
+  compactCollapsible?: boolean;
+  defaultExpanded?: boolean;
 }
 
-export function NeedsYouBanner({
+export function formatNeedsYouBreakdown(pendingGroupCount: number, askCount: number): string {
+  const parts: string[] = [];
+  if (pendingGroupCount > 0) {
+    parts.push(`${pendingGroupCount} ${pendingGroupCount === 1 ? "group" : "groups"}`);
+  }
+  if (askCount > 0) {
+    parts.push(`${askCount} ${askCount === 1 ? "ask" : "asks"}`);
+  }
+  return parts.join(" · ");
+}
+
+function renderNeedsYouBody({
   asks,
   pendingGroups,
   allTasks,
@@ -26,23 +39,9 @@ export function NeedsYouBanner({
   busyAction,
   onSelectTask,
   onSignedAction,
-}: NeedsYouBannerProps) {
-  const totalCount = asks.length + pendingGroups.length;
-  if (totalCount === 0) return null;
-
+}: Omit<NeedsYouBannerProps, "compactCollapsible" | "defaultExpanded">) {
   return (
-    <div
-      data-testid="needs-you-banner"
-      className="rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2.5"
-    >
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2 text-xs font-semibold text-warning">
-          <ShieldAlert className="h-4 w-4 text-warning" />
-          <span>Needs You ({totalCount})</span>
-        </div>
-        <span className="text-[11px] text-warning/80">Ed25519 Owner decision required</span>
-      </div>
-
+    <>
       {pendingGroups.length > 0 && (
         <div className="space-y-2">
           {pendingGroups.map((group) => {
@@ -278,6 +277,173 @@ export function NeedsYouBanner({
           })}
         </div>
       )}
+    </>
+  );
+}
+
+export interface CompactNeedsYouBannerViewProps
+  extends Omit<NeedsYouBannerProps, "compactCollapsible" | "defaultExpanded"> {
+  expanded: boolean;
+  onToggleExpanded: () => void;
+}
+
+export function CompactNeedsYouBannerView({
+  asks,
+  pendingGroups,
+  allTasks,
+  taskById,
+  busyAction,
+  onSelectTask,
+  onSignedAction,
+  expanded,
+  onToggleExpanded,
+}: CompactNeedsYouBannerViewProps) {
+  const totalCount = asks.length + pendingGroups.length;
+  if (totalCount === 0) return null;
+
+  const breakdown = formatNeedsYouBreakdown(pendingGroups.length, asks.length);
+
+  if (!expanded) {
+    return (
+      <div
+        data-testid="needs-you-banner"
+        data-compact="true"
+        data-expanded="false"
+        className="shrink-0 rounded-xl border border-warning-line bg-warning-subtle px-3 py-2 flex items-center justify-between gap-2"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
+          <span className="text-xs font-semibold text-warning shrink-0">
+            Needs You ({totalCount})
+          </span>
+          {breakdown && (
+            <span className="text-[11px] text-warning/80 truncate">{breakdown}</span>
+          )}
+        </div>
+        <button
+          type="button"
+          data-testid="needs-you-toggle-btn"
+          aria-expanded={false}
+          onClick={onToggleExpanded}
+          className="h-6 inline-flex items-center gap-1 rounded-md border border-warning-line bg-surface hover:bg-hover px-2.5 text-[11px] font-medium text-warning shrink-0 transition"
+        >
+          <span>Expand</span>
+          <ChevronDown className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="needs-you-banner"
+      data-compact="true"
+      data-expanded="true"
+      className="shrink-0 rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2.5 max-h-72 overflow-y-auto"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0 text-xs font-semibold text-warning">
+          <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
+          <span className="shrink-0">Needs You ({totalCount})</span>
+          {breakdown && (
+            <span className="text-[11px] font-normal text-warning/80 truncate">{breakdown}</span>
+          )}
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <span className="hidden sm:inline text-[11px] text-warning/80">
+            Ed25519 Owner decision required
+          </span>
+          <button
+            type="button"
+            data-testid="needs-you-toggle-btn"
+            aria-expanded={true}
+            onClick={onToggleExpanded}
+            className="h-6 inline-flex items-center gap-1 rounded-md border border-warning-line bg-surface hover:bg-hover px-2.5 text-[11px] font-medium text-warning transition"
+          >
+            <span>Collapse</span>
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {renderNeedsYouBody({
+        asks,
+        pendingGroups,
+        allTasks,
+        taskById,
+        busyAction,
+        onSelectTask,
+        onSignedAction,
+      })}
+    </div>
+  );
+}
+
+function CompactNeedsYouBanner({
+  defaultExpanded = false,
+  ...rest
+}: Omit<NeedsYouBannerProps, "compactCollapsible">) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  return (
+    <CompactNeedsYouBannerView
+      {...rest}
+      expanded={expanded}
+      onToggleExpanded={() => setExpanded((v) => !v)}
+    />
+  );
+}
+
+export function NeedsYouBanner({
+  asks,
+  pendingGroups,
+  allTasks,
+  taskById,
+  busyAction,
+  onSelectTask,
+  onSignedAction,
+  compactCollapsible = false,
+  defaultExpanded = false,
+}: NeedsYouBannerProps) {
+  const totalCount = asks.length + pendingGroups.length;
+  if (totalCount === 0) return null;
+
+  if (compactCollapsible) {
+    return (
+      <CompactNeedsYouBanner
+        asks={asks}
+        pendingGroups={pendingGroups}
+        allTasks={allTasks}
+        taskById={taskById}
+        busyAction={busyAction}
+        onSelectTask={onSelectTask}
+        onSignedAction={onSignedAction}
+        defaultExpanded={defaultExpanded}
+      />
+    );
+  }
+
+  return (
+    <div
+      data-testid="needs-you-banner"
+      className="rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2.5"
+    >
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2 text-xs font-semibold text-warning">
+          <ShieldAlert className="h-4 w-4 text-warning" />
+          <span>Needs You ({totalCount})</span>
+        </div>
+        <span className="text-[11px] text-warning/80">Ed25519 Owner decision required</span>
+      </div>
+
+      {renderNeedsYouBody({
+        asks,
+        pendingGroups,
+        allTasks,
+        taskById,
+        busyAction,
+        onSelectTask,
+        onSignedAction,
+      })}
     </div>
   );
 }
