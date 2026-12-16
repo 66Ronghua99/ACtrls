@@ -738,3 +738,57 @@ func TestClearSessionErrorClearsErrorWithoutInterruptingActiveSessions(t *testin
 		t.Fatalf("expected waiting_input status and pending interaction preserved, got %+v", ovWait)
 	}
 }
+
+func TestManagerHandleTurnFinishedFlushesDirtyThrottledStreamingDelta(t *testing.T) {
+	drv := newFakeDriver("agy")
+	var evMu sync.Mutex
+	var liveEvents []protocol.SessionLiveUpdateEvent
+
+	mgr := NewManager(&config.Config{
+		MachineID: "m-flush",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {DefaultPermission: "default", AllowFullAccess: true},
+		},
+	}, nil, []Driver{drv}, ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			evMu.Lock()
+			liveEvents = append(liveEvents, ev)
+			evMu.Unlock()
+		},
+	})
+	mgr.streamThrottle = 500 * time.Millisecond
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+	key := SessionKey{AgentType: "agy", SessionID: "s-flush"}
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-flush", "/proj", PromptInput{Text: "go"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt: %v", rpcErr)
+	}
+
+	// Simulate rapid replay / fast turn completion within streamThrottle:
+	// part1- emits immediately; part2 is throttled (streamDirty=true); turn finishes immediately.
+	drv.cb.OnContentDelta(key, "t1", "part1-")
+	drv.cb.OnContentDelta(key, "t1", "part2")
+	drv.cb.OnTurnFinished(key, "t1", nil)
+
+	evMu.Lock()
+	snapshot := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents...)
+	evMu.Unlock()
+
+	part2Idx := -1
+	resetIdx := -1
+	for i, ev := range snapshot {
+		if strings.Contains(ev.StreamingMarkdown, "part2") {
+			part2Idx = i
+		}
+		if ev.ResetStream {
+			resetIdx = i
+		}
+	}
+	if part2Idx == -1 {
+		t.Fatalf("expected handleTurnFinished to flush throttled part2 delta before ResetStream, got events: %+v", snapshot)
+	}
+	if resetIdx == -1 || part2Idx >= resetIdx {
+		t.Fatalf("expected part2 flush (idx=%d) strictly before ResetStream (idx=%d), got events: %+v", part2Idx, resetIdx, snapshot)
+	}
+}

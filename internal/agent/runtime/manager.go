@@ -2506,6 +2506,8 @@ func (m *Manager) handleTurnFinished(key SessionKey, _ string, err error) {
 	var clearedIDs []string
 	var existed, stopping bool
 	var liveAct *protocol.LiveActivity
+	var flushStreamMarkdown string
+	var flushStreamAct *protocol.LiveActivity
 	now := m.now()
 	nowUnix := now.Unix()
 	m.mu.Lock()
@@ -2516,11 +2518,18 @@ func (m *Manager) handleTurnFinished(key SessionKey, _ string, err error) {
 			ms.streamTimer.Stop()
 			ms.streamTimer = nil
 		}
+		wasCancelling := ms.cancelling
+		if ms.streamDirty && !wasCancelling && ms.streamingBuf.Len() > 0 {
+			flushStreamMarkdown = ms.streamingBuf.String()
+			if ms.activity != nil {
+				cp := *ms.activity
+				flushStreamAct = &cp
+			}
+		}
 		ms.streamDirty = false
 		ms.streamingBuf.Reset()
 		ms.activeTurnID = ""
 		ms.hasExecutedTurn = true
-		wasCancelling := ms.cancelling
 		ms.cancelling = false
 		if err != nil && !wasCancelling {
 			errMsg := protocol.SanitizeErrorSummary(err.Error())
@@ -2562,6 +2571,15 @@ func (m *Manager) handleTurnFinished(key SessionKey, _ string, err error) {
 				InteractionID: id,
 			})
 		}
+	}
+	if flushStreamMarkdown != "" && m.callbacks.OnLiveUpdate != nil {
+		m.callbacks.OnLiveUpdate(m.baseCtx, protocol.SessionLiveUpdateEvent{
+			MachineID:         m.cfg.MachineID,
+			AgentType:         key.AgentType,
+			SessionID:         key.SessionID,
+			Activity:          flushStreamAct,
+			StreamingMarkdown: flushStreamMarkdown,
+		})
 	}
 	if m.callbacks.OnLiveUpdate != nil {
 		m.callbacks.OnLiveUpdate(m.baseCtx, protocol.SessionLiveUpdateEvent{
