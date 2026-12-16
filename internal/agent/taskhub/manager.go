@@ -311,6 +311,15 @@ func (m *Manager) IsBotSession(agentType, sessionID string) bool {
 	return err == nil && ok
 }
 
+// CountNeedsYou returns the total number of items awaiting Owner attention across all scopes:
+// open asks on non-archived tasks plus pending_approval task groups.
+func (m *Manager) CountNeedsYou(ctx context.Context) (int, error) {
+	if m == nil || m.store == nil {
+		return 0, nil
+	}
+	return m.store.CountNeedsYou(ctx)
+}
+
 // WorktreeDir returns the canonical managed worktree base directory.
 func (m *Manager) WorktreeDir() string {
 	if m == nil || m.wt == nil {
@@ -4163,7 +4172,11 @@ func (m *Manager) SubmitTaskGroup(ctx context.Context, groupID string) (*protoco
 		return nil, mapStoreErr(uErr)
 	}
 	summary := m.buildTaskGroupSummary(ctx, *updatedTG)
-	m.emitTaskGroupUpdated(summary)
+	eventSummary := summary
+	eventSummary.MachineID = m.cfg.MachineID
+	eventSummary.MachineName = m.cfg.MachineName
+	eventSummary.Notify = true
+	m.emitTaskGroupUpdated(eventSummary)
 	return &summary, nil
 }
 

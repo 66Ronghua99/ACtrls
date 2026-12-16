@@ -2283,3 +2283,173 @@ func TestPromptQueueActionGatingRelayAndEventPassThrough(t *testing.T) {
 		}
 	}
 }
+
+func TestRouterOfflinePushForTaskGroupPendingApproval(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "TaskGroupBox")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	defer agentConn.CloseNow()
+
+	sendGroupEvent := func(summary protocol.TaskGroupSummary) {
+		t.Helper()
+		payload, err := json.Marshal(summary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frameBytes, err := json.Marshal(protocol.WireFrame{
+			Type:      protocol.FrameTypeEvent,
+			Action:    protocol.EventTaskGroupUpdated,
+			MachineID: machineID,
+			Payload:   payload,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := agentConn.Write(ctx, websocket.MessageText, frameBytes); err != nil {
+			t.Fatalf("write task_group.updated event: %v", err)
+		}
+	}
+
+	waitForHits := func(want int32) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) && env.pushHits.Load() < want {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if got := env.pushHits.Load(); got != want {
+			t.Fatalf("push hits: got %d, want %d", got, want)
+		}
+	}
+
+	// 1. pending_approval with notify=false MUST NOT trigger offline push.
+	sendGroupEvent(protocol.TaskGroupSummary{
+		ID:          "tg-no-notify",
+		MachineID:   machineID,
+		MachineName: "TaskGroupBox",
+		ProjectName: "ACtrls",
+		Title:       "Edited pending group",
+		Status:      "pending_approval",
+		Notify:      false,
+	})
+	// 2. active status even with notify=true MUST NOT trigger offline push.
+	sendGroupEvent(protocol.TaskGroupSummary{
+		ID:          "tg-active",
+		MachineID:   machineID,
+		MachineName: "TaskGroupBox",
+		ProjectName: "ACtrls",
+		Title:       "Active group",
+		Status:      "active",
+		Notify:      true,
+	})
+	time.Sleep(150 * time.Millisecond)
+	if got := env.pushHits.Load(); got != 0 {
+		t.Fatalf("expected 0 pushes for notify=false / non-pending_approval, got %d", got)
+	}
+
+	// 3. pending_approval with notify=true & project name sends offline push with project title.
+	sendGroupEvent(protocol.TaskGroupSummary{
+		ID:          "tg-proj-1",
+		MachineID:   machineID,
+		MachineName: "TaskGroupBox",
+		ProjectName: "ACtrls",
+		Title:       "  Ship Global Tasks Sync  ",
+		Status:      "pending_approval",
+		Notify:      true,
+	})
+	waitForHits(1)
+	env.pushMu.Lock()
+	first := env.pushBodies[0]
+	env.pushMu.Unlock()
+	if first["title"] != "[TaskGroupBox · ACtrls] Approval Needed" {
+		t.Fatalf("unexpected push title: %q", first["title"])
+	}
+	if first["body"] != "Ship Global Tasks Sync" {
+		t.Fatalf("unexpected push body: %q", first["body"])
+	}
+	if first["url"] != env.srv.URL+"/#tasks" {
+		t.Fatalf("unexpected push url: %q", first["url"])
+	}
+
+	// 4. Global project name, empty title fallback, and fallback machine label when MachineName is empty.
+	sendGroupEvent(protocol.TaskGroupSummary{
+		ID:          "tg-global-1",
+		ProjectName: "Global",
+		Title:       "   ",
+		Status:      "pending_approval",
+		Notify:      true,
+	})
+	waitForHits(2)
+	env.pushMu.Lock()
+	second := env.pushBodies[1]
+	env.pushMu.Unlock()
+	if second["title"] != fmt.Sprintf("[%s · Tasks] Approval Needed", machineID) {
+		t.Fatalf("unexpected global push title: %q", second["title"])
+	}
+	if second["body"] != "Task group awaiting approval" {
+		t.Fatalf("unexpected fallback push body: %q", second["body"])
+	}
+
+	// 5. Long Unicode title gets rune-truncated to 180 runes + "...".
+	longTitle := strings.Repeat("测", 200)
+	sendGroupEvent(protocol.TaskGroupSummary{
+		ID:          "tg-long-1",
+		MachineName: "TaskGroupBox",
+		ProjectName: "ACtrls",
+		Title:       longTitle,
+		Status:      "pending_approval",
+		Notify:      true,
+	})
+	waitForHits(3)
+	env.pushMu.Lock()
+	third := env.pushBodies[2]
+	env.pushMu.Unlock()
+	wantTrunc := strings.Repeat("测", 180) + "..."
+	if third["body"] != wantTrunc {
+		t.Fatalf("unexpected truncated body len=%d, want %d", len([]rune(third["body"])), len([]rune(wantTrunc)))
+	}
+
+	// 6. When a client WS is online, event is relayed to client and offline push is suppressed.
+	wsURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/client"
+	hdr := http.Header{}
+	for _, c := range cookies {
+		hdr.Add("Cookie", c.String())
+	}
+	clientConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+	if err != nil {
+		t.Fatalf("dial /ws/client: %v", err)
+	}
+	defer clientConn.CloseNow()
+
+	sendGroupEvent(protocol.TaskGroupSummary{
+		ID:          "tg-online-1",
+		MachineID:   machineID,
+		MachineName: "TaskGroupBox",
+		ProjectName: "ACtrls",
+		Title:       "While client online",
+		Status:      "pending_approval",
+		Notify:      true,
+	})
+	_, rawClientFrame, err := clientConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read client frame: %v", err)
+	}
+	var gotFrame protocol.WireFrame
+	if err := json.Unmarshal(rawClientFrame, &gotFrame); err != nil {
+		t.Fatalf("unmarshal client frame: %v", err)
+	}
+	if gotFrame.Action != protocol.EventTaskGroupUpdated {
+		t.Fatalf("expected relayed %s, got %+v", protocol.EventTaskGroupUpdated, gotFrame)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := env.pushHits.Load(); got != 3 {
+		t.Fatalf("expected offline push suppressed while client online, got %d hits", got)
+	}
+}

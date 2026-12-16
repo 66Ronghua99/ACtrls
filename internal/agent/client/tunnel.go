@@ -885,26 +885,28 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 			mode = tc.guard.Mode()
 		}
 		tmuxAvailable := tc.tmux != nil && tc.tmux.Available()
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return map[string]any{
-				"mode":           mode,
-				"sessions":       []protocol.SessionSummary{},
-				"tmux_available": tmuxAvailable,
-			}, nil
-		}
-		list, err := sp.ListSessions(ctx)
-		if err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		var list []protocol.SessionSummary
+		if sp := tc.sessionProvider(); sp != nil {
+			var err error
+			list, err = sp.ListSessions(ctx)
+			if err != nil {
+				return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+			}
 		}
 		if list == nil {
 			list = []protocol.SessionSummary{}
 		}
-		return map[string]any{
+		resp := map[string]any{
 			"mode":           mode,
 			"sessions":       list,
 			"tmux_available": tmuxAvailable,
-		}, nil
+		}
+		if th := tc.taskHub(); th != nil {
+			if tasksNeedsYou, err := th.CountNeedsYou(ctx); err == nil {
+				resp["tasks_needs_you"] = tasksNeedsYou
+			}
+		}
+		return resp, nil
 
 	case protocol.ActionGetCLICatalog:
 		if tc.guard == nil {

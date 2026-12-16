@@ -472,7 +472,7 @@ export class HydraClient {
       machineId: string,
       mode: string,
       sessions: SessionSummary[],
-      caps?: { tmux_available?: boolean }
+      caps?: { tmux_available?: boolean; tasks_needs_you?: number }
     ) => void,
     signal?: AbortSignal
   ): Promise<void> {
@@ -495,16 +495,24 @@ export class HydraClient {
             mode?: string;
             sessions?: SessionSummary[];
             tmux_available?: boolean;
+            tasks_needs_you?: unknown;
           };
         };
         if (chunk.machine_id && Array.isArray(chunk.data?.sessions)) {
+          const caps: { tmux_available?: boolean; tasks_needs_you?: number } = {
+            tmux_available: chunk.data.tmux_available,
+          };
+          if (
+            typeof chunk.data.tasks_needs_you === "number" &&
+            Number.isFinite(chunk.data.tasks_needs_you)
+          ) {
+            caps.tasks_needs_you = chunk.data.tasks_needs_you;
+          }
           onMachineChunk(
             chunk.machine_id,
             chunk.data.mode ?? "control",
             chunk.data.sessions,
-            {
-              tmux_available: chunk.data.tmux_available,
-            }
+            caps
           );
         }
       } catch {

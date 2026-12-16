@@ -2,10 +2,13 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Plus, Server, Settings, Shield, ShieldOff } from "lucide-react";
 import type { MachineInfo } from "@hydra/protocol";
 
+const EMPTY_COUNTS: Record<string, number> = {};
+
 interface Props {
   machines: MachineInfo[];
   activeMachine: MachineInfo | null;
   unreadByMachine: Record<string, number>;
+  tasksNeedsYouByMachine?: Record<string, number>;
   onSelectMachine: (machineId: string) => void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
@@ -13,12 +16,14 @@ interface Props {
   skillsNeedsUpdate?: boolean;
   releaseUpdateAvailable?: boolean;
   compact?: boolean;
+  defaultOpen?: boolean;
 }
 
 export function GlobalMachineSelector({
   machines,
   activeMachine,
   unreadByMachine,
+  tasksNeedsYouByMachine = EMPTY_COUNTS,
   onSelectMachine,
   onToggleMode,
   onOpenAddMachine,
@@ -26,8 +31,9 @@ export function GlobalMachineSelector({
   skillsNeedsUpdate = false,
   releaseUpdateAvailable = false,
   compact = false,
+  defaultOpen = false,
 }: Props) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -106,6 +112,16 @@ export function GlobalMachineSelector({
     }
     return sum;
   }, [machines, activeMachine, unreadByMachine]);
+
+  const otherTasksNeedsYouCount = useMemo(() => {
+    let sum = 0;
+    for (const m of machines) {
+      if (m.machine_id !== activeMachine?.machine_id) {
+        sum += tasksNeedsYouByMachine[m.machine_id] ?? 0;
+      }
+    }
+    return sum;
+  }, [machines, activeMachine, tasksNeedsYouByMachine]);
 
   const isRO = activeMachine?.mode === "readonly";
   const showSkillsDot = Boolean(skillsNeedsUpdate && activeMachine?.online);
@@ -194,6 +210,19 @@ export function GlobalMachineSelector({
           {!activeMachine?.online && (
             <span className="text-[10px] text-fg-muted shrink-0 hidden sm:inline">offline</span>
           )}
+          {otherTasksNeedsYouCount > 0 && (
+            <>
+              <span
+                data-testid="other-machine-needs-you-dot"
+                title={`${otherTasksNeedsYouCount} task approval(s) on other machine(s)`}
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-warning-solid shrink-0"
+              />
+              <span className="sr-only">
+                {otherTasksNeedsYouCount} task approval(s) on other machine(s)
+              </span>
+            </>
+          )}
           {otherUnreadCount > 0 && (
             <>
               <span
@@ -229,6 +258,7 @@ export function GlobalMachineSelector({
               {machines.map((m) => {
                 const isSelected = m.machine_id === activeMachine?.machine_id;
                 const unread = unreadByMachine[m.machine_id] ?? 0;
+                const needsYou = tasksNeedsYouByMachine[m.machine_id] ?? 0;
                 return (
                   <button
                     key={m.machine_id}
@@ -261,6 +291,15 @@ export function GlobalMachineSelector({
                       )}
                     </span>
                     <span className="flex items-center gap-1.5 shrink-0">
+                      {needsYou > 0 && (
+                        <span
+                          data-testid={`machine-needs-you-${m.machine_id}`}
+                          title={`${needsYou} task(s) need you`}
+                          className="tabular-nums rounded bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning"
+                        >
+                          {needsYou}
+                        </span>
+                      )}
                       {unread > 0 && (
                         <span className="tabular-nums rounded bg-success-subtle px-1.5 py-0.5 text-[10px] font-medium text-success">
                           {unread}
