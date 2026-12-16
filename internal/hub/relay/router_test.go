@@ -2417,6 +2417,9 @@ func TestRouterOfflinePushForTaskGroupPendingApproval(t *testing.T) {
 	}
 
 	// 6. When a client WS is online, event is relayed to client and offline push is suppressed.
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
 	wsURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/client"
 	hdr := http.Header{}
 	for _, c := range cookies {
@@ -2427,6 +2430,22 @@ func TestRouterOfflinePushForTaskGroupPendingApproval(t *testing.T) {
 		t.Fatalf("dial /ws/client: %v", err)
 	}
 	defer clientConn.CloseNow()
+
+	registered := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		env.rt.mu.RLock()
+		n := len(env.rt.clients)
+		env.rt.mu.RUnlock()
+		if n == 1 {
+			registered = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !registered {
+		t.Fatalf("timed out waiting for online client registration in router")
+	}
 
 	sendGroupEvent(protocol.TaskGroupSummary{
 		ID:          "tg-online-1",

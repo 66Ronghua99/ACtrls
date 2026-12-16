@@ -365,7 +365,10 @@ export function TaskDetailDrawer({
               {/* Open Needs You Asks */}
               {openAsks.length > 0 && (
                 <div className="space-y-2">
-                  {openAsks.map((ask) => (
+                  {openAsks.map((ask) => {
+                    const isRemoteFetchAsk =
+                      ask.kind === "bot_question" && ask.context?.reason === "remote_fetch_failed";
+                    return (
                     <div
                       key={ask.id}
                       className="rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2.5"
@@ -385,70 +388,120 @@ export function TaskDetailDrawer({
                         className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-warning-line"
                       />
                       <div className="flex flex-wrap gap-2">
-                        {ask.kind === "gate_exhausted" ? (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void sendSigned("resolve_task_ask", {
-                                ask_id: ask.id,
-                                decision: "retry",
-                                note: noteByAsk[ask.id] ?? "",
-                              })
-                            }
-                            className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
-                          >
-                            Retry Task
-                          </button>
+                        {isRemoteFetchAsk ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void sendSigned("resolve_task_ask", {
+                                  ask_id: ask.id,
+                                  decision: "retry",
+                                  note: noteByAsk[ask.id] ?? "",
+                                })
+                              }
+                              className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
+                            >
+                              Retry Remote
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void sendSigned("resolve_task_ask", {
+                                  ask_id: ask.id,
+                                  decision: "approve",
+                                  note: noteByAsk[ask.id] ?? "",
+                                })
+                              }
+                              className="h-7 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-3 text-xs font-medium text-accent-text disabled:opacity-50"
+                            >
+                              Use Local Branch
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void sendSigned("resolve_task_ask", {
+                                  ask_id: ask.id,
+                                  decision: "cancel",
+                                  note: noteByAsk[ask.id] ?? "",
+                                })
+                              }
+                              className="h-7 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-3 text-xs font-medium text-danger disabled:opacity-50"
+                            >
+                              Cancel
+                            </button>
+                          </>
                         ) : (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void sendSigned("resolve_task_ask", {
-                                ask_id: ask.id,
-                                decision: ask.kind === "human_finish" ? "acknowledge" : "approve",
-                                note: noteByAsk[ask.id] ?? "",
-                              })
-                            }
-                            className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
-                          >
-                            {ask.kind === "human_finish" ? "Acknowledge" : "Approve"}
-                          </button>
+                          <>
+                            {ask.kind === "gate_exhausted" ? (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void sendSigned("resolve_task_ask", {
+                                    ask_id: ask.id,
+                                    decision: "retry",
+                                    note: noteByAsk[ask.id] ?? "",
+                                  })
+                                }
+                                className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
+                              >
+                                Retry Task
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void sendSigned("resolve_task_ask", {
+                                    ask_id: ask.id,
+                                    decision: ask.kind === "human_finish" ? "acknowledge" : "approve",
+                                    note: noteByAsk[ask.id] ?? "",
+                                  })
+                                }
+                                className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
+                              >
+                                {ask.kind === "human_finish" ? "Acknowledge" : "Approve"}
+                              </button>
+                            )}
+                            {(ask.kind === "approval_complete" || ask.kind === "bot_question") && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void sendSigned("resolve_task_ask", {
+                                    ask_id: ask.id,
+                                    decision: "reject",
+                                    note: noteByAsk[ask.id] ?? "",
+                                  })
+                                }
+                                className="h-7 rounded-md border border-warning-line bg-surface hover:bg-hover px-3 text-xs font-medium text-warning disabled:opacity-50"
+                              >
+                                {ask.kind === "approval_complete" ? "Reject & Retry" : "Reject"}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void sendSigned("resolve_task_ask", {
+                                  ask_id: ask.id,
+                                  decision: "cancel",
+                                  note: noteByAsk[ask.id] ?? "",
+                                })
+                              }
+                              className="h-7 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-3 text-xs font-medium text-danger disabled:opacity-50"
+                            >
+                              Cancel Task
+                            </button>
+                          </>
                         )}
-                        {(ask.kind === "approval_complete" || ask.kind === "bot_question") && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void sendSigned("resolve_task_ask", {
-                                ask_id: ask.id,
-                                decision: "reject",
-                                note: noteByAsk[ask.id] ?? "",
-                              })
-                            }
-                            className="h-7 rounded-md border border-warning-line bg-surface hover:bg-hover px-3 text-xs font-medium text-warning disabled:opacity-50"
-                          >
-                            {ask.kind === "approval_complete" ? "Reject & Retry" : "Reject"}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void sendSigned("resolve_task_ask", {
-                              ask_id: ask.id,
-                              decision: "cancel",
-                              note: noteByAsk[ask.id] ?? "",
-                            })
-                          }
-                          className="h-7 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-3 text-xs font-medium text-danger disabled:opacity-50"
-                        >
-                          Cancel Task
-                        </button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
