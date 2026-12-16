@@ -27,7 +27,8 @@ func tempUnixSockPath(t *testing.T) string {
 
 func TestDialRetrySucceedsWhenSocketAppears(t *testing.T) {
 	sockPath := tempUnixSockPath(t)
-	t.Setenv("ACTRL_DIAL_RETRY_MS", "3000")
+	t.Setenv("HYDRA_DIAL_RETRY_MS", "3000")
+	t.Setenv("ACTRL_DIAL_RETRY_MS", "")
 
 	var hits atomic.Int32
 	srv := &http.Server{
@@ -88,7 +89,8 @@ func TestDialRetrySucceedsWhenSocketAppears(t *testing.T) {
 
 func TestDialRetryTimesOutCleanly(t *testing.T) {
 	sockPath := tempUnixSockPath(t)
-	t.Setenv("ACTRL_DIAL_RETRY_MS", "300")
+	t.Setenv("HYDRA_DIAL_RETRY_MS", "300")
+	t.Setenv("ACTRL_DIAL_RETRY_MS", "")
 
 	start := time.Now()
 	client := newCLIClient(sockPath, "", true)
@@ -111,7 +113,8 @@ func TestDialRetryTimesOutCleanly(t *testing.T) {
 
 func TestDialRetryDoesNotRetryHTTP500(t *testing.T) {
 	sockPath := tempUnixSockPath(t)
-	t.Setenv("ACTRL_DIAL_RETRY_MS", "1500")
+	t.Setenv("HYDRA_DIAL_RETRY_MS", "1500")
+	t.Setenv("ACTRL_DIAL_RETRY_MS", "")
 
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -160,9 +163,10 @@ func TestDialRetryContextCancelAndEnvParsing(t *testing.T) {
 		}
 	})
 
-	t.Run("ACTRL_DIAL_RETRY_MS=0 disables retries", func(t *testing.T) {
+	t.Run("HYDRA_DIAL_RETRY_MS=0 disables retries", func(t *testing.T) {
 		sockPath := tempUnixSockPath(t)
-		t.Setenv("ACTRL_DIAL_RETRY_MS", "0")
+		t.Setenv("HYDRA_DIAL_RETRY_MS", "0")
+		t.Setenv("ACTRL_DIAL_RETRY_MS", "")
 		if got := dialRetryMaxWait(); got != 0 {
 			t.Fatalf("expected 0, got %v", got)
 		}
@@ -178,26 +182,45 @@ func TestDialRetryContextCancelAndEnvParsing(t *testing.T) {
 		}
 	})
 
-	t.Run("ACTRL_DIAL_RETRY_MS bounds and fallback", func(t *testing.T) {
+	t.Run("HYDRA_DIAL_RETRY_MS bounds and legacy ACTRL_DIAL_RETRY_MS fallback", func(t *testing.T) {
+		t.Setenv("HYDRA_DIAL_RETRY_MS", "")
 		t.Setenv("ACTRL_DIAL_RETRY_MS", "")
 		if got := dialRetryMaxWait(); got != defaultDialRetryMaxWait {
 			t.Fatalf("empty env: got %v, want %v", got, defaultDialRetryMaxWait)
 		}
-		t.Setenv("ACTRL_DIAL_RETRY_MS", "-50")
+		t.Setenv("HYDRA_DIAL_RETRY_MS", "-50")
 		if got := dialRetryMaxWait(); got != defaultDialRetryMaxWait {
 			t.Fatalf("negative env: got %v, want %v", got, defaultDialRetryMaxWait)
 		}
-		t.Setenv("ACTRL_DIAL_RETRY_MS", "not-a-number")
+		t.Setenv("HYDRA_DIAL_RETRY_MS", "not-a-number")
 		if got := dialRetryMaxWait(); got != defaultDialRetryMaxWait {
 			t.Fatalf("invalid env: got %v, want %v", got, defaultDialRetryMaxWait)
 		}
-		t.Setenv("ACTRL_DIAL_RETRY_MS", "999999999")
+		t.Setenv("HYDRA_DIAL_RETRY_MS", "999999999")
 		if got := dialRetryMaxWait(); got != maxDialRetryMaxWait {
 			t.Fatalf("huge env: got %v, want %v", got, maxDialRetryMaxWait)
 		}
-		t.Setenv("ACTRL_DIAL_RETRY_MS", "250")
+		t.Setenv("HYDRA_DIAL_RETRY_MS", "250")
 		if got := dialRetryMaxWait(); got != 250*time.Millisecond {
-			t.Fatalf("valid env: got %v, want 250ms", got)
+			t.Fatalf("valid HYDRA env: got %v, want 250ms", got)
+		}
+
+		// Legacy ACTRL_DIAL_RETRY_MS fallback when HYDRA_DIAL_RETRY_MS is unset.
+		t.Setenv("HYDRA_DIAL_RETRY_MS", "")
+		t.Setenv("ACTRL_DIAL_RETRY_MS", "400")
+		if got := dialRetryMaxWait(); got != 400*time.Millisecond {
+			t.Fatalf("legacy ACTRL fallback: got %v, want 400ms", got)
+		}
+		t.Setenv("ACTRL_DIAL_RETRY_MS", "0")
+		if got := dialRetryMaxWait(); got != 0 {
+			t.Fatalf("legacy ACTRL fallback=0: got %v, want 0", got)
+		}
+
+		// HYDRA_DIAL_RETRY_MS takes precedence over ACTRL_DIAL_RETRY_MS.
+		t.Setenv("HYDRA_DIAL_RETRY_MS", "150")
+		t.Setenv("ACTRL_DIAL_RETRY_MS", "500")
+		if got := dialRetryMaxWait(); got != 150*time.Millisecond {
+			t.Fatalf("HYDRA precedence over ACTRL: got %v, want 150ms", got)
 		}
 	})
 }

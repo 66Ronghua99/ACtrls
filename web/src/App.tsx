@@ -1,15 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut } from "lucide-react";
 import {
-  ACtrlsClient,
   EventSessionQueueUpdated,
+  HydraClient,
   VaultKeyManager,
   type MachineInfo,
   type MachineSkillsStatusResponse,
   type SessionQueueUpdatedEvent,
   type SessionReboundEvent,
   type SessionSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { LoginView } from "./components/LoginView.js";
 import { VaultUnlockModal } from "./components/VaultUnlockModal.js";
 import { NewSessionModal } from "./components/NewSessionModal.js";
@@ -85,7 +85,7 @@ function isFullSessionSummary(v: unknown): v is SessionSummary {
 }
 
 export function App() {
-  const client = useMemo(() => new ACtrlsClient(), []);
+  const client = useMemo(() => new HydraClient(), []);
   const vault = useMemo(() => new VaultKeyManager(), []);
   const isDesktop = useIsDesktop();
 
@@ -1003,7 +1003,7 @@ export function App() {
 
   if (!checkedAuth) {
     return (
-      <div className="h-dvh flex items-center justify-center bg-[#090A0D] text-xs text-zinc-500">
+      <div className="h-dvh flex items-center justify-center bg-canvas text-xs text-fg-muted">
         Loading...
       </div>
     );
@@ -1056,21 +1056,21 @@ export function App() {
         />
       ) : (
         /* Mobile (< 1024px): Global Header + Standalone Full-Screen Pages */
-        <div className="h-dvh flex flex-col bg-[#090A0D] text-zinc-100 overflow-hidden">
+        <div className="h-dvh flex flex-col bg-canvas text-fg overflow-hidden">
           {!syncedActiveSession && (
-            <header className="h-12 shrink-0 border-b border-white/[0.06] bg-[#0D0F14] px-3 flex items-center justify-between gap-2 z-30">
+            <header className="h-12 shrink-0 border-b border-line-subtle bg-surface-subtle px-3 flex items-center justify-between gap-2 z-30">
               <div className="flex items-center gap-2 min-w-0">
                 <div className="flex items-center gap-1.5 shrink-0">
                   <span
                     className={`h-2 w-2 rounded-full shrink-0 ${
-                      onlineCount > 0 ? "bg-emerald-400" : "bg-zinc-600"
+                      onlineCount > 0 ? "bg-success-solid" : "bg-fg-faint"
                     }`}
                   />
-                  <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
+                  <span className="text-[13px] font-semibold tracking-tight text-fg">
                     Hydra
                   </span>
                 </div>
-                <span className="h-4 w-px bg-white/[0.08] shrink-0" aria-hidden="true" />
+                <span className="h-4 w-px bg-line shrink-0" aria-hidden="true" />
                 <GlobalMachineSelector
                   machines={machines}
                   activeMachine={activeMachine}
@@ -1092,8 +1092,8 @@ export function App() {
                   title={unlocked ? "Signing Key Unlocked" : "Unlock Signing Key"}
                   className={`h-8 inline-flex items-center justify-center gap-1 rounded-lg border px-2 sm:px-2.5 text-[11px] font-medium transition ${
                     unlocked
-                      ? "border-emerald-500/25 bg-emerald-950/25 text-emerald-300"
-                      : "border-amber-500/25 bg-amber-950/25 text-amber-300"
+                      ? "border-success-line bg-success-subtle text-success"
+                      : "border-warning-line bg-warning-subtle text-warning"
                   }`}
                 >
                   {unlocked ? <KeyRound className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
@@ -1103,7 +1103,7 @@ export function App() {
                   type="button"
                   onClick={() => void handleLogout()}
                   aria-label="Logout"
-                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-white/[0.07] text-zinc-400 hover:text-zinc-100"
+                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                 </button>
@@ -1113,12 +1113,12 @@ export function App() {
 
           {bannerErr && (
             <div role="alert" className="shrink-0 px-3 pt-2.5">
-              <div className="max-w-3xl mx-auto rounded-lg border border-rose-500/30 bg-rose-950/40 px-3 py-2 text-xs text-rose-200 flex items-center justify-between gap-2">
+              <div className="max-w-3xl mx-auto rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger flex items-center justify-between gap-2">
                 <span className="font-mono break-all">{bannerErr}</span>
                 <button
                   type="button"
                   onClick={() => setBannerErr("")}
-                  className="text-[11px] text-rose-300 hover:text-white shrink-0"
+                  className="text-[11px] text-danger hover:text-fg shrink-0 transition"
                 >
                   Dismiss
                 </button>
@@ -1244,7 +1244,7 @@ export function App() {
           {!syncedActiveSession && (
             <nav
               aria-label="Primary navigation"
-              className="fixed bottom-0 left-0 right-0 z-30 border-t border-white/[0.06] bg-[#0D0F14]/95 backdrop-blur safe-nav-pb"
+              className="fixed bottom-0 left-0 right-0 z-30 border-t border-line-subtle bg-surface-subtle/95 backdrop-blur safe-nav-pb"
             >
               <div className="grid grid-cols-3 px-2 pt-1.5">
                 <button
@@ -1254,13 +1254,13 @@ export function App() {
                     setNav((prev) => ({ ...prev, section: "inbox" }));
                   }}
                   className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
-                    nav.section === "inbox" ? "text-zinc-100" : "text-zinc-500"
+                    nav.section === "inbox" ? "text-fg" : "text-fg-muted"
                   }`}
                 >
                   <span className="relative">
                     <InboxIcon className="h-4 w-4" />
                     {actionableCount > 0 && (
-                      <span className="absolute -top-1.5 -right-3 min-w-[16px] h-4 rounded-full bg-emerald-500 px-1 text-[9.5px] font-bold text-zinc-950 flex items-center justify-center tabular-nums">
+                      <span className="absolute -top-1.5 -right-3 min-w-[16px] h-4 rounded-full bg-success-solid px-1 text-[9.5px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
                         {actionableCount > 99 ? "99+" : actionableCount}
                       </span>
                     )}
@@ -1274,7 +1274,7 @@ export function App() {
                     setNav((prev) => ({ ...prev, section: "workspace" }));
                   }}
                   className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
-                    nav.section === "workspace" ? "text-zinc-100" : "text-zinc-500"
+                    nav.section === "workspace" ? "text-fg" : "text-fg-muted"
                   }`}
                 >
                   <FolderKanban className="h-4 w-4" />
@@ -1287,13 +1287,13 @@ export function App() {
                     setNav((prev) => ({ ...prev, section: "tasks" }));
                   }}
                   className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
-                    nav.section === "tasks" ? "text-zinc-100" : "text-zinc-500"
+                    nav.section === "tasks" ? "text-fg" : "text-fg-muted"
                   }`}
                 >
                   <span className="relative">
                     <Bot className="h-4 w-4" />
                     {tasksNeedsYouCount > 0 && (
-                      <span className="absolute -top-1.5 -right-3 min-w-[16px] h-4 rounded-full bg-amber-500 px-1 text-[9.5px] font-bold text-zinc-950 flex items-center justify-center tabular-nums">
+                      <span className="absolute -top-1.5 -right-3 min-w-[16px] h-4 rounded-full bg-warning-solid px-1 text-[9.5px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
                         {tasksNeedsYouCount > 99 ? "99+" : tasksNeedsYouCount}
                       </span>
                     )}
@@ -1371,19 +1371,19 @@ export function App() {
 
       {enrollModal && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-xs p-0 sm:p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-label="Enroll New Machine"
         >
-          <div className="w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl border border-white/[0.08] bg-[#111318] p-5 space-y-3 shadow-2xl safe-pb">
-            <h3 className="text-sm font-semibold tracking-tight text-zinc-100">
+          <div className="w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl border border-line bg-surface p-5 space-y-3 shadow-2xl safe-pb">
+            <h3 className="text-sm font-semibold tracking-tight text-fg">
               Enroll New Machine (10-min one-time token)
             </h3>
-            <p className="text-[11px] text-zinc-400 font-mono break-all">
+            <p className="text-[11px] text-fg-muted font-mono break-all">
               Owner key fingerprint: {enrollModal.fingerprint}
             </p>
-            <pre className="rounded-lg border border-white/[0.06] bg-[#090A0D] p-3 text-xs font-mono text-zinc-200 overflow-x-auto whitespace-pre-wrap break-all">
+            <pre className="rounded-lg border border-line-subtle bg-code p-3 text-xs font-mono text-code-fg overflow-x-auto whitespace-pre-wrap break-all">
               {enrollModal.command}
             </pre>
             <div className="flex justify-end gap-2 pt-1">
@@ -1398,14 +1398,14 @@ export function App() {
                     })
                     .catch(() => {});
                 }}
-                className="rounded-lg bg-zinc-100 hover:bg-white px-3.5 py-2 text-xs font-semibold text-zinc-950 transition"
+                className="rounded-lg bg-accent hover:bg-accent-hover px-3.5 py-2 text-xs font-semibold text-accent-fg transition"
               >
                 {copiedEnroll ? "Copied!" : "Copy Command"}
               </button>
               <button
                 type="button"
                 onClick={() => setEnrollModal(null)}
-                className="rounded-lg border border-white/[0.08] hover:bg-white/[0.05] px-3.5 py-2 text-xs text-zinc-300 transition"
+                className="rounded-lg border border-line hover:bg-hover px-3.5 py-2 text-xs text-fg-secondary hover:text-fg transition"
               >
                 Close
               </button>

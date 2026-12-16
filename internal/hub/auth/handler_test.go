@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/hub/store"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/hub/store"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -574,7 +574,7 @@ func TestLoginLockoutAlertAndPublicLimiter(t *testing.T) {
 	env.alertsMu.Unlock()
 	foundLockoutAlert := false
 	for _, a := range alertsCopy {
-		if strings.Contains(a, "ACtrls Security Alert") && strings.Contains(a, "10.0.0.9") {
+		if strings.Contains(a, "Hydra Security Alert") && strings.Contains(a, "10.0.0.9") {
 			foundLockoutAlert = true
 			break
 		}

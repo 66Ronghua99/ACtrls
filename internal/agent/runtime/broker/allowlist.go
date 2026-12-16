@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/cory/actrls/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
 )
 
 type agentSpec struct {
@@ -23,6 +23,7 @@ var allowedAgentSpecs = map[string]agentSpec{
 }
 
 var allowedEnvOverrideKeys = map[string]struct{}{
+	"HYDRA_SOCK":  {},
 	"ACTRL_SOCK":  {},
 	"HTTP_PROXY":  {},
 	"HTTPS_PROXY": {},

@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
 )
 
 const (

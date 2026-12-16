@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cory/actrls/internal/hub/store"
-	hubupdater "github.com/cory/actrls/internal/hub/updater"
-	"github.com/cory/actrls/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/hub/store"
+	hubupdater "github.com/66Ronghua99/Hydra/internal/hub/updater"
+	"github.com/66Ronghua99/Hydra/internal/updater"
 )
 
 func TestDeriveLocalHealthURL(t *testing.T) {
@@ -54,10 +54,21 @@ func TestResolveInitialNetworkConfigPrecedenceAndValidation(t *testing.T) {
 		t.Fatalf("default resolution: got (%+v, %q, %d, %v)", cfg, src, ts, err)
 	}
 
-	// 2. Env vars take effect when store & flags are empty.
+	// 2a. Legacy ACTRLS_HUB_* env vars fall back cleanly when HYDRA_HUB_* are unset.
 	cfg, src, ts, err = resolveInitialNetworkConfig(st, "", "", "", mapEnv(map[string]string{
 		"ACTRLS_HUB_UPDATE_MODE":   "mirror",
-		"ACTRLS_HUB_UPDATE_MIRROR": "https://ghproxy.example.com/",
+		"ACTRLS_HUB_UPDATE_MIRROR": "https://legacy-ghproxy.example.com/",
+	}))
+	if err != nil || src != "env" || ts != 0 || cfg.Mode != updater.NetworkModeMirror || cfg.MirrorURL != "https://legacy-ghproxy.example.com" {
+		t.Fatalf("legacy env resolution: got (%+v, %q, %d, %v)", cfg, src, ts, err)
+	}
+
+	// 2b. Primary HYDRA_HUB_* env vars take precedence over legacy ACTRLS_HUB_*.
+	cfg, src, ts, err = resolveInitialNetworkConfig(st, "", "", "", mapEnv(map[string]string{
+		"HYDRA_HUB_UPDATE_MODE":    "mirror",
+		"HYDRA_HUB_UPDATE_MIRROR":  "https://ghproxy.example.com/",
+		"ACTRLS_HUB_UPDATE_MODE":   "direct",
+		"ACTRLS_HUB_UPDATE_MIRROR": "https://legacy-ghproxy.example.com/",
 	}))
 	if err != nil || src != "env" || ts != 0 || cfg.Mode != updater.NetworkModeMirror || cfg.MirrorURL != "https://ghproxy.example.com" {
 		t.Fatalf("env resolution: got (%+v, %q, %d, %v)", cfg, src, ts, err)
@@ -65,8 +76,8 @@ func TestResolveInitialNetworkConfigPrecedenceAndValidation(t *testing.T) {
 
 	// 3. CLI flags take precedence over env vars.
 	cfg, src, ts, err = resolveInitialNetworkConfig(st, "proxy", "http://127.0.0.1:17890", "", mapEnv(map[string]string{
-		"ACTRLS_HUB_UPDATE_MODE":   "mirror",
-		"ACTRLS_HUB_UPDATE_MIRROR": "https://ghproxy.example.com",
+		"HYDRA_HUB_UPDATE_MODE":   "mirror",
+		"HYDRA_HUB_UPDATE_MIRROR": "https://ghproxy.example.com",
 	}))
 	if err != nil || src != "flag" || ts != 0 || cfg.Mode != updater.NetworkModeProxy || cfg.ProxyURL != "http://127.0.0.1:17890" {
 		t.Fatalf("flag resolution: got (%+v, %q, %d, %v)", cfg, src, ts, err)
@@ -86,7 +97,7 @@ func TestResolveInitialNetworkConfigPrecedenceAndValidation(t *testing.T) {
 		t.Fatalf("SetHubSetting: %v", err)
 	}
 	cfg, src, ts, err = resolveInitialNetworkConfig(st, "proxy", "http://127.0.0.1:17890", "", mapEnv(map[string]string{
-		"ACTRLS_HUB_UPDATE_MODE": "direct",
+		"HYDRA_HUB_UPDATE_MODE": "direct",
 	}))
 	if err != nil || src != "store" || ts != 1700000999 || cfg.Mode != updater.NetworkModeMirror || cfg.MirrorURL != "https://stored.example.com" {
 		t.Fatalf("store precedence resolution: got (%+v, %q, %d, %v)", cfg, src, ts, err)

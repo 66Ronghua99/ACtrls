@@ -38,56 +38,113 @@ func defaultScriptHooks() scriptHooks {
 	}
 }
 
-func (u *Updater) checkServiceInstalled() (bool, string) {
-	switch targetOS() {
-	case "darwin":
-		home, err := os.UserHomeDir()
-		if err != nil || strings.TrimSpace(home) == "" {
-			return false, "could not resolve home directory to check LaunchAgent plist"
-		}
-		plistPath := filepath.Join(home, "Library", "LaunchAgents", u.serviceLabel+".plist")
-		info, err := os.Stat(plistPath)
-		if err != nil || !info.Mode().IsRegular() {
-			return false, fmt.Sprintf("macOS LaunchAgent plist not found at %s; install the service first with %s", plistPath, u.installScriptHint())
-		}
-		return true, ""
+const (
+	legacyHubLabel     = "com.actrls.hub"
+	legacyAgentLabel   = "com.actrls.agent"
+	legacyHubService   = "actrls-hub"
+	legacyAgentService = "actrls-agent"
+)
 
-	case "linux":
-		unitFile := u.serviceName + ".service"
-		if u.opts.SystemdSystem {
-			for _, candidate := range []string{
-				filepath.Join("/etc/systemd/system", unitFile),
-				filepath.Join("/lib/systemd/system", unitFile),
-				filepath.Join("/usr/lib/systemd/system", unitFile),
-			} {
-				if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
-					return true, ""
-				}
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			if exec.CommandContext(ctx, "systemctl", "cat", unitFile).Run() == nil {
-				return true, ""
-			}
-			return false, fmt.Sprintf("Linux systemd system unit %s not found; install the service first with %s", unitFile, u.installScriptHint())
-		}
+func (u *Updater) legacyDefaultLabel() string {
+	if u.opts.Role == RoleHub && u.serviceLabel == DefaultHubLabel {
+		return legacyHubLabel
+	}
+	if u.opts.Role == RoleAgent && u.serviceLabel == DefaultAgentLabel {
+		return legacyAgentLabel
+	}
+	return ""
+}
 
-		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-			unitPath := filepath.Join(home, ".config", "systemd", "user", unitFile)
-			if info, statErr := os.Stat(unitPath); statErr == nil && info.Mode().IsRegular() {
-				return true, ""
+func (u *Updater) legacyDefaultService() string {
+	if u.opts.Role == RoleHub && u.serviceName == DefaultHubService {
+		return legacyHubService
+	}
+	if u.opts.Role == RoleAgent && u.serviceName == DefaultAgentService {
+		return legacyAgentService
+	}
+	return ""
+}
+
+func darwinPlistInstalled(home, label string) (string, bool) {
+	plistPath := filepath.Join(home, "Library", "LaunchAgents", label+".plist")
+	info, err := os.Stat(plistPath)
+	return plistPath, err == nil && info.Mode().IsRegular()
+}
+
+func linuxUnitInstalled(unitFile string, systemMode bool) bool {
+	if systemMode {
+		for _, candidate := range []string{
+			filepath.Join("/etc/systemd/system", unitFile),
+			filepath.Join("/lib/systemd/system", unitFile),
+			filepath.Join("/usr/lib/systemd/system", unitFile),
+		} {
+			if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+				return true
 			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if exec.CommandContext(ctx, "systemctl", "--user", "cat", unitFile).Run() == nil {
-			return true, ""
+		return exec.CommandContext(ctx, "systemctl", "cat", unitFile).Run() == nil
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		unitPath := filepath.Join(home, ".config", "systemd", "user", unitFile)
+		if info, statErr := os.Stat(unitPath); statErr == nil && info.Mode().IsRegular() {
+			return true
 		}
-		return false, fmt.Sprintf("Linux systemd user unit %s not found; install the service first with %s", unitFile, u.installScriptHint())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "systemctl", "--user", "cat", unitFile).Run() == nil
+}
+
+// resolveInstalledService verifies that the configured OS service is installed.
+// When using the default Hydra service identifiers on an upgraded host that still
+// runs the legacy ACtrls LaunchAgent/systemd unit, it falls back cleanly to that
+// installed legacy service so self-updates keep working without interruption.
+func (u *Updater) resolveInstalledService() (label, serviceName string, ok bool, reason string) {
+	label = u.serviceLabel
+	serviceName = u.serviceName
+	switch targetOS() {
+	case "darwin":
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return label, serviceName, false, "could not resolve home directory to check LaunchAgent plist"
+		}
+		plistPath, installed := darwinPlistInstalled(home, label)
+		if installed {
+			return label, serviceName, true, ""
+		}
+		if leg := u.legacyDefaultLabel(); leg != "" {
+			if _, legInstalled := darwinPlistInstalled(home, leg); legInstalled {
+				return leg, serviceName, true, ""
+			}
+		}
+		return label, serviceName, false, fmt.Sprintf("macOS LaunchAgent plist not found at %s; install the service first with %s", plistPath, u.installScriptHint())
+
+	case "linux":
+		unitFile := serviceName + ".service"
+		if linuxUnitInstalled(unitFile, u.opts.SystemdSystem) {
+			return label, serviceName, true, ""
+		}
+		if leg := u.legacyDefaultService(); leg != "" {
+			if linuxUnitInstalled(leg+".service", u.opts.SystemdSystem) {
+				return label, leg, true, ""
+			}
+		}
+		scope := "user"
+		if u.opts.SystemdSystem {
+			scope = "system"
+		}
+		return label, serviceName, false, fmt.Sprintf("Linux systemd %s unit %s not found; install the service first with %s", scope, unitFile, u.installScriptHint())
 
 	default:
-		return false, fmt.Sprintf("self-update is only supported on macOS (launchd) and Linux (systemd), got %s", runtime.GOOS)
+		return label, serviceName, false, fmt.Sprintf("self-update is only supported on macOS (launchd) and Linux (systemd), got %s", runtime.GOOS)
 	}
+}
+
+func (u *Updater) checkServiceInstalled() (bool, string) {
+	_, _, ok, reason := u.resolveInstalledService()
+	return ok, reason
 }
 
 func shellQuote(s string) string {
@@ -644,7 +701,7 @@ func scheduleLinuxRestart(ctx context.Context, plan RestartPlan, logDir string, 
 
 func writeHelperFile(dst string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(dst)
-	tmp, err := os.CreateTemp(dir, ".actrl-helper-*")
+	tmp, err := os.CreateTemp(dir, ".hydra-helper-*")
 	if err != nil {
 		return err
 	}

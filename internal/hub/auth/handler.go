@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/hub/store"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/hub/store"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 )
@@ -159,7 +159,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		lockedIP := s.loginLimiter.RecordFailure(ip, now)
 		lockedGlobal := s.loginLimiter.RecordFailure(globalRateLimitKey, now)
 		if (lockedIP || lockedGlobal) && s.alert != nil {
-			s.alert("ACtrls Security Alert", "Repeated failed login attempts triggered lockout from IP "+ip)
+			s.alert("Hydra Security Alert", "Repeated failed login attempts triggered lockout from IP "+ip)
 		}
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
@@ -202,7 +202,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	s.setSessionCookies(w, accessJWT, refreshRaw)
 	_ = s.store.AppendAudit("owner", "login_success", "device="+label, ip)
 	if s.alert != nil {
-		s.alert("ACtrls New Login", "Device '"+label+"' logged in from "+ip)
+		s.alert("Hydra New Login", "Device '"+label+"' logged in from "+ip)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"device_id":    deviceID,

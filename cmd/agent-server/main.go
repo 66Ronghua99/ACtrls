@@ -12,26 +12,26 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/agent/adapters/agy"
-	"github.com/cory/actrls/internal/agent/adapters/codex"
-	"github.com/cory/actrls/internal/agent/adapters/kimi"
-	"github.com/cory/actrls/internal/agent/adapters/omp"
-	"github.com/cory/actrls/internal/agent/checkpoint"
-	"github.com/cory/actrls/internal/agent/client"
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/files"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/agent/runtime/broker"
-	"github.com/cory/actrls/internal/agent/skillsmgr"
-	"github.com/cory/actrls/internal/agent/store"
-	"github.com/cory/actrls/internal/agent/taskhub"
-	"github.com/cory/actrls/internal/agent/tmux"
-	"github.com/cory/actrls/internal/agent/watcher"
-	"github.com/cory/actrls/internal/protocol"
-	"github.com/cory/actrls/internal/updater"
-	"github.com/cory/actrls/internal/version"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters/agy"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters/codex"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters/kimi"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters/omp"
+	"github.com/66Ronghua99/Hydra/internal/agent/checkpoint"
+	"github.com/66Ronghua99/Hydra/internal/agent/client"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/files"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
+	"github.com/66Ronghua99/Hydra/internal/agent/skillsmgr"
+	"github.com/66Ronghua99/Hydra/internal/agent/store"
+	"github.com/66Ronghua99/Hydra/internal/agent/taskhub"
+	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
+	"github.com/66Ronghua99/Hydra/internal/agent/watcher"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 func main() {
@@ -66,7 +66,7 @@ func runSkills(args []string) {
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("skills "+sub, flag.ExitOnError)
-	dir := fs.String("dir", config.DefaultConfigDir(), "ACtrls agent data directory")
+	dir := fs.String("dir", config.DefaultConfigDir(), "Hydra agent data directory")
 	agentsFlag := fs.String("agents", "", "Comma-separated target agents (agy,codex,omp,kimi-code)")
 	_ = fs.Parse(args[1:])
 
@@ -110,9 +110,9 @@ func runSkills(args []string) {
 	}
 	fmt.Printf("Managed dir: %s (bundle=%s, needs_update=%v)\n", st.ManagedDir, shortHash, st.NeedsUpdate)
 	if st.ActrlCLIAvailable {
-		fmt.Printf("actrl CLI: %s\n", st.ActrlCLIPath)
+		fmt.Printf("hydra CLI: %s\n", st.ActrlCLIPath)
 	} else {
-		fmt.Printf("actrl CLI: NOT FOUND in PATH\n")
+		fmt.Printf("hydra CLI: NOT FOUND in PATH\n")
 	}
 	for _, tg := range st.Targets {
 		note := ""
@@ -128,7 +128,7 @@ func runSkills(args []string) {
 
 func runBotTrust(args []string) {
 	fs := flag.NewFlagSet("bot-trust", flag.ExitOnError)
-	dir := fs.String("dir", config.DefaultConfigDir(), "ACtrls agent data directory")
+	dir := fs.String("dir", config.DefaultConfigDir(), "Hydra agent data directory")
 	botID := fs.String("bot", "", "Bot ID to trust and activate")
 	project := fs.String("project", "", "Project path (empty for Global scope)")
 	_ = fs.Parse(args)
@@ -221,10 +221,10 @@ func runMode(args []string) {
 func runServe(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	dir := fs.String("config-dir", config.DefaultConfigDir(), "Config directory")
-	updateMode := fs.String("update-mode", "", "Update network acceleration mode (direct|proxy|mirror; env ACTRLS_UPDATE_MODE)")
-	updateProxy := fs.String("update-proxy", "", "Proxy URL for updates (http|https|socks5|socks5h; env ACTRLS_UPDATE_PROXY)")
-	updateMirror := fs.String("update-mirror", "", "HTTPS mirror base URL for GitHub releases (env ACTRLS_UPDATE_MIRROR)")
-	noProxy := fs.String("no-proxy", "", "Comma-separated NO_PROXY hosts (env ACTRLS_NO_PROXY)")
+	updateMode := fs.String("update-mode", "", "Update network acceleration mode (direct|proxy|mirror; env HYDRA_UPDATE_MODE)")
+	updateProxy := fs.String("update-proxy", "", "Proxy URL for updates (http|https|socks5|socks5h; env HYDRA_UPDATE_PROXY)")
+	updateMirror := fs.String("update-mirror", "", "HTTPS mirror base URL for GitHub releases (env HYDRA_UPDATE_MIRROR)")
+	noProxy := fs.String("no-proxy", "", "Comma-separated NO_PROXY hosts (env HYDRA_NO_PROXY)")
 	if err := fs.Parse(args); err != nil {
 		log.Fatalf("parse flags: %v", err)
 	}
@@ -247,13 +247,13 @@ func runServe(args []string) {
 		}
 		effMode := updater.NetworkMode(strings.TrimSpace(string(cliNetOverride.Mode)))
 		if effMode == updater.NetworkModeProxy && strings.TrimSpace(cliNetOverride.ProxyURL) == "" {
-			cliNetOverride.ProxyURL = os.Getenv("ACTRLS_UPDATE_PROXY")
+			cliNetOverride.ProxyURL = getenvFallback("HYDRA_UPDATE_PROXY", "ACTRLS_UPDATE_PROXY")
 		}
 		if effMode == updater.NetworkModeMirror && strings.TrimSpace(cliNetOverride.MirrorURL) == "" {
-			cliNetOverride.MirrorURL = os.Getenv("ACTRLS_UPDATE_MIRROR")
+			cliNetOverride.MirrorURL = getenvFallback("HYDRA_UPDATE_MIRROR", "ACTRLS_UPDATE_MIRROR")
 		}
 		if strings.TrimSpace(cliNetOverride.NoProxy) == "" {
-			cliNetOverride.NoProxy = os.Getenv("ACTRLS_NO_PROXY")
+			cliNetOverride.NoProxy = getenvFallback("HYDRA_NO_PROXY", "ACTRLS_NO_PROXY")
 		}
 	}
 	effectiveNetCfg, netSource := cfg.EffectiveNetworkConfig(cliNetOverride)
@@ -317,10 +317,10 @@ func runServe(args []string) {
 	tc := client.NewTunnelClient(cfg, priv, g, st, tb, fileSvc, nil)
 
 	adapterList := []adapters.AgentAdapter{
-		codex.New(os.Getenv("ACTRLS_CODEX_SESSIONS_DIR"), ""),
-		omp.New(os.Getenv("ACTRLS_OMP_SESSIONS_DIR"), ""),
-		kimi.New(os.Getenv("ACTRLS_KIMI_DIR"), ""),
-		agy.New(os.Getenv("ACTRLS_AGY_BRAIN_DIR"), "").WithOrcaSessionsRoot(os.Getenv("ACTRLS_ORCA_AGY_SESSIONS_DIR")),
+		codex.New(getenvFallback("HYDRA_CODEX_SESSIONS_DIR", "ACTRLS_CODEX_SESSIONS_DIR"), ""),
+		omp.New(getenvFallback("HYDRA_OMP_SESSIONS_DIR", "ACTRLS_OMP_SESSIONS_DIR"), ""),
+		kimi.New(getenvFallback("HYDRA_KIMI_DIR", "ACTRLS_KIMI_DIR"), ""),
+		agy.New(getenvFallback("HYDRA_AGY_BRAIN_DIR", "ACTRLS_AGY_BRAIN_DIR"), "").WithOrcaSessionsRoot(getenvFallback("HYDRA_ORCA_AGY_SESSIONS_DIR", "ACTRLS_ORCA_AGY_SESSIONS_DIR")),
 	}
 	mgr := watcher.NewManager(cfg, st, tb, adapterList, tc.EmitEvent)
 	mgr.SetAuditFunc(g.RecordAudit)
@@ -331,7 +331,7 @@ func runServe(args []string) {
 
 	sockPath := filepath.Join(*dir, "run", "control.sock")
 	runSockPath := filepath.Join(*dir, "run", "run.sock")
-	driverExtraEnv := []string{"ACTRL_SOCK=" + sockPath}
+	driverExtraEnv := []string{"HYDRA_SOCK=" + sockPath, "ACTRL_SOCK=" + sockPath}
 	rtDrivers := []runtime.Driver{
 		runtime.NewCodexDriver(runtime.CodexDriverOptions{DefaultBinary: "codex", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
@@ -478,4 +478,11 @@ func runServe(args []string) {
 	if runErr != nil && sigCtx.Err() == nil {
 		log.Fatalf("tunnel stopped: %v", runErr)
 	}
+}
+
+func getenvFallback(primary, legacy string) string {
+	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv(legacy))
 }

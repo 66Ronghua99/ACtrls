@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	bundledskills "github.com/cory/actrls/skills"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	bundledskills "github.com/66Ronghua99/Hydra/skills"
 )
 
 func makeSkill(name, body string) bundledskills.BundledSkill {
@@ -32,14 +32,14 @@ func TestBundledSkillsEmbedded(t *testing.T) {
 	if hash == "" {
 		t.Fatalf("expected non-empty bundle hash")
 	}
-	want := map[string]bool{
-		"actrl-dispatch": false,
-		"actrl-bot-init": false,
-		"actrl-task-ops": false,
+	wantNames := map[string]bool{
+		"hydra-dispatch": false,
+		"hydra-bot-init": false,
+		"hydra-task-ops": false,
 	}
 	for _, sk := range list {
-		if _, ok := want[sk.Name]; ok {
-			want[sk.Name] = true
+		if _, ok := wantNames[sk.Name]; ok {
+			wantNames[sk.Name] = true
 		}
 		if sk.Description == "" {
 			t.Errorf("skill %s missing frontmatter description", sk.Name)
@@ -48,9 +48,9 @@ func TestBundledSkillsEmbedded(t *testing.T) {
 			t.Errorf("skill %s missing content or hash", sk.Name)
 		}
 	}
-	for name, seen := range want {
+	for name, seen := range wantNames {
 		if !seen {
-			t.Errorf("expected bundled skill %q to be embedded", name)
+			t.Errorf("expected bundled skill %s to be embedded", name)
 		}
 	}
 }
@@ -76,7 +76,7 @@ func TestSyncUpdateSharedSymlinkDirAndUninstall(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Put a user-owned skill in dotfilesSkills to ensure ACtrls never touches it.
+	// Put a user-owned skill in dotfilesSkills to ensure Hydra never touches it.
 	userSkillDir := filepath.Join(dotfilesSkills, "my-custom-skill")
 	if err := os.MkdirAll(userSkillDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -89,12 +89,12 @@ func TestSyncUpdateSharedSymlinkDirAndUninstall(t *testing.T) {
 	listFn := func() ([]bundledskills.BundledSkill, string, error) {
 		if version == 1 {
 			return []bundledskills.BundledSkill{
-				makeSkill("actrl-alpha", "---\nname: actrl-alpha\ndescription: v1\n---\nhello v1\n"),
-				makeSkill("actrl-legacy", "---\nname: actrl-legacy\ndescription: old\n---\nlegacy\n"),
+				makeSkill("hydra-alpha", "---\nname: hydra-alpha\ndescription: v1\n---\nhello v1\n"),
+				makeSkill("hydra-legacy", "---\nname: hydra-legacy\ndescription: old\n---\nlegacy\n"),
 			}, "bundle-v1", nil
 		}
 		return []bundledskills.BundledSkill{
-			makeSkill("actrl-alpha", "---\nname: actrl-alpha\ndescription: v2\n---\nhello v2 updated\n"),
+			makeSkill("hydra-alpha", "---\nname: hydra-alpha\ndescription: v2\n---\nhello v2 updated\n"),
 		}, "bundle-v2", nil
 	}
 
@@ -102,8 +102,13 @@ func TestSyncUpdateSharedSymlinkDirAndUninstall(t *testing.T) {
 	mgr := NewManager(cfg, Options{
 		HomeDir:    home,
 		ListSkills: listFn,
-		LookPath:   func(string) (string, error) { return "/usr/local/bin/actrl", nil },
-		NowFunc:    func() time.Time { return time.Unix(1700000000, 0) },
+		LookPath: func(name string) (string, error) {
+			if name == "hydra" {
+				return "/usr/local/bin/hydra", nil
+			}
+			return "", errors.New("not found")
+		},
+		NowFunc: func() time.Time { return time.Unix(1700000000, 0) },
 	})
 
 	// Initial status: not installed, shared_with detected, needs_update = true.
@@ -145,13 +150,13 @@ func TestSyncUpdateSharedSymlinkDirAndUninstall(t *testing.T) {
 			t.Fatalf("target %s expected installed, got %s", st1.Targets[idx].Agent, st1.Targets[idx].Status)
 		}
 	}
-	// Verify symlink inside shared dotfiles directory exists and points into ~/.actrl/skills.
-	rawContent, err := os.ReadFile(filepath.Join(dotfilesSkills, "actrl-alpha", "SKILL.md"))
-	if err != nil || string(rawContent) != "---\nname: actrl-alpha\ndescription: v1\n---\nhello v1\n" {
+	// Verify symlink inside shared dotfiles directory exists and points into ~/.hydra/skills.
+	rawContent, err := os.ReadFile(filepath.Join(dotfilesSkills, "hydra-alpha", "SKILL.md"))
+	if err != nil || string(rawContent) != "---\nname: hydra-alpha\ndescription: v1\n---\nhello v1\n" {
 		t.Fatalf("unexpected v1 skill content through symlink: %q err=%v", string(rawContent), err)
 	}
 
-	// Simulate bundle upgrade to v2 (content updated + actrl-legacy removed).
+	// Simulate bundle upgrade to v2 (content updated + hydra-legacy removed).
 	version = 2
 	stOutdated, err := mgr.Status()
 	if err != nil {
@@ -164,7 +169,7 @@ func TestSyncUpdateSharedSymlinkDirAndUninstall(t *testing.T) {
 		t.Fatalf("expected agy target status=outdated, got %s", stOutdated.Targets[agyTarget].Status)
 	}
 
-	// Re-sync updates content in ~/.actrl/skills and prunes obsolete actrl-legacy symlinks & dir.
+	// Re-sync updates content in ~/.hydra/skills and prunes obsolete hydra-legacy symlinks & dir.
 	st2, err := mgr.Sync(nil)
 	if err != nil {
 		t.Fatalf("Sync() v2 error: %v", err)
@@ -172,17 +177,17 @@ func TestSyncUpdateSharedSymlinkDirAndUninstall(t *testing.T) {
 	if st2.NeedsUpdate {
 		t.Fatalf("expected needs_update=false after v2 sync")
 	}
-	rawV2, err := os.ReadFile(filepath.Join(home, ".codex", "skills", "actrl-alpha", "SKILL.md"))
-	if err != nil || string(rawV2) != "---\nname: actrl-alpha\ndescription: v2\n---\nhello v2 updated\n" {
+	rawV2, err := os.ReadFile(filepath.Join(home, ".codex", "skills", "hydra-alpha", "SKILL.md"))
+	if err != nil || string(rawV2) != "---\nname: hydra-alpha\ndescription: v2\n---\nhello v2 updated\n" {
 		t.Fatalf("expected updated v2 content via codex symlink, got %q err=%v", string(rawV2), err)
 	}
-	if _, err := os.Lstat(filepath.Join(dotfilesSkills, "actrl-legacy")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(dotfilesSkills, "hydra-legacy")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected obsolete symlink in dotfilesSkills to be pruned, err=%v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(home, ".codex", "skills", "actrl-legacy")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(home, ".codex", "skills", "hydra-legacy")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected obsolete symlink in codex to be pruned, err=%v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(home, ".actrl", "skills", "actrl-legacy")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(home, ".hydra", "skills", "hydra-legacy")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected obsolete managed dir to be pruned, err=%v", err)
 	}
 
@@ -203,7 +208,7 @@ func TestSyncUpdateSharedSymlinkDirAndUninstall(t *testing.T) {
 
 func TestConflictPreservationNeverOverwritesUserFiles(t *testing.T) {
 	home := t.TempDir()
-	codexConflictDir := filepath.Join(home, ".codex", "skills", "actrl-dispatch")
+	codexConflictDir := filepath.Join(home, ".codex", "skills", "hydra-dispatch")
 	if err := os.MkdirAll(codexConflictDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +219,7 @@ func TestConflictPreservationNeverOverwritesUserFiles(t *testing.T) {
 	mgr := NewManager(&config.Config{EnabledCLIs: []string{"codex"}}, Options{
 		HomeDir: home,
 		ListSkills: func() ([]bundledskills.BundledSkill, string, error) {
-			return []bundledskills.BundledSkill{makeSkill("actrl-dispatch", "bundled")}, "h1", nil
+			return []bundledskills.BundledSkill{makeSkill("hydra-dispatch", "bundled")}, "h1", nil
 		},
 	})
 
@@ -277,7 +282,7 @@ func TestTamperedManifestTraversalKeyNeverDeletesOutsideManagedDir(t *testing.T)
 		t.Fatal(err)
 	}
 
-	managedDir := filepath.Join(home, ".actrl", "skills")
+	managedDir := filepath.Join(home, ".hydra", "skills")
 	if err := os.MkdirAll(managedDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -295,5 +300,47 @@ func TestTamperedManifestTraversalKeyNeverDeletesOutsideManagedDir(t *testing.T)
 	}
 	if b, err := os.ReadFile(sentinel); err != nil || string(b) != "precious" {
 		t.Fatalf("outside directory was affected by tampered manifest: content=%q err=%v", string(b), err)
+	}
+}
+
+func TestFindHydraCLIFallbackToLegacyActrl(t *testing.T) {
+	home := t.TempDir()
+	// 1. Primary hydra preferred over legacy actrl.
+	mgrPrimary := NewManager(&config.Config{EnabledCLIs: []string{"agy"}}, Options{
+		HomeDir: home,
+		LookPath: func(name string) (string, error) {
+			if name == "hydra" {
+				return "/usr/local/bin/hydra", nil
+			}
+			if name == "actrl" {
+				return "/usr/local/bin/actrl", nil
+			}
+			return "", errors.New("not found")
+		},
+	})
+	stPrimary, err := mgrPrimary.Status()
+	if err != nil {
+		t.Fatalf("Status() error: %v", err)
+	}
+	if !stPrimary.ActrlCLIAvailable || stPrimary.ActrlCLIPath != "/usr/local/bin/hydra" {
+		t.Fatalf("expected primary hydra CLI, got available=%v path=%q", stPrimary.ActrlCLIAvailable, stPrimary.ActrlCLIPath)
+	}
+
+	// 2. Legacy actrl detected as fallback when hydra is absent.
+	mgrLegacy := NewManager(&config.Config{EnabledCLIs: []string{"agy"}}, Options{
+		HomeDir: home,
+		LookPath: func(name string) (string, error) {
+			if name == "actrl" {
+				return "/usr/local/bin/actrl", nil
+			}
+			return "", errors.New("not found")
+		},
+	})
+	stLegacy, err := mgrLegacy.Status()
+	if err != nil {
+		t.Fatalf("Status() error: %v", err)
+	}
+	if !stLegacy.ActrlCLIAvailable || stLegacy.ActrlCLIPath != "/usr/local/bin/actrl" {
+		t.Fatalf("expected legacy actrl CLI fallback, got available=%v path=%q", stLegacy.ActrlCLIAvailable, stLegacy.ActrlCLIPath)
 	}
 }

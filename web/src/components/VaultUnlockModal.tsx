@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import type { VaultKeyManager } from "@actrls/protocol";
+import type { VaultKeyManager } from "@hydra/protocol";
 
 interface Props {
   vault: VaultKeyManager;
@@ -48,26 +48,26 @@ export function VaultUnlockModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-xs p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Unlock Control Signing Key"
     >
       <form
         onSubmit={submit}
-        className="w-full sm:max-w-sm rounded-t-2xl sm:rounded-2xl border border-white/[0.08] bg-[#111318] p-5 space-y-4 shadow-2xl safe-pb"
+        className="w-full sm:max-w-sm rounded-t-2xl sm:rounded-2xl border border-line bg-surface p-5 space-y-4 shadow-2xl safe-pb"
       >
-        <h2 className="text-sm font-semibold tracking-tight text-zinc-100">
+        <h2 className="text-sm font-semibold tracking-tight text-fg">
           Unlock Control Signing Key
         </h2>
-        <p className="text-xs text-zinc-400 leading-relaxed">
+        <p className="text-xs text-fg-muted leading-relaxed">
           Control commands (send prompt, abort, create session, mode switch, tmux keys) are signed
           locally with your Ed25519 key and verified independently by each agent-server.
         </p>
         {err && (
           <div
             role="alert"
-            className="rounded-lg bg-rose-950/40 border border-rose-500/30 px-3 py-2 text-xs text-rose-200"
+            className="rounded-lg bg-danger-subtle border border-danger-line px-3 py-2 text-xs text-danger"
           >
             {err}
           </div>
@@ -80,14 +80,14 @@ export function VaultUnlockModal({
           placeholder="Vault Passphrase"
           value={passphrase}
           onChange={(e) => setPassphrase(e.target.value)}
-          className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 focus:border-white/25 focus:outline-none"
+          className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
         />
-        <label className="flex items-start gap-2 text-xs text-zinc-400 cursor-pointer">
+        <label className="flex items-start gap-2 text-xs text-fg-muted cursor-pointer">
           <input
             type="checkbox"
             checked={remember}
             onChange={(e) => setRemember(e.target.checked)}
-            className="mt-0.5"
+            className="mt-0.5 accent-accent"
           />
           <span>
             Remember on this trusted device (stored as non-extractable Web Crypto key in IndexedDB;
@@ -99,14 +99,14 @@ export function VaultUnlockModal({
             type="button"
             disabled={busy}
             onClick={onClose}
-            className="rounded-lg px-3 py-2 text-xs text-zinc-400 hover:text-zinc-100 disabled:opacity-50 transition"
+            className="rounded-lg px-3 py-2 text-xs text-fg-muted hover:text-fg disabled:opacity-50 transition"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={busy}
-            className="rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-40 px-4 py-2 text-xs font-semibold text-zinc-950 transition"
+            className="rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-4 py-2 text-xs font-semibold text-accent-fg transition"
           >
             {busy ? "Deriving..." : "Unlock"}
           </button>

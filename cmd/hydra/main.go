@@ -18,7 +18,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cory/actrls/internal/version"
+	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 const (
@@ -43,16 +43,31 @@ type cliClient struct {
 	hc       *http.Client
 }
 
+func getenvFallback(primary, legacy string) string {
+	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv(legacy))
+}
+
 func defaultSockPath() string {
-	if env := strings.TrimSpace(os.Getenv("ACTRL_SOCK")); env != "" {
+	if env := getenvFallback("HYDRA_SOCK", "ACTRL_SOCK"); env != "" {
 		return env
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".actrl", "run", "control.sock")
+	hydraSock := filepath.Join(home, ".hydra", "run", "control.sock")
+	if _, err := os.Stat(hydraSock); err == nil {
+		return hydraSock
+	}
+	legacySock := filepath.Join(home, ".actrl", "run", "control.sock")
+	if _, err := os.Stat(legacySock); err == nil {
+		return legacySock
+	}
+	return hydraSock
 }
 
 func dialRetryMaxWait() time.Duration {
-	raw := strings.TrimSpace(os.Getenv("ACTRL_DIAL_RETRY_MS"))
+	raw := getenvFallback("HYDRA_DIAL_RETRY_MS", "ACTRL_DIAL_RETRY_MS")
 	if raw == "" {
 		return defaultDialRetryMaxWait
 	}
@@ -183,12 +198,12 @@ func printRawJSON(raw []byte) {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `actrl — Local CLI for ACtrls Autonomous Bots & Typed Task Hub
+	fmt.Fprintf(os.Stderr, `hydra — Local CLI for Hydra Autonomous Bots & Typed Task Hub
 
 Global flags (before subcommand):
-  --sock <path>        Path to agent-server Unix socket (default: $ACTRL_SOCK or ~/.actrl/run/control.sock)
-  --token-file <path>  Path to 0600 Bot run token file (recommended over --token)
-  --token <token>      Bot run token (default: $ACTRL_RUN_TOKEN)
+  --sock <path>        Path to agent-server Unix socket (default: $HYDRA_SOCK or ~/.hydra/run/control.sock; falls back to legacy $ACTRL_SOCK / ~/.actrl/run/control.sock)
+  --token-file <path>  Path to 0600 Bot run token file (default: $HYDRA_RUN_TOKEN_FILE; recommended over --token)
+  --token <token>      Bot run token (default: $HYDRA_RUN_TOKEN)
   --json               Emit raw JSON output
 
 Commands:
@@ -216,7 +231,7 @@ Commands:
   task trace <task-id>
   task metrics [--project <path>]
 
-  Bot run-control commands (require --token-file, --token, or $ACTRL_RUN_TOKEN):
+  Bot run-control commands (require --token-file, --token, or $HYDRA_RUN_TOKEN):
   task progress --message <text>
   task emit --type <type> --title <title> [--field k=v]... [--body <md> | --body-file <path>]
   task ask --prompt <text> [--option <label>]...
@@ -289,10 +304,10 @@ func parseKVLimits(items []string) (map[string]int, error) {
 }
 
 func main() {
-	globalFS := flag.NewFlagSet("actrl", flag.ContinueOnError)
+	globalFS := flag.NewFlagSet("hydra", flag.ContinueOnError)
 	sock := globalFS.String("sock", defaultSockPath(), "Unix socket path")
-	tokenFile := globalFS.String("token-file", strings.TrimSpace(os.Getenv("ACTRL_RUN_TOKEN_FILE")), "Path to Bot run token file")
-	token := globalFS.String("token", strings.TrimSpace(os.Getenv("ACTRL_RUN_TOKEN")), "Bot run token")
+	tokenFile := globalFS.String("token-file", getenvFallback("HYDRA_RUN_TOKEN_FILE", "ACTRL_RUN_TOKEN_FILE"), "Path to Bot run token file")
+	token := globalFS.String("token", getenvFallback("HYDRA_RUN_TOKEN", "ACTRL_RUN_TOKEN"), "Bot run token")
 	asJSON := globalFS.Bool("json", false, "JSON output")
 	showVersion := globalFS.Bool("version", false, "Print version information")
 	globalFS.Usage = usage
@@ -388,7 +403,7 @@ func runBotCmd(c *cliClient, sub string, args []string) error {
 		}
 		_ = json.Unmarshal(raw, &resp)
 		if len(resp.Bots) == 0 {
-			fmt.Println("No bots registered. Run `actrl bot init --pack solo` or `actrl bot init --pack dev-pr-flow` to initialize.")
+			fmt.Println("No bots registered. Run `hydra bot init --pack solo` or `hydra bot init --pack dev-pr-flow` to initialize.")
 			return nil
 		}
 		for _, b := range resp.Bots {
@@ -535,7 +550,7 @@ func runBotCmd(c *cliClient, sub string, args []string) error {
 
 	case "memory":
 		if len(args) < 1 {
-			return fmt.Errorf("usage: actrl bot memory <bot-id> [--project <path>]")
+			return fmt.Errorf("usage: hydra bot memory <bot-id> [--project <path>]")
 		}
 		botID := args[0]
 		fs := flag.NewFlagSet("bot memory", flag.ExitOnError)
@@ -648,7 +663,7 @@ func runTaskGroupCmd(c *cliClient, sub string, args []string) error {
 		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
 		_ = fs.Parse(args)
 		if fs.NArg() < 1 {
-			return fmt.Errorf("usage: actrl task-group submit <tg-id>")
+			return fmt.Errorf("usage: hydra task-group submit <tg-id>")
 		}
 		groupID := fs.Arg(0)
 		if fs.NArg() > 1 {
@@ -672,7 +687,7 @@ func runTaskGroupCmd(c *cliClient, sub string, args []string) error {
 		_ = json.Unmarshal(raw, &tg)
 		fmt.Printf("Submitted task group %s (status=%s tasks=%d)\n", tg.ID, tg.Status, tg.Counts.Total)
 		if tg.Status == "pending_approval" {
-			fmt.Println("Approve in the ACtrls Web Tasks tab (Ed25519 sign-off) to start execution.")
+			fmt.Println("Approve in the Hydra Web Tasks tab (Ed25519 sign-off) to start execution.")
 		}
 		return nil
 
@@ -731,7 +746,7 @@ func runTaskGroupCmd(c *cliClient, sub string, args []string) error {
 		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
 		_ = fs.Parse(args)
 		if fs.NArg() < 1 {
-			return fmt.Errorf("usage: actrl task-group status <tg-id>")
+			return fmt.Errorf("usage: hydra task-group status <tg-id>")
 		}
 		groupID := fs.Arg(0)
 		if fs.NArg() > 1 {
@@ -790,7 +805,7 @@ func runTaskGroupCmd(c *cliClient, sub string, args []string) error {
 	case "approve", "update", "cancel", "archive":
 		return fmt.Errorf(
 			"task-group %s is a privileged Owner mutation and is intentionally disabled on the unauthenticated local socket.\n"+
-				"Please use the Ed25519-signed controls in the ACtrls Web Tasks tab instead",
+				"Please use the Ed25519-signed controls in the Hydra Web Tasks tab instead",
 			sub,
 		)
 
@@ -945,7 +960,7 @@ func runTaskCmd(c *cliClient, sub string, args []string) error {
 
 	case "status":
 		if len(args) < 1 {
-			return fmt.Errorf("usage: actrl task status <task-id>")
+			return fmt.Errorf("usage: hydra task status <task-id>")
 		}
 		raw, err := c.doJSON(http.MethodGet, "/v1/tasks/"+url.PathEscape(args[0]), nil)
 		if err != nil {
@@ -956,7 +971,7 @@ func runTaskCmd(c *cliClient, sub string, args []string) error {
 
 	case "trace":
 		if len(args) < 1 {
-			return fmt.Errorf("usage: actrl task trace <task-id>")
+			return fmt.Errorf("usage: hydra task trace <task-id>")
 		}
 		raw, err := c.doJSON(http.MethodGet, "/v1/tasks/"+url.PathEscape(args[0])+"/trace", nil)
 		if err != nil {
@@ -982,7 +997,7 @@ func runTaskCmd(c *cliClient, sub string, args []string) error {
 	case "cancel", "retry", "resume", "archive":
 		return fmt.Errorf(
 			"task %s is a privileged Owner mutation and is intentionally disabled on the unauthenticated local socket.\n"+
-				"Please use the Ed25519-signed controls in the ACtrls Web Tasks tab instead",
+				"Please use the Ed25519-signed controls in the Hydra Web Tasks tab instead",
 			sub,
 		)
 
@@ -1099,7 +1114,7 @@ func runWorktreeCmd(c *cliClient, sub string, args []string) error {
 	case "cleanup":
 		return fmt.Errorf(
 			"worktree cleanup is a privileged Owner mutation and is intentionally disabled on the unauthenticated local socket.\n" +
-				"Please clean up managed worktrees via the Ed25519-signed Worktrees tab in the ACtrls Web Tasks UI",
+				"Please clean up managed worktrees via the Ed25519-signed Worktrees tab in the Hydra Web Tasks UI",
 		)
 	default:
 		return fmt.Errorf("unknown worktree subcommand %q", sub)

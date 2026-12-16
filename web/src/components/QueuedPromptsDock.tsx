@@ -9,7 +9,7 @@ import {
   PauseCircle,
   X,
 } from "lucide-react";
-import type { QueuedPromptView } from "@actrls/protocol";
+import type { QueuedPromptView } from "@hydra/protocol";
 import { formatQueuePauseReason } from "../utils/promptQueue.js";
 
 export interface QueuedPromptsDockProps {
@@ -48,23 +48,23 @@ export function QueuedPromptsDock({
     <section
       aria-label="Queued messages"
       data-testid="queued-prompts-dock"
-      className={`rounded-xl border bg-[#111318] overflow-hidden ${
-        paused ? "border-amber-500/35" : "border-white/[0.08]"
+      className={`rounded-xl border bg-surface overflow-hidden ${
+        paused ? "border-warning-line" : "border-line"
       }`}
     >
       {/* Header strip */}
       <div
-        className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-white/[0.06] ${
-          paused ? "bg-amber-950/30" : "bg-[#171A21]/85"
+        className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-line-subtle ${
+          paused ? "bg-warning-subtle" : "bg-surface-subtle"
         }`}
       >
         <div className="inline-flex items-center gap-1.5 text-[11.5px] font-medium">
           {paused ? (
-            <PauseCircle className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+            <PauseCircle className="h-3.5 w-3.5 text-warning shrink-0" />
           ) : (
-            <ListOrdered className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+            <ListOrdered className="h-3.5 w-3.5 text-info shrink-0" />
           )}
-          <span className={paused ? "text-amber-200" : "text-sky-200"}>
+          <span className={paused ? "text-warning" : "text-info"}>
             Queued ({items.length})
           </span>
         </div>
@@ -73,7 +73,7 @@ export function QueuedPromptsDock({
           <div
             role="status"
             data-testid="queued-prompts-paused-banner"
-            className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-950/45 px-2 py-0.5 text-[11px] font-medium text-amber-200 max-w-full"
+            className="inline-flex items-center gap-1.5 rounded-md border border-warning-line bg-warning-subtle px-2 py-0.5 text-[11px] font-medium text-warning max-w-full"
           >
             <span className="truncate">{pausedBannerText}</span>
           </div>
@@ -81,7 +81,7 @@ export function QueuedPromptsDock({
       </div>
 
       {/* FIFO queue items */}
-      <div className="divide-y divide-white/[0.05] max-h-48 overflow-y-auto">
+      <div className="divide-y divide-line-subtle max-h-48 overflow-y-auto">
         {items.map((item, idx) => {
           const isDispatching = item.state === "dispatching";
           const isBusy = Boolean(busyIds?.has(item.queue_id));
@@ -117,22 +117,22 @@ export function QueuedPromptsDock({
             <div
               key={item.queue_id}
               data-testid={`queued-prompt-item-${item.queue_id}`}
-              className="flex items-start justify-between gap-2.5 px-3 py-2 bg-[#111318] hover:bg-[#171A21]/60 transition"
+              className="flex items-start justify-between gap-2.5 px-3 py-2 bg-surface hover:bg-hover transition"
             >
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex items-start gap-2 min-w-0">
-                  <span className="mt-0.5 inline-flex items-center justify-center rounded border border-white/[0.08] bg-[#171A21] px-1.5 py-0.5 text-[10px] font-mono text-zinc-400 tabular-nums shrink-0">
+                  <span className="mt-0.5 inline-flex items-center justify-center rounded border border-line bg-elevated px-1.5 py-0.5 text-[10px] font-mono text-fg-muted tabular-nums shrink-0">
                     #{idx + 1}
                   </span>
                   {displayPreview ? (
                     <p
                       title={fullText || undefined}
-                      className="text-xs text-zinc-200 line-clamp-2 break-words leading-snug min-w-0"
+                      className="text-xs text-fg line-clamp-2 break-words leading-snug min-w-0"
                     >
                       {displayPreview}
                     </p>
                   ) : (
-                    <p className="text-xs italic text-zinc-400 leading-snug">
+                    <p className="text-xs italic text-fg-muted leading-snug">
                       (Attachment only)
                     </p>
                   )}
@@ -141,8 +141,8 @@ export function QueuedPromptsDock({
                 {hasAttachmentSummary && (
                   <div className="flex flex-wrap items-center gap-1.5 pl-7">
                     {imageCount > 0 && (
-                      <span className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#171A21] px-1.5 py-0.5 text-[10.5px] text-zinc-300">
-                        <Image className="h-3 w-3 text-sky-400/80 shrink-0" />
+                      <span className="inline-flex items-center gap-1 rounded-md border border-line bg-elevated px-1.5 py-0.5 text-[10.5px] text-fg-secondary">
+                        <Image className="h-3 w-3 text-info shrink-0" />
                         <span>{imageCount === 1 ? "1 image" : `${imageCount} images`}</span>
                       </span>
                     )}
@@ -150,15 +150,15 @@ export function QueuedPromptsDock({
                       <span
                         key={`${filePath}-${fileIdx}`}
                         title={`@${filePath}`}
-                        className="inline-flex items-center gap-1 rounded-md border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-[10.5px] font-mono text-sky-200 max-w-[200px]"
+                        className="inline-flex items-center gap-1 rounded-md border border-info-line bg-info-subtle px-1.5 py-0.5 text-[10.5px] font-mono text-info max-w-[200px]"
                       >
-                        <FileCode2 className="h-3 w-3 text-sky-400 shrink-0" />
+                        <FileCode2 className="h-3 w-3 text-info shrink-0" />
                         <span className="truncate">@{filePath}</span>
                       </span>
                     ))}
                     {fallbackAttachmentCount > 0 && (
-                      <span className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#171A21] px-1.5 py-0.5 text-[10.5px] text-zinc-300">
-                        <Paperclip className="h-3 w-3 text-zinc-400 shrink-0" />
+                      <span className="inline-flex items-center gap-1 rounded-md border border-line bg-elevated px-1.5 py-0.5 text-[10.5px] text-fg-secondary">
+                        <Paperclip className="h-3 w-3 text-fg-muted shrink-0" />
                         <span>
                           {fallbackAttachmentCount === 1
                             ? "1 attachment"
@@ -174,7 +174,7 @@ export function QueuedPromptsDock({
                 {isDispatching && (
                   <span
                     data-testid={`queued-prompt-dispatching-${item.queue_id}`}
-                    className="inline-flex items-center gap-1 px-1.5 text-[11px] font-medium text-sky-300"
+                    className="inline-flex items-center gap-1 px-1.5 text-[11px] font-medium text-info"
                   >
                     <Loader2 className="h-3 w-3 animate-spin shrink-0" />
                     <span>Sending...</span>
@@ -188,8 +188,8 @@ export function QueuedPromptsDock({
                   title={insertTitle}
                   className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium disabled:opacity-40 transition ${
                     paused && !isActiveTurn
-                      ? "border-amber-400/35 bg-amber-900/40 hover:bg-amber-800/50 text-amber-100"
-                      : "border-sky-400/30 bg-sky-950/45 hover:bg-sky-900/55 text-sky-100"
+                      ? "border-warning-line bg-warning-subtle hover:opacity-90 text-warning"
+                      : "border-info-line bg-info-subtle hover:opacity-90 text-info"
                   }`}
                 >
                   {isBusy ? (
@@ -206,7 +206,7 @@ export function QueuedPromptsDock({
                   onClick={() => onCancel(item.queue_id)}
                   aria-label="Cancel queued message"
                   title={cancelTitle}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/[0.08] bg-[#171A21] hover:bg-rose-950/50 hover:border-rose-500/35 hover:text-rose-200 text-zinc-400 disabled:opacity-40 transition"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-line bg-elevated hover:bg-danger-subtle hover:border-danger-line hover:text-danger text-fg-muted disabled:opacity-40 transition"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>

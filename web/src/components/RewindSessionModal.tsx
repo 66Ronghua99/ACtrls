@@ -1,11 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, FolderGit2, Loader2, RotateCcw, X } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   CheckpointDiffResponse,
   ContentMessage,
   SessionSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 
 export interface RewindConfirmOptions {
   rewindConversation: boolean;
@@ -13,7 +13,7 @@ export interface RewindConfirmOptions {
 }
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   session: SessionSummary;
   targetMessage: ContentMessage;
   subsequentCount: number;
@@ -142,7 +142,7 @@ export function RewindSessionModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-xs p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Back to this message"
@@ -150,12 +150,12 @@ export function RewindSessionModal({
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
-      <div className="w-full sm:max-w-lg max-h-[88dvh] flex flex-col rounded-t-2xl sm:rounded-2xl border border-white/[0.09] bg-[#111318] shadow-2xl overflow-hidden safe-pb">
+      <div className="w-full sm:max-w-lg max-h-[88dvh] flex flex-col rounded-t-2xl sm:rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden safe-pb">
         {/* Header */}
-        <div className="shrink-0 flex items-center justify-between gap-2 border-b border-white/[0.06] px-4 py-3">
+        <div className="shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle px-4 py-3">
           <div className="flex items-center gap-2 min-w-0">
-            <RotateCcw className="h-4 w-4 text-sky-400 shrink-0" />
-            <h3 className="text-sm font-semibold tracking-tight text-zinc-100 truncate">
+            <RotateCcw className="h-4 w-4 text-accent-text shrink-0" />
+            <h3 className="text-sm font-semibold tracking-tight text-fg truncate">
               Back to this message
             </h3>
           </div>
@@ -164,7 +164,7 @@ export function RewindSessionModal({
             disabled={submitting}
             onClick={onClose}
             aria-label="Close rewind dialog"
-            className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 disabled:opacity-40 transition"
+            className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition"
           >
             <X className="h-4 w-4" />
           </button>
@@ -175,41 +175,41 @@ export function RewindSessionModal({
           {errorMsg && (
             <div
               role="alert"
-              className="rounded-lg border border-rose-500/35 bg-rose-950/45 px-3 py-2 font-mono text-[11.5px] text-rose-200 break-all"
+              className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 font-mono text-[11.5px] text-danger break-all"
             >
               {errorMsg}
             </div>
           )}
 
           {/* Target message preview */}
-          <div className="rounded-xl border border-white/[0.07] bg-[#0B0D12] px-3 py-2.5 space-y-1.5">
-            <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+          <div className="rounded-xl border border-line-subtle bg-surface-subtle px-3 py-2.5 space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted">
               <span>Target prompt</span>
               {subsequentCount > 0 && (
-                <span className="rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-300 tabular-nums">
+                <span className="rounded-full border border-line bg-surface px-2 py-0.5 text-[10px] text-fg-secondary tabular-nums">
                   {subsequentCount} message{subsequentCount === 1 ? "" : "s"} after this
                 </span>
               )}
             </div>
-            <p className="text-[12px] text-zinc-200 whitespace-pre-wrap break-words line-clamp-3">
+            <p className="text-[12px] text-fg whitespace-pre-wrap break-words line-clamp-3">
               {truncatedPreview || "(empty prompt)"}
             </p>
           </div>
 
           {/* Checkbox 1: Conversation rollback */}
-          <label className="flex items-start gap-2.5 rounded-xl border border-white/[0.07] bg-[#151821] px-3 py-2.5 cursor-pointer hover:border-white/[0.14] transition">
+          <label className="flex items-start gap-2.5 rounded-xl border border-line-subtle bg-elevated px-3 py-2.5 cursor-pointer hover:border-line-strong transition">
             <input
               type="checkbox"
               checked={rewindConversation}
               disabled={submitting}
               onChange={(e) => setRewindConversation(e.target.checked)}
-              className="mt-0.5 h-4 w-4 rounded border-white/20 bg-[#0D0F14] accent-sky-500"
+              className="mt-0.5 h-4 w-4 rounded border-line bg-input accent-accent"
             />
             <div className="space-y-0.5 min-w-0">
-              <div className="text-[12.5px] font-medium text-zinc-100">
+              <div className="text-[12.5px] font-medium text-fg">
                 Rewind conversation
               </div>
-              <p className="text-[11px] text-zinc-400 leading-relaxed">
+              <p className="text-[11px] text-fg-muted leading-relaxed">
                 Steps the chat back before this message and restores its text into your input box
                 so you can edit and resend.
               </p>
@@ -220,8 +220,8 @@ export function RewindSessionModal({
           <div
             className={`rounded-xl border px-3 py-2.5 space-y-2 transition ${
               canRestoreWorkspace
-                ? "border-white/[0.07] bg-[#151821] hover:border-white/[0.14]"
-                : "border-white/[0.05] bg-[#12141B]/60 opacity-75"
+                ? "border-line-subtle bg-elevated hover:border-line-strong"
+                : "border-line-subtle bg-surface-subtle opacity-75"
             }`}
           >
             <label
@@ -237,14 +237,14 @@ export function RewindSessionModal({
                   userToggledWorkspaceRef.current = true;
                   setRestoreWorkspace(e.target.checked);
                 }}
-                className="mt-0.5 h-4 w-4 rounded border-white/20 bg-[#0D0F14] accent-amber-500 disabled:opacity-40"
+                className="mt-0.5 h-4 w-4 rounded border-line bg-input accent-accent disabled:opacity-40"
               />
               <div className="space-y-0.5 min-w-0 flex-1">
-                <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-100">
-                  <FolderGit2 className="h-3.5 w-3.5 text-amber-400/90 shrink-0" />
+                <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-fg">
+                  <FolderGit2 className="h-3.5 w-3.5 text-warning shrink-0" />
                   <span>Restore workspace files</span>
                 </div>
-                <p className="text-[11px] text-zinc-400 leading-relaxed">
+                <p className="text-[11px] text-fg-muted leading-relaxed">
                   {!hasCheckpoint
                     ? "No workspace checkpoint was recorded for this turn (e.g. sent locally or before checkpoints were enabled)."
                     : loadingDiff
@@ -261,8 +261,8 @@ export function RewindSessionModal({
             </label>
 
             {hasCheckpoint && loadingDiff && (
-              <div className="flex items-center gap-1.5 pl-6 text-[11px] text-zinc-400">
-                <Loader2 className="h-3 w-3 animate-spin text-sky-400" />
+              <div className="flex items-center gap-1.5 pl-6 text-[11px] text-fg-muted">
+                <Loader2 className="h-3 w-3 animate-spin text-accent-text" />
                 <span>Checking workspace diff...</span>
               </div>
             )}
@@ -272,7 +272,7 @@ export function RewindSessionModal({
                 <button
                   type="button"
                   onClick={() => setShowDiffBody((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[11px] text-sky-300 hover:text-sky-200 transition"
+                  className="inline-flex items-center gap-1 text-[11px] text-accent-text hover:opacity-80 transition"
                 >
                   {showDiffBody ? (
                     <ChevronDown className="h-3.5 w-3.5" />
@@ -284,44 +284,44 @@ export function RewindSessionModal({
 
                 {showDiffBody && (
                   <div className="space-y-2">
-                    <ul className="rounded-lg border border-white/[0.06] bg-[#090A0D] px-2.5 py-2 space-y-1 font-mono text-[11px] max-h-32 overflow-y-auto">
+                    <ul className="rounded-lg border border-line-subtle bg-code px-2.5 py-2 space-y-1 font-mono text-[11px] max-h-32 overflow-y-auto">
                       {diffData.files.map((f) => (
                         <li key={f.path} className="flex items-center gap-2 truncate">
                           <span
                             className={`w-2.5 shrink-0 font-semibold ${
                               f.status === "added"
-                                ? "text-emerald-400"
+                                ? "text-diff-add"
                                 : f.status === "deleted"
-                                  ? "text-rose-400"
-                                  : "text-amber-300"
+                                  ? "text-diff-del"
+                                  : "text-warning"
                             }`}
                           >
                             {f.status === "added" ? "+" : f.status === "deleted" ? "-" : "M"}
                           </span>
-                          <span className="text-zinc-300 truncate">{f.path}</span>
+                          <span className="text-code-fg truncate">{f.path}</span>
                         </li>
                       ))}
                     </ul>
                     {diffData.diff && (
-                      <div className="rounded-lg border border-white/[0.06] bg-[#090A0D] p-2.5 max-h-48 overflow-auto font-mono text-[11px] leading-4">
+                      <div className="rounded-lg border border-line-subtle bg-code p-2.5 max-h-48 overflow-auto font-mono text-[11px] leading-4">
                         {diffData.diff.split("\n").map((line, i) => (
                           <div
                             key={i}
                             className={
                               line.startsWith("+") && !line.startsWith("+++")
-                                ? "text-emerald-400"
+                                ? "text-diff-add bg-diff-add-bg px-1 -mx-1 rounded-xs"
                                 : line.startsWith("-") && !line.startsWith("---")
-                                  ? "text-rose-400"
+                                  ? "text-diff-del bg-diff-del-bg px-1 -mx-1 rounded-xs"
                                   : line.startsWith("@@")
-                                    ? "text-sky-400"
-                                    : "text-zinc-400"
+                                    ? "text-diff-hunk bg-diff-hunk-bg px-1 -mx-1 rounded-xs"
+                                    : "text-code-fg"
                             }
                           >
                             {line || " "}
                           </div>
                         ))}
                         {diffData.truncated && (
-                          <div className="pt-1 text-amber-300/90">
+                          <div className="pt-1 text-warning">
                             ... diff truncated at 1 MiB limit ...
                           </div>
                         )}
@@ -335,12 +335,12 @@ export function RewindSessionModal({
         </div>
 
         {/* Footer */}
-        <div className="shrink-0 flex items-center justify-end gap-2 border-t border-white/[0.06] px-4 py-3 bg-[#0D0F14]/80">
+        <div className="shrink-0 flex items-center justify-end gap-2 border-t border-line-subtle px-4 py-3 bg-surface-subtle">
           <button
             type="button"
             disabled={submitting}
             onClick={onClose}
-            className="rounded-lg border border-white/[0.08] hover:bg-white/[0.05] disabled:opacity-40 px-3.5 py-2 text-xs text-zinc-300 transition"
+            className="rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-3.5 py-2 text-xs text-fg-secondary hover:text-fg transition"
           >
             Cancel
           </button>
@@ -353,7 +353,7 @@ export function RewindSessionModal({
                 restoreWorkspace: effectiveRestoreWorkspace,
               })
             }
-            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-zinc-950 transition"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-accent-fg transition"
           >
             {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             <span>{submitting ? "Rewinding..." : "Confirm Back"}</span>

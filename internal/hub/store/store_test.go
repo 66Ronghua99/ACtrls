@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/cory/actrls/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
 )
 
 func openTestStore(t *testing.T) *Store {

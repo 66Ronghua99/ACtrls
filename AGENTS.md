@@ -1,14 +1,14 @@
-# AGENTS.md — Contributor & Coding Agent Guide for ACtrls
+# AGENTS.md — Contributor & Coding Agent Guide for Hydra
 
-ACtrls is an open-source, self-hosted remote control plane for managing CLI coding agent sessions (`agy`, `omp`, `kimi-code`, `codex`) across multiple development machines and headless Linux servers.
+Hydra is an open-source, self-hosted remote control plane for managing CLI coding agent sessions (`agy`, `omp`, `kimi-code`, `codex`) across multiple development machines and headless Linux servers.
 
 ## 1. Architecture Overview
 
-ACtrls consists of three decoupled parts in one monorepo:
+Hydra consists of three decoupled parts in one monorepo:
 
 - **`cmd/hub` & `internal/hub` (Go)**: Single-binary public **Pure Relay Hub** (exposing only HTTPS/WSS on port `443`). Handles single-owner authentication (Password + TOTP, recovery codes, device revocation), per-machine Ed25519 challenge-response enrollment, streaming fan-out over outbound machine WSS tunnels, and pluggable offline push notifications (`ntfy`, `bark`, `webhook`). **Zero session transcripts, project names, or file contents are persisted on Hub disk.**
-- **`cmd/agent-server` & `internal/agent` (Go)**: Lightweight per-machine daemon connecting outbound to the Hub. Implements `ControlGuard` (independent Ed25519 write-signature verification, replay protection, read-only kill switch, CLI/path allowlists, local audit log), native interactive `runtime` drivers (ACP stdio JSON-RPC for `agy`/`omp`/`kimi-code` and `codex app-server --stdio`), pluggable `AgentAdapter` plugins, `TmuxBridge`, server-aware idle/unread detection (`~/.actrl/state.db`), and read-only Project File Tree + Git Diff services.
-- **`packages/protocol-ts` & `web/` (TypeScript + React + Tailwind)**: Shared wire protocol / Web Crypto signing package (designed for reuse by a future React Native Android client) and a responsive Web UI embedded into the Hub binary via `go:embed`.
+- **`cmd/agent-server`, `cmd/hydra` & `internal/agent` (Go)**: Lightweight per-machine daemon connecting outbound to the Hub plus the local `hydra` Typed Task Hub CLI. Implements `ControlGuard` (independent Ed25519 write-signature verification, replay protection, read-only kill switch, CLI/path allowlists, local audit log), native interactive `runtime` drivers (ACP stdio JSON-RPC for `agy`/`omp`/`kimi-code` and `codex app-server --stdio`), pluggable `AgentAdapter` plugins, `TmuxBridge`, server-aware idle/unread detection (`~/.hydra/state.db`), and read-only Project File Tree + Git Diff services.
+- **`packages/protocol-ts` & `web/` (TypeScript + React + Tailwind)**: Shared wire protocol / Web Crypto signing package (`@hydra/protocol`, designed for reuse by a future React Native Android client) and a responsive Web UI embedded into the Hub binary via `go:embed`.
 
 ## 2. Hard Security & Design Invariants
 
@@ -29,9 +29,9 @@ This repository is maintained as a public open-source project from day one:
 - **Strictly Local / Ignored Files (NEVER stage, commit, or push)**:
   - `PROGRESS.md`, `MEMORY.md`, `NEXT_STEP.md`
   - `docs/superpowers/`, `docs/plans/`, `docs/specs/`, `artifacts/`
-  - Local secrets, `.env*`, `*.key`, `*.pem`, `*.db`, `config.local.yaml`
-- **No Unrequested Commits/Pushes**: In interactive sessions, agents must never run `git commit`, `git push`, `git reset --hard`, or rewrite git history unless explicitly instructed by a maintainer. **Autonomous ACtrls Bot exception**: trusted ACtrls Bots executing under `.actrl/bots/<id>/SOUL.md` ARE pre-authorized to run local `git commit` on their assigned isolated task worktree branch (or local non-`main` integration merges explicitly required by `SOUL.md`, such as `merge-bot` merging into `dev`) without asking for confirmation; they must still never run `git push`, `git reset --hard`, rewrite history, touch `main` directly, or stage/commit ignored/secret files.
-- **Autonomous Bot Escalation Protocol**: When running as an autonomous ACtrls Bot, NEVER invoke CLI built-in interactive question tools (`ask_question`, `ask_user_question`, `requestUserInput`, etc.)—those block silently inside the private runtime session and do not surface in the ACtrls Task panel (`Needs You`). Whenever Owner clarification or approval is genuinely required, call `actrl task ask` and stop the turn immediately.
+  - Local secrets, `.env*`, `*.key`, `*.pem`, `*.db`, `config.local.yaml`, `.hydra/`
+- **No Unrequested Commits/Pushes**: In interactive sessions, agents must never run `git commit`, `git push`, `git reset --hard`, or rewrite git history unless explicitly instructed by a maintainer. **Autonomous Hydra Bot exception**: trusted Hydra Bots executing under `.hydra/bots/<id>/SOUL.md` ARE pre-authorized to run local `git commit` on their assigned isolated task worktree branch (or local non-`main` integration merges explicitly required by `SOUL.md`, such as `merge-bot` merging into `dev`) without asking for confirmation; they must still never run `git push`, `git reset --hard`, rewrite history, touch `main` directly, or stage/commit ignored/secret files.
+- **Autonomous Bot Escalation Protocol**: When running as an autonomous Hydra Bot, NEVER invoke CLI built-in interactive question tools (`ask_question`, `ask_user_question`, `requestUserInput`, etc.)—those block silently inside the private runtime session and do not surface in the Hydra Task panel (`Needs You`). Whenever Owner clarification or approval is genuinely required, call `hydra task ask` and stop the turn immediately.
 - **Clean Boundaries**: Keep files focused and small. Do not introduce dead wrappers, compatibility shims, commented-out code, or unrequested abstractions.
 
 ## 4. Development & Verification Commands
@@ -39,7 +39,7 @@ This repository is maintained as a public open-source project from day one:
 Run the narrowest relevant verification suite after every change, and the full suite before finishing a task:
 
 ```bash
-# Go backend (Hub + Agent Server)
+# Go backend (Hub + Agent Server + Hydra CLI)
 go test -race ./...
 go vet ./...
 
@@ -51,7 +51,7 @@ pnpm --dir web build
 
 ## 5. Mandatory Kimi Code CLI Review Workflow
 
-Because ACtrls is a security-sensitive, long-lived open-source codebase, **every non-trivial change, completed task, security-boundary edit, or PR candidate MUST be reviewed using Kimi Code CLI (`kimi`)** before being marked done.
+Because Hydra is a security-sensitive, long-lived open-source codebase, **every non-trivial change, completed task, security-boundary edit, or PR candidate MUST be reviewed using Kimi Code CLI (`kimi`)** before being marked done.
 
 ### Required Review Commands
 
@@ -84,15 +84,15 @@ kimi -p "Review all uncommitted git changes for auth bypass, Ed25519 canonicaliz
 
 ## 6. Remote Self-Hosting & Safe Hot-Update Workflow (`agent-server`)
 
-Coding agents frequently develop and debug ACtrls remotely from inside an ACtrls ACP / Codex session. Because native runtime CLIs (`agy acp`, `omp acp`, `kimi acp`, `codex app-server --stdio`) run as child process groups of `agent-server`, **never directly kill or synchronously restart `agent-server` from inside a remote session**—shutting down `agent-server` runs `rtMgr.Shutdown()`, which terminates its child ACP process group and will disconnect the machine before a naive shell restart command can launch the new binary.
+Coding agents frequently develop and debug Hydra remotely from inside a Hydra ACP / Codex session. Because native runtime CLIs (`agy acp`, `omp acp`, `kimi acp`, `codex app-server --stdio`) run as child process groups of `agent-server`, **never directly kill or synchronously restart `agent-server` from inside a remote session**—shutting down `agent-server` runs `rtMgr.Shutdown()`, which terminates its child ACP process group and will disconnect the machine before a naive shell restart command can launch the new binary.
 
 ### Installing the Persistent OS Service
 
 Always run `agent-server` under an OS service manager so crash recovery and restarts happen outside the ACP process tree:
 
 ```bash
-# macOS (~/Library/LaunchAgents/com.actrls.agent.plist, KeepAlive=true)
-# Linux (~/.config/systemd/user/actrls-agent.service, Restart=always)
+# macOS (~/Library/LaunchAgents/com.hydra.agent.plist, KeepAlive=true)
+# Linux (~/.config/systemd/user/hydra-agent.service, Restart=always)
 ./scripts/install-agent-service.sh
 ```
 
@@ -117,9 +117,9 @@ After modifying Go code and passing `go test -race ./...`, rebuild and restart `
 Key safety guarantees of `scripts/update-agent.sh`:
 
 1. **Atomic binary replacement**: Never overwrite a running binary in-place; build to `bin/agent-server.new.<pid>`, verify `serve -h`, save `bin/agent-server.bak`, then `mv -f`.
-2. **Process-group isolation**: On macOS, restart runs via a transient PID-1 `launchd` job (`gui/<uid>/com.actrls.agent.restart`) calling `launchctl kickstart -k`; on Linux, via `systemd-run --user` (or `setsid`). Stopping the old `agent-server` never kills the updater.
+2. **Process-group isolation**: On macOS, restart runs via a transient PID-1 `launchd` job (`gui/<uid>/com.hydra.agent.restart`) calling `launchctl kickstart -k`; on Linux, via `systemd-run --user` (or `setsid`). Stopping the old `agent-server` never kills the updater.
 3. **Health check & auto-rollback**: After restart, the detached updater checks that the new PID remains stably alive across consecutive checks; if startup fails, it atomically restores `bin/agent-server.bak` and restarts the previous binary automatically.
-4. **Logs**: Inspect `~/.actrl/logs/update-agent.log` and `~/.actrl/logs/agent-server.log` (or `journalctl --user -u actrls-agent` on Linux) after reconnecting.
+4. **Logs**: Inspect `~/.hydra/logs/update-agent.log` and `~/.hydra/logs/agent-server.log` (or `journalctl --user -u hydra-agent` on Linux) after reconnecting.
 
 ## 7. Contributing a New CLI Adapter
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { FleetUpdateSnapshot } from "@actrls/protocol";
+import type { FleetUpdateSnapshot } from "@hydra/protocol";
 import { formatIsoTime, shortCommit } from "../../utils/systemUpdates.js";
 import {
   applyRollbackRolloutSnapshot,

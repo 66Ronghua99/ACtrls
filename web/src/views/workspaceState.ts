@@ -1,4 +1,4 @@
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 import { sessionCompositeKey } from "./sorting.js";
 
 export type MainSection = "inbox" | "workspace" | "tasks";
