@@ -2271,3 +2271,231 @@ budget:
 	})
 }
 
+func TestValidateEphemeralDir(t *testing.T) {
+	hydraDir, err := os.MkdirTemp("", "hydra-ws-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(hydraDir) })
+
+	legacyDir, err := os.MkdirTemp("", "actrl-ws-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(legacyDir) })
+
+	unrelatedDir, err := os.MkdirTemp("", "other-ws-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(unrelatedDir) })
+
+	// Regular file with matching prefix directly inside os.TempDir().
+	regFile, err := os.CreateTemp("", "hydra-ws-file-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	regFilePath := regFile.Name()
+	_ = regFile.Close()
+	t.Cleanup(func() { _ = os.Remove(regFilePath) })
+
+	// Symlink with matching prefix directly inside os.TempDir() pointing to a real directory.
+	symlinkTarget := t.TempDir()
+	symlinkSlot, err := os.MkdirTemp("", "hydra-ws-link-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(symlinkSlot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(symlinkTarget, symlinkSlot); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(symlinkSlot) })
+
+	// Valid prefix nested inside a subdirectory (not directly inside os.TempDir()).
+	nestedDir := filepath.Join(t.TempDir(), "hydra-ws-nested")
+	if err := os.Mkdir(nestedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Traversal path resolving to a valid hydra-ws-* directory.
+	traversalPath := filepath.Dir(hydraDir) + string(filepath.Separator) + "sub" + string(filepath.Separator) + ".." + string(filepath.Separator) + filepath.Base(hydraDir)
+
+	if got := validateEphemeralDir(hydraDir); got != filepath.Clean(hydraDir) {
+		t.Fatalf("expected hydra-ws-* dir %q to be accepted, got %q", hydraDir, got)
+	}
+	if got := validateEphemeralDir(legacyDir); got != filepath.Clean(legacyDir) {
+		t.Fatalf("expected legacy actrl-ws-* dir %q to be accepted, got %q", legacyDir, got)
+	}
+
+	rejected := []struct {
+		name string
+		path string
+	}{
+		{name: "empty", path: ""},
+		{name: "relative", path: filepath.Base(hydraDir)},
+		{name: "nul_byte", path: hydraDir + "\x00"},
+		{name: "dotdot_traversal", path: traversalPath},
+		{name: "unrelated_prefix", path: unrelatedDir},
+		{name: "regular_file", path: regFilePath},
+		{name: "symlink", path: symlinkSlot},
+		{name: "outside_direct_tempdir", path: nestedDir},
+	}
+	for _, tc := range rejected {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if got := validateEphemeralDir(tc.path); got != "" {
+				t.Fatalf("expected %s (%q) to be rejected, got %q", tc.name, tc.path, got)
+			}
+		})
+	}
+}
+
+func TestRehydrateWorkspaceNoneEphemeralDir(t *testing.T) {
+	ctx := context.Background()
+
+	botYAML := `id: worker-bot
+name: Worker Bot
+accepts:
+  - work.item
+emits: []
+runtime:
+  cli: agy
+  timeout_sec: 300
+workspace:
+  mode: none
+permissions:
+  cli_permission: readonly-auto
+  actions:
+    emit_tasks: false
+    network: false
+    notify_owner: true
+  approval:
+    on_start: false
+    on_complete: false
+budget:
+  max_concurrency: 1
+  max_retries: 0
+`
+
+	cases := []struct {
+		name         string
+		legacyPrefix bool
+	}{
+		{name: "hydra_ws_prefix", legacyPrefix: false},
+		{name: "legacy_actrl_ws_prefix", legacyPrefix: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := setupCustomRehydrateBotRepo(t, botYAML)
+			globalDir := t.TempDir()
+			cfg, g := newTestGuard(t, []string{repo, globalDir})
+			st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			rt := newBrokerFakeRuntime()
+			opts := ManagerOptions{
+				GlobalDir:           globalDir,
+				SchedTick:           20 * time.Millisecond,
+				SessionDrainTimeout: -1,
+			}
+			mgr1 := NewManager(cfg, g, st, rt, opts)
+			if _, err := mgr1.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "worker-bot"}, "owner"); err != nil {
+				t.Fatal(err)
+			}
+			mgr1.Start(ctx)
+
+			task, err := mgr1.CreateTask(ctx, protocol.CreateTaskRequest{
+				Type:        "work.item",
+				Title:       "WorkspaceNone rehydration " + tc.name,
+				ProjectRoot: repo,
+				Fields:      map[string]any{"slot": tc.name},
+			}, "owner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := waitForRunBound(t, st, task.ID)
+
+			var cp RunCheckpoint
+			if err := json.Unmarshal([]byte(run.CheckpointJSON), &cp); err != nil {
+				t.Fatal(err)
+			}
+			origEphDir := cp.EphemeralDir
+			if !strings.HasPrefix(filepath.Base(origEphDir), "hydra-ws-") {
+				t.Fatalf("expected newly created WorkspaceNone ephemeral dir to have hydra-ws- prefix, got %q", origEphDir)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(origEphDir) })
+			if cp.WorkDir != origEphDir {
+				t.Fatalf("expected WorkDir == EphemeralDir (%q), got %q", origEphDir, cp.WorkDir)
+			}
+			if _, err := os.Stat(origEphDir); err != nil {
+				t.Fatalf("expected ephemeral dir to exist on disk: %v", err)
+			}
+
+			rawBytes, err := os.ReadFile(cp.TokenFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawToken := strings.TrimSpace(string(rawBytes))
+
+			mgr1.DetachShutdown()
+
+			if rt.closedCount() != 0 {
+				t.Fatalf("DetachShutdown must not close live WorkspaceNone session, got %d closes", rt.closedCount())
+			}
+
+			expectedEphDir := cp.EphemeralDir
+			if tc.legacyPrefix {
+				legacyDir, err := os.MkdirTemp("", "actrl-ws-*")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.RemoveAll(legacyDir) })
+				cp.EphemeralDir = legacyDir
+				cp.WorkDir = legacyDir
+				updatedCP, err := json.Marshal(cp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := st.UpdateRunCheckpoint(ctx, run.ID, string(updatedCP)); err != nil {
+					t.Fatal(err)
+				}
+				expectedEphDir = legacyDir
+			}
+
+			mgr2 := NewManager(cfg, g, st, rt, opts)
+			mgr2.Start(ctx)
+			defer mgr2.Shutdown()
+
+			rc2, ok := mgr2.LookupRunToken(rawToken)
+			if !ok || rc2 == nil {
+				t.Fatalf("%s: expected live WorkspaceNone run to rehydrate across restart", tc.name)
+			}
+			if rt.wasClosed(run.AgentType, run.SessionID) {
+				t.Fatalf("%s: expected live session to remain open after rehydration", tc.name)
+			}
+			if rc2.EphemeralDir != filepath.Clean(expectedEphDir) {
+				t.Fatalf("%s: expected rehydrated EphemeralDir=%q, got %q", tc.name, filepath.Clean(expectedEphDir), rc2.EphemeralDir)
+			}
+			if rc2.WorkDir != filepath.Clean(expectedEphDir) {
+				t.Fatalf("%s: expected rehydrated WorkDir=%q, got %q", tc.name, filepath.Clean(expectedEphDir), rc2.WorkDir)
+			}
+
+			completedTask, _, err := mgr2.CompleteRun(ctx, rc2, "completed after hot-reload", nil)
+			if err != nil {
+				t.Fatalf("%s: CompleteRun: %v", tc.name, err)
+			}
+			if completedTask.Status != TaskStatusCompleted {
+				t.Fatalf("%s: expected completed task status=%q, got %q", tc.name, TaskStatusCompleted, completedTask.Status)
+			}
+			if _, err := os.Stat(expectedEphDir); !os.IsNotExist(err) {
+				t.Fatalf("%s: expected ephemeral dir %q to be cleaned up on completion, stat err=%v", tc.name, expectedEphDir, err)
+			}
+		})
+	}
+}
+

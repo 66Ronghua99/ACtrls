@@ -5719,8 +5719,9 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 }
 
 // validateEphemeralDir verifies that raw resolves to a real, non-symlink
-// "actrl-ws-*" directory directly inside os.TempDir() so tampered checkpoint_json
-// can never trigger os.RemoveAll on arbitrary filesystem paths.
+// "hydra-ws-*" (or legacy "actrl-ws-*") directory directly inside os.TempDir()
+// so tampered checkpoint_json can never trigger os.RemoveAll on arbitrary
+// filesystem paths.
 func validateEphemeralDir(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || !filepath.IsAbs(raw) || strings.ContainsRune(raw, '\x00') {
@@ -5733,7 +5734,7 @@ func validateEphemeralDir(raw string) string {
 	}
 	clean := filepath.Clean(raw)
 	base := filepath.Base(clean)
-	if !strings.HasPrefix(base, "actrl-ws-") {
+	if !strings.HasPrefix(base, "hydra-ws-") && !strings.HasPrefix(base, "actrl-ws-") {
 		return ""
 	}
 	fi, err := os.Lstat(clean)
