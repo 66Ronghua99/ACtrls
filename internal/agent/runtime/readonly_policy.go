@@ -118,7 +118,7 @@ func extractCommandFromRawMap(obj map[string]any) (string, bool) {
 
 // IsReadOnlyAutoApprovedCommand conservatively validates a shell command line for
 // non-interactive read-only bots (git inspection, repository test/lint/build verification,
-// safe read utilities, and ACtrls task-reporting CLI calls).
+// safe read utilities, and Hydra task-reporting CLI calls).
 func IsReadOnlyAutoApprovedCommand(cmd string) bool {
 	if strings.ContainsAny(cmd, "\x00\r") {
 		return false
@@ -318,6 +318,8 @@ var allowedReadOnlyEnvVars = map[string]bool{
 	"NO_COLOR":             true,
 	"TZ":                   true,
 	"GOWORK":               true,
+	"HYDRA_SOCK":           true,
+	"HYDRA_RUN_TOKEN_FILE": true,
 	"ACTRL_SOCK":           true,
 	"ACTRL_RUN_TOKEN_FILE": true,
 }
@@ -351,7 +353,7 @@ func isReadOnlySegment(tokens []string) bool {
 		switch dir {
 		case "/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin":
 		default:
-			if bin != "actrl" && bin != "go" && bin != "git" && bin != "pnpm" && bin != "npm" {
+			if bin != "hydra" && bin != "actrl" && bin != "go" && bin != "git" && bin != "pnpm" && bin != "npm" {
 				return false
 			}
 		}
@@ -360,8 +362,8 @@ func isReadOnlySegment(tokens []string) bool {
 	switch bin {
 	case "git":
 		return isAllowedReadOnlyGit(args[1:])
-	case "actrl":
-		return isAllowedReadOnlyActrl(args[1:])
+	case "hydra", "actrl":
+		return isAllowedReadOnlyHydra(args[1:])
 	case "go":
 		return isAllowedReadOnlyGo(args[1:])
 	case "pnpm", "npm", "yarn":
@@ -453,7 +455,7 @@ func isAllowedReadOnlyGit(args []string) bool {
 	}
 }
 
-func isAllowedReadOnlyActrl(args []string) bool {
+func isAllowedReadOnlyHydra(args []string) bool {
 	i := 0
 	for i < len(args) {
 		a := args[i]

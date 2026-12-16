@@ -17,18 +17,18 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/files"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/agent/skillsmgr"
-	"github.com/cory/actrls/internal/agent/store"
-	"github.com/cory/actrls/internal/agent/taskhub"
-	"github.com/cory/actrls/internal/agent/tmux"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/protocol"
-	"github.com/cory/actrls/internal/updater"
-	"github.com/cory/actrls/internal/version"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/files"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/agent/skillsmgr"
+	"github.com/66Ronghua99/Hydra/internal/agent/store"
+	"github.com/66Ronghua99/Hydra/internal/agent/taskhub"
+	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 const (
@@ -885,26 +885,28 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 			mode = tc.guard.Mode()
 		}
 		tmuxAvailable := tc.tmux != nil && tc.tmux.Available()
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return map[string]any{
-				"mode":           mode,
-				"sessions":       []protocol.SessionSummary{},
-				"tmux_available": tmuxAvailable,
-			}, nil
-		}
-		list, err := sp.ListSessions(ctx)
-		if err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		var list []protocol.SessionSummary
+		if sp := tc.sessionProvider(); sp != nil {
+			var err error
+			list, err = sp.ListSessions(ctx)
+			if err != nil {
+				return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+			}
 		}
 		if list == nil {
 			list = []protocol.SessionSummary{}
 		}
-		return map[string]any{
+		resp := map[string]any{
 			"mode":           mode,
 			"sessions":       list,
 			"tmux_available": tmuxAvailable,
-		}, nil
+		}
+		if th := tc.taskHub(); th != nil {
+			if tasksNeedsYou, err := th.CountNeedsYou(ctx); err == nil {
+				resp["tasks_needs_you"] = tasksNeedsYou
+			}
+		}
+		return resp, nil
 
 	case protocol.ActionGetCLICatalog:
 		if tc.guard == nil {

@@ -648,6 +648,17 @@ export interface TaskAskItem {
   resolved_at?: number;
 }
 
+export const EventTaskAskOpened = "task.ask" as const;
+
+export interface TaskAskOpenedEvent {
+  machine_id: string;
+  machine_name?: string;
+  project_name?: string;
+  task_title: string;
+  ask: TaskAskItem;
+  notify?: boolean;
+}
+
 export interface ListTasksRequest {
   scope?: "all" | "global" | "project";
   project_root?: string;
@@ -807,6 +818,8 @@ export interface TaskGroupCounts {
 
 export interface TaskGroupSummary {
   id: string;
+  machine_id?: string;
+  machine_name?: string;
   project_root: string;
   project_name?: string;
   title: string;
@@ -819,6 +832,7 @@ export interface TaskGroupSummary {
   created_by: string;
   created_at: number;
   updated_at: number;
+  notify?: boolean;
 }
 
 export interface ListTaskGroupsRequest {

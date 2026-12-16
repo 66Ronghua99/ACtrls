@@ -1,21 +1,34 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut } from "lucide-react";
 import {
-  ACtrlsClient,
+  ActionListTaskGroups,
   EventSessionQueueUpdated,
+  HydraClient,
   VaultKeyManager,
+  type ListTaskGroupsResponse,
+  type ListTasksResponse,
   type MachineInfo,
   type MachineSkillsStatusResponse,
   type SessionQueueUpdatedEvent,
   type SessionReboundEvent,
   type SessionSummary,
-} from "@actrls/protocol";
+  type WireFrame,
+} from "@hydra/protocol";
 import { LoginView } from "./components/LoginView.js";
 import { VaultUnlockModal } from "./components/VaultUnlockModal.js";
 import { NewSessionModal } from "./components/NewSessionModal.js";
 import { SettingsModal, type SettingsSection } from "./components/SettingsModal.js";
 import { DesktopWorkbench } from "./components/DesktopWorkbench.js";
 import { GlobalMachineSelector } from "./components/GlobalMachineSelector.js";
+import { TaskApprovalToast, type TaskApprovalToastItem } from "./components/TaskApprovalToast.js";
+import {
+  APPROVAL_TOAST_TTL_MS,
+  classifyGlobalTaskEvent,
+  computeNeedsYouCount,
+  enqueueTaskApprovalToast,
+  extractTaskApprovalToast,
+  shouldSuppressTaskApprovalToast,
+} from "./components/tasks/tasksUtils.js";
 import { hasFleetUpdateAvailable } from "./utils/systemUpdates.js";
 import { patchSessionsQueueCount } from "./utils/promptQueue.js";
 import { InboxView } from "./views/InboxView.js";
@@ -85,7 +98,7 @@ function isFullSessionSummary(v: unknown): v is SessionSummary {
 }
 
 export function App() {
-  const client = useMemo(() => new ACtrlsClient(), []);
+  const client = useMemo(() => new HydraClient(), []);
   const vault = useMemo(() => new VaultKeyManager(), []);
   const isDesktop = useIsDesktop();
 
@@ -121,13 +134,33 @@ export function App() {
   const [fallbackActiveSession, setFallbackActiveSession] = useState<SessionSummary | null>(null);
   const [bannerErr, setBannerErr] = useState("");
   const [syncGeneration, setSyncGeneration] = useState(0);
-  const [tasksNeedsYouCount, setTasksNeedsYouCount] = useState(0);
+  const [tasksNeedsYouByMachine, setTasksNeedsYouByMachine] = useState<Record<string, number>>({});
+  const [approvalToasts, setApprovalToasts] = useState<TaskApprovalToastItem[]>([]);
+  const [externalOpenTasksSeq, setExternalOpenTasksSeq] = useState(0);
 
   const sessionsRef = useRef<Record<string, SessionSummary[]>>({});
   sessionsRef.current = sessionsByMachine;
 
   const machinesRef = useRef<MachineInfo[]>([]);
   machinesRef.current = machines;
+
+  const isDesktopRef = useRef(isDesktop);
+  isDesktopRef.current = isDesktop;
+
+  const navSectionRef = useRef(nav.section);
+  navSectionRef.current = nav.section;
+
+  const activeMachineIdRef = useRef<string | null>(null);
+  const syncedActiveSessionRef = useRef<SessionSummary | null>(null);
+  const desktopTasksVisibleRef = useRef(false);
+
+  const machinesWithStreamNeedsYouRef = useRef<Set<string>>(new Set());
+  const needsYouReqSeqRef = useRef<Record<string, number>>({});
+  const needsYouTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  const toastQueueRef = useRef<TaskApprovalToastItem[]>([]);
+  const seenToastIdsRef = useRef<Set<string>>(new Set());
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef<Record<string, number>>({});
@@ -140,6 +173,167 @@ export function App() {
   const refreshQueuedEpochRef = useRef<number | null>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
+
+  const clearNeedsYouTimers = useCallback(() => {
+    for (const timer of needsYouTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    needsYouTimersRef.current.clear();
+  }, []);
+
+  const clearToastTimers = useCallback(() => {
+    for (const timer of toastTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    toastTimersRef.current.clear();
+  }, []);
+
+  const resetTaskNotificationsState = useCallback(() => {
+    clearNeedsYouTimers();
+    clearToastTimers();
+    machinesWithStreamNeedsYouRef.current.clear();
+    needsYouReqSeqRef.current = {};
+    seenToastIdsRef.current.clear();
+    toastQueueRef.current = [];
+    desktopTasksVisibleRef.current = false;
+    setTasksNeedsYouByMachine({});
+    setApprovalToasts([]);
+  }, [clearNeedsYouTimers, clearToastTimers]);
+
+  useEffect(() => {
+    return () => {
+      clearNeedsYouTimers();
+      clearToastTimers();
+    };
+  }, [clearNeedsYouTimers, clearToastTimers]);
+
+  const refreshMachineNeedsYou = useCallback(
+    async (machineId: string) => {
+      if (!machineId) return;
+      const epoch = refreshEpochRef.current;
+      const seq = (needsYouReqSeqRef.current[machineId] ?? 0) + 1;
+      needsYouReqSeqRef.current[machineId] = seq;
+      try {
+        const [tResp, tgResp] = await Promise.all([
+          client.rpc<ListTasksResponse>(machineId, "list_tasks", {
+            scope: "all",
+            status: "needs_you",
+            limit: 1,
+          }),
+          client.rpc<ListTaskGroupsResponse>(machineId, ActionListTaskGroups, {
+            scope: "all",
+            status: "pending_approval",
+          }),
+        ]);
+        if (epoch !== refreshEpochRef.current || seq !== needsYouReqSeqRef.current[machineId]) {
+          return;
+        }
+        if (tResp.error || !tResp.payload) return;
+        if (
+          tgResp.error &&
+          tgResp.error.code !== "ERR_BAD_REQUEST" &&
+          tgResp.error.code !== "ERR_NOT_FOUND"
+        ) {
+          return;
+        }
+        const count = computeNeedsYouCount(
+          tResp.payload.open_asks ?? [],
+          tgResp.payload?.groups ?? []
+        );
+        setTasksNeedsYouByMachine((prev) =>
+          prev[machineId] === count ? prev : { ...prev, [machineId]: count }
+        );
+      } catch {
+        // Fail silently on transient offline/RPC errors
+      }
+    },
+    [client]
+  );
+
+  const scheduleMachineNeedsYouRefresh = useCallback(
+    (machineId: string) => {
+      if (!machineId) return;
+      const existing = needsYouTimersRef.current.get(machineId);
+      if (existing !== undefined) {
+        clearTimeout(existing);
+      }
+      const timer = setTimeout(() => {
+        needsYouTimersRef.current.delete(machineId);
+        void refreshMachineNeedsYou(machineId);
+      }, 250);
+      needsYouTimersRef.current.set(machineId, timer);
+    },
+    [refreshMachineNeedsYou]
+  );
+
+  const handleTasksNeedsYouCountChange = useCallback((machineId: string, count: number) => {
+    if (!machineId) return;
+    needsYouReqSeqRef.current[machineId] = (needsYouReqSeqRef.current[machineId] ?? 0) + 1;
+    setTasksNeedsYouByMachine((prev) =>
+      prev[machineId] === count ? prev : { ...prev, [machineId]: count }
+    );
+  }, []);
+
+  const dismissApprovalToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    const updated = toastQueueRef.current.filter((item) => item.id !== id);
+    toastQueueRef.current = updated;
+    setApprovalToasts(updated);
+  }, []);
+
+  const handleLiveTaskNotification = useCallback((frame: WireFrame) => {
+    const toast = extractTaskApprovalToast(
+      frame,
+      (mid) => machinesRef.current.find((m) => m.machine_id === mid)?.name
+    );
+    if (!toast) return;
+    if (
+      shouldSuppressTaskApprovalToast({
+        eventMachineId: toast.machineId,
+        activeMachineId: activeMachineIdRef.current,
+        isDesktop: isDesktopRef.current,
+        desktopTasksVisible: desktopTasksVisibleRef.current,
+        mobileNavSection: navSectionRef.current,
+        hasMobileActiveSession: Boolean(syncedActiveSessionRef.current),
+      })
+    ) {
+      return;
+    }
+
+    const { accepted, next, evictedIds } = enqueueTaskApprovalToast(
+      toastQueueRef.current,
+      seenToastIdsRef.current,
+      toast
+    );
+    if (!accepted) return;
+
+    for (const evictedId of evictedIds) {
+      const evictedTimer = toastTimersRef.current.get(evictedId);
+      if (evictedTimer !== undefined) {
+        clearTimeout(evictedTimer);
+        toastTimersRef.current.delete(evictedId);
+      }
+    }
+
+    toastQueueRef.current = next;
+    setApprovalToasts(next);
+
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(toast.id);
+      const remaining = toastQueueRef.current.filter((item) => item.id !== toast.id);
+      toastQueueRef.current = remaining;
+      setApprovalToasts(remaining);
+    }, APPROVAL_TOAST_TTL_MS);
+    toastTimersRef.current.set(toast.id, timer);
+  }, []);
+
+  const handleDesktopTasksVisibleChange = useCallback((visible: boolean) => {
+    desktopTasksVisibleRef.current = visible;
+  }, []);
 
   // Sync mobile navigation state to URL hash using pushState for structural view transitions
   // (so Android hardware Back steps cleanly out of chat -> project -> workspace).
@@ -218,6 +412,50 @@ export function App() {
           delete nextSessions[id];
         }
       }
+      for (const id of Array.from(machinesWithStreamNeedsYouRef.current)) {
+        if (!validIds.has(id)) {
+          machinesWithStreamNeedsYouRef.current.delete(id);
+        }
+      }
+      for (const id of Object.keys(needsYouReqSeqRef.current)) {
+        if (!validIds.has(id)) {
+          delete needsYouReqSeqRef.current[id];
+        }
+      }
+      for (const [id, timer] of Array.from(needsYouTimersRef.current.entries())) {
+        if (!validIds.has(id)) {
+          clearTimeout(timer);
+          needsYouTimersRef.current.delete(id);
+        }
+      }
+      if (toastQueueRef.current.some((t) => !validIds.has(t.machineId))) {
+        const remainingToasts: TaskApprovalToastItem[] = [];
+        for (const t of toastQueueRef.current) {
+          if (validIds.has(t.machineId)) {
+            remainingToasts.push(t);
+          } else {
+            const timer = toastTimersRef.current.get(t.id);
+            if (timer !== undefined) {
+              clearTimeout(timer);
+              toastTimersRef.current.delete(t.id);
+            }
+          }
+        }
+        toastQueueRef.current = remainingToasts;
+        setApprovalToasts(remainingToasts);
+      }
+      setTasksNeedsYouByMachine((prev) => {
+        let changed = false;
+        const next: Record<string, number> = {};
+        for (const [id, count] of Object.entries(prev)) {
+          if (validIds.has(id)) {
+            next[id] = count;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
 
       setMachines(latestMachines);
       setSessionsByMachine(nextSessions);
@@ -237,6 +475,16 @@ export function App() {
         nextSessions[machineId] = list;
         setMachines(latestMachines);
         setSessionsByMachine({ ...nextSessions });
+        if (typeof caps?.tasks_needs_you === "number") {
+          const count = Math.max(0, Math.floor(caps.tasks_needs_you));
+          machinesWithStreamNeedsYouRef.current.add(machineId);
+          needsYouReqSeqRef.current[machineId] = (needsYouReqSeqRef.current[machineId] ?? 0) + 1;
+          setTasksNeedsYouByMachine((prev) =>
+            prev[machineId] === count ? prev : { ...prev, [machineId]: count }
+          );
+        } else {
+          machinesWithStreamNeedsYouRef.current.delete(machineId);
+        }
       }, abortCtrl.signal);
 
       if (!abortCtrl.signal.aborted && epoch === refreshEpochRef.current) {
@@ -432,6 +680,7 @@ export function App() {
       debounceTimerRef.current = null;
     }
     streamAbortRef.current?.abort();
+    resetTaskNotificationsState();
     void client.clearCachedSnapshot().catch(() => {});
     void vault.lock(false).catch(() => {});
     setUnlocked(false);
@@ -447,7 +696,7 @@ export function App() {
     setSessionsByMachine({});
     setBannerErr("");
     setAuthMeta(null);
-  }, [client, vault]);
+  }, [client, vault, resetTaskNotificationsState]);
 
   useEffect(() => {
     client.setOnUnauthorized(handleUnauthorized);
@@ -559,6 +808,25 @@ export function App() {
           ) {
             return;
           }
+        } else {
+          const globalTaskEvent = classifyGlobalTaskEvent(frame.action);
+          if (globalTaskEvent === "ignore") {
+            return;
+          }
+          if (globalTaskEvent === "needs_you_refresh") {
+            const targetMachineId =
+              frame.machine_id ||
+              (frame.payload &&
+              typeof frame.payload === "object" &&
+              typeof (frame.payload as { machine_id?: unknown }).machine_id === "string"
+                ? (frame.payload as { machine_id: string }).machine_id
+                : "");
+            if (targetMachineId) {
+              scheduleMachineNeedsYouRefresh(targetMachineId);
+            }
+            handleLiveTaskNotification(frame);
+            return;
+          }
         }
         scheduleRefresh();
       },
@@ -601,6 +869,7 @@ export function App() {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
+      clearNeedsYouTimers();
       refreshQueuedEpochRef.current = null;
       streamAbortRef.current?.abort();
     };
@@ -613,6 +882,9 @@ export function App() {
     applySessionQueueUpdatedEvent,
     applyMachineStatusEvent,
     handleSessionRebound,
+    scheduleMachineNeedsYouRefresh,
+    handleLiveTaskNotification,
+    clearNeedsYouTimers,
   ]);
 
   const allSessions = useMemo(
@@ -630,6 +902,11 @@ export function App() {
   }, [machines, nav.selectedMachineId]);
 
   const activeMachineId = activeMachine?.machine_id ?? null;
+  activeMachineIdRef.current = activeMachineId;
+
+  const activeTasksNeedsYouCount = activeMachineId
+    ? (tasksNeedsYouByMachine[activeMachineId] ?? 0)
+    : 0;
 
   const machineSessions = useMemo(
     () => (activeMachineId ? sessionsByMachine[activeMachineId] ?? [] : []),
@@ -660,9 +937,22 @@ export function App() {
     [machineSessions]
   );
 
+  // Backward-compatible fallback for older agent-server binaries that omit tasks_needs_you
+  // from list_sessions_summary.
   useEffect(() => {
-    setTasksNeedsYouCount(0);
-  }, [activeMachineId]);
+    if (!authMeta || !activeMachineId || !activeMachine?.online) return;
+    if (machinesWithStreamNeedsYouRef.current.has(activeMachineId)) return;
+    void refreshMachineNeedsYou(activeMachineId);
+  }, [authMeta, activeMachineId, activeMachine?.online, syncGeneration, refreshMachineNeedsYou]);
+
+  const handleActiveTasksNeedsYouCountChange = useCallback(
+    (count: number) => {
+      if (activeMachineId) {
+        handleTasksNeedsYouCountChange(activeMachineId, count);
+      }
+    },
+    [activeMachineId, handleTasksNeedsYouCountChange]
+  );
 
   useEffect(() => {
     if (!authMeta || !activeMachineId || !activeMachine?.online) return;
@@ -755,6 +1045,7 @@ export function App() {
     }
     return null;
   }, [allSessions, nav.activeSessionKey, fallbackActiveSession]);
+  syncedActiveSessionRef.current = syncedActiveSession;
 
   // Preserve & restore scroll positions on mobile when navigating between lists and SessionChatView.
   const currentMainViewKey = syncedActiveSession
@@ -773,6 +1064,30 @@ export function App() {
       savedScrollTopRef.current[prevMainViewKeyRef.current] = el.scrollTop;
     }
   }, []);
+
+  const handleViewToastTasks = useCallback(
+    (toast: TaskApprovalToastItem) => {
+      dismissApprovalToast(toast.id);
+      if (isDesktopRef.current) {
+        handleSelectMachine(toast.machineId);
+        setExternalOpenTasksSeq((n) => n + 1);
+      } else {
+        saveCurrentScroll();
+        setFallbackActiveSession(null);
+        setNav((prev) => ({
+          ...prev,
+          selectedMachineId: toast.machineId,
+          focusedProject:
+            prev.focusedProject && prev.focusedProject.machineId !== toast.machineId
+              ? null
+              : prev.focusedProject,
+          activeSessionKey: null,
+          section: "tasks",
+        }));
+      }
+    },
+    [dismissApprovalToast, handleSelectMachine, saveCurrentScroll]
+  );
 
   useEffect(() => {
     if (isDesktop) return;
@@ -815,6 +1130,7 @@ export function App() {
       debounceTimerRef.current = null;
     }
     refreshQueuedEpochRef.current = null;
+    resetTaskNotificationsState();
     try {
       await client.logout();
     } catch {
@@ -1003,7 +1319,7 @@ export function App() {
 
   if (!checkedAuth) {
     return (
-      <div className="h-dvh flex items-center justify-center bg-[#090A0D] text-xs text-zinc-500">
+      <div className="h-dvh flex items-center justify-center bg-canvas text-xs text-fg-muted">
         Loading...
       </div>
     );
@@ -1053,28 +1369,34 @@ export function App() {
           syncGeneration={syncGeneration}
           externalOpenSession={createdSessionForDesktop}
           onConsumeExternalOpenSession={() => setCreatedSessionForDesktop(null)}
+          tasksNeedsYouCount={activeTasksNeedsYouCount}
+          tasksNeedsYouByMachine={tasksNeedsYouByMachine}
+          onTasksNeedsYouCountChange={handleTasksNeedsYouCountChange}
+          onTasksVisibleChange={handleDesktopTasksVisibleChange}
+          externalOpenTasksSeq={externalOpenTasksSeq}
         />
       ) : (
         /* Mobile (< 1024px): Global Header + Standalone Full-Screen Pages */
-        <div className="h-dvh flex flex-col bg-[#090A0D] text-zinc-100 overflow-hidden">
+        <div className="h-dvh flex flex-col bg-canvas text-fg overflow-hidden">
           {!syncedActiveSession && (
-            <header className="h-12 shrink-0 border-b border-white/[0.06] bg-[#0D0F14] px-3 flex items-center justify-between gap-2 z-30">
+            <header className="h-12 shrink-0 border-b border-line-subtle bg-surface-subtle px-3 flex items-center justify-between gap-2 z-30">
               <div className="flex items-center gap-2 min-w-0">
                 <div className="flex items-center gap-1.5 shrink-0">
                   <span
                     className={`h-2 w-2 rounded-full shrink-0 ${
-                      onlineCount > 0 ? "bg-emerald-400" : "bg-zinc-600"
+                      onlineCount > 0 ? "bg-success-solid" : "bg-fg-faint"
                     }`}
                   />
-                  <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
+                  <span className="text-[13px] font-semibold tracking-tight text-fg">
                     Hydra
                   </span>
                 </div>
-                <span className="h-4 w-px bg-white/[0.08] shrink-0" aria-hidden="true" />
+                <span className="h-4 w-px bg-line shrink-0" aria-hidden="true" />
                 <GlobalMachineSelector
                   machines={machines}
                   activeMachine={activeMachine}
                   unreadByMachine={unreadByMachine}
+                  tasksNeedsYouByMachine={tasksNeedsYouByMachine}
                   onSelectMachine={handleSelectMachine}
                   onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
                   onOpenAddMachine={() => void openAddMachine()}
@@ -1092,8 +1414,8 @@ export function App() {
                   title={unlocked ? "Signing Key Unlocked" : "Unlock Signing Key"}
                   className={`h-8 inline-flex items-center justify-center gap-1 rounded-lg border px-2 sm:px-2.5 text-[11px] font-medium transition ${
                     unlocked
-                      ? "border-emerald-500/25 bg-emerald-950/25 text-emerald-300"
-                      : "border-amber-500/25 bg-amber-950/25 text-amber-300"
+                      ? "border-success-line bg-success-subtle text-success"
+                      : "border-warning-line bg-warning-subtle text-warning"
                   }`}
                 >
                   {unlocked ? <KeyRound className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
@@ -1103,7 +1425,7 @@ export function App() {
                   type="button"
                   onClick={() => void handleLogout()}
                   aria-label="Logout"
-                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-white/[0.07] text-zinc-400 hover:text-zinc-100"
+                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                 </button>
@@ -1113,12 +1435,12 @@ export function App() {
 
           {bannerErr && (
             <div role="alert" className="shrink-0 px-3 pt-2.5">
-              <div className="max-w-3xl mx-auto rounded-lg border border-rose-500/30 bg-rose-950/40 px-3 py-2 text-xs text-rose-200 flex items-center justify-between gap-2">
+              <div className="max-w-3xl mx-auto rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger flex items-center justify-between gap-2">
                 <span className="font-mono break-all">{bannerErr}</span>
                 <button
                   type="button"
                   onClick={() => setBannerErr("")}
-                  className="text-[11px] text-rose-300 hover:text-white shrink-0"
+                  className="text-[11px] text-danger hover:text-fg shrink-0 transition"
                 >
                   Dismiss
                 </button>
@@ -1165,7 +1487,7 @@ export function App() {
                   machines={machines}
                   selectedMachineId={activeMachineId}
                   onRequestUnlock={() => setShowUnlock(true)}
-                  onNeedsYouCountChange={setTasksNeedsYouCount}
+                  onNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
                   onOpenMachineSettings={() => openSettings("machine_skills")}
                   skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
                   onOpenBotSession={(opts) => {
@@ -1244,7 +1566,7 @@ export function App() {
           {!syncedActiveSession && (
             <nav
               aria-label="Primary navigation"
-              className="fixed bottom-0 left-0 right-0 z-30 border-t border-white/[0.06] bg-[#0D0F14]/95 backdrop-blur safe-nav-pb"
+              className="fixed bottom-0 left-0 right-0 z-30 border-t border-line-subtle bg-surface-subtle/95 backdrop-blur safe-nav-pb"
             >
               <div className="grid grid-cols-3 px-2 pt-1.5">
                 <button
@@ -1254,13 +1576,13 @@ export function App() {
                     setNav((prev) => ({ ...prev, section: "inbox" }));
                   }}
                   className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
-                    nav.section === "inbox" ? "text-zinc-100" : "text-zinc-500"
+                    nav.section === "inbox" ? "text-fg" : "text-fg-muted"
                   }`}
                 >
                   <span className="relative">
                     <InboxIcon className="h-4 w-4" />
                     {actionableCount > 0 && (
-                      <span className="absolute -top-1.5 -right-3 min-w-[16px] h-4 rounded-full bg-emerald-500 px-1 text-[9.5px] font-bold text-zinc-950 flex items-center justify-center tabular-nums">
+                      <span className="absolute -top-1.5 -right-3 min-w-[16px] h-4 rounded-full bg-success-solid px-1 text-[9.5px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
                         {actionableCount > 99 ? "99+" : actionableCount}
                       </span>
                     )}
@@ -1274,7 +1596,7 @@ export function App() {
                     setNav((prev) => ({ ...prev, section: "workspace" }));
                   }}
                   className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
-                    nav.section === "workspace" ? "text-zinc-100" : "text-zinc-500"
+                    nav.section === "workspace" ? "text-fg" : "text-fg-muted"
                   }`}
                 >
                   <FolderKanban className="h-4 w-4" />
@@ -1287,14 +1609,14 @@ export function App() {
                     setNav((prev) => ({ ...prev, section: "tasks" }));
                   }}
                   className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
-                    nav.section === "tasks" ? "text-zinc-100" : "text-zinc-500"
+                    nav.section === "tasks" ? "text-fg" : "text-fg-muted"
                   }`}
                 >
                   <span className="relative">
                     <Bot className="h-4 w-4" />
-                    {tasksNeedsYouCount > 0 && (
-                      <span className="absolute -top-1.5 -right-3 min-w-[16px] h-4 rounded-full bg-amber-500 px-1 text-[9.5px] font-bold text-zinc-950 flex items-center justify-center tabular-nums">
-                        {tasksNeedsYouCount > 99 ? "99+" : tasksNeedsYouCount}
+                    {activeTasksNeedsYouCount > 0 && (
+                      <span className="absolute -top-1.5 -right-3 min-w-[16px] h-4 rounded-full bg-warning-solid px-1 text-[9.5px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
+                        {activeTasksNeedsYouCount > 99 ? "99+" : activeTasksNeedsYouCount}
                       </span>
                     )}
                   </span>
@@ -1305,6 +1627,13 @@ export function App() {
           )}
         </div>
       )}
+
+      {/* Floating Task Approval / Needs You Toasts */}
+      <TaskApprovalToast
+        toasts={approvalToasts}
+        onViewTasks={handleViewToastTasks}
+        onDismiss={dismissApprovalToast}
+      />
 
       {/* Shared Modals */}
       {newSessionDefaults && (
@@ -1371,19 +1700,19 @@ export function App() {
 
       {enrollModal && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-xs p-0 sm:p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-label="Enroll New Machine"
         >
-          <div className="w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl border border-white/[0.08] bg-[#111318] p-5 space-y-3 shadow-2xl safe-pb">
-            <h3 className="text-sm font-semibold tracking-tight text-zinc-100">
+          <div className="w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl border border-line bg-surface p-5 space-y-3 shadow-2xl safe-pb">
+            <h3 className="text-sm font-semibold tracking-tight text-fg">
               Enroll New Machine (10-min one-time token)
             </h3>
-            <p className="text-[11px] text-zinc-400 font-mono break-all">
+            <p className="text-[11px] text-fg-muted font-mono break-all">
               Owner key fingerprint: {enrollModal.fingerprint}
             </p>
-            <pre className="rounded-lg border border-white/[0.06] bg-[#090A0D] p-3 text-xs font-mono text-zinc-200 overflow-x-auto whitespace-pre-wrap break-all">
+            <pre className="rounded-lg border border-line-subtle bg-code p-3 text-xs font-mono text-code-fg overflow-x-auto whitespace-pre-wrap break-all">
               {enrollModal.command}
             </pre>
             <div className="flex justify-end gap-2 pt-1">
@@ -1398,14 +1727,14 @@ export function App() {
                     })
                     .catch(() => {});
                 }}
-                className="rounded-lg bg-zinc-100 hover:bg-white px-3.5 py-2 text-xs font-semibold text-zinc-950 transition"
+                className="rounded-lg bg-accent hover:bg-accent-hover px-3.5 py-2 text-xs font-semibold text-accent-fg transition"
               >
                 {copiedEnroll ? "Copied!" : "Copy Command"}
               </button>
               <button
                 type="button"
                 onClick={() => setEnrollModal(null)}
-                className="rounded-lg border border-white/[0.08] hover:bg-white/[0.05] px-3.5 py-2 text-xs text-zinc-300 transition"
+                className="rounded-lg border border-line hover:bg-hover px-3.5 py-2 text-xs text-fg-secondary hover:text-fg transition"
               >
                 Close
               </button>

@@ -5,9 +5,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/runtime/broker"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 // ResolvedImage holds a locally validated image attachment ready for driver transmission.

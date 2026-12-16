@@ -14,12 +14,12 @@ import {
   Plus,
 } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   MachineInfo,
   ParsedFileLink,
   SessionSummary,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { DesktopSidebar } from "./DesktopSidebar.js";
 import { GlobalMachineSelector } from "./GlobalMachineSelector.js";
 import { RightFileTreeSidebar } from "./RightFileTreeSidebar.js";
@@ -31,6 +31,7 @@ import {
 import { FileViewerContent } from "./FileViewerContent.js";
 import { GitDiffContent } from "./GitDiffContent.js";
 import { AgentIcon, StatusDot } from "./AgentBadge.js";
+import type { SettingsSection } from "./SettingsModal.js";
 import { InboxView } from "../views/InboxView.js";
 import { ProjectDetailView } from "../views/ProjectDetailView.js";
 import { SessionChatView, type ExternalFileAttachmentRequest } from "../views/SessionChatView.js";
@@ -71,7 +72,7 @@ import {
 } from "../workbench/workbenchState.js";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machines: MachineInfo[];
   sessions: SessionSummary[];
@@ -87,7 +88,7 @@ interface Props {
   onDismissError?: (s: SessionSummary) => Promise<string | null> | void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
-  onOpenSettings?: (section?: "machine_skills" | "system_updates") => void;
+  onOpenSettings?: (section?: SettingsSection) => void;
   skillsNeedsUpdate?: boolean;
   releaseUpdateAvailable?: boolean;
   onOpenNewSession: (opts?: { machineId?: string; projectPath?: string; agent?: string }) => void;
@@ -100,6 +101,11 @@ interface Props {
   syncGeneration?: number;
   externalOpenSession?: SessionSummary | null;
   onConsumeExternalOpenSession?: () => void;
+  tasksNeedsYouCount: number;
+  tasksNeedsYouByMachine: Record<string, number>;
+  onTasksNeedsYouCountChange: (machineId: string, count: number) => void;
+  onTasksVisibleChange?: (visible: boolean) => void;
+  externalOpenTasksSeq?: number;
 }
 
 type DropIndicatorState = TabDropIndicatorState;
@@ -134,6 +140,11 @@ export function DesktopWorkbench({
   syncGeneration = 0,
   externalOpenSession,
   onConsumeExternalOpenSession,
+  tasksNeedsYouCount,
+  tasksNeedsYouByMachine,
+  onTasksNeedsYouCountChange,
+  onTasksVisibleChange,
+  externalOpenTasksSeq = 0,
 }: Props) {
   const [wb, setWb] = useState<WorkbenchState>(() => {
     const base = createInitialWorkbenchState();
@@ -156,8 +167,8 @@ export function DesktopWorkbench({
   const [pendingChatFile, setPendingChatFile] = useState<
     (ExternalFileAttachmentRequest & { sessionKey: string }) | null
   >(null);
-  const [tasksNeedsYouCount, setTasksNeedsYouCount] = useState(0);
   const extFileSeqRef = useRef(0);
+  const prevExternalOpenTasksSeqRef = useRef(externalOpenTasksSeq);
 
   const findVisibleNativeSessionKey = useCallback(
     (machineId: string, projectPath: string): string | null => {
@@ -252,6 +263,14 @@ export function DesktopWorkbench({
     setWb((prev) => openWorkbenchTab(prev, sessionTabFromSummary(externalOpenSession), "active"));
     onConsumeExternalOpenSession?.();
   }, [externalOpenSession, onConsumeExternalOpenSession]);
+
+  // Open or focus Tasks tab when requested externally (e.g. clicking an approval toast).
+  useEffect(() => {
+    if (externalOpenTasksSeq > 0 && externalOpenTasksSeq !== prevExternalOpenTasksSeqRef.current) {
+      prevExternalOpenTasksSeqRef.current = externalOpenTasksSeq;
+      setWb((prev) => openWorkbenchTab(prev, tasksTab(), "active"));
+    }
+  }, [externalOpenTasksSeq]);
 
   // Seamlessly swap any open session tab in place when an ACP session rebinds after rewind.
   useEffect(() => {
@@ -371,10 +390,34 @@ export function DesktopWorkbench({
     );
   }, [activeMachineId]);
 
-  // Reset tasks Needs You badge when switching the global machine so stale counts never leak.
+  const isTasksTabVisible = useMemo(
+    () =>
+      wb.panes.some((pane) => {
+        const currentTab =
+          pane.tabs.find((t) => t.id === pane.activeTabId) ?? pane.tabs[0] ?? null;
+        return currentTab?.kind === "tasks";
+      }),
+    [wb.panes]
+  );
+
   useEffect(() => {
-    setTasksNeedsYouCount(0);
-  }, [activeMachineId]);
+    onTasksVisibleChange?.(isTasksTabVisible);
+  }, [isTasksTabVisible, onTasksVisibleChange]);
+
+  useEffect(() => {
+    return () => {
+      onTasksVisibleChange?.(false);
+    };
+  }, [onTasksVisibleChange]);
+
+  const handleActiveTasksNeedsYouCountChange = useCallback(
+    (count: number) => {
+      if (activeMachineId) {
+        onTasksNeedsYouCountChange(activeMachineId, count);
+      }
+    },
+    [activeMachineId, onTasksNeedsYouCountChange]
+  );
 
   const availableProjects = useMemo<ActiveProjectContext[]>(() => {
     if (!activeMachineId) return [];
@@ -493,11 +536,11 @@ export function DesktopWorkbench({
   const renderTabIcon = (tab: WorkbenchTab) => {
     switch (tab.kind) {
       case "inbox":
-        return <InboxIcon className="h-3.5 w-3.5 text-zinc-400 shrink-0" />;
+        return <InboxIcon className="h-3.5 w-3.5 text-fg-muted shrink-0" />;
       case "tasks":
-        return <Bot className="h-3.5 w-3.5 text-indigo-400 shrink-0" />;
+        return <Bot className="h-3.5 w-3.5 text-accent-text shrink-0" />;
       case "project":
-        return <Folder className="h-3.5 w-3.5 text-zinc-400 shrink-0" />;
+        return <Folder className="h-3.5 w-3.5 text-fg-muted shrink-0" />;
       case "session": {
         const live = sessions.find(
           (s) =>
@@ -514,12 +557,12 @@ export function DesktopWorkbench({
       }
       case "file":
         return tab.filePath.toLowerCase().endsWith(".md") ? (
-          <FileText className="h-3.5 w-3.5 text-indigo-400/90 shrink-0" />
+          <FileText className="h-3.5 w-3.5 text-accent-text shrink-0" />
         ) : (
-          <FileCode2 className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+          <FileCode2 className="h-3.5 w-3.5 text-fg-muted shrink-0" />
         );
       case "diff":
-        return <GitCompare className="h-3.5 w-3.5 text-emerald-400/80 shrink-0" />;
+        return <GitCompare className="h-3.5 w-3.5 text-success shrink-0" />;
     }
   };
 
@@ -548,7 +591,7 @@ export function DesktopWorkbench({
             machines={machines}
             selectedMachineId={activeMachineId}
             onRequestUnlock={onRequestUnlock}
-            onNeedsYouCountChange={setTasksNeedsYouCount}
+            onNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
             onOpenMachineSettings={
               onOpenSettings ? () => onOpenSettings("machine_skills") : undefined
             }
@@ -625,7 +668,7 @@ export function DesktopWorkbench({
           sessions.find((s) => sessionCompositeKey(s) === sKey) ?? fallbackSessions[sKey];
         if (!live) {
           return (
-            <div className="h-full flex items-center justify-center text-xs text-zinc-500">
+            <div className="h-full flex items-center justify-center text-xs text-fg-muted">
               Session is no longer available on this machine.
             </div>
           );
@@ -723,9 +766,9 @@ export function DesktopWorkbench({
   const onlineCount = useMemo(() => machines.filter((m) => m.online).length, [machines]);
 
   return (
-    <div className="h-dvh w-screen flex flex-col bg-[#090A0D] text-zinc-100 overflow-hidden">
+    <div className="h-dvh w-screen flex flex-col bg-canvas text-fg overflow-hidden">
       {/* Global Top Header Bar: Brand + Global Machine Selector + Session/Vault Controls */}
-      <header className="h-11 shrink-0 border-b border-white/[0.06] bg-[#0D0F14] px-3 flex items-center justify-between gap-3 select-none z-30">
+      <header className="h-11 shrink-0 border-b border-line-subtle bg-surface-subtle px-3 flex items-center justify-between gap-3 select-none z-30">
         <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
@@ -738,7 +781,7 @@ export function DesktopWorkbench({
                 : "Expand sidebar (Cmd/Ctrl+B)"
             }
             aria-label={wb.leftSidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
-            className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition shrink-0"
+            className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
           >
             {wb.leftSidebarOpen ? (
               <PanelLeftClose className="h-4 w-4" />
@@ -750,20 +793,21 @@ export function DesktopWorkbench({
           <div className="flex items-center gap-2 shrink-0">
             <span
               className={`h-2 w-2 rounded-full ${
-                onlineCount > 0 ? "bg-emerald-400/90" : "bg-zinc-600"
+                onlineCount > 0 ? "bg-success-solid" : "bg-fg-faint"
               }`}
             />
-            <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
+            <span className="text-[13px] font-semibold tracking-tight text-fg">
               Hydra
             </span>
           </div>
 
-          <span className="h-4 w-px bg-white/[0.08] mx-0.5 shrink-0" aria-hidden="true" />
+          <span className="h-4 w-px bg-line mx-0.5 shrink-0" aria-hidden="true" />
 
           <GlobalMachineSelector
             machines={machines}
             activeMachine={activeMachine}
             unreadByMachine={unreadByMachine}
+            tasksNeedsYouByMachine={tasksNeedsYouByMachine}
             onSelectMachine={onSelectMachine}
             onToggleMode={onToggleMode}
             onOpenAddMachine={onOpenAddMachine}
@@ -779,7 +823,7 @@ export function DesktopWorkbench({
               type="button"
               onClick={() => onOpenNewSession({ machineId: activeMachine.machine_id })}
               title="New Agent Session"
-              className="h-7 inline-flex items-center gap-1 rounded-lg border border-white/[0.09] bg-white/[0.05] hover:bg-white/[0.1] px-2.5 text-xs font-medium text-zinc-100 transition"
+              className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-elevated px-2.5 text-xs font-medium text-fg transition"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>New Session</span>
@@ -791,8 +835,8 @@ export function DesktopWorkbench({
             title={unlocked ? "Signing Key Unlocked" : "Unlock Signing Key"}
             className={`h-7 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
               unlocked
-                ? "border-emerald-500/25 bg-emerald-950/25 text-emerald-300 hover:bg-emerald-950/40"
-                : "border-amber-500/25 bg-amber-950/25 text-amber-300 hover:bg-amber-950/40"
+                ? "border-success-line bg-success-subtle text-success hover:opacity-90"
+                : "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
             }`}
           >
             {unlocked ? <KeyRound className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
@@ -803,7 +847,7 @@ export function DesktopWorkbench({
             onClick={onLogout}
             title="Logout"
             aria-label="Logout"
-            className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-white/[0.07] text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100 transition"
+            className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
           >
             <LogOut className="h-3.5 w-3.5" />
           </button>
@@ -840,13 +884,13 @@ export function DesktopWorkbench({
         {/* Zone 2: Center Multi-Tab + Resizable Split Panes */}
         <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
         {bannerErr && (
-          <div role="alert" className="shrink-0 px-3 py-2 border-b border-rose-500/20 bg-rose-950/30">
-            <div className="flex items-center justify-between gap-2 text-xs text-rose-200">
+          <div role="alert" className="shrink-0 px-3 py-2 border-b border-danger-line bg-danger-subtle">
+            <div className="flex items-center justify-between gap-2 text-xs text-danger">
               <span className="font-mono break-all">{bannerErr}</span>
               <button
                 type="button"
                 onClick={onDismissBannerErr}
-                className="text-[11px] text-rose-300 hover:text-white shrink-0"
+                className="text-[11px] text-danger hover:text-fg shrink-0 transition"
               >
                 Dismiss
               </button>
@@ -895,8 +939,8 @@ export function DesktopWorkbench({
                     <span
                       className={`w-px h-full transition ${
                         draggingSplit
-                          ? "bg-[#7C8AFF] shadow-[0_0_6px_rgba(124,138,255,0.6)]"
-                          : "bg-white/[0.06] group-hover:bg-[#7C8AFF]/70"
+                          ? "bg-accent shadow-[0_0_6px_var(--accent-border)]"
+                          : "bg-line-subtle group-hover:bg-accent/70"
                       }`}
                     />
                   </div>
@@ -906,7 +950,7 @@ export function DesktopWorkbench({
                   data-pane={pane.id}
                   onMouseDown={() => setWb((prev) => focusWorkbenchPane(prev, pane.id))}
                   style={style}
-                  className="min-w-0 flex flex-col h-full overflow-hidden bg-[#090A0D]"
+                  className="min-w-0 flex flex-col h-full overflow-hidden bg-canvas"
                 >
                   {/* 36px VS Code / Orca Tab Bar (supports horizontal scroll, overflow controls, drag reorder & cross-pane drag-drop) */}
                   <WorkbenchPaneTabBar
@@ -991,7 +1035,7 @@ export function DesktopWorkbench({
                     {dragTab && !isSplit && pane.tabs.length > 1 && dropIndicator?.edge === "split-right" && (
                       <div
                         aria-hidden="true"
-                        className="pointer-events-none absolute inset-y-2 right-2 w-[38%] rounded-xl border border-[#7C8AFF]/60 bg-[#7C8AFF]/10 backdrop-blur-[1px] flex items-center justify-center text-xs font-medium text-[#B4BDFF]"
+                        className="pointer-events-none absolute inset-y-2 right-2 w-[38%] rounded-xl border border-accent-line bg-accent-subtle backdrop-blur-[1px] flex items-center justify-center text-xs font-medium text-accent-text"
                       >
                         Drop to Split Right
                       </div>

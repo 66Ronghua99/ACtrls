@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { canonicalWriteBytes } from "./canonical.js";
-import { ACtrlsClient } from "./client.js";
+import { HydraClient } from "./client.js";
 import { parseProjectFileLink } from "./markdownLinks.js";
 import { VaultKeyManager } from "./signer.js";
 import {
@@ -23,6 +23,7 @@ import {
   ErrUpdateInProgress,
   EventFleetUpdateProgress,
   EventSessionQueueUpdated,
+  EventTaskAskOpened,
   EventTaskGroupUpdated,
   type ApproveTaskGroupRequest,
   type BotSchemaResponse,
@@ -47,6 +48,7 @@ import {
   type SetMachineNetworkConfigPayload,
   type SystemUpdatesResponse,
   type SystemVersionResponse,
+  type TaskAskOpenedEvent,
   type TaskGroupDetailResponse,
   type TaskGroupSummary,
 } from "./index.js";
@@ -322,20 +324,30 @@ describe("canonicalWriteBytes", () => {
   });
 });
 
-function makeFakeIDB(stores: Map<string, Map<string, unknown>>): IDBFactory {
-  return {
-    open: (_name: string) => {
+function makeNamedFakeIDB(
+  dbs: Map<string, Map<string, Map<string, unknown>>>,
+  opts?: { supportDatabases?: boolean; openedNames?: string[] }
+): IDBFactory {
+  const factory: Record<string, unknown> = {
+    open: (name: string) => {
+      opts?.openedNames?.push(name);
       const req: Record<string, unknown> = {};
+      let stores = dbs.get(name);
+      if (!stores) {
+        stores = new Map();
+        dbs.set(name, stores);
+      }
+      const dbStores = stores;
       const db = {
         objectStoreNames: {
-          contains: (s: string) => stores.has(s),
+          contains: (s: string) => dbStores.has(s),
         },
         createObjectStore: (s: string) => {
-          if (!stores.has(s)) stores.set(s, new Map());
+          if (!dbStores.has(s)) dbStores.set(s, new Map());
         },
         transaction: (s: string) => {
-          if (!stores.has(s)) stores.set(s, new Map());
-          const map = stores.get(s)!;
+          if (!dbStores.has(s)) dbStores.set(s, new Map());
+          const map = dbStores.get(s)!;
           const tx: Record<string, unknown> = {};
           const objectStore = () => ({
             put: (val: unknown, key: string) => {
@@ -364,7 +376,12 @@ function makeFakeIDB(stores: Map<string, Map<string, unknown>>): IDBFactory {
       });
       return req;
     },
-  } as unknown as IDBFactory;
+  };
+  if (opts?.supportDatabases !== false) {
+    factory.databases = async () =>
+      Array.from(dbs.keys()).map((name) => ({ name, version: 1 }));
+  }
+  return factory as unknown as IDBFactory;
 }
 
 describe("VaultKeyManager", () => {
@@ -456,8 +473,8 @@ describe("VaultKeyManager", () => {
   });
 
   it("persists non-extractable CryptoKey to IndexedDB only in trusted mode, clears on RAM-only unlock, and clears on lock(true)", async () => {
-    const stores = new Map<string, Map<string, unknown>>();
-    vi.stubGlobal("indexedDB", makeFakeIDB(stores));
+    const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+    vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs, { supportDatabases: false }));
     try {
       // Temporary mode must NOT persist to IndexedDB
       const tempVm = new VaultKeyManager();
@@ -467,7 +484,7 @@ describe("VaultKeyManager", () => {
         false,
         GO_VECTOR_PUBKEY_B64
       );
-      expect(stores.get("keys")?.size ?? 0).toBe(0);
+      expect(dbs.get("hydra_vault_v1")?.get("keys")?.size ?? 0).toBe(0);
 
       // Trusted mode persists non-extractable CryptoKey to IndexedDB
       const trustedVm = new VaultKeyManager();
@@ -477,7 +494,10 @@ describe("VaultKeyManager", () => {
         true,
         GO_VECTOR_PUBKEY_B64
       );
-      const saved = stores.get("keys")?.get("owner_signing_key") as CryptoKey | undefined;
+      const saved = dbs
+        .get("hydra_vault_v1")
+        ?.get("keys")
+        ?.get("owner_signing_key") as CryptoKey | undefined;
       expect(saved).toBeDefined();
       expect(saved?.extractable).toBe(false);
 
@@ -490,7 +510,7 @@ describe("VaultKeyManager", () => {
         GO_VECTOR_PUBKEY_B64
       );
       expect(ramVm.isUnlocked()).toBe(true);
-      expect(stores.get("keys")?.has("owner_signing_key")).toBe(false);
+      expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
       const reloadAfterRamVm = new VaultKeyManager();
       await expect(reloadAfterRamVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
 
@@ -510,7 +530,125 @@ describe("VaultKeyManager", () => {
       // lock(true) clears persisted key from IndexedDB
       await reloadedVm.lock(true);
       expect(reloadedVm.isUnlocked()).toBe(false);
-      expect(stores.get("keys")?.has("owner_signing_key")).toBe(false);
+      expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("migrates non-extractable Ed25519 key from legacy actrls_vault_v1 to hydra_vault_v1 on read", async () => {
+    const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+    vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs));
+    try {
+      // Seed legacy actrls_vault_v1 with a genuine non-extractable key from Go vector
+      const seedVm = new VaultKeyManager();
+      await seedVm.unlockWithPassphrase(
+        GO_VECTOR_PASSPHRASE,
+        GO_VECTOR_SALT_B64,
+        true,
+        GO_VECTOR_PUBKEY_B64
+      );
+      const migratedSourceKey = dbs.get("hydra_vault_v1")?.get("keys")?.get("owner_signing_key");
+      expect(migratedSourceKey).toBeDefined();
+      dbs.delete("hydra_vault_v1");
+      dbs.set(
+        "actrls_vault_v1",
+        new Map([["keys", new Map([["owner_signing_key", migratedSourceKey]])]])
+      );
+
+      // Fresh VaultKeyManager loads legacy key, migrates to hydra_vault_v1, and clears legacy entry
+      const vm = new VaultKeyManager();
+      await expect(vm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(true);
+      expect(vm.isUnlocked()).toBe(true);
+
+      const migratedKey = dbs
+        .get("hydra_vault_v1")
+        ?.get("keys")
+        ?.get("owner_signing_key") as CryptoKey | undefined;
+      expect(migratedKey).toBeDefined();
+      expect(migratedKey?.extractable).toBe(false);
+      expect(dbs.get("actrls_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
+
+      // Verify migrated key signs validly against Go pubkey
+      const env = await vm.signWriteEnvelope("m-01", "abort_session", { session_id: "s-mig" });
+      const goPubKey = await crypto.subtle.importKey(
+        "raw",
+        base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+        { name: "Ed25519" },
+        false,
+        ["verify"]
+      );
+      const { owner_sig, ...unsigned } = env;
+      const verified = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        goPubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(verified).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("clears legacy actrls_vault_v1 on RAM-only unlock and lock(true), rejects extractable legacy keys, and skips legacy open on fresh browsers", async () => {
+    const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+    const openedNames: string[] = [];
+    vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs, { openedNames }));
+    try {
+      // Fresh browser (no actrls_vault_v1 in databases()): tryLoadPersisted must not create legacy DB
+      const freshVm = new VaultKeyManager();
+      await expect(freshVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
+      expect(openedNames).toEqual(["hydra_vault_v1"]);
+      expect(dbs.has("actrls_vault_v1")).toBe(false);
+
+      // Extractable legacy key is rejected and never migrated
+      const extractableKeyPair = (await crypto.subtle.generateKey(
+        { name: "Ed25519" },
+        true,
+        ["sign", "verify"]
+      )) as CryptoKeyPair;
+      dbs.set(
+        "actrls_vault_v1",
+        new Map([["keys", new Map([["owner_signing_key", extractableKeyPair.privateKey]])]])
+      );
+      const rejectVm = new VaultKeyManager();
+      await expect(rejectVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
+      expect(rejectVm.isUnlocked()).toBe(false);
+      expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
+
+      // RAM-only unlock clears legacy actrls_vault_v1 so reload cannot auto-unlock
+      const ramVm = new VaultKeyManager();
+      await ramVm.unlockWithPassphrase(
+        GO_VECTOR_PASSPHRASE,
+        GO_VECTOR_SALT_B64,
+        false,
+        GO_VECTOR_PUBKEY_B64
+      );
+      expect(dbs.get("actrls_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
+      expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
+
+      // Trusted unlock clears stale legacy key
+      dbs.set(
+        "actrls_vault_v1",
+        new Map([["keys", new Map([["owner_signing_key", extractableKeyPair.privateKey]])]])
+      );
+      await ramVm.unlockWithPassphrase(
+        GO_VECTOR_PASSPHRASE,
+        GO_VECTOR_SALT_B64,
+        true,
+        GO_VECTOR_PUBKEY_B64
+      );
+      expect(dbs.get("actrls_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
+
+      // Re-seed legacy DB and verify lock(true) clears both DBs
+      dbs.set(
+        "actrls_vault_v1",
+        new Map([["keys", new Map([["owner_signing_key", extractableKeyPair.privateKey]])]])
+      );
+      await ramVm.lock(true);
+      expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
+      expect(dbs.get("actrls_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -518,19 +656,19 @@ describe("VaultKeyManager", () => {
 });
 
 describe("parseProjectFileLink", () => {
-  const proj = "/Users/cory/codes/ACtrls";
+  const proj = "/Users/cory/codes/Hydra";
 
   it("parses valid file:// and relative project file links", () => {
     expect(
-      parseProjectFileLink("file:///Users/cory/codes/ACtrls/docs/spec.md#L10-L25", proj)
+      parseProjectFileLink("file:///Users/cory/codes/Hydra/docs/spec.md#L10-L25", proj)
     ).toEqual({ path: "docs/spec.md", startLine: 10, endLine: 25 });
 
     expect(
-      parseProjectFileLink("file:///Users/cory/codes/ACtrls/docs/spec.md:42", proj)
+      parseProjectFileLink("file:///Users/cory/codes/Hydra/docs/spec.md:42", proj)
     ).toEqual({ path: "docs/spec.md", startLine: 42, endLine: 42 });
 
     expect(
-      parseProjectFileLink("file:///Users/cory/codes/ACtrls/docs/my%20notes.md:10-20", proj)
+      parseProjectFileLink("file:///Users/cory/codes/Hydra/docs/my%20notes.md:10-20", proj)
     ).toEqual({ path: "docs/my notes.md", startLine: 10, endLine: 20 });
 
     expect(parseProjectFileLink("./src/main.go:42", proj)).toEqual({
@@ -579,7 +717,7 @@ describe("parseProjectFileLink", () => {
       "ftp://example.com/file.txt",
       "ftp:example.com/file.txt",
       "custom:foo/bar.md",
-      "file:///Users/cory/codes/ACtrls/bad%ZZ.md",
+      "file:///Users/cory/codes/Hydra/bad%ZZ.md",
     ];
     for (const href of rejected) {
       expect(parseProjectFileLink(href, proj), `expected null for ${href}`).toBeNull();
@@ -587,7 +725,7 @@ describe("parseProjectFileLink", () => {
   });
 });
 
-describe("ACtrlsClient", () => {
+describe("HydraClient", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -595,7 +733,7 @@ describe("ACtrlsClient", () => {
   });
 
   it("returns typed WireFrame error on non-2xx and non-JSON RPC responses", async () => {
-    const client = new ACtrlsClient("https://hub.example.com");
+    const client = new HydraClient("https://hub.example.com");
 
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
@@ -634,7 +772,7 @@ describe("ACtrlsClient", () => {
 
   it("deduplicates concurrent 401 refresh requests (single-flight), retries once, and triggers onUnauthorized on refresh failure", async () => {
     const onUnauthorized = vi.fn();
-    const client = new ACtrlsClient("https://hub.example.com");
+    const client = new HydraClient("https://hub.example.com");
     client.setOnUnauthorized(onUnauthorized);
 
     let machinesAttempts = 0;
@@ -733,7 +871,7 @@ describe("ACtrlsClient", () => {
       new Response(JSON.stringify({ status: "refreshed" }), { status: 200 })
     );
 
-    const client = new ACtrlsClient("https://hub.example.com");
+    const client = new HydraClient("https://hub.example.com");
     const disconnect = client.connectWS(() => {});
 
     expect(created).toHaveLength(1);
@@ -788,7 +926,7 @@ describe("ACtrlsClient", () => {
     );
 
     const onReconnect = vi.fn();
-    const client = new ACtrlsClient("https://hub.example.com");
+    const client = new HydraClient("https://hub.example.com");
     const disconnect = client.connectWS(() => {}, onReconnect);
 
     expect(created).toHaveLength(1);
@@ -805,11 +943,11 @@ describe("ACtrlsClient", () => {
     disconnect();
   });
 
-  it("saves, loads, and clears cached snapshot in actrls_cache_v1 IndexedDB", async () => {
-    const stores = new Map<string, Map<string, unknown>>();
-    vi.stubGlobal("indexedDB", makeFakeIDB(stores));
+  it("saves, loads, migrates legacy actrls_cache_v1, and clears cached snapshot in hydra_cache_v1 IndexedDB", async () => {
+    const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+    vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs));
 
-    const client = new ACtrlsClient();
+    const client = new HydraClient();
     const snapshot = {
       updated_at: 1796220000,
       machines: [
@@ -825,13 +963,24 @@ describe("ACtrlsClient", () => {
       sessions_by_machine: {},
     };
 
+    // Legacy snapshot in actrls_cache_v1 migrates cleanly into hydra_cache_v1 on read
+    dbs.set("actrls_cache_v1", new Map([["snapshots", new Map([["latest", snapshot]])]]));
+    await expect(client.loadCachedSnapshot()).resolves.toEqual(snapshot);
+    expect(dbs.get("hydra_cache_v1")?.get("snapshots")?.has("latest")).toBe(true);
+    expect(dbs.get("actrls_cache_v1")?.get("snapshots")?.has("latest")).toBe(false);
+
+    // Save + load + clear across both primary and legacy DBs
+    dbs.set("actrls_cache_v1", new Map([["snapshots", new Map([["latest", snapshot]])]]));
     await client.saveCachedSnapshot(snapshot);
     await expect(client.loadCachedSnapshot()).resolves.toEqual(snapshot);
-    expect(stores.get("snapshots")?.has("latest")).toBe(true);
+    expect(dbs.get("hydra_cache_v1")?.get("snapshots")?.has("latest")).toBe(true);
+    expect(dbs.get("actrls_cache_v1")?.get("snapshots")?.has("latest")).toBe(false);
 
+    dbs.set("actrls_cache_v1", new Map([["snapshots", new Map([["latest", snapshot]])]]));
     await client.clearCachedSnapshot();
     await expect(client.loadCachedSnapshot()).resolves.toBeNull();
-    expect(stores.get("snapshots")?.has("latest")).toBe(false);
+    expect(dbs.get("hydra_cache_v1")?.get("snapshots")?.has("latest")).toBe(false);
+    expect(dbs.get("actrls_cache_v1")?.get("snapshots")?.has("latest")).toBe(false);
   });
 
   it("delivers WebSocket event frames to subscribeEvent listeners independently", async () => {
@@ -848,7 +997,7 @@ describe("ACtrlsClient", () => {
     }
     vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
 
-    const client = new ACtrlsClient("https://hub.example.com");
+    const client = new HydraClient("https://hub.example.com");
     const received: unknown[] = [];
     const unsub = client.subscribeEvent((frame) => received.push(frame));
     const disconnect = client.connectWS(() => {});
@@ -871,7 +1020,7 @@ describe("ACtrlsClient", () => {
   });
 
   it("gracefully no-ops snapshot cache methods when indexedDB is unavailable", async () => {
-    const client = new ACtrlsClient();
+    const client = new HydraClient();
     await expect(client.loadCachedSnapshot()).resolves.toBeNull();
     await expect(
       client.saveCachedSnapshot({
@@ -947,7 +1096,7 @@ describe("self-update & fleet rollout signed write canonicalization", () => {
       version: "v0.2.0",
       sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       asset_url:
-        "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz",
+        "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz",
       commit: "5026a8b91234567890abcdef1234567890abcdef",
       channel: "release",
     };
@@ -962,14 +1111,14 @@ describe("self-update & fleet rollout signed write canonicalization", () => {
       })
     );
     expect(agentOut).toBe(
-      `{"action":"self_update","issued_at":1796220100,"machine_id":"m-01","nonce":"nonce-su-1","payload":{"asset_url":"https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","version":"v0.2.0"},"req_id":"req-su-1"}`
+      `{"action":"self_update","issued_at":1796220100,"machine_id":"m-01","nonce":"nonce-su-1","payload":{"asset_url":"https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","version":"v0.2.0"},"req_id":"req-su-1"}`
     );
 
     const hubPayload: SelfUpdateRequest = {
       version: "v0.2.0",
       sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
       asset_url:
-        "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+        "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz",
       commit: "5026a8b91234567890abcdef1234567890abcdef",
       channel: "release",
     };
@@ -984,7 +1133,7 @@ describe("self-update & fleet rollout signed write canonicalization", () => {
       })
     );
     expect(hubOut).toBe(
-      `{"action":"hub_self_update","issued_at":1796220101,"machine_id":"hub","nonce":"nonce-hub-1","payload":{"asset_url":"https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","version":"v0.2.0"},"req_id":"req-hub-1"}`
+      `{"action":"hub_self_update","issued_at":1796220101,"machine_id":"hub","nonce":"nonce-hub-1","payload":{"asset_url":"https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","version":"v0.2.0"},"req_id":"req-hub-1"}`
     );
 
     // Sign both envelopes via VaultKeyManager and assemble a typed FleetUpdateRequest
@@ -1036,13 +1185,13 @@ describe("self-update & fleet rollout signed write canonicalization", () => {
   });
 });
 
-describe("ACtrlsClient system update & fleet rollout endpoints", () => {
+describe("HydraClient system update & fleet rollout endpoints", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
   it("fetches system version, release/dev updates, fleet rollout status, starts rollout, and checks healthz", async () => {
-    const client = new ACtrlsClient("https://hub.example.com");
+    const client = new HydraClient("https://hub.example.com");
 
     const versionPayload: SystemVersionResponse = {
       version: "v0.1.0",
@@ -1173,7 +1322,7 @@ describe("ACtrlsClient system update & fleet rollout endpoints", () => {
   });
 
   it("surfaces 409 ERR_UPDATE_IN_PROGRESS and structured RPC error codes cleanly", async () => {
-    const client = new ACtrlsClient("https://hub.example.com");
+    const client = new HydraClient("https://hub.example.com");
 
     vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(
@@ -1330,7 +1479,7 @@ describe("network acceleration config protocol & client methods", () => {
   });
 
   it("calls Hub GET/PUT /api/system/network-config and extracts errors cleanly", async () => {
-    const client = new ACtrlsClient("https://hub.example.com");
+    const client = new HydraClient("https://hub.example.com");
 
     const hubView: NetworkAccelConfigView = {
       mode: "mirror",
@@ -1405,7 +1554,7 @@ describe("network acceleration config protocol & client methods", () => {
   });
 
   it("routes getMachineNetworkConfig and setMachineNetworkConfig via machine RPC", async () => {
-    const client = new ACtrlsClient("https://hub.example.com");
+    const client = new HydraClient("https://hub.example.com");
 
     const machineView: NetworkAccelConfigView = {
       mode: "proxy",
@@ -1508,8 +1657,8 @@ describe("network acceleration config protocol & client methods", () => {
     });
   });
 
-  it("calls dismiss_error RPC via ACtrlsClient.dismissError", async () => {
-    const client = new ACtrlsClient("https://hub.example.com");
+  it("calls dismiss_error RPC via HydraClient.dismissError", async () => {
+    const client = new HydraClient("https://hub.example.com");
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(
         JSON.stringify({
@@ -1561,7 +1710,7 @@ describe("Task Groups, Resource Locks, Branch Worktree & Bot Schema contracts", 
   it("matches Go canonical bytes and Ed25519 signing for create_task_group and approve_task_group", async () => {
     const createPayload: CreateTaskGroupRequest = {
       title: "Issue #5 Rollout",
-      project_root: "/Users/dev/ACtrls",
+      project_root: "/Users/dev/Hydra",
       description: "Task groups & branch worktree",
       context: { issue: 5, base_branch: "dev" },
       bot_limits: { "review-bot": 1, "dev-bot": 2 },
@@ -1578,7 +1727,7 @@ describe("Task Groups, Resource Locks, Branch Worktree & Bot Schema contracts", 
       })
     );
     expect(createCanonical).toBe(
-      `{"action":"create_task_group","issued_at":1796220300,"machine_id":"m-01","nonce":"nonce-tg-create","payload":{"bot_limits":{"dev-bot":2,"review-bot":1},"context":{"base_branch":"dev","issue":5},"description":"Task groups & branch worktree","draft":true,"project_root":"/Users/dev/ACtrls","title":"Issue #5 Rollout"},"req_id":"req-tg-create"}`
+      `{"action":"create_task_group","issued_at":1796220300,"machine_id":"m-01","nonce":"nonce-tg-create","payload":{"bot_limits":{"dev-bot":2,"review-bot":1},"context":{"base_branch":"dev","issue":5},"description":"Task groups & branch worktree","draft":true,"project_root":"/Users/dev/Hydra","title":"Issue #5 Rollout"},"req_id":"req-tg-create"}`
     );
 
     const approvePayload: ApproveTaskGroupRequest = {
@@ -1641,8 +1790,8 @@ describe("Task Groups, Resource Locks, Branch Worktree & Bot Schema contracts", 
   it("serializes TaskGroupSummary, BotSchemaResponse, and extended Task/Bot types cleanly", () => {
     const group: TaskGroupSummary = {
       id: "tg-123",
-      project_root: "/Users/dev/ACtrls",
-      project_name: "ACtrls",
+      project_root: "/Users/dev/Hydra",
+      project_name: "Hydra",
       title: "Issue #5 Rollout",
       description: "Task groups & branch worktree",
       status: "active",
@@ -1670,7 +1819,7 @@ describe("Task Groups, Resource Locks, Branch Worktree & Bot Schema contracts", 
           hop_count: 0,
           type: "dev.code",
           title: "Step 1",
-          project_root: "/Users/dev/ACtrls",
+          project_root: "/Users/dev/Hydra",
           group_id: "grp-topo-1",
           task_group_id: "tg-123",
           status: "ready",
@@ -1713,7 +1862,7 @@ describe("Task Groups, Resource Locks, Branch Worktree & Bot Schema contracts", 
 
     const bot: BotSummary = {
       id: "dev-bot",
-      scope_root: "/Users/dev/ACtrls",
+      scope_root: "/Users/dev/Hydra",
       name: "Dev Bot",
       enabled: true,
       trust_status: "trusted",
@@ -1753,6 +1902,94 @@ describe("Task Groups, Resource Locks, Branch Worktree & Bot Schema contracts", 
     expect(listReq.task_group_id).toBe("tg-123");
     expect(createReq.task_group_id).toBe("tg-123");
     expect(initPack.pack).toBe("feature-branch-flow");
+  });
+
+  it("exports EventTaskAskOpened, TaskAskOpenedEvent, and TaskGroupSummary notification fields", () => {
+    expect(EventTaskAskOpened).toBe("task.ask");
+
+    const askEvent: TaskAskOpenedEvent = {
+      machine_id: "m-01",
+      machine_name: "BuildMac",
+      project_name: "ACtrls",
+      task_title: "Run migration",
+      ask: {
+        id: "ask-1",
+        task_id: "tsk-1",
+        kind: "bot_question",
+        prompt: "Proceed with schema update?",
+        options: ["Approve", "Reject"],
+        status: "open",
+        created_at: 1796220400,
+      },
+      notify: true,
+    };
+    expect(JSON.parse(JSON.stringify(askEvent))).toEqual(askEvent);
+
+    const groupEvent: TaskGroupSummary = {
+      id: "tg-notify-1",
+      machine_id: "m-01",
+      machine_name: "BuildMac",
+      project_root: "/Users/dev/ACtrls",
+      project_name: "ACtrls",
+      title: "Global Tasks Sync",
+      status: "pending_approval",
+      counts: { total: 2, staged: 2 },
+      created_by: "local-cli",
+      created_at: 1796220400,
+      updated_at: 1796220401,
+      notify: true,
+    };
+    expect(JSON.parse(JSON.stringify(groupEvent))).toEqual(groupEvent);
+  });
+
+  it("parses caps.tasks_needs_you in streamSessions when numeric and omits when absent or invalid", async () => {
+    const ndjson = [
+      JSON.stringify({
+        machine_id: "m-1",
+        data: { mode: "control", sessions: [], tmux_available: true, tasks_needs_you: 3 },
+      }),
+      JSON.stringify({
+        machine_id: "m-2",
+        data: { mode: "readonly", sessions: [], tmux_available: false, tasks_needs_you: 0 },
+      }),
+      JSON.stringify({
+        machine_id: "m-3",
+        data: { mode: "control", sessions: [], tmux_available: false },
+      }),
+      JSON.stringify({
+        machine_id: "m-4",
+        data: { mode: "control", sessions: [], tmux_available: true, tasks_needs_you: "bad" },
+      }),
+    ].join("\n") + "\n";
+
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(ndjson));
+        controller.close();
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
+    );
+
+    const received: Array<{
+      machineId: string;
+      mode: string;
+      caps?: { tmux_available?: boolean; tasks_needs_you?: number };
+    }> = [];
+
+    const client = new HydraClient("https://hub.example.com");
+    await client.streamSessions((machineId, mode, _sessions, caps) => {
+      received.push({ machineId, mode, caps });
+    });
+
+    expect(received).toEqual([
+      { machineId: "m-1", mode: "control", caps: { tmux_available: true, tasks_needs_you: 3 } },
+      { machineId: "m-2", mode: "readonly", caps: { tmux_available: false, tasks_needs_you: 0 } },
+      { machineId: "m-3", mode: "control", caps: { tmux_available: false } },
+      { machineId: "m-4", mode: "control", caps: { tmux_available: true } },
+    ]);
   });
 });
 

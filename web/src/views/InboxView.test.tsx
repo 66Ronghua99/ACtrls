@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { MachineInfo, SessionSummary } from "@actrls/protocol";
+import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import { InboxView } from "./InboxView.js";
 import { filterActionableInbox, groupProjectsForMachine } from "./sorting.js";
 
@@ -21,8 +21,8 @@ function makeSession(overrides: Partial<SessionSummary>): SessionSummary {
     machine_id: "m-1",
     agent_type: "codex",
     project_id: "p-1",
-    project_name: "ACtrls",
-    project_path: "/tmp/ACtrls",
+    project_name: "Hydra",
+    project_path: "/tmp/Hydra",
     is_git_repo: true,
     session_id: "sess-1",
     title: "Fix build",

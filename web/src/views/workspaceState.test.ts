@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 import {
   closeSessionNav,
   initialNavState,
@@ -13,8 +13,8 @@ const mockSession: SessionSummary = {
   machine_id: "m1",
   agent_type: "agy",
   project_id: "p1",
-  project_name: "ACtrls",
-  project_path: "/Users/cory/codes/ACtrls",
+  project_name: "Hydra",
+  project_path: "/Users/cory/codes/Hydra",
   is_git_repo: true,
   session_id: "s-bot-1",
   title: "Bot run",

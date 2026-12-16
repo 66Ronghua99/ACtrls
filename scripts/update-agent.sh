@@ -6,10 +6,10 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 OS_NAME="$(uname -s)"
 AGENT_BIN="${AGENT_BIN:-${ROOT_DIR}/bin/agent-server}"
-CONFIG_DIR="${CONFIG_DIR:-${HOME}/.actrl}"
+CONFIG_DIR="${CONFIG_DIR:-${HOME}/.hydra}"
 LOG_DIR="${LOG_DIR:-${CONFIG_DIR}/logs}"
-SERVICE_LABEL="${SERVICE_LABEL:-com.actrls.agent}"
-SERVICE_NAME="${SERVICE_NAME:-actrls-agent}"
+SERVICE_LABEL="${SERVICE_LABEL:-com.hydra.agent}"
+SERVICE_NAME="${SERVICE_NAME:-hydra-agent}"
 DELAY_SEC="${DELAY_SEC:-3}"
 DO_BUILD=1
 AUTO_INSTALL=0
@@ -570,7 +570,7 @@ EOF
     chmod 0700 "${HELPER_SCRIPT}"
 
     if command -v systemd-run >/dev/null 2>&1; then
-      UNIT_JOB="actrls-agent-restart-$(date +%s)"
+      UNIT_JOB="hydra-agent-restart-$(date +%s)"
       systemd-run --user --on-active="${DELAY_SEC}s" --unit="${UNIT_JOB}" --collect "${HELPER_SCRIPT}" 0 >/dev/null
       echo "Scheduled independent systemd-run restart job:"
       echo "  Job:        ${UNIT_JOB}.timer"

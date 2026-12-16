@@ -1,12 +1,66 @@
 @import "tailwindcss";
+@import "./theme/themes.css";
+@import "./styles/theme-tokens.css";
 
-:root {
-  --bg-canvas: #090a0d;
-  --bg-surface: #111318;
-  --bg-elevated: #171a21;
-  --border-hairline: rgba(255, 255, 255, 0.06);
-  --text-primary: #f4f4f6;
-  color-scheme: dark;
+@custom-variant dark (&:where([data-appearance="dark"], [data-appearance="dark"] *));
+
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-surface-subtle: var(--bg-surface-subtle);
+  --color-surface: var(--bg-surface);
+  --color-elevated: var(--bg-elevated);
+  --color-input: var(--bg-input);
+  --color-hover: var(--bg-hover);
+  --color-active: var(--bg-active);
+  --color-overlay: var(--bg-overlay);
+
+  --color-line-subtle: var(--border-subtle);
+  --color-line: var(--border-default);
+  --color-line-strong: var(--border-strong);
+
+  --color-fg: var(--text-primary);
+  --color-fg-secondary: var(--text-secondary);
+  --color-fg-muted: var(--text-muted);
+  --color-fg-faint: var(--text-faint);
+
+  --color-accent: var(--accent-bg);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-text: var(--accent-text);
+  --color-accent-subtle: var(--accent-subtle);
+  --color-accent-line: var(--accent-border);
+
+  --color-success: var(--status-success-fg);
+  --color-success-solid: var(--status-success-solid);
+  --color-success-subtle: var(--status-success-bg);
+  --color-success-line: var(--status-success-border);
+
+  --color-warning: var(--status-warning-fg);
+  --color-warning-solid: var(--status-warning-solid);
+  --color-warning-subtle: var(--status-warning-bg);
+  --color-warning-line: var(--status-warning-border);
+
+  --color-danger: var(--status-danger-fg);
+  --color-danger-solid: var(--status-danger-solid);
+  --color-danger-subtle: var(--status-danger-bg);
+  --color-danger-line: var(--status-danger-border);
+
+  --color-info: var(--status-info-fg);
+  --color-info-solid: var(--status-info-solid);
+  --color-info-subtle: var(--status-info-bg);
+  --color-info-line: var(--status-info-border);
+
+  --color-code: var(--code-bg);
+  --color-code-header: var(--code-header-bg);
+  --color-code-inline: var(--code-inline-bg);
+  --color-code-fg: var(--code-fg);
+
+  --color-diff-add: var(--diff-add-fg);
+  --color-diff-add-bg: var(--diff-add-bg);
+  --color-diff-del: var(--diff-del-fg);
+  --color-diff-del-bg: var(--diff-del-bg);
+  --color-diff-hunk: var(--diff-hunk-fg);
+  --color-diff-hunk-bg: var(--diff-hunk-bg);
 }
 
 html,
@@ -42,7 +96,7 @@ body,
 .tab-strip-scrollbar:hover,
 .tab-strip-scrollbar:focus-within {
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+  scrollbar-color: var(--tab-scrollbar-thumb) transparent;
 }
 .tab-strip-scrollbar::-webkit-scrollbar {
   height: 3px;
@@ -56,10 +110,10 @@ body,
 }
 .tab-strip-scrollbar:hover::-webkit-scrollbar-thumb,
 .tab-strip-scrollbar:focus-within::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
+  background: var(--tab-scrollbar-thumb);
 }
 .tab-strip-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.28);
+  background: var(--tab-scrollbar-thumb-hover);
 }
 
 .edge-fade-r {
@@ -75,9 +129,9 @@ body,
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--scrollbar-thumb);
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.2);
+  background: var(--scrollbar-thumb-hover);
 }

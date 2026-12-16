@@ -356,12 +356,12 @@ func TestRedactProxyURL(t *testing.T) {
 func TestRewriteMirrorURLAndMirrorHost(t *testing.T) {
 	rewritten, err := RewriteMirrorURL(
 		"https://ghproxy.example.com/prefix///",
-		"https://github.com/66Ronghua99/ACtrls/releases/download/v1.0.0/hub.tar.gz",
+		"https://github.com/66Ronghua99/Hydra/releases/download/v1.0.0/hub.tar.gz",
 	)
 	if err != nil {
 		t.Fatalf("RewriteMirrorURL failed: %v", err)
 	}
-	want := "https://ghproxy.example.com/prefix/https://github.com/66Ronghua99/ACtrls/releases/download/v1.0.0/hub.tar.gz"
+	want := "https://ghproxy.example.com/prefix/https://github.com/66Ronghua99/Hydra/releases/download/v1.0.0/hub.tar.gz"
 	if rewritten != want {
 		t.Fatalf("got %q, want %q", rewritten, want)
 	}
@@ -520,7 +520,7 @@ func TestNewHTTPTransportModesAndHardening(t *testing.T) {
 		{Mode: NetworkModeProxy, ProxyURL: "socks5h://user:pass@127.0.0.1:1080"},
 	}
 
-	req, _ := http.NewRequest(http.MethodGet, "https://github.com/66Ronghua99/ACtrls", nil)
+	req, _ := http.NewRequest(http.MethodGet, "https://github.com/66Ronghua99/Hydra", nil)
 	for _, cfg := range modes {
 		tr, err := NewHTTPTransport(cfg, false, 5*time.Second, 12*time.Second)
 		if err != nil {

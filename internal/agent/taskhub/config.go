@@ -139,7 +139,7 @@ func writeFileNoSymlink(baseDir, relPath string, data []byte, overwrite bool) (b
 		return false, err
 	}
 
-	tmp, err := os.CreateTemp(cur, ".actrl-tmp-*")
+	tmp, err := os.CreateTemp(cur, ".hydra-tmp-*")
 	if err != nil {
 		return false, err
 	}
@@ -325,16 +325,17 @@ func LoadScopeRegistry(globalRootDir, projectRoot string) (*ScopeRegistry, error
 			}
 		}
 	} else {
-		// Reject symlinked .actrl directory inside project repo.
-		actrlRel := ".actrl"
-		if info, err := os.Lstat(filepath.Join(canonicalProj, actrlRel)); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("symlinked .actrl directory is not permitted in %q", canonicalProj)
-			}
-			if err := loadTaskTypesInto(canonicalProj, filepath.Join(actrlRel, "task-types.yaml"), canonicalProj, reg.TaskTypes); err != nil {
+		// Resolve project bot config directory: prefer .hydra, fall back to legacy .actrl.
+		// Reject symlinked .hydra or .actrl directories inside project repo.
+		projRel, err := resolveProjectBotConfigRelDir(canonicalProj)
+		if err != nil {
+			return nil, err
+		}
+		if projRel != "" {
+			if err := loadTaskTypesInto(canonicalProj, filepath.Join(projRel, "task-types.yaml"), canonicalProj, reg.TaskTypes); err != nil {
 				return nil, err
 			}
-			if err := loadBotsInto(canonicalProj, filepath.Join(actrlRel, "bots"), canonicalProj, reg); err != nil {
+			if err := loadBotsInto(canonicalProj, filepath.Join(projRel, "bots"), canonicalProj, reg); err != nil {
 				return nil, err
 			}
 		}
@@ -372,6 +373,23 @@ func LoadScopeRegistry(globalRootDir, projectRoot string) (*ScopeRegistry, error
 		}
 	}
 	return reg, nil
+}
+
+func resolveProjectBotConfigRelDir(canonicalProj string) (string, error) {
+	for _, rel := range []string{".hydra", ".actrl"} {
+		info, err := os.Lstat(filepath.Join(canonicalProj, rel))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("symlinked %s directory is not permitted in %q", rel, canonicalProj)
+		}
+		return rel, nil
+	}
+	return "", nil
 }
 
 func loadTaskTypesInto(baseDir, relPath, scopeRoot string, dst map[string]TaskTypeSpec) error {

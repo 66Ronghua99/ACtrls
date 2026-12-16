@@ -15,6 +15,7 @@ artifacts/
 *.db
 *.db-wal
 *.db-shm
+.hydra/
 .actrl/
 config.local.yaml
 

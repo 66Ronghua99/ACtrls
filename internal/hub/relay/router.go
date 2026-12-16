@@ -13,11 +13,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/hub/auth"
-	"github.com/cory/actrls/internal/hub/notify"
-	"github.com/cory/actrls/internal/hub/store"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/hub/auth"
+	"github.com/66Ronghua99/Hydra/internal/hub/notify"
+	"github.com/66Ronghua99/Hydra/internal/hub/store"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
 )
 
@@ -1060,6 +1060,32 @@ func (rt *Router) handleAgentEvent(frame protocol.WireFrame) {
 			body := strings.TrimSpace(ev.Title)
 			if body == "" {
 				body = fmt.Sprintf("Task chain %s (%d tasks)", ev.Status, ev.TaskCount)
+			}
+			if runes := []rune(body); len(runes) > 180 {
+				body = string(runes[:180]) + "..."
+			}
+			clickURL := fmt.Sprintf("%s/#tasks", rt.publicBaseURL)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
+				defer cancel()
+				rt.notifier.Send(ctx, title, body, clickURL)
+			}()
+		}
+	case protocol.EventTaskGroupUpdated:
+		var ev protocol.TaskGroupSummary
+		if json.Unmarshal(frame.Payload, &ev) == nil && ev.Status == "pending_approval" && ev.Notify {
+			machineLabel := strings.TrimSpace(ev.MachineName)
+			if machineLabel == "" {
+				machineLabel = frame.MachineID
+			}
+			title := fmt.Sprintf("[%s · Tasks] Approval Needed", machineLabel)
+			projName := strings.TrimSpace(ev.ProjectName)
+			if projName != "" && projName != "Global" {
+				title = fmt.Sprintf("[%s · %s] Approval Needed", machineLabel, projName)
+			}
+			body := strings.TrimSpace(ev.Title)
+			if body == "" {
+				body = "Task group awaiting approval"
 			}
 			if runes := []rune(body); len(runes) > 180 {
 				body = string(runes[:180]) + "..."

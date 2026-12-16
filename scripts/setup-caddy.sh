@@ -6,7 +6,7 @@ UPSTREAM="${UPSTREAM:-127.0.0.1:8080}"
 CADDYFILE="${CADDYFILE:-/etc/caddy/Caddyfile}"
 
 if [[ -z "${DOMAIN}" ]]; then
-  read -r -p "Enter your ACtrls Hub domain (e.g., hub.example.com): " DOMAIN
+  read -r -p "Enter your Hydra Hub domain (e.g., hub.example.com): " DOMAIN
 fi
 
 if [[ -z "${DOMAIN}" ]] || [[ ! "${DOMAIN}" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
@@ -26,17 +26,17 @@ TMP_FILE="$(mktemp)"
 trap 'rm -f "${TMP_FILE}"' EXIT
 
 if [[ -f "${CADDYFILE}" ]]; then
-  # Idempotently replace only the managed ACTRLS block while keeping existing sites intact.
+  # Idempotently replace managed HYDRA (and any legacy ACTRLS) blocks while keeping existing sites intact.
   awk '
-    /^# BEGIN ACTRLS$/ { skip=1; next }
-    /^# END ACTRLS$/ { skip=0; next }
+    /^# BEGIN (HYDRA|ACTRLS)$/ { skip=1; next }
+    /^# END (HYDRA|ACTRLS)$/ { skip=0; next }
     !skip { print }
   ' "${CADDYFILE}" > "${TMP_FILE}"
   echo "" >> "${TMP_FILE}"
 fi
 
 cat >> "${TMP_FILE}" <<EOF
-# BEGIN ACTRLS
+# BEGIN HYDRA
 ${DOMAIN} {
 	encode gzip zstd
 
@@ -53,7 +53,7 @@ ${DOMAIN} {
 		flush_interval -1
 	}
 }
-# END ACTRLS
+# END HYDRA
 EOF
 
 echo "1. Validating merged Caddyfile..."

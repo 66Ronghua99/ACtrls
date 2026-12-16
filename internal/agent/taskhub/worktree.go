@@ -197,7 +197,7 @@ func (w *WorktreeManager) Provision(
 		return "", "", err
 	}
 
-	branchName := fmt.Sprintf("actrl/%s/%s", sanitizeSlug(botID), sanitizeSlug(taskID))
+	branchName := fmt.Sprintf("hydra/%s/%s", sanitizeSlug(botID), sanitizeSlug(taskID))
 	if err := validateGitRef(branchName); err != nil {
 		return "", "", err
 	}

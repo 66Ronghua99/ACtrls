@@ -1,6 +1,6 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Sparkles, Terminal } from "lucide-react";
-import type { SlashCommand } from "@actrls/protocol";
+import type { SlashCommand } from "@hydra/protocol";
 import { filterSlashCommands } from "../utils/slashCommand.js";
 
 export interface SlashCommandPopoverHandle {
@@ -118,28 +118,28 @@ export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
             onSelect(cmd);
           }}
           className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left text-xs transition ${
-            isActive ? "bg-sky-500/15 text-zinc-100" : "text-zinc-300 hover:bg-white/[0.05]"
+            isActive ? "bg-accent-subtle text-fg" : "text-fg-secondary hover:bg-hover hover:text-fg"
           }`}
         >
           {isSkill ? (
-            <Sparkles className="h-3.5 w-3.5 text-amber-400/85 shrink-0 mt-0.5" />
+            <Sparkles className="h-3.5 w-3.5 text-warning shrink-0 mt-0.5" />
           ) : (
-            <Terminal className="h-3.5 w-3.5 text-sky-400/85 shrink-0 mt-0.5" />
+            <Terminal className="h-3.5 w-3.5 text-info shrink-0 mt-0.5" />
           )}
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="font-mono text-[11.5px] font-medium text-zinc-100 truncate">
+              <span className="font-mono text-[11.5px] font-medium text-fg truncate">
                 {trigger}
                 {cmd.name}
               </span>
               {cmd.input_hint && (
-                <span className="font-mono text-[10px] text-zinc-500 truncate">
+                <span className="font-mono text-[10px] text-fg-muted truncate">
                   {cmd.input_hint}
                 </span>
               )}
             </div>
             {cmd.description && (
-              <div className="text-[11px] text-zinc-400 truncate mt-0.5">{cmd.description}</div>
+              <div className="text-[11px] text-fg-muted truncate mt-0.5">{cmd.description}</div>
             )}
           </div>
         </button>
@@ -154,22 +154,22 @@ export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
         ref={listRef}
         role="listbox"
         aria-label={trigger === "$" ? "Skill suggestions" : "Slash command suggestions"}
-        className="absolute bottom-full left-0 right-0 mb-1.5 z-30 max-h-64 overflow-y-auto rounded-xl border border-white/[0.1] bg-[#111318] shadow-2xl py-1"
+        className="absolute bottom-full left-0 right-0 mb-1.5 z-30 max-h-64 overflow-y-auto rounded-xl border border-line bg-surface shadow-2xl py-1"
       >
-        <div className="flex items-center justify-between px-2.5 py-1 text-[10.5px] text-zinc-500 border-b border-white/[0.05]">
+        <div className="flex items-center justify-between px-2.5 py-1 text-[10.5px] text-fg-muted border-b border-line-subtle">
           <span>{headerLabel}</span>
-          <span className="text-[10px] text-zinc-600">↑↓ · Enter / Tab</span>
+          <span className="text-[10px] text-fg-muted">↑↓ · Enter / Tab</span>
         </div>
 
         {entries.length === 0 && (
-          <div className="px-2.5 py-2 text-[11px] text-zinc-500">
+          <div className="px-2.5 py-2 text-[11px] text-fg-muted">
             No matching {trigger === "$" ? "skills" : "commands"} — press Enter to send as text.
           </div>
         )}
 
         {grouped.commands.length > 0 && (
           <div>
-            <div className="px-2.5 pt-1.5 pb-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
+            <div className="px-2.5 pt-1.5 pb-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-fg-muted">
               Commands
             </div>
             {grouped.commands.map((cmd, idx) => renderRow(cmd, cmdOffset + idx))}
@@ -178,7 +178,7 @@ export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
 
         {grouped.skills.length > 0 && (
           <div>
-            <div className="px-2.5 pt-1.5 pb-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
+            <div className="px-2.5 pt-1.5 pb-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-fg-muted">
               Skills
             </div>
             {grouped.skills.map((cmd, idx) => renderRow(cmd, skillOffset + idx))}

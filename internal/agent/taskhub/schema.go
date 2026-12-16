@@ -1,8 +1,8 @@
 package taskhub
 
-import "github.com/cory/actrls/internal/protocol"
+import "github.com/66Ronghua99/Hydra/internal/protocol"
 
-// BotSchema returns the single Go source of truth describing ACtrls Bot configuration capabilities:
+// BotSchema returns the single Go source of truth describing Hydra Bot configuration capabilities:
 // workspace modes, CLI permission levels, resource lock placeholders, dependency modes, and starter packs.
 func BotSchema() protocol.BotSchemaResponse {
 	return protocol.BotSchemaResponse{
@@ -20,7 +20,7 @@ func BotSchema() protocol.BotSchemaResponse {
 			},
 			{
 				Name:        WorkspaceWorktree,
-				Description: "Isolated managed Git worktree on a new per-task branch (actrl/<bot>/<task>).",
+				Description: "Isolated managed Git worktree on a new per-task branch (hydra/<bot>/<task>).",
 				RequiresGit: true,
 			},
 			{

@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { ContentMessage } from "@actrls/protocol";
+import type { ContentMessage } from "@hydra/protocol";
 import {
   TurnJumpRail,
   extractTurnJumpItems,
@@ -70,7 +70,7 @@ describe("TurnJumpRail", () => {
       })
     );
     expect(railHtml).toContain('aria-label="Turn navigation (4 turns)"');
-    expect(railHtml).toContain("bg-sky-400");
+    expect(railHtml).toContain("bg-accent");
   });
 
   it("samples collapsed ticks cleanly while always retaining first, last, and active turn", () => {

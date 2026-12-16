@@ -16,7 +16,7 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-Build ACtrls multi-platform release artifacts, SHA-256 checksums, and manifest.json
+Build Hydra multi-platform release artifacts, SHA-256 checksums, and manifest.json
 conforming to protocol.UpdateManifest.
 
 Options:
@@ -147,13 +147,13 @@ fi
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
-STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/actrls-release.XXXXXX")"
+STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/hydra-release.XXXXXX")"
 cleanup() {
   rm -rf "${STAGE_ROOT}"
 }
 trap cleanup EXIT
 
-VERSION_PKG="github.com/cory/actrls/internal/version"
+VERSION_PKG="github.com/66Ronghua99/Hydra/internal/version"
 LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${VERSION} -X ${VERSION_PKG}.Channel=${CHANNEL} -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
 
 ARTIFACTS_META="${STAGE_ROOT}/artifacts.tsv"
@@ -187,15 +187,15 @@ for target in "${PLATFORM_LIST[@]}"; do
     CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
       go build -trimpath -ldflags "${LDFLAGS}" -o "${agent_stage}/agent-server" ./cmd/agent-server
     CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
-      go build -trimpath -ldflags "${LDFLAGS}" -o "${agent_stage}/actrl" ./cmd/actrl
+      go build -trimpath -ldflags "${LDFLAGS}" -o "${agent_stage}/hydra" ./cmd/hydra
   )
-  chmod 0755 "${hub_stage}/hub" "${agent_stage}/agent-server" "${agent_stage}/actrl"
+  chmod 0755 "${hub_stage}/hub" "${agent_stage}/agent-server" "${agent_stage}/hydra"
 
-  hub_tar="actrls-hub-${goos}-${goarch}.tar.gz"
-  agent_tar="actrls-agent-${goos}-${goarch}.tar.gz"
+  hub_tar="hydra-hub-${goos}-${goarch}.tar.gz"
+  agent_tar="hydra-agent-${goos}-${goarch}.tar.gz"
 
   COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${hub_tar}" -C "${hub_stage}" hub
-  COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${agent_tar}" -C "${agent_stage}" agent-server actrl
+  COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${agent_tar}" -C "${agent_stage}" agent-server hydra
 
   hub_sha="$(sha256_file "${OUT_DIR}/${hub_tar}")"
   agent_sha="$(sha256_file "${OUT_DIR}/${agent_tar}")"

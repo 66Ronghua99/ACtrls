@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 import { classifyMarkdownHref, MarkdownContent } from "../components/MarkdownContent.js";
 import { buildBreadcrumbs, isPathWithinAnyRoot } from "../components/DirectoryPicker.js";
 import { ProjectDetailView } from "./ProjectDetailView.js";
@@ -33,8 +33,8 @@ const base = (over: Partial<SessionSummary>): SessionSummary => ({
   machine_id: "m1",
   agent_type: "codex",
   project_id: "p1",
-  project_name: "ACtrls",
-  project_path: "/tmp/ACtrls",
+  project_name: "Hydra",
+  project_path: "/tmp/Hydra",
   is_git_repo: true,
   session_id: "s",
   title: "T",
@@ -90,44 +90,44 @@ describe("Inbox & priority sorting", () => {
 
 describe("Markdown link classification (XSS safety)", () => {
   it("classifies file:// and relative project links as file links with line numbers", () => {
-    expect(classifyMarkdownHref("file:///tmp/ACtrls/src/main.ts#L10-L20", "/tmp/ACtrls")).toEqual({
+    expect(classifyMarkdownHref("file:///tmp/Hydra/src/main.ts#L10-L20", "/tmp/Hydra")).toEqual({
       kind: "file",
       link: { path: "src/main.ts", startLine: 10, endLine: 20 },
     });
-    expect(classifyMarkdownHref("README.md:42", "/tmp/ACtrls")).toEqual({
+    expect(classifyMarkdownHref("README.md:42", "/tmp/Hydra")).toEqual({
       kind: "file",
       link: { path: "README.md", startLine: 42, endLine: 42 },
     });
   });
 
   it("allows only http, https, and mailto as external links", () => {
-    expect(classifyMarkdownHref("https://example.com/docs", "/tmp/ACtrls")).toEqual({
+    expect(classifyMarkdownHref("https://example.com/docs", "/tmp/Hydra")).toEqual({
       kind: "external",
       href: "https://example.com/docs",
     });
-    expect(classifyMarkdownHref("http://example.com", "/tmp/ACtrls")).toEqual({
+    expect(classifyMarkdownHref("http://example.com", "/tmp/Hydra")).toEqual({
       kind: "external",
       href: "http://example.com",
     });
-    expect(classifyMarkdownHref("mailto:owner@example.com", "/tmp/ACtrls")).toEqual({
+    expect(classifyMarkdownHref("mailto:owner@example.com", "/tmp/Hydra")).toEqual({
       kind: "external",
       href: "mailto:owner@example.com",
     });
   });
 
   it("treats javascript:, data:, vbscript:, and unknown schemes as inert text", () => {
-    expect(classifyMarkdownHref("javascript:alert(1)", "/tmp/ACtrls")).toEqual({ kind: "inert" });
-    expect(classifyMarkdownHref("JAVASCRIPT:alert(1)", "/tmp/ACtrls")).toEqual({ kind: "inert" });
-    expect(classifyMarkdownHref("data:text/html,<script>alert(1)</script>", "/tmp/ACtrls")).toEqual({
+    expect(classifyMarkdownHref("javascript:alert(1)", "/tmp/Hydra")).toEqual({ kind: "inert" });
+    expect(classifyMarkdownHref("JAVASCRIPT:alert(1)", "/tmp/Hydra")).toEqual({ kind: "inert" });
+    expect(classifyMarkdownHref("data:text/html,<script>alert(1)</script>", "/tmp/Hydra")).toEqual({
       kind: "inert",
     });
-    expect(classifyMarkdownHref("vbscript:msgbox(1)", "/tmp/ACtrls")).toEqual({ kind: "inert" });
-    expect(classifyMarkdownHref("ftp://example.com/file", "/tmp/ACtrls")).toEqual({ kind: "inert" });
+    expect(classifyMarkdownHref("vbscript:msgbox(1)", "/tmp/Hydra")).toEqual({ kind: "inert" });
+    expect(classifyMarkdownHref("ftp://example.com/file", "/tmp/Hydra")).toEqual({ kind: "inert" });
   });
 
   it("renders file:// links as buttons, https/mailto as safe anchors, and javascript:/data: as inert spans", () => {
     const md = [
-      "[code](file:///tmp/ACtrls/src/app.ts#L10-L20)",
+      "[code](file:///tmp/Hydra/src/app.ts#L10-L20)",
       "[docs](https://example.com/docs)",
       "[mail](mailto:owner@example.com)",
       "[bad1](javascript:alert(1))",
@@ -137,7 +137,7 @@ describe("Markdown link classification (XSS safety)", () => {
     const html = renderToStaticMarkup(
       React.createElement(MarkdownContent, {
         markdown: md,
-        projectPath: "/tmp/ACtrls",
+        projectPath: "/tmp/Hydra",
         onOpenFileLink: () => {},
       })
     );
@@ -170,10 +170,10 @@ describe("A2A filtering, project grouping, and time-first sorting", () => {
 
   it("groups projects by machine, counts human error sessions, and sorts recent sessions strictly by recency across all agents", () => {
     const sessions = [
-      base({ project_id: "p1", project_name: "ACtrls", agent_type: "codex", session_id: "c1", last_completed_at: 100 }),
-      base({ project_id: "p1", project_name: "ACtrls", agent_type: "agy", session_id: "a1", status: "error", last_error: "EOF", last_completed_at: 300 }),
-      base({ project_id: "p1", project_name: "ACtrls", agent_type: "kimi-code", session_id: "k1", last_completed_at: 200 }),
-      base({ project_id: "p1", project_name: "ACtrls", agent_type: "codex", session_id: "a2a", status: "error", is_automated: true, last_completed_at: 999 }),
+      base({ project_id: "p1", project_name: "Hydra", agent_type: "codex", session_id: "c1", last_completed_at: 100 }),
+      base({ project_id: "p1", project_name: "Hydra", agent_type: "agy", session_id: "a1", status: "error", last_error: "EOF", last_completed_at: 300 }),
+      base({ project_id: "p1", project_name: "Hydra", agent_type: "kimi-code", session_id: "k1", last_completed_at: 200 }),
+      base({ project_id: "p1", project_name: "Hydra", agent_type: "codex", session_id: "a2a", status: "error", is_automated: true, last_completed_at: 999 }),
       base({ project_id: "p2", project_name: "AutoOnly", agent_type: "codex", session_id: "auto2", is_automated: true, last_completed_at: 900 }),
     ];
     const groups = groupProjectsForMachine(sessions, "m1");
@@ -232,7 +232,7 @@ describe("A2A filtering, project grouping, and time-first sorting", () => {
     expect(formatRelativeTime(1000, 1000 * 1000 + 30_000)).toBe("now");
     expect(formatRelativeTime(1000, 1000 * 1000 + 5 * 60_000)).toBe("5m");
     expect(formatRelativeTime(1000, 1000 * 1000 + 3 * 3600_000)).toBe("3h");
-    expect(shortenPath("/Users/cory/codes/ACtrls")).toBe("~/codes/ACtrls");
+    expect(shortenPath("/Users/cory/codes/Hydra")).toBe("~/codes/Hydra");
   });
 });
 
@@ -337,12 +337,12 @@ describe("30-day active window filtering", () => {
   it("builds directory picker breadcrumbs and checks allowed root boundaries", () => {
     expect(buildBreadcrumbs("")).toEqual([]);
     expect(buildBreadcrumbs("/")).toEqual([{ label: "/", path: "/" }]);
-    expect(buildBreadcrumbs("/Users/cory/codes/ACtrls")).toEqual([
+    expect(buildBreadcrumbs("/Users/cory/codes/Hydra")).toEqual([
       { label: "/", path: "/" },
       { label: "Users", path: "/Users" },
       { label: "cory", path: "/Users/cory" },
       { label: "codes", path: "/Users/cory/codes" },
-      { label: "ACtrls", path: "/Users/cory/codes/ACtrls" },
+      { label: "Hydra", path: "/Users/cory/codes/Hydra" },
     ]);
 
     expect(isPathWithinAnyRoot("/", ["/"])).toBe(true);
@@ -350,7 +350,7 @@ describe("30-day active window filtering", () => {
     expect(isPathWithinAnyRoot("/Users/cory", ["/Users/cory/codes"])).toBe(false);
     expect(isPathWithinAnyRoot("/Users/cory/codes", ["/Users/cory/codes"])).toBe(true);
     expect(isPathWithinAnyRoot("/Users/cory/codes-evil", ["/Users/cory/codes"])).toBe(false);
-    expect(isPathWithinAnyRoot("/Users/cory/codes/ACtrls", ["/Users/cory/codes"])).toBe(true);
+    expect(isPathWithinAnyRoot("/Users/cory/codes/Hydra", ["/Users/cory/codes"])).toBe(true);
   });
 });
 
@@ -363,8 +363,8 @@ describe("Bot session filtering (is_bot)", () => {
     const sessions = [
       base({
         project_id: "p-human",
-        project_name: "ACtrls",
-        project_path: "/Users/cory/codes/ACtrls",
+        project_name: "Hydra",
+        project_path: "/Users/cory/codes/Hydra",
         session_id: "h1",
         last_completed_at: recentTs,
       }),
@@ -408,14 +408,14 @@ describe("Bot session filtering (is_bot)", () => {
     const sessions = [
       base({
         project_id: "p1",
-        project_name: "ACtrls",
+        project_name: "Hydra",
         agent_type: "codex",
         session_id: "human-1",
         last_completed_at: recentTs - 100,
       }),
       base({
         project_id: "p1",
-        project_name: "ACtrls",
+        project_name: "Hydra",
         agent_type: "kimi-code",
         session_id: "nonbot-auto-1",
         is_automated: true,
@@ -423,7 +423,7 @@ describe("Bot session filtering (is_bot)", () => {
       }),
       base({
         project_id: "p1",
-        project_name: "ACtrls",
+        project_name: "Hydra",
         agent_type: "omp",
         session_id: "bot-repo-1",
         is_automated: true,

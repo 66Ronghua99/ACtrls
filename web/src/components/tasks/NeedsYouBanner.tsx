@@ -1,13 +1,12 @@
-import React from "react";
-import { Layers, ShieldAlert } from "lucide-react";
+import React, { useState } from "react";
+import { ChevronDown, ChevronUp, Layers, ShieldAlert } from "lucide-react";
 import {
   ActionApproveTaskGroup,
   type TaskAskItem,
   type TaskGroupSummary,
   type TaskSummary,
-} from "@actrls/protocol";
-import { statusBadgeClass } from "../TaskDetailDrawer.js";
-import { formatContextChips } from "./tasksUtils.js";
+} from "@hydra/protocol";
+import { formatContextChips, statusBadgeClass } from "./tasksUtils.js";
 
 export interface NeedsYouBannerProps {
   asks: TaskAskItem[];
@@ -17,9 +16,22 @@ export interface NeedsYouBannerProps {
   busyAction: boolean;
   onSelectTask: (taskId: string) => void;
   onSignedAction: (action: string, payload: unknown) => void | Promise<void>;
+  compactCollapsible?: boolean;
+  defaultExpanded?: boolean;
 }
 
-export function NeedsYouBanner({
+export function formatNeedsYouBreakdown(pendingGroupCount: number, askCount: number): string {
+  const parts: string[] = [];
+  if (pendingGroupCount > 0) {
+    parts.push(`${pendingGroupCount} ${pendingGroupCount === 1 ? "group" : "groups"}`);
+  }
+  if (askCount > 0) {
+    parts.push(`${askCount} ${askCount === 1 ? "ask" : "asks"}`);
+  }
+  return parts.join(" · ");
+}
+
+function renderNeedsYouBody({
   asks,
   pendingGroups,
   allTasks,
@@ -27,23 +39,9 @@ export function NeedsYouBanner({
   busyAction,
   onSelectTask,
   onSignedAction,
-}: NeedsYouBannerProps) {
-  const totalCount = asks.length + pendingGroups.length;
-  if (totalCount === 0) return null;
-
+}: Omit<NeedsYouBannerProps, "compactCollapsible" | "defaultExpanded">) {
   return (
-    <div
-      data-testid="needs-you-banner"
-      className="rounded-xl border border-amber-500/35 bg-amber-950/20 p-3 space-y-2.5"
-    >
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
-          <ShieldAlert className="h-4 w-4 text-amber-400" />
-          <span>Needs You ({totalCount})</span>
-        </div>
-        <span className="text-[11px] text-amber-300/70">Ed25519 Owner decision required</span>
-      </div>
-
+    <>
       {pendingGroups.length > 0 && (
         <div className="space-y-2">
           {pendingGroups.map((group) => {
@@ -59,32 +57,32 @@ export function NeedsYouBanner({
               <div
                 key={group.id}
                 data-testid={`pending-group-${group.id}`}
-                className="rounded-lg border border-amber-500/30 bg-[#0D0F14]/90 p-3 space-y-2.5"
+                className="rounded-lg border border-warning-line bg-surface p-3 space-y-2.5"
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                      <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                      <span className="inline-flex items-center gap-1 rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 font-mono text-[10px] text-warning">
                         <Layers className="h-3 w-3" />
                         pending_approval
                       </span>
                       {group.project_name && (
-                        <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-300">
+                        <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
                           {group.project_name}
                         </span>
                       )}
-                      <span className="text-xs font-semibold text-zinc-100">{group.title}</span>
-                      <span className="font-mono text-[10.5px] text-zinc-500">{group.id}</span>
+                      <span className="text-xs font-semibold text-fg">{group.title}</span>
+                      <span className="font-mono text-[10.5px] text-fg-muted">{group.id}</span>
                     </div>
                     {group.description && (
-                      <p className="text-xs text-zinc-300">{group.description}</p>
+                      <p className="text-xs text-fg-secondary">{group.description}</p>
                     )}
                     {(chips.length > 0 || botLimitsEntries.length > 0) && (
                       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                         {chips.map((c) => (
                           <span
                             key={c.key}
-                            className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] text-sky-200"
+                            className="rounded border border-line bg-surface-subtle px-1.5 py-0.5 font-mono text-[10.5px] text-info"
                           >
                             {c.key}: {c.value}
                           </span>
@@ -92,7 +90,7 @@ export function NeedsYouBanner({
                         {botLimitsEntries.map(([botId, limit]) => (
                           <span
                             key={botId}
-                            className="rounded border border-indigo-500/25 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-200"
+                            className="rounded border border-accent-line bg-accent-subtle px-1.5 py-0.5 font-mono text-[10.5px] text-accent-text"
                           >
                             limit {botId}={limit}
                           </span>
@@ -111,7 +109,7 @@ export function NeedsYouBanner({
                           decision: "approve",
                         })
                       }
-                      className="h-7 rounded-md bg-emerald-600 hover:bg-emerald-500 px-3 text-xs font-medium text-white disabled:opacity-50"
+                      className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
                     >
                       Approve Group
                     </button>
@@ -124,7 +122,7 @@ export function NeedsYouBanner({
                           decision: "cancel",
                         })
                       }
-                      className="h-7 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 text-xs text-rose-200 disabled:opacity-50"
+                      className="h-7 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2.5 text-xs text-danger disabled:opacity-50"
                     >
                       Cancel
                     </button>
@@ -132,12 +130,12 @@ export function NeedsYouBanner({
                 </div>
 
                 {/* Full preview of staged member tasks & dependencies */}
-                <div className="rounded-lg border border-white/[0.06] bg-[#0A0C10] p-2 space-y-1">
-                  <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                <div className="rounded-lg border border-line-subtle bg-surface-subtle p-2 space-y-1">
+                  <div className="text-[10px] font-medium uppercase tracking-wider text-fg-muted">
                     Staged Tasks ({memberTasks.length || group.counts.total})
                   </div>
                   {memberTasks.length === 0 ? (
-                    <div className="text-[11px] text-zinc-400">
+                    <div className="text-[11px] text-fg-muted">
                       {group.counts.total} task{group.counts.total === 1 ? "" : "s"} in this group.
                     </div>
                   ) : (
@@ -147,18 +145,18 @@ export function NeedsYouBanner({
                           key={mt.id}
                           type="button"
                           onClick={() => onSelectTask(mt.id)}
-                          className="w-full flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.05] bg-[#12151E] hover:bg-white/[0.04] px-2.5 py-1.5 text-left transition"
+                          className="w-full flex flex-wrap items-center justify-between gap-2 rounded-md border border-line-subtle bg-surface hover:bg-hover px-2.5 py-1.5 text-left transition"
                         >
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-mono text-[10px] text-zinc-500">{mt.id}</span>
-                              <span className="rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                              <span className="font-mono text-[10px] text-fg-muted">{mt.id}</span>
+                              <span className="rounded bg-accent-subtle px-1.5 py-0.5 font-mono text-[10px] text-accent-text">
                                 {mt.type}
                               </span>
-                              <span className="text-xs text-zinc-100 truncate">{mt.title}</span>
+                              <span className="text-xs text-fg truncate">{mt.title}</span>
                             </div>
                             {mt.depends_on && mt.depends_on.length > 0 && (
-                              <div className="text-[10.5px] text-violet-300/90 font-mono">
+                              <div className="text-[10.5px] text-accent-text font-mono">
                                 depends on:{" "}
                                 {mt.depends_on
                                   .map((depId) => {
@@ -195,25 +193,25 @@ export function NeedsYouBanner({
             return (
               <div
                 key={ask.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/20 bg-[#0D0F14]/80 px-3 py-2"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-line bg-surface px-3 py-2"
               >
                 <button
                   type="button"
                   onClick={() => onSelectTask(ask.task_id)}
                   className="min-w-0 flex-1 text-left"
                 >
-                  <div className="flex items-center gap-1.5 text-[11px] text-amber-300">
+                  <div className="flex items-center gap-1.5 text-[11px] text-warning">
                     <span className="font-mono">{ask.kind}</span>
                     {t?.project_name && (
-                      <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-300">
+                      <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
                         {t.project_name}
                       </span>
                     )}
-                    <span className="text-zinc-200 font-medium truncate">
+                    <span className="text-fg font-medium truncate">
                       {t?.title || ask.task_id}
                     </span>
                   </div>
-                  <p className="text-xs text-zinc-300 truncate mt-0.5">{ask.prompt}</p>
+                  <p className="text-xs text-fg-secondary truncate mt-0.5">{ask.prompt}</p>
                 </button>
                 <div className="flex items-center gap-1.5 shrink-0">
                   {ask.kind === "gate_exhausted" ? (
@@ -226,7 +224,7 @@ export function NeedsYouBanner({
                           decision: "retry",
                         })
                       }
-                      className="h-6 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 text-[11px] font-medium text-white disabled:opacity-50"
+                      className="h-6 rounded-md bg-success-solid hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-fg disabled:opacity-50"
                     >
                       Retry
                     </button>
@@ -240,7 +238,7 @@ export function NeedsYouBanner({
                           decision: ask.kind === "human_finish" ? "acknowledge" : "approve",
                         })
                       }
-                      className="h-6 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 text-[11px] font-medium text-white disabled:opacity-50"
+                      className="h-6 rounded-md bg-success-solid hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-fg disabled:opacity-50"
                     >
                       {ask.kind === "human_finish" ? "Acknowledge" : "Approve"}
                     </button>
@@ -255,7 +253,7 @@ export function NeedsYouBanner({
                           decision: "reject",
                         })
                       }
-                      className="h-6 rounded-md border border-amber-500/30 bg-amber-500/15 hover:bg-amber-500/25 px-2 text-[11px] text-amber-200 disabled:opacity-50"
+                      className="h-6 rounded-md border border-warning-line bg-warning-subtle hover:opacity-90 px-2 text-[11px] text-warning disabled:opacity-50"
                     >
                       Reject
                     </button>
@@ -269,7 +267,7 @@ export function NeedsYouBanner({
                         decision: "cancel",
                       })
                     }
-                    className="h-6 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2 text-[11px] text-rose-200 disabled:opacity-50"
+                    className="h-6 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[11px] text-danger disabled:opacity-50"
                   >
                     Cancel
                   </button>
@@ -279,6 +277,173 @@ export function NeedsYouBanner({
           })}
         </div>
       )}
+    </>
+  );
+}
+
+export interface CompactNeedsYouBannerViewProps
+  extends Omit<NeedsYouBannerProps, "compactCollapsible" | "defaultExpanded"> {
+  expanded: boolean;
+  onToggleExpanded: () => void;
+}
+
+export function CompactNeedsYouBannerView({
+  asks,
+  pendingGroups,
+  allTasks,
+  taskById,
+  busyAction,
+  onSelectTask,
+  onSignedAction,
+  expanded,
+  onToggleExpanded,
+}: CompactNeedsYouBannerViewProps) {
+  const totalCount = asks.length + pendingGroups.length;
+  if (totalCount === 0) return null;
+
+  const breakdown = formatNeedsYouBreakdown(pendingGroups.length, asks.length);
+
+  if (!expanded) {
+    return (
+      <div
+        data-testid="needs-you-banner"
+        data-compact="true"
+        data-expanded="false"
+        className="shrink-0 rounded-xl border border-warning-line bg-warning-subtle px-3 py-2 flex items-center justify-between gap-2"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
+          <span className="text-xs font-semibold text-warning shrink-0">
+            Needs You ({totalCount})
+          </span>
+          {breakdown && (
+            <span className="text-[11px] text-warning/80 truncate">{breakdown}</span>
+          )}
+        </div>
+        <button
+          type="button"
+          data-testid="needs-you-toggle-btn"
+          aria-expanded={false}
+          onClick={onToggleExpanded}
+          className="h-6 inline-flex items-center gap-1 rounded-md border border-warning-line bg-surface hover:bg-hover px-2.5 text-[11px] font-medium text-warning shrink-0 transition"
+        >
+          <span>Expand</span>
+          <ChevronDown className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="needs-you-banner"
+      data-compact="true"
+      data-expanded="true"
+      className="shrink-0 rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2.5 max-h-72 overflow-y-auto"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0 text-xs font-semibold text-warning">
+          <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
+          <span className="shrink-0">Needs You ({totalCount})</span>
+          {breakdown && (
+            <span className="text-[11px] font-normal text-warning/80 truncate">{breakdown}</span>
+          )}
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <span className="hidden sm:inline text-[11px] text-warning/80">
+            Ed25519 Owner decision required
+          </span>
+          <button
+            type="button"
+            data-testid="needs-you-toggle-btn"
+            aria-expanded={true}
+            onClick={onToggleExpanded}
+            className="h-6 inline-flex items-center gap-1 rounded-md border border-warning-line bg-surface hover:bg-hover px-2.5 text-[11px] font-medium text-warning transition"
+          >
+            <span>Collapse</span>
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {renderNeedsYouBody({
+        asks,
+        pendingGroups,
+        allTasks,
+        taskById,
+        busyAction,
+        onSelectTask,
+        onSignedAction,
+      })}
+    </div>
+  );
+}
+
+function CompactNeedsYouBanner({
+  defaultExpanded = false,
+  ...rest
+}: Omit<NeedsYouBannerProps, "compactCollapsible">) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  return (
+    <CompactNeedsYouBannerView
+      {...rest}
+      expanded={expanded}
+      onToggleExpanded={() => setExpanded((v) => !v)}
+    />
+  );
+}
+
+export function NeedsYouBanner({
+  asks,
+  pendingGroups,
+  allTasks,
+  taskById,
+  busyAction,
+  onSelectTask,
+  onSignedAction,
+  compactCollapsible = false,
+  defaultExpanded = false,
+}: NeedsYouBannerProps) {
+  const totalCount = asks.length + pendingGroups.length;
+  if (totalCount === 0) return null;
+
+  if (compactCollapsible) {
+    return (
+      <CompactNeedsYouBanner
+        asks={asks}
+        pendingGroups={pendingGroups}
+        allTasks={allTasks}
+        taskById={taskById}
+        busyAction={busyAction}
+        onSelectTask={onSelectTask}
+        onSignedAction={onSignedAction}
+        defaultExpanded={defaultExpanded}
+      />
+    );
+  }
+
+  return (
+    <div
+      data-testid="needs-you-banner"
+      className="rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2.5"
+    >
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2 text-xs font-semibold text-warning">
+          <ShieldAlert className="h-4 w-4 text-warning" />
+          <span>Needs You ({totalCount})</span>
+        </div>
+        <span className="text-[11px] text-warning/80">Ed25519 Owner decision required</span>
+      </div>
+
+      {renderNeedsYouBody({
+        asks,
+        pendingGroups,
+        allTasks,
+        taskById,
+        busyAction,
+        onSelectTask,
+        onSignedAction,
+      })}
     </div>
   );
 }

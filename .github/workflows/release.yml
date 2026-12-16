@@ -209,6 +209,6 @@ jobs:
             dist/release/*.tar.gz \
             dist/release/checksums.txt \
             dist/release/manifest.json \
-            --title "ACtrls ${TAG}" \
+            --title "Hydra ${TAG}" \
             --notes-file "${NOTES_FILE}" \
             --verify-tag

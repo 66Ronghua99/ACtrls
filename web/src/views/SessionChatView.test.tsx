@@ -2,11 +2,11 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type {
-  ACtrlsClient,
+  HydraClient,
   QueuedPromptView,
   SessionSummary,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { OptimisticUserMessageBubble, SessionChatView } from "./SessionChatView.js";
 import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
 import { QueuedPromptsDock } from "../components/QueuedPromptsDock.js";
@@ -14,7 +14,7 @@ import { QueuedPromptsDock } from "../components/QueuedPromptsDock.js";
 const mockClient = {
   rpc: async () => ({ type: "rpc_response", payload: {} }),
   subscribeEvent: () => () => {},
-} as unknown as ACtrlsClient;
+} as unknown as HydraClient;
 
 const mockVault = {
   isUnlocked: () => true,
@@ -27,8 +27,8 @@ function makeSession(overrides: Partial<SessionSummary>): SessionSummary {
     machine_id: "m-1",
     agent_type: "agy",
     project_id: "p-1",
-    project_name: "ACtrls",
-    project_path: "/tmp/ACtrls",
+    project_name: "Hydra",
+    project_path: "/tmp/Hydra",
     is_git_repo: true,
     session_id: "sess-1",
     title: "Fix network stall",
@@ -90,7 +90,7 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
     expect(busyBannerHtml).toContain("Dismissing...");
   });
 
-  it("renders amber silence-stall warning at >=60s and escalates to rose critical at >=180s with Stop action", () => {
+  it("renders warning silence-stall banner at >=60s and escalates to danger critical at >=180s with Stop action", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-01-01T00:10:00.000Z"));
     try {
@@ -115,7 +115,7 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
       );
       expect(warnHtml).toContain('data-testid="session-stall-banner"');
       expect(warnHtml).toContain("No activity for 1m 15s");
-      expect(warnHtml).toContain("border-amber-500/35");
+      expect(warnHtml).toContain("border-warning-line");
       expect(warnHtml).toContain("Stop");
 
       const criticalHtml = renderToStaticMarkup(
@@ -137,14 +137,14 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
       );
       expect(criticalHtml).toContain('data-testid="session-stall-banner"');
       expect(criticalHtml).toContain("No activity for 3m 20s");
-      expect(criticalHtml).toContain("border-rose-500/40");
+      expect(criticalHtml).toContain("border-danger-line");
       expect(criticalHtml).toContain("Stop");
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("renders amber retrying warning bar with Stop button when liveActivity phase is retrying", () => {
+  it("renders warning retrying bar with Stop button when liveActivity phase is retrying", () => {
     const html = renderToStaticMarkup(
       <SessionAlertBanners
         showTerminalError={false}
@@ -164,7 +164,7 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
     );
     expect(html).toContain('data-testid="session-retrying-banner"');
     expect(html).toContain("Retrying (attempt 3/8): unexpected EOF");
-    expect(html).toContain("border-amber-500/35");
+    expect(html).toContain("border-warning-line");
     expect(html).toContain("Stop");
   });
 
@@ -270,7 +270,7 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
           timestamp: Math.floor(Date.now() / 1000),
           baseUserCount: 1,
         }}
-        projectPath="/tmp/ACtrls"
+        projectPath="/tmp/Hydra"
         isNativeControl={true}
         isCopied={false}
         onCopy={() => {}}
@@ -298,7 +298,7 @@ describe("SessionChatView error, retrying, and stall alerts", () => {
           timestamp: Math.floor(Date.now() / 1000),
           baseUserCount: 0,
         }}
-        projectPath="/tmp/ACtrls"
+        projectPath="/tmp/Hydra"
         isNativeControl={false}
         isCopied={true}
         onCopy={() => {}}
@@ -391,7 +391,8 @@ describe("QueuedPromptsDock and SessionChatView busy composer UX", () => {
       />
     );
     expect(html).toContain('data-testid="queued-prompts-paused-banner"');
-    expect(html).toContain("border-amber-500/35");
+    expect(html).toContain("border-warning-line");
+    expect(html).toContain("bg-warning-subtle");
     expect(html).toContain("Queue paused: Previous turn stopped");
     expect(html).toContain(">Send now<");
     expect(html).not.toContain(">Insert<");

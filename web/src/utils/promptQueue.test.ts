@@ -8,7 +8,7 @@ import {
   type SessionLiveState,
   type SessionQueueUpdatedEvent,
   type SessionSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import {
   EMPTY_PROMPT_QUEUE_STATE,
   applyQueueActionResponse,
