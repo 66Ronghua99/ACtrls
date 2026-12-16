@@ -2,7 +2,7 @@ import type {
   PromptAttachment,
   PromptImageAttachment,
   PromptProjectFileAttachment,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 
 export const ALLOWED_IMAGE_MIMES = [
   "image/png",

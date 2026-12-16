@@ -11,8 +11,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 )
 
 func newTestGuard(t *testing.T, allowedRoots []string) *guard.Guard {

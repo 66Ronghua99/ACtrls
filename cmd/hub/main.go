@@ -18,15 +18,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/hub/auth"
-	"github.com/cory/actrls/internal/hub/notify"
-	"github.com/cory/actrls/internal/hub/relay"
-	"github.com/cory/actrls/internal/hub/store"
-	hubupdater "github.com/cory/actrls/internal/hub/updater"
-	"github.com/cory/actrls/internal/hub/webui"
-	"github.com/cory/actrls/internal/updater"
-	"github.com/cory/actrls/internal/version"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/hub/auth"
+	"github.com/66Ronghua99/Hydra/internal/hub/notify"
+	"github.com/66Ronghua99/Hydra/internal/hub/relay"
+	"github.com/66Ronghua99/Hydra/internal/hub/store"
+	hubupdater "github.com/66Ronghua99/Hydra/internal/hub/updater"
+	"github.com/66Ronghua99/Hydra/internal/hub/webui"
+	"github.com/66Ronghua99/Hydra/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 const alertNotifyTimeout = 15 * time.Second
@@ -50,22 +50,22 @@ func main() {
 func runInit(args []string) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	dbPath := fs.String("db", "hub.db", "SQLite database path")
-	password := fs.String("password", "", "Owner login password (>= 8 chars; falls back to ACTRLS_PASSWORD)")
-	vaultPass := fs.String("vault-passphrase", "", "Owner vault passphrase for signing key derivation (>= 8 chars; falls back to ACTRLS_VAULT_PASSPHRASE)")
+	password := fs.String("password", "", "Owner login password (>= 8 chars; falls back to HYDRA_PASSWORD / ACTRLS_PASSWORD)")
+	vaultPass := fs.String("vault-passphrase", "", "Owner vault passphrase for signing key derivation (>= 8 chars; falls back to HYDRA_VAULT_PASSPHRASE / ACTRLS_VAULT_PASSPHRASE)")
 	if err := fs.Parse(args); err != nil {
 		log.Fatalf("parse flags: %v", err)
 	}
 
 	pwVal := *password
 	if pwVal == "" {
-		pwVal = os.Getenv("ACTRLS_PASSWORD")
+		pwVal = getenvRawFallback(os.Getenv, "HYDRA_PASSWORD", "ACTRLS_PASSWORD")
 	}
 	vaultVal := *vaultPass
 	if vaultVal == "" {
-		vaultVal = os.Getenv("ACTRLS_VAULT_PASSPHRASE")
+		vaultVal = getenvRawFallback(os.Getenv, "HYDRA_VAULT_PASSPHRASE", "ACTRLS_VAULT_PASSPHRASE")
 	}
 	if len(pwVal) < 8 || len(vaultVal) < 8 {
-		log.Fatalf("--password (or ACTRLS_PASSWORD) and --vault-passphrase (or ACTRLS_VAULT_PASSPHRASE) must both be at least 8 characters")
+		log.Fatalf("--password (or HYDRA_PASSWORD) and --vault-passphrase (or HYDRA_VAULT_PASSPHRASE) must both be at least 8 characters")
 	}
 
 	st, err := store.Open(*dbPath)
@@ -121,7 +121,7 @@ func runInit(args []string) {
 		log.Fatalf("init owner: %v", err)
 	}
 
-	fmt.Println("ACtrls Hub initialized successfully.")
+	fmt.Println("Hydra Hub initialized successfully.")
 	fmt.Printf("TOTP Secret (add to authenticator app): %s\n", totpSecret)
 	fmt.Printf("Owner Public Key Fingerprint: %s\n", crypto.PublicKeyFingerprint(ownerPub))
 	fmt.Printf("Vault Salt (base64): %s\n", base64.StdEncoding.EncodeToString(vaultSalt))
@@ -140,9 +140,9 @@ func runServe(args []string) {
 	tlsCert := fs.String("tls-cert", "", "Optional TLS certificate PEM path (for direct HTTPS)")
 	tlsKey := fs.String("tls-key", "", "Optional TLS private key PEM path")
 	updateRepo := fs.String("update-repo", updater.DefaultRepo, "GitHub owner/repo for release and dev self-updates")
-	updateMode := fs.String("update-mode", "", "Update network acceleration mode (direct|proxy|mirror; falls back to ACTRLS_HUB_UPDATE_MODE)")
-	updateProxy := fs.String("update-proxy", "", "Update HTTP/HTTPS/SOCKS5 proxy URL (falls back to ACTRLS_HUB_UPDATE_PROXY)")
-	updateMirror := fs.String("update-mirror", "", "Update HTTPS mirror base URL (falls back to ACTRLS_HUB_UPDATE_MIRROR)")
+	updateMode := fs.String("update-mode", "", "Update network acceleration mode (direct|proxy|mirror; falls back to HYDRA_HUB_UPDATE_MODE)")
+	updateProxy := fs.String("update-proxy", "", "Update HTTP/HTTPS/SOCKS5 proxy URL (falls back to HYDRA_HUB_UPDATE_PROXY)")
+	updateMirror := fs.String("update-mirror", "", "Update HTTPS mirror base URL (falls back to HYDRA_HUB_UPDATE_MIRROR)")
 	hubServiceLabel := fs.String("hub-service-label", updater.DefaultHubLabel, "macOS launchd service label for Hub self-updates")
 	hubServiceName := fs.String("hub-service-name", updater.DefaultHubService, "Linux systemd unit name for Hub self-updates")
 	hubSystemdSystem := fs.Bool("hub-systemd-system", false, "Use system-wide systemd unit instead of user unit for Hub self-updates")
@@ -251,7 +251,7 @@ func runServe(args []string) {
 		}
 	}()
 
-	log.Printf("ACtrls Hub listening on %s", *addr)
+	log.Printf("Hydra Hub listening on %s", *addr)
 	var serveErr error
 	if *tlsCert != "" && *tlsKey != "" {
 		serveErr = srv.ListenAndServeTLS(*tlsCert, *tlsKey)
@@ -325,9 +325,9 @@ func resolveInitialNetworkConfig(
 	fMode := strings.TrimSpace(flagMode)
 	fProxy := strings.TrimSpace(flagProxy)
 	fMirror := strings.TrimSpace(flagMirror)
-	eMode := strings.TrimSpace(getenv("ACTRLS_HUB_UPDATE_MODE"))
-	eProxy := strings.TrimSpace(getenv("ACTRLS_HUB_UPDATE_PROXY"))
-	eMirror := strings.TrimSpace(getenv("ACTRLS_HUB_UPDATE_MIRROR"))
+	eMode := getenvTrimFallback(getenv, "HYDRA_HUB_UPDATE_MODE", "ACTRLS_HUB_UPDATE_MODE")
+	eProxy := getenvTrimFallback(getenv, "HYDRA_HUB_UPDATE_PROXY", "ACTRLS_HUB_UPDATE_PROXY")
+	eMirror := getenvTrimFallback(getenv, "HYDRA_HUB_UPDATE_MIRROR", "ACTRLS_HUB_UPDATE_MIRROR")
 
 	hasFlag := fMode != "" || fProxy != "" || fMirror != ""
 	hasEnv := eMode != "" || eProxy != "" || eMirror != ""
@@ -380,4 +380,18 @@ func resolveInitialNetworkConfig(
 		return updater.NetworkConfig{}, "", 0, fmt.Errorf("source=%s: %w", source, err)
 	}
 	return updater.NormalizeNetworkConfig(cfg), source, 0, nil
+}
+
+func getenvRawFallback(getenv func(string) string, primary, legacy string) string {
+	if v := getenv(primary); v != "" {
+		return v
+	}
+	return getenv(legacy)
+}
+
+func getenvTrimFallback(getenv func(string) string, primary, legacy string) string {
+	if v := strings.TrimSpace(getenv(primary)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(getenv(legacy))
 }

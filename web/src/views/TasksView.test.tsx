@@ -7,7 +7,7 @@ import {
   ActionCancelTaskGroup,
   ActionUpdateTaskGroup,
   EventTaskGroupUpdated,
-  type ACtrlsClient,
+  type HydraClient,
   type BotGroupSummary,
   type BotSummary,
   type MachineInfo,
@@ -16,20 +16,33 @@ import {
   type TaskGroupSummary,
   type TaskSummary,
   type VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { TasksView } from "./TasksView.js";
 import {
+  botTrustBadgeClass,
   computeNeedsYouCount,
   dispatchSignedTaskAction,
+  filterVisibleTaskScopes,
   formatDuration,
+  formatTaskGroupContext,
   hasNonTerminalGroupTasks,
   shouldRefreshTasksOnEvent,
+  statusBadgeClass as utilsStatusBadgeClass,
+  summarizeBotsHealth,
   TASK_STATUS_FILTER_OPTIONS,
+  taskGroupStatusBadgeClass,
+  waitingReasonBadgeClass,
 } from "../components/tasks/tasksUtils.js";
 import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
 import { TaskGroupCard, TaskGroupsAndStandaloneSection } from "../components/tasks/TaskGroupSection.js";
-import { TaskList, TaskRow } from "../components/tasks/TaskList.js";
-import { BotCard, BotGroupCard, ColdStartCard } from "../components/tasks/BotRegistryPanels.js";
+import { TaskChainRow, TaskList, TaskRow } from "../components/tasks/TaskList.js";
+import {
+  BotCard,
+  BotCardView,
+  BotGroupCard,
+  ColdStartCard,
+  GlobalBotsSection,
+} from "../components/tasks/BotRegistryPanels.js";
 import {
   canResumeTask,
   deriveBotSessionStatus,
@@ -44,11 +57,11 @@ import {
   NewTaskModal,
 } from "../components/NewTaskModal.js";
 
-function mockClient(): ACtrlsClient {
+function mockClient(): HydraClient {
   return {
     rpc: vi.fn(async () => ({ type: "rpc_response", payload: {} })),
     subscribeEvent: vi.fn(() => () => {}),
-  } as unknown as ACtrlsClient;
+  } as unknown as HydraClient;
 }
 
 function mockVault(): VaultKeyManager {
@@ -90,6 +103,11 @@ describe("TasksView standalone tab SSR smoke", () => {
     );
     expect(html).toContain("Task Hub &amp; Bots");
     expect(html).toContain("Global");
+    expect(html).toContain("Tasks Across Projects");
+    expect(html).toContain('data-testid="global-bots-section"');
+    expect(html.indexOf("Tasks Across Projects")).toBeLessThan(
+      html.indexOf('data-testid="global-bots-section"')
+    );
     expect(html).toContain("Initialize Bots");
     expect(html).toContain("dev-pr-flow");
     expect(html).toContain("feature-branch-flow");
@@ -168,8 +186,48 @@ describe("canResumeTask & queued statusBadgeClass", () => {
     expect(canResumeTask("needs_you", "pr.merge", withSession)).toBe(true);
   });
 
-  it("styles ready queued tasks distinctly", () => {
-    expect(statusBadgeClass("ready")).toContain("indigo");
+  it("styles ready queued tasks and status/trust badges using semantic theme tokens", () => {
+    expect(statusBadgeClass("ready")).toBe("bg-accent-subtle text-accent-text border-accent-line");
+    expect(utilsStatusBadgeClass("queued")).toBe(
+      "bg-accent-subtle text-accent-text border-accent-line"
+    );
+    expect(utilsStatusBadgeClass("running")).toBe("bg-info-subtle text-info border-info-line");
+    expect(utilsStatusBadgeClass("completed")).toBe(
+      "bg-success-subtle text-success border-success-line"
+    );
+    expect(utilsStatusBadgeClass("failed")).toBe(
+      "bg-danger-subtle text-danger border-danger-line"
+    );
+    expect(utilsStatusBadgeClass("waiting_human")).toBe(
+      "bg-warning-subtle text-warning border-warning-line"
+    );
+    expect(utilsStatusBadgeClass("pending_approval")).toBe(
+      "bg-warning-subtle text-warning border-warning-line"
+    );
+    expect(utilsStatusBadgeClass("cancelled")).toBe("bg-elevated text-fg-muted border-line");
+
+    expect(taskGroupStatusBadgeClass("active")).toBe(
+      "bg-success-subtle text-success border-success-line"
+    );
+    expect(taskGroupStatusBadgeClass("pending_approval")).toBe(
+      "bg-warning-subtle text-warning border-warning-line"
+    );
+    expect(waitingReasonBadgeClass("lock")).toBe(
+      "bg-warning-subtle text-warning border-warning-line"
+    );
+    expect(waitingReasonBadgeClass("deps")).toBe(
+      "bg-accent-subtle text-accent-text border-accent-line"
+    );
+    expect(waitingReasonBadgeClass("group")).toBe("bg-info-subtle text-info border-info-line");
+
+    expect(botTrustBadgeClass("trusted", true)).toContain("bg-success-subtle");
+    expect(botTrustBadgeClass("trusted", false)).toContain("bg-elevated");
+    expect(botTrustBadgeClass("untrusted")).toBe(
+      "border-warning-line bg-warning-subtle text-warning"
+    );
+    expect(botTrustBadgeClass("modified")).toBe(
+      "border-warning-line bg-warning-subtle text-warning"
+    );
   });
 });
 
@@ -220,8 +278,8 @@ function makeTask(overrides: Partial<TaskSummary>): TaskSummary {
     hop_count: 0,
     type: "dev.code",
     title: "Implement feature",
-    project_root: "/repo/actrls",
-    project_name: "ACtrls",
+    project_root: "/repo/hydra",
+    project_name: "Hydra",
     status: "ready",
     created_by: "owner",
     created_at: 1796220000,
@@ -233,8 +291,8 @@ function makeTask(overrides: Partial<TaskSummary>): TaskSummary {
 function makeGroup(overrides: Partial<TaskGroupSummary>): TaskGroupSummary {
   return {
     id: "tg-1",
-    project_root: "/repo/actrls",
-    project_name: "ACtrls",
+    project_root: "/repo/hydra",
+    project_name: "Hydra",
     title: "Feature Branch Rollout",
     description: "Parallel feature work with serial branch merge",
     status: "active",
@@ -287,7 +345,7 @@ describe("Task Groups: Pending approval in Needs You & 1-click Ed25519 actions",
     const client = {
       rpc: vi.fn(async () => ({ type: "rpc_response", payload: {} })),
       subscribeEvent: vi.fn(() => () => {}),
-    } as unknown as ACtrlsClient;
+    } as unknown as HydraClient;
     const vault = {
       isUnlocked: vi.fn(() => true),
       signWriteEnvelope: vi.fn(async () => signedEnv),
@@ -443,7 +501,7 @@ describe("Task Groups: Active collapsible card, Pause/Resume/Cancel/Archive, and
     const client = {
       rpc: vi.fn(async () => ({ type: "rpc_response", payload: {} })),
       subscribeEvent: vi.fn(() => () => {}),
-    } as unknown as ACtrlsClient;
+    } as unknown as HydraClient;
     const vault = {
       isUnlocked: vi.fn(() => true),
       signWriteEnvelope: vi.fn(async () => signedEnv),
@@ -482,14 +540,17 @@ describe("Task Groups: Active collapsible card, Pause/Resume/Cancel/Archive, and
 
     expect(html).toContain('data-testid="task-group-card-tg-active-1"');
     expect(html).toContain("Parallel Auth Refactor");
-    expect(html).toContain("base_branch: dev");
-    expect(html).toContain("target_branch: feat/auth");
-    expect(html).toContain("2/4 completed");
-    expect(html).toContain("1 running");
-    expect(html).toContain("1 needs you");
+    expect(html).toContain('title="Parallel Auth Refactor (tg-active-1)"');
+    expect(html).toContain("feat/auth → dev");
+    expect(html).not.toContain("base_branch: dev");
+    expect(html).not.toContain("target_branch: feat/auth");
+    expect(html).toContain("2/4");
+    expect(html).toContain("1 run");
+    expect(html).toContain("1 ask");
     expect(html).toContain("Refactor token verifier");
     expect(html).toContain("Pause");
-    expect(html).toContain("Cancel Group");
+    expect(html).toContain("Cancel");
+    expect(html).not.toContain("Cancel Group");
     expect(html).toContain("Archive");
     expect(html).toContain('data-testid="standalone-tasks-section"');
     expect(html).toContain("Standalone Tasks (1)");
@@ -508,10 +569,10 @@ describe("Task Groups: Active collapsible card, Pause/Resume/Cancel/Archive, and
       />
     );
     expect(collapsedHtml).toContain('aria-expanded="false"');
-    expect(collapsedHtml).toContain("2/4 completed");
+    expect(collapsedHtml).toContain("2/4");
     expect(collapsedHtml).not.toContain("Refactor token verifier");
 
-    // Verify Pause, Cancel Group confirmation, and Archive guard/dispatch.
+    // Verify Pause, Cancel confirmation, and Archive guard/dispatch.
     expect(hasNonTerminalGroupTasks(activeGroup.counts)).toBe(true);
     const onConfirmCancelChange = vi.fn();
     const cardTree = TaskGroupCard({
@@ -536,8 +597,8 @@ describe("Task Groups: Active collapsible card, Pause/Resume/Cancel/Archive, and
     const activeArchiveBtn = findButtonsByText(cardTree, "Archive")[0]!;
     expect(activeArchiveBtn.props.disabled).toBe(true);
 
-    // First click on Cancel Group requests confirmation instead of cancelling immediately.
-    await findButtonsByText(cardTree, "Cancel Group")[0]!.props.onClick?.();
+    // First click on Cancel requests confirmation instead of cancelling immediately.
+    await findButtonsByText(cardTree, "Cancel")[0]!.props.onClick?.();
     expect(onConfirmCancelChange).toHaveBeenCalledWith(true);
     expect(vault.signWriteEnvelope).not.toHaveBeenCalledWith(
       "m-1",
@@ -567,9 +628,25 @@ describe("Task Groups: Active collapsible card, Pause/Resume/Cancel/Archive, and
     const terminalGroup = makeGroup({
       id: "tg-done-1",
       status: "active",
-      counts: { total: 2, completed: 2 },
+      counts: { total: 2, completed: 2, failed: 1 },
+      context: { base_branch: "dev", target_branch: "feat/done", pr: "#42" },
     });
     expect(hasNonTerminalGroupTasks(terminalGroup.counts)).toBe(false);
+    const terminalHtml = renderToStaticMarkup(
+      <TaskGroupCard
+        group={terminalGroup}
+        tasks={[]}
+        collapsed={false}
+        busyAction={false}
+        onToggleCollapse={() => {}}
+        onSignedAction={onSignedAction}
+        renderTasks={renderTasks}
+      />
+    );
+    expect(terminalHtml).toContain("feat/done → dev");
+    expect(terminalHtml).toContain("pr: #42");
+    expect(terminalHtml).toContain("1 fail");
+
     const terminalTree = TaskGroupCard({
       group: terminalGroup,
       tasks: [],
@@ -586,6 +663,22 @@ describe("Task Groups: Active collapsible card, Pause/Resume/Cancel/Archive, and
       task_group_id: "tg-done-1",
     });
 
+    // Verify Approve on draft/pending_approval group dispatches approve_task_group.
+    const draftTree = TaskGroupCard({
+      group: { ...activeGroup, status: "draft" },
+      tasks: [groupedTask],
+      collapsed: false,
+      busyAction: false,
+      onToggleCollapse: vi.fn(),
+      onSignedAction,
+      renderTasks,
+    });
+    await findButtonsByText(draftTree, "Approve")[0]!.props.onClick?.();
+    expect(vault.signWriteEnvelope).toHaveBeenCalledWith("m-1", ActionApproveTaskGroup, {
+      task_group_id: "tg-active-1",
+      decision: "approve",
+    });
+
     // Verify Resume on paused group dispatches update_task_group with status: "active".
     const pausedTree = TaskGroupCard({
       group: { ...activeGroup, status: "paused" },
@@ -600,6 +693,27 @@ describe("Task Groups: Active collapsible card, Pause/Resume/Cancel/Archive, and
     expect(vault.signWriteEnvelope).toHaveBeenCalledWith("m-1", ActionUpdateTaskGroup, {
       task_group_id: "tg-active-1",
       status: "active",
+    });
+  });
+
+  it("merges target_branch and base_branch cleanly in formatTaskGroupContext", () => {
+    expect(
+      formatTaskGroupContext({ base_branch: "dev", target_branch: "feat/ui", pr: "#12" })
+    ).toEqual({
+      branchLabel: "feat/ui → dev",
+      otherChips: [{ key: "pr", value: "#12" }],
+    });
+    expect(formatTaskGroupContext({ target_branch: "feat/only" })).toEqual({
+      branchLabel: "feat/only",
+      otherChips: [],
+    });
+    expect(formatTaskGroupContext({ base_branch: "main" })).toEqual({
+      branchLabel: "main",
+      otherChips: [],
+    });
+    expect(formatTaskGroupContext(undefined)).toEqual({
+      branchLabel: null,
+      otherChips: [],
     });
   });
 });
@@ -685,8 +799,8 @@ describe("NewTaskModal Task Group selector & payload", () => {
         needs_you_count: 0,
       },
       {
-        scope_root: "/repo/actrls",
-        name: "ACtrls",
+        scope_root: "/repo/hydra",
+        name: "Hydra",
         is_git_repo: true,
         bot_count: 3,
         running_tasks: 0,
@@ -694,12 +808,12 @@ describe("NewTaskModal Task Group selector & payload", () => {
       },
     ];
     const groups: TaskGroupSummary[] = [
-      makeGroup({ id: "tg-proj-active", title: "ACtrls Sprint", project_root: "/repo/actrls", status: "active" }),
-      makeGroup({ id: "tg-proj-arch", title: "Old Archived", project_root: "/repo/actrls", status: "archived" }),
+      makeGroup({ id: "tg-proj-active", title: "Hydra Sprint", project_root: "/repo/hydra", status: "active" }),
+      makeGroup({ id: "tg-proj-arch", title: "Old Archived", project_root: "/repo/hydra", status: "archived" }),
       makeGroup({ id: "tg-other", title: "Other Repo Group", project_root: "/repo/other", status: "active" }),
     ];
 
-    expect(filterSelectableTaskGroups(groups, "/repo/actrls").map((g) => g.id)).toEqual([
+    expect(filterSelectableTaskGroups(groups, "/repo/hydra").map((g) => g.id)).toEqual([
       "tg-proj-active",
     ]);
 
@@ -709,9 +823,9 @@ describe("NewTaskModal Task Group selector & payload", () => {
         vault={mockVault()}
         machineId="m-1"
         scopes={scopes}
-        taskTypes={[{ name: "dev.code", scope_root: "/repo/actrls" }]}
+        taskTypes={[{ name: "dev.code", scope_root: "/repo/hydra" }]}
         taskGroups={groups}
-        defaultScopeRoot="/repo/actrls"
+        defaultScopeRoot="/repo/hydra"
         defaultTaskGroupId="tg-proj-active"
         onClose={() => {}}
         onCreated={() => {}}
@@ -720,14 +834,14 @@ describe("NewTaskModal Task Group selector & payload", () => {
     );
     expect(html).toContain('aria-label="Task Group"');
     expect(html).toContain("Standalone (None)");
-    expect(html).toContain("ACtrls Sprint (active)");
+    expect(html).toContain("Hydra Sprint (active)");
     expect(html).not.toContain("Old Archived");
     expect(html).not.toContain("Other Repo Group");
 
     const withGroup = buildCreateTaskPayload({
       type: "dev.code",
       title: "  Add UI  ",
-      scopeRoot: "/repo/actrls",
+      scopeRoot: "/repo/hydra",
       taskGroupId: "tg-proj-active",
       fields: {},
       bodyMD: "details",
@@ -737,7 +851,7 @@ describe("NewTaskModal Task Group selector & payload", () => {
     const standalone = buildCreateTaskPayload({
       type: "dev.code",
       title: "Standalone task",
-      scopeRoot: "/repo/actrls",
+      scopeRoot: "/repo/hydra",
       taskGroupId: "",
       fields: {},
       bodyMD: "",
@@ -749,8 +863,8 @@ describe("NewTaskModal Task Group selector & payload", () => {
 function makeBot(overrides: Partial<BotSummary>): BotSummary {
   return {
     id: "dev-bot",
-    scope_root: "/repo/actrls",
-    project_name: "ACtrls",
+    scope_root: "/repo/hydra",
+    project_name: "Hydra",
     name: "Dev Bot",
     description: "Implements scoped features in isolated worktrees",
     enabled: true,
@@ -783,17 +897,61 @@ function makeBot(overrides: Partial<BotSummary>): BotSummary {
   };
 }
 
+describe("filterVisibleTaskScopes", () => {
+  const mkScope = (overrides: Partial<ProjectScopeSummary>): ProjectScopeSummary => ({
+    scope_root: "/repo/empty",
+    name: "empty",
+    is_git_repo: true,
+    bot_count: 0,
+    running_tasks: 0,
+    needs_you_count: 0,
+    ...overrides,
+  });
+
+  it("hides empty projects while retaining Global, projects with bots/tasks/groups, and active selection", () => {
+    const scopes: ProjectScopeSummary[] = [
+      mkScope({ scope_root: "", name: "Global", is_git_repo: false }),
+      mkScope({ scope_root: "/repo/empty", name: "empty" }),
+      mkScope({ scope_root: "/repo/with-bots", name: "with-bots", bot_count: 2 }),
+      mkScope({ scope_root: "/repo/with-task", name: "with-task" }),
+      mkScope({ scope_root: "/repo/with-group", name: "with-group" }),
+      mkScope({ scope_root: "/repo/running-flag", name: "running-flag", running_tasks: 1 }),
+      mkScope({ scope_root: "/repo/selected-empty", name: "selected-empty" }),
+    ];
+    const tasks = [makeTask({ id: "tsk-a", project_root: "/repo/with-task" })];
+    const groups = [makeGroup({ id: "tg-a", project_root: "/repo/with-group" })];
+
+    const visible = filterVisibleTaskScopes(scopes, tasks, groups, "/repo/selected-empty");
+    expect(visible.map((s) => s.scope_root)).toEqual([
+      "",
+      "/repo/with-bots",
+      "/repo/with-task",
+      "/repo/with-group",
+      "/repo/running-flag",
+      "/repo/selected-empty",
+    ]);
+    expect(visible.some((s) => s.scope_root === "/repo/empty")).toBe(false);
+  });
+});
+
 describe("TaskList (empty, flat mode, and causal-tree mode)", () => {
   it("renders empty-state onboarding prompt when task list is empty", () => {
     const html = renderToStaticMarkup(
       <TaskList tasks={[]} causalMode onSelectTask={() => {}} />
     );
     expect(html).toContain("No tasks match this filter yet.");
-    expect(html).toContain("actrl task create");
+    expect(html).toContain("hydra task create");
   });
 
-  it("renders flat TaskRows when causalMode is false and forwards selection clicks", () => {
-    const t1 = makeTask({ id: "tsk-flat-1", title: "First task", status: "running" });
+  it("renders compact single-line TaskRows in flat mode without verbose prefixes and forwards selection clicks", () => {
+    const t1 = makeTask({
+      id: "tsk-flat-1",
+      title: "First task",
+      status: "running",
+      assigned_bot_id: "dev-bot",
+      assigned_cli: "agy",
+      branch_name: "hydra/dev-bot/tsk-flat-1",
+    });
     const t2 = makeTask({
       id: "tsk-flat-2",
       root_id: "tsk-flat-1",
@@ -808,20 +966,20 @@ describe("TaskList (empty, flat mode, and causal-tree mode)", () => {
     );
     expect(html).toContain("First task");
     expect(html).toContain("Review first task");
+    expect(html).toContain("@dev-bot");
+    expect(html).toContain("hydra/dev-bot/tsk-flat-1");
+    expect(html).toContain('title="[tsk-flat-1] First task"');
+    expect(html).not.toContain("Bot: dev-bot");
+    expect(html).not.toContain("(agy)");
     expect(html).not.toContain("chain tsk-flat-1");
 
     const onSelectTask = vi.fn();
-    const tree = TaskList({ tasks: [t1, t2], causalMode: false, onSelectTask });
-    expect(React.isValidElement(tree)).toBe(true);
-    const renderedRows = (tree as React.ReactElement<{ children: React.ReactElement[] }>).props
-      .children;
-    expect(renderedRows).toHaveLength(2);
     const firstRowEl = TaskRow({ task: t1, onSelectTask });
     firstRowEl.props.onClick?.();
     expect(onSelectTask).toHaveBeenCalledWith("tsk-flat-1");
   });
 
-  it("groups chains by root_id in causal mode with pipeline step chips, waiting pill, and step selection", () => {
+  it("renders single-step chains compactly and collapses multi-step chains by default with clickable pipeline chips and expand toggle", () => {
     const rootStep = makeTask({
       id: "tsk-root",
       root_id: "tsk-root",
@@ -839,6 +997,7 @@ describe("TaskList (empty, flat mode, and causal-tree mode)", () => {
       type: "code.review",
       title: "Review TasksView decomposition",
       status: "running",
+      open_ask_count: 1,
       created_at: 120,
       updated_at: 200,
     });
@@ -854,28 +1013,68 @@ describe("TaskList (empty, flat mode, and causal-tree mode)", () => {
       updated_at: 150,
     });
 
-    const html = renderToStaticMarkup(
+    // Collapsed by default: multi-step chain shows head title + step chips + Needs You, hides nested step rows.
+    const collapsedHtml = renderToStaticMarkup(
       <TaskList tasks={[reviewStep, soloWaiting, rootStep]} causalMode onSelectTask={() => {}} />
     );
-    expect(html).toContain("chain tsk-root · 2 steps");
-    expect(html).toContain("dev.code ✓");
-    expect(html).toContain("code.review ●");
-    expect(html).toContain("chain tsk-solo · 1 step");
-    expect(html).toContain('data-testid="waiting-reason-badge"');
-    expect(html).toContain("Waiting on lock: git-branch:dev");
-    // Chain with newer updated_at (tsk-root: 200) must appear before older chain (tsk-solo: 150)
-    expect(html.indexOf("chain tsk-root")).toBeLessThan(html.indexOf("chain tsk-solo"));
+    expect(collapsedHtml).toContain('data-testid="task-chain-tsk-root"');
+    expect(collapsedHtml).toContain('aria-expanded="false"');
+    expect(collapsedHtml).toContain("Decompose TasksView");
+    expect(collapsedHtml).toContain("dev.code ✓");
+    expect(collapsedHtml).toContain("code.review ●");
+    expect(collapsedHtml).toContain("Needs You");
+    expect(collapsedHtml).not.toContain('data-testid="task-chain-steps-tsk-root"');
+    expect(collapsedHtml).not.toContain(">Review TasksView decomposition<");
+    expect(collapsedHtml).not.toContain("chain tsk-root · 2 steps");
+    expect(collapsedHtml).not.toContain("chain tsk-solo · 1 step");
+    // Single-step chain renders directly as compact row with waiting pill.
+    expect(collapsedHtml).toContain("Queued merge");
+    expect(collapsedHtml).toContain('data-testid="waiting-reason-badge"');
+    expect(collapsedHtml).toContain("Waiting on lock: git-branch:dev");
+    // Chain with newer updated_at (tsk-root: 200) appears before older chain (tsk-solo: 150).
+    expect(collapsedHtml.indexOf("Decompose TasksView")).toBeLessThan(
+      collapsedHtml.indexOf("Queued merge")
+    );
 
+    // Expanded state reveals nested TaskRows for all steps in the chain.
+    const expandedHtml = renderToStaticMarkup(
+      <TaskChainRow
+        rootId="tsk-root"
+        items={[rootStep, reviewStep]}
+        expanded
+        onToggleExpand={() => {}}
+        onSelectTask={() => {}}
+      />
+    );
+    expect(expandedHtml).toContain('aria-expanded="true"');
+    expect(expandedHtml).toContain('data-testid="task-chain-steps-tsk-root"');
+    expect(expandedHtml).toContain(">Review TasksView decomposition<");
+
+    // Verify TaskChainRow click handlers for step chip, head title, and expand toggle.
     const onSelectTask = vi.fn();
-    const tree = TaskList({
-      tasks: [reviewStep, rootStep],
-      causalMode: true,
+    const onToggleExpand = vi.fn();
+    const chainTree = TaskChainRow({
+      rootId: "tsk-root",
+      items: [rootStep, reviewStep],
+      expanded: false,
+      onToggleExpand,
       onSelectTask,
     });
-    const reviewChipBtns = findButtonsByText(tree, "code.review ●");
+    const reviewChipBtns = findButtonsByText(chainTree, "code.review ●");
     expect(reviewChipBtns).toHaveLength(1);
     reviewChipBtns[0]!.props.onClick?.();
     expect(onSelectTask).toHaveBeenCalledWith("tsk-rev");
+
+    const headBtns = findButtonsByText(chainTree, "Decompose TasksView");
+    expect(headBtns).toHaveLength(1);
+    headBtns[0]!.props.onClick?.();
+    expect(onSelectTask).toHaveBeenCalledWith("tsk-root");
+
+    // Toggle button has aria-expanded="false" and empty text (chevron icon only).
+    const toggleBtns = findButtonsByText(chainTree, "");
+    expect(toggleBtns.length).toBeGreaterThanOrEqual(1);
+    toggleBtns[0]!.props.onClick?.();
+    expect(onToggleExpand).toHaveBeenCalledTimes(1);
   });
 
   it("exposes shared status filter options and duration formatting helpers", () => {
@@ -893,22 +1092,22 @@ describe("TaskList (empty, flat mode, and causal-tree mode)", () => {
   });
 });
 
-describe("BotRegistryPanels (ColdStartCard, BotCard, BotGroupCard)", () => {
+describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroupCard)", () => {
   it("renders ColdStartCard with scope title, copy toggle, and signed init_bot_pack dispatch", async () => {
     const onCopyInitPrompt = vi.fn();
     const onSignedAction = vi.fn();
 
     const repoHtml = renderToStaticMarkup(
       <ColdStartCard
-        targetScope="/repo/actrls"
+        targetScope="/repo/hydra"
         copiedPrompt={false}
         busyAction={false}
         onCopyInitPrompt={onCopyInitPrompt}
         onSignedAction={onSignedAction}
       />
     );
-    expect(repoHtml).toContain("Initialize Bots (actrls)");
-    expect(repoHtml).toContain("Copy actrl-bot-init Prompt");
+    expect(repoHtml).toContain("Initialize Bots (hydra)");
+    expect(repoHtml).toContain("Copy hydra-bot-init Prompt");
     expect(repoHtml).toContain("Initialize &amp; Trust dev-pr-flow");
 
     const copiedHtml = renderToStaticMarkup(
@@ -924,31 +1123,33 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, BotGroupCard)", () => {
     expect(copiedHtml).toContain("Copied Skill Prompt!");
 
     const tree = ColdStartCard({
-      targetScope: "/repo/actrls",
+      targetScope: "/repo/hydra",
       copiedPrompt: false,
       busyAction: false,
       onCopyInitPrompt,
       onSignedAction,
     });
-    findButtonsByText(tree, "Copy actrl-bot-init Prompt")[0]!.props.onClick?.();
+    findButtonsByText(tree, "Copy hydra-bot-init Prompt")[0]!.props.onClick?.();
     expect(onCopyInitPrompt).toHaveBeenCalledTimes(1);
 
     await findButtonsByText(tree, "Initialize & Trust dev-pr-flow")[0]!.props.onClick?.();
     expect(onSignedAction).toHaveBeenCalledWith("init_bot_pack", {
-      scope_root: "/repo/actrls",
+      scope_root: "/repo/hydra",
       pack: "dev-pr-flow",
       auto_trust: true,
     });
   });
 
-  it("renders BotCard trust/pause controls, metadata badges, validation errors, and dispatches signed actions", async () => {
+  it("renders BotCard collapsed by default hiding verbose metadata while keeping actions accessible, and reveals full details when expanded or errored", async () => {
     const onOpenMemory = vi.fn();
     const onSignedAction = vi.fn();
 
-    const trustedBot = makeBot({
+    const healthyBot = makeBot({
       id: "dev-bot",
       enabled: true,
       trust_status: "trusted",
+      active_runs: 1,
+      max_concurrency: 2,
       triggers: [
         {
           id: "cron-1",
@@ -958,43 +1159,86 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, BotGroupCard)", () => {
           skip_if_running: true,
         },
       ],
-      validation_error: "invalid gate command",
     });
 
-    const html = renderToStaticMarkup(
+    // Default collapsed state hides verbose metadata while keeping header & controls accessible.
+    const collapsedHtml = renderToStaticMarkup(
       <BotCard
-        bot={trustedBot}
+        bot={healthyBot}
         showScopeBadge
         busyAction={false}
         onOpenMemory={onOpenMemory}
         onSignedAction={onSignedAction}
       />
     );
-    expect(html).toContain("Dev Bot");
-    expect(html).toContain("(dev-bot)");
-    expect(html).toContain("ACtrls");
-    expect(html).toContain("agy · gemini-4-neon (high)");
-    expect(html).toContain("ws: worktree");
-    expect(html).toContain("runs: 1/2");
-    expect(html).toContain("in: dev.code");
-    expect(html).toContain("out: code.review");
-    expect(html).toContain("0 9 * * 1-5");
-    expect(html).toContain("invalid gate command");
-    expect(html).toContain("Enabled");
+    expect(collapsedHtml).toContain('aria-expanded="false"');
+    expect(collapsedHtml).toContain("Dev Bot");
+    expect(collapsedHtml).toContain("Hydra");
+    expect(collapsedHtml).toContain("1/2");
+    expect(collapsedHtml).toContain("Memory");
+    expect(collapsedHtml).toContain("Enabled");
+    expect(collapsedHtml).not.toContain("agy · gemini-4-neon (high)");
+    expect(collapsedHtml).not.toContain("ws: worktree");
+    expect(collapsedHtml).not.toContain("in: dev.code");
+    expect(collapsedHtml).not.toContain("out: code.review");
+    expect(collapsedHtml).not.toContain("0 9 * * 1-5");
 
-    const trustedTree = BotCard({
-      bot: trustedBot,
+    // Expanded state reveals full metadata, description, and cron triggers.
+    const expandedHtml = renderToStaticMarkup(
+      <BotCardView
+        bot={healthyBot}
+        showScopeBadge
+        expanded
+        onToggleExpand={() => {}}
+        busyAction={false}
+        onOpenMemory={onOpenMemory}
+        onSignedAction={onSignedAction}
+      />
+    );
+    expect(expandedHtml).toContain('aria-expanded="true"');
+    expect(expandedHtml).toContain("(dev-bot)");
+    expect(expandedHtml).toContain("Implements scoped features in isolated worktrees");
+    expect(expandedHtml).toContain("agy · gemini-4-neon (high)");
+    expect(expandedHtml).toContain("ws: worktree");
+    expect(expandedHtml).toContain("runs: 1/2");
+    expect(expandedHtml).toContain("in: dev.code");
+    expect(expandedHtml).toContain("out: code.review");
+    expect(expandedHtml).toContain("0 9 * * 1-5");
+
+    // Bot with validation_error auto-expands by default to surface the error.
+    const erroredBot = makeBot({
+      id: "broken-bot",
+      validation_error: "invalid gate command",
+    });
+    const erroredHtml = renderToStaticMarkup(
+      <BotCard
+        bot={erroredBot}
+        showScopeBadge={false}
+        busyAction={false}
+        onOpenMemory={onOpenMemory}
+        onSignedAction={onSignedAction}
+      />
+    );
+    expect(erroredHtml).toContain('aria-expanded="true"');
+    expect(erroredHtml).toContain("invalid gate command");
+
+    // Verify Memory, Enabled/Paused, and Trust/Re-Trust click actions on BotCardView.
+    const onToggleExpand = vi.fn();
+    const trustedTree = BotCardView({
+      bot: healthyBot,
       showScopeBadge: true,
       busyAction: false,
+      expanded: false,
+      onToggleExpand,
       onOpenMemory,
       onSignedAction,
     });
     findButtonsByText(trustedTree, "Memory")[0]!.props.onClick?.();
-    expect(onOpenMemory).toHaveBeenCalledWith({ scopeRoot: "/repo/actrls", botId: "dev-bot" });
+    expect(onOpenMemory).toHaveBeenCalledWith({ scopeRoot: "/repo/hydra", botId: "dev-bot" });
 
     await findButtonsByText(trustedTree, "Enabled")[0]!.props.onClick?.();
     expect(onSignedAction).toHaveBeenCalledWith("set_bot_enabled", {
-      scope_root: "/repo/actrls",
+      scope_root: "/repo/hydra",
       bot_id: "dev-bot",
       enabled: false,
     });
@@ -1004,28 +1248,143 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, BotGroupCard)", () => {
       trust_status: "modified",
       config_hash: "sha256-new",
     });
-    const modifiedTree = BotCard({
+    const modifiedTree = BotCardView({
       bot: modifiedBot,
       showScopeBadge: false,
       busyAction: false,
+      expanded: false,
+      onToggleExpand,
       onOpenMemory,
       onSignedAction,
     });
     await findButtonsByText(modifiedTree, "Re-Trust")[0]!.props.onClick?.();
     expect(onSignedAction).toHaveBeenCalledWith("trust_bot", {
-      scope_root: "/repo/actrls",
+      scope_root: "/repo/hydra",
       bot_id: "review-bot",
       config_hash: "sha256-new",
       enabled: true,
     });
   });
 
+  it("renders GlobalBotsSection collapsed when healthy, auto-expanded on untrusted or validation errors, and respects toggle overrides", () => {
+    const healthyEnabled = makeBot({ id: "dev-bot", name: "Dev Bot", enabled: true, active_runs: 1 });
+    const healthyPaused = makeBot({ id: "ops-bot", name: "Ops Bot", enabled: false, active_runs: 0 });
+    const untrustedBot = makeBot({ id: "new-bot", name: "New Bot", trust_status: "untrusted", active_runs: 0 });
+    const erroredBot = makeBot({
+      id: "err-bot",
+      name: "Err Bot",
+      validation_error: "bad yaml",
+      active_runs: 0,
+    });
+
+    expect(summarizeBotsHealth([healthyEnabled, healthyPaused])).toEqual({
+      total: 2,
+      enabled: 1,
+      running: 1,
+      untrusted: 0,
+      errored: 0,
+      needsAttention: false,
+    });
+
+    // Healthy bots -> collapsed by default.
+    const collapsedHtml = renderToStaticMarkup(
+      <GlobalBotsSection
+        bots={[healthyEnabled, healthyPaused]}
+        hasAnyTasksOrGroups
+        expandedOverride={null}
+        onToggleExpanded={() => {}}
+        copiedPrompt={false}
+        busyAction={false}
+        onCopyInitPrompt={() => {}}
+        onOpenMemory={() => {}}
+        onSignedAction={() => {}}
+      />
+    );
+    expect(collapsedHtml).toContain('aria-expanded="false"');
+    expect(collapsedHtml).toContain("(2 · 1 enabled)");
+    expect(collapsedHtml).toContain("1 running");
+    expect(collapsedHtml).not.toContain('data-testid="bot-card-dev-bot"');
+
+    // Untrusted or errored bot -> highlighted badges and auto-expanded by default.
+    const attentionHtml = renderToStaticMarkup(
+      <GlobalBotsSection
+        bots={[healthyEnabled, untrustedBot, erroredBot]}
+        hasAnyTasksOrGroups
+        expandedOverride={null}
+        onToggleExpanded={() => {}}
+        copiedPrompt={false}
+        busyAction={false}
+        onCopyInitPrompt={() => {}}
+        onOpenMemory={() => {}}
+        onSignedAction={() => {}}
+      />
+    );
+    expect(attentionHtml).toContain('aria-expanded="true"');
+    expect(attentionHtml).toContain("1 needs trust");
+    expect(attentionHtml).toContain("1 error");
+    expect(attentionHtml).toContain('data-testid="bot-card-new-bot"');
+    expect(attentionHtml).toContain("bad yaml");
+
+    // User explicitly closing an attention section keeps it collapsed.
+    const closedOverrideHtml = renderToStaticMarkup(
+      <GlobalBotsSection
+        bots={[untrustedBot]}
+        hasAnyTasksOrGroups
+        expandedOverride={false}
+        onToggleExpanded={() => {}}
+        copiedPrompt={false}
+        busyAction={false}
+        onCopyInitPrompt={() => {}}
+        onOpenMemory={() => {}}
+        onSignedAction={() => {}}
+      />
+    );
+    expect(closedOverrideHtml).toContain('aria-expanded="false"');
+    expect(closedOverrideHtml).not.toContain('data-testid="bot-card-new-bot"');
+
+    // Cold start with tasks present stays collapsed until opened; without tasks stays expanded.
+    const emptyWithTasksHtml = renderToStaticMarkup(
+      <GlobalBotsSection
+        bots={[]}
+        hasAnyTasksOrGroups
+        expandedOverride={null}
+        onToggleExpanded={() => {}}
+        copiedPrompt={false}
+        busyAction={false}
+        onCopyInitPrompt={() => {}}
+        onOpenMemory={() => {}}
+        onSignedAction={() => {}}
+      />
+    );
+    expect(emptyWithTasksHtml).toContain('aria-expanded="false"');
+    expect(emptyWithTasksHtml).not.toContain("Initialize Bots");
+
+    // Clicking the summary bar toggles expanded state.
+    const onToggleExpanded = vi.fn();
+    const tree = GlobalBotsSection({
+      bots: [healthyEnabled],
+      hasAnyTasksOrGroups: true,
+      expandedOverride: null,
+      onToggleExpanded,
+      copiedPrompt: false,
+      busyAction: false,
+      onCopyInitPrompt: () => {},
+      onOpenMemory: () => {},
+      onSignedAction: () => {},
+    });
+    const headerBtn = (tree.props as { children: React.ReactElement[] }).children[0] as React.ReactElement<{
+      onClick?: () => void;
+    }>;
+    headerBtn.props.onClick?.();
+    expect(onToggleExpanded).toHaveBeenCalledWith(true);
+  });
+
   it("renders BotGroupCard flow graph, cyclic badge, member bots, and dispatches entry task", () => {
     const devBot = makeBot({ id: "dev-bot", name: "Dev Bot" });
-    const botById = new Map<string, BotSummary>([["/repo/actrls|dev-bot", devBot]]);
+    const botById = new Map<string, BotSummary>([["/repo/hydra|dev-bot", devBot]]);
     const group: BotGroupSummary = {
       id: "grp-dev",
-      scope_root: "/repo/actrls",
+      scope_root: "/repo/hydra",
       name: "Dev Pipeline",
       entry_types: ["dev.code"],
       bot_ids: ["dev-bot", "missing-bot"],
@@ -1066,7 +1425,7 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, BotGroupCard)", () => {
     });
     findButtonsByText(tree, "Dispatch dev.code")[0]!.props.onClick?.();
     expect(onDispatchEntry).toHaveBeenCalledWith({
-      scopeRoot: "/repo/actrls",
+      scopeRoot: "/repo/hydra",
       taskType: "dev.code",
     });
   });

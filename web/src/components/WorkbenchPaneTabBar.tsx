@@ -10,10 +10,10 @@ import {
   PanelRightOpen,
   X,
 } from "lucide-react";
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 import type { PaneId, WorkbenchPaneState, WorkbenchTab } from "../workbench/types.js";
 
-export const TAB_DRAG_MIME = "application/x-actrls-tab";
+export const TAB_DRAG_MIME = "application/x-hydra-tab";
 export const TAB_OVERFLOW_EPSILON = 1;
 
 export interface TabOverflowState {
@@ -284,9 +284,9 @@ export function WorkbenchAllTabsMenu({
       ref={menuRef}
       role="menu"
       aria-label={`All open tabs in ${paneId} pane`}
-      className="absolute right-0 top-full mt-1 z-50 w-64 max-w-[min(16rem,calc(100vw-2rem))] max-h-80 flex flex-col rounded-xl border border-white/[0.09] bg-[#111318] p-1.5 shadow-2xl"
+      className="absolute right-0 top-full mt-1 z-50 w-64 max-w-[min(16rem,calc(100vw-2rem))] max-h-80 flex flex-col rounded-xl border border-line bg-surface p-1.5 shadow-2xl"
     >
-      <div className="px-2 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-500 shrink-0">
+      <div className="px-2 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-fg-muted shrink-0">
         <span>Open Tabs</span>
         <span className="tabular-nums">{tabs.length}</span>
       </div>
@@ -299,8 +299,8 @@ export function WorkbenchAllTabsMenu({
               key={tab.id}
               className={`group flex items-center gap-1 rounded-lg pr-1 transition ${
                 isActive
-                  ? "bg-white/[0.08] text-zinc-100"
-                  : "text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100"
+                  ? "bg-active text-fg"
+                  : "text-fg-secondary hover:bg-hover hover:text-fg"
               }`}
             >
               <button
@@ -309,12 +309,12 @@ export function WorkbenchAllTabsMenu({
                 aria-current={isActive ? "true" : undefined}
                 onClick={() => onSelectTab(tab.id)}
                 title={displayTitle}
-                className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs focus:outline-none focus:ring-1 focus:ring-indigo-400/60"
+                className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs focus:outline-none focus:ring-1 focus:ring-accent-line"
               >
                 {renderTabIcon(tab)}
                 <span className="truncate flex-1 font-medium">{displayTitle}</span>
                 {isActive && (
-                  <Check className="h-3.5 w-3.5 text-[#7C8AFF] shrink-0" aria-hidden="true" />
+                  <Check className="h-3.5 w-3.5 text-accent-text shrink-0" aria-hidden="true" />
                 )}
               </button>
               <button
@@ -325,7 +325,7 @@ export function WorkbenchAllTabsMenu({
                   ev.stopPropagation();
                   onCloseTab(tab.id);
                 }}
-                className="h-5 w-5 inline-flex items-center justify-center rounded text-zinc-500 hover:bg-white/[0.1] hover:text-zinc-100 transition shrink-0"
+                className="h-5 w-5 inline-flex items-center justify-center rounded text-fg-muted hover:bg-active hover:text-fg transition shrink-0"
               >
                 <X className="h-3 w-3 pointer-events-none" />
               </button>
@@ -547,8 +547,8 @@ export function WorkbenchPaneTabBar({
         });
         onEndTabDrag();
       }}
-      className={`h-9 min-w-0 shrink-0 flex items-center justify-between border-b border-white/[0.06] bg-[#0D0F14] select-none transition ${
-        isSplit && isFocused ? "shadow-[inset_0_1px_0_rgba(124,138,255,0.35)]" : ""
+      className={`h-9 min-w-0 shrink-0 flex items-center justify-between border-b border-line-subtle bg-surface-subtle select-none transition ${
+        isSplit && isFocused ? "shadow-[inset_0_1px_0_var(--accent-border)]" : ""
       }`}
     >
       {overflow.hasOverflow && (
@@ -558,10 +558,10 @@ export function WorkbenchPaneTabBar({
           disabled={!overflow.canScrollLeft}
           title="Scroll tabs left"
           aria-label="Scroll tabs left"
-          className={`h-full w-6 shrink-0 inline-flex items-center justify-center border-r border-white/[0.05] transition ${
+          className={`h-full w-6 shrink-0 inline-flex items-center justify-center border-r border-line-subtle transition ${
             overflow.canScrollLeft
-              ? "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
-              : "text-zinc-600 opacity-40 cursor-default"
+              ? "text-fg-muted hover:bg-hover hover:text-fg"
+              : "text-fg-faint opacity-40 cursor-default"
           }`}
         >
           <ChevronLeft className="h-3.5 w-3.5" />
@@ -644,32 +644,32 @@ export function WorkbenchPaneTabBar({
                 }}
                 onClick={() => onSelectTab(pane.id, tab.id)}
                 title={`${displayTitle} (drag to reorder or move between panes)`}
-                className={`group relative h-full min-w-[88px] max-w-[200px] shrink-0 flex items-center gap-1.5 px-2.5 border-r border-white/[0.05] cursor-grab active:cursor-grabbing transition text-[11.5px] ${
+                className={`group relative h-full min-w-[88px] max-w-[200px] shrink-0 flex items-center gap-1.5 px-2.5 border-r border-line-subtle cursor-grab active:cursor-grabbing transition text-[11.5px] ${
                   isBeingDragged ? "opacity-45" : ""
                 } ${
                   isActiveTab
-                    ? `bg-[#171A21] ${
+                    ? `bg-elevated ${
                         isFocused
-                          ? "text-zinc-100 border-t-2 border-t-[#7C8AFF]"
-                          : "text-zinc-300 border-t-2 border-t-white/25"
+                          ? "text-fg border-t-2 border-t-accent"
+                          : "text-fg-secondary border-t-2 border-t-line-strong"
                       }`
                     : `${
                         isFocused
-                          ? "text-zinc-400 hover:text-zinc-200"
-                          : "text-zinc-500 hover:text-zinc-300"
-                      } hover:bg-white/[0.03] border-t-2 border-t-transparent`
+                          ? "text-fg-muted hover:text-fg-secondary"
+                          : "text-fg-faint hover:text-fg-muted"
+                      } hover:bg-hover border-t-2 border-t-transparent`
                 }`}
               >
                 {showDropBefore && (
                   <span
                     aria-hidden="true"
-                    className="pointer-events-none absolute left-0 top-0.5 bottom-0.5 w-0.5 rounded-full bg-[#7C8AFF] shadow-[0_0_6px_rgba(124,138,255,0.85)]"
+                    className="pointer-events-none absolute left-0 top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent shadow-[0_0_6px_var(--accent-border)]"
                   />
                 )}
                 {showDropAfter && (
                   <span
                     aria-hidden="true"
-                    className="pointer-events-none absolute right-0 top-0.5 bottom-0.5 w-0.5 rounded-full bg-[#7C8AFF] shadow-[0_0_6px_rgba(124,138,255,0.85)]"
+                    className="pointer-events-none absolute right-0 top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent shadow-[0_0_6px_var(--accent-border)]"
                   />
                 )}
                 {renderTabIcon(tab)}
@@ -684,7 +684,7 @@ export function WorkbenchPaneTabBar({
                     ev.stopPropagation();
                     onCloseTab(pane.id, tab.id);
                   }}
-                  className={`h-4 w-4 inline-flex items-center justify-center rounded hover:bg-white/[0.12] text-zinc-400 hover:text-zinc-100 transition shrink-0 ${
+                  className={`h-4 w-4 inline-flex items-center justify-center rounded hover:bg-active text-fg-muted hover:text-fg transition shrink-0 ${
                     isActiveTab ? "opacity-80" : "opacity-0 group-hover:opacity-100"
                   }`}
                 >
@@ -699,30 +699,30 @@ export function WorkbenchPaneTabBar({
           <span
             aria-hidden="true"
             data-testid="tab-overflow-fade-left"
-            className="pointer-events-none absolute left-0 top-0 bottom-0 w-4 bg-gradient-to-r from-[#0D0F14] to-transparent z-[1]"
+            className="pointer-events-none absolute left-0 top-0 bottom-0 w-4 bg-gradient-to-r from-surface-subtle to-transparent z-[1]"
           />
         )}
         {overflow.canScrollRight && (
           <span
             aria-hidden="true"
             data-testid="tab-overflow-fade-right"
-            className="pointer-events-none absolute right-0 top-0 bottom-0 w-4 bg-gradient-to-l from-[#0D0F14] to-transparent z-[1]"
+            className="pointer-events-none absolute right-0 top-0 bottom-0 w-4 bg-gradient-to-l from-surface-subtle to-transparent z-[1]"
           />
         )}
       </div>
 
       {overflow.hasOverflow && (
-        <div className="h-full flex items-center shrink-0 border-l border-white/[0.05]">
+        <div className="h-full flex items-center shrink-0 border-l border-line-subtle">
           <button
             type="button"
             onClick={() => handleScrollBy("right")}
             disabled={!overflow.canScrollRight}
             title="Scroll tabs right"
             aria-label="Scroll tabs right"
-            className={`h-full w-6 shrink-0 inline-flex items-center justify-center border-r border-white/[0.05] transition ${
+            className={`h-full w-6 shrink-0 inline-flex items-center justify-center border-r border-line-subtle transition ${
               overflow.canScrollRight
-                ? "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
-                : "text-zinc-600 opacity-40 cursor-default"
+                ? "text-fg-muted hover:bg-hover hover:text-fg"
+                : "text-fg-faint opacity-40 cursor-default"
             }`}
           >
             <ChevronRight className="h-3.5 w-3.5" />
@@ -739,8 +739,8 @@ export function WorkbenchPaneTabBar({
               title={`All open tabs (${pane.tabs.length})`}
               className={`h-6 px-1.5 inline-flex items-center gap-0.5 rounded text-[11px] transition ${
                 allTabsOpen
-                  ? "bg-white/[0.09] text-zinc-100"
-                  : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+                  ? "bg-active text-fg"
+                  : "text-fg-muted hover:bg-hover hover:text-fg"
               }`}
             >
               <span className="tabular-nums font-medium">{pane.tabs.length}</span>
@@ -764,7 +764,7 @@ export function WorkbenchPaneTabBar({
       )}
 
       {/* Pane actions: Split Right (also accepts tab drop to split!), Move Tab, Right File Tree Toggle */}
-      <div className="flex items-center gap-0.5 px-1.5 shrink-0 border-l border-white/[0.05]">
+      <div className="flex items-center gap-0.5 px-1.5 shrink-0 border-l border-line-subtle">
         {currentTab && (
           <button
             type="button"
@@ -797,8 +797,8 @@ export function WorkbenchPaneTabBar({
             aria-label="Split pane right"
             className={`h-6 w-6 inline-flex items-center justify-center rounded transition ${
               dropIndicator?.edge === "split-right"
-                ? "bg-[#7C8AFF]/25 text-[#9AA6FF]"
-                : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+                ? "bg-accent-subtle text-accent-text"
+                : "text-fg-muted hover:bg-hover hover:text-fg"
             }`}
           >
             <Columns2 className="h-3.5 w-3.5" />
@@ -810,7 +810,7 @@ export function WorkbenchPaneTabBar({
             onClick={() => onMoveTabToOtherPane(pane.id, currentTab.id)}
             title="Move tab to other pane"
             aria-label="Move tab to other pane"
-            className="h-6 w-6 inline-flex items-center justify-center rounded text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition"
+            className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg transition"
           >
             <ArrowLeftRight className="h-3.5 w-3.5" />
           </button>
@@ -824,8 +824,8 @@ export function WorkbenchPaneTabBar({
             aria-pressed={rightSidebarOpen}
             className={`h-6 px-1.5 inline-flex items-center gap-1 rounded text-[11px] transition ${
               rightSidebarOpen
-                ? "bg-white/[0.09] text-zinc-100"
-                : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+                ? "bg-active text-fg"
+                : "text-fg-muted hover:bg-hover hover:text-fg"
             }`}
           >
             {rightSidebarOpen ? (

@@ -1,8 +1,8 @@
 import React, { useState } from "react";
-import type { ACtrlsClient } from "@actrls/protocol";
+import type { HydraClient } from "@hydra/protocol";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   onLoggedIn: (meta: { vault_salt: string; owner_pubkey: string }) => void;
 }
 
@@ -38,40 +38,40 @@ export function LoginView({ client, onLoggedIn }: Props) {
   };
 
   return (
-    <div className="min-h-dvh flex items-center justify-center p-4 bg-[#090A0D]">
+    <div className="min-h-dvh flex items-center justify-center p-4 bg-canvas">
       <form
         onSubmit={submit}
-        className="w-full max-w-sm rounded-2xl border border-white/[0.08] bg-[#111318] p-6 space-y-4 shadow-2xl"
+        className="w-full max-w-sm rounded-2xl border border-line bg-surface p-6 space-y-4 shadow-2xl"
       >
         <div>
-          <h1 className="text-lg font-semibold tracking-tight text-zinc-100">Hydra</h1>
-          <p className="text-xs text-zinc-500 mt-0.5">Personal Coding Agent Control Plane</p>
+          <h1 className="text-lg font-semibold tracking-tight text-fg">Hydra</h1>
+          <p className="text-xs text-fg-muted mt-0.5">Personal Coding Agent Control Plane</p>
         </div>
 
         {error && (
           <div
             role="alert"
-            className="rounded-lg bg-rose-950/40 border border-rose-500/30 px-3 py-2 text-xs text-rose-200"
+            className="rounded-lg bg-danger-subtle border border-danger-line px-3 py-2 text-xs text-danger"
           >
             {error}
           </div>
         )}
 
         <label className="block space-y-1.5">
-          <span className="text-[11px] font-medium text-zinc-400">Owner Password</span>
+          <span className="text-[11px] font-medium text-fg-muted">Owner Password</span>
           <input
             type="password"
             required
             autoComplete="current-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 focus:border-white/25 focus:outline-none"
+            className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
           />
         </label>
 
         {!useRecovery ? (
           <label className="block space-y-1.5">
-            <span className="text-[11px] font-medium text-zinc-400">6-Digit TOTP Code</span>
+            <span className="text-[11px] font-medium text-fg-muted">6-Digit TOTP Code</span>
             <input
               type="text"
               inputMode="numeric"
@@ -81,12 +81,12 @@ export function LoginView({ client, onLoggedIn }: Props) {
               value={totp}
               onChange={(e) => setTotp(e.target.value)}
               placeholder="123456"
-              className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm tracking-widest tabular-nums text-zinc-100 focus:border-white/25 focus:outline-none"
+              className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm tracking-widest tabular-nums text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
             />
           </label>
         ) : (
           <label className="block space-y-1.5">
-            <span className="text-[11px] font-medium text-zinc-400">Single-Use Recovery Code</span>
+            <span className="text-[11px] font-medium text-fg-muted">Single-Use Recovery Code</span>
             <input
               type="text"
               required
@@ -94,25 +94,25 @@ export function LoginView({ client, onLoggedIn }: Props) {
               value={recovery}
               onChange={(e) => setRecovery(e.target.value)}
               placeholder="ABCDE-12345"
-              className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm font-mono text-zinc-100 focus:border-white/25 focus:outline-none"
+              className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm font-mono text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
             />
           </label>
         )}
 
         <label className="block space-y-1.5">
-          <span className="text-[11px] font-medium text-zinc-400">Device Name</span>
+          <span className="text-[11px] font-medium text-fg-muted">Device Name</span>
           <input
             type="text"
             value={deviceLabel}
             onChange={(e) => setDeviceLabel(e.target.value)}
-            className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 focus:border-white/25 focus:outline-none"
+            className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
           />
         </label>
 
         <button
           type="submit"
           disabled={loading}
-          className="w-full rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-40 py-2.5 text-sm font-semibold text-zinc-950 transition"
+          className="w-full rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 py-2.5 text-sm font-semibold text-accent-fg transition"
         >
           {loading ? "Signing in..." : "Sign In"}
         </button>
@@ -123,7 +123,7 @@ export function LoginView({ client, onLoggedIn }: Props) {
             setError("");
             setUseRecovery((v) => !v);
           }}
-          className="w-full text-center text-xs text-zinc-500 hover:text-zinc-200 transition"
+          className="w-full text-center text-xs text-fg-muted hover:text-fg transition"
         >
           {useRecovery ? "Use Authenticator TOTP instead" : "Lost authenticator? Use recovery code"}
         </button>

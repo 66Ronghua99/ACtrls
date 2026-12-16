@@ -16,16 +16,16 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/agent/checkpoint"
-	"github.com/cory/actrls/internal/agent/client"
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/files"
-	"github.com/cory/actrls/internal/agent/presence"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/agent/store"
-	"github.com/cory/actrls/internal/agent/tmux"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/checkpoint"
+	"github.com/66Ronghua99/Hydra/internal/agent/client"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/files"
+	"github.com/66Ronghua99/Hydra/internal/agent/presence"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/agent/store"
+	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/fsnotify/fsnotify"
 	"github.com/google/uuid"
 )
@@ -134,6 +134,7 @@ type Manager struct {
 	adapters    map[string]adapters.AgentAdapter
 	rt          *runtime.Manager
 	files       ContextFileResolver
+	policy      PromptPolicyChecker
 	checkpoints *checkpoint.Manager
 	emit        EventSink
 
@@ -181,6 +182,10 @@ type Manager struct {
 	graceStopping bool
 	graces        map[string]*activeGrace
 	graceWG       sync.WaitGroup
+
+	queueMu               sync.Mutex
+	promptQueues          map[string]*sessionPromptQueue // key: agent:sessionID
+	totalQueuedImageBytes int64
 }
 
 func NewManager(
@@ -233,6 +238,7 @@ func NewManager(
 		baseCtx:            baseCtx,
 		baseCancel:         baseCancel,
 		graces:             make(map[string]*activeGrace),
+		promptQueues:       make(map[string]*sessionPromptQueue),
 	}
 }
 
@@ -781,6 +787,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		m.lifeMu.Unlock()
 
 		runCancel()
+		m.clearAllPromptQueues()
 		m.stopAllGraceTimers()
 		// Abort all managed runs gracefully via -pgid (SIGINT -> SIGTERM -> SIGKILL)
 		// BEFORE cancelling m.baseCtx so exec.CommandContext does not preempt with SIGKILL.
@@ -1704,6 +1711,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 
 	for _, key := range prunedKeys {
 		m.cancelGraceTimer(key)
+		m.clearPromptQueueByKey(ctx, key, "", "")
 	}
 	m.prunePendingCreates()
 }
@@ -1894,6 +1902,25 @@ func (m *Manager) isStopping() bool {
 	stopping := m.stopping
 	m.lifeMu.Unlock()
 	return stopping
+}
+
+// Stop marks the watcher manager as stopping, drops in-memory pending prompt queues,
+// aborts active managed runs, cancels background contexts, and waits for background
+// goroutines to finish cleanly.
+func (m *Manager) Stop() {
+	m.lifeMu.Lock()
+	m.stopping = true
+	m.startCtx = nil
+	m.lifeMu.Unlock()
+
+	m.clearAllPromptQueues()
+	m.stopAllGraceTimers()
+	m.runs.AbortAll()
+	if m.baseCancel != nil {
+		m.baseCancel()
+	}
+	m.graceWG.Wait()
+	m.bgWG.Wait()
 }
 
 func (m *Manager) startManagedRun(key string, cmd *exec.Cmd, onExit func(error)) *protocol.RPCError {
@@ -2233,6 +2260,7 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		Effort:                  effort,
 		AgentMode:               agentMode,
 		PendingInteractionCount: pendingInteractionCount,
+		QueuedPromptCount:       m.queuedPromptCount(key),
 		LastContentSeq:          lastContent,
 		LastReadSeq:             lastRead,
 		LastUserSeq:             lastUser,
@@ -2487,10 +2515,19 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	attachPendingRewind := func(live *protocol.SessionLiveState) *protocol.SessionLiveState {
-		if live != nil && st != nil && st.PendingRewindBeforeSeq > 0 {
+	attachWatcherState := func(live *protocol.SessionLiveState) *protocol.SessionLiveState {
+		if live == nil {
+			return nil
+		}
+		if st != nil && st.PendingRewindBeforeSeq > 0 {
 			live.PendingRewindBeforeSeq = st.PendingRewindBeforeSeq
 			live.PendingRewindPrompt = st.PendingRewindPrompt
+		}
+		views, queuePaused, queuePauseReason := m.queuedPromptViews(agentType, sessionID)
+		if len(views) > 0 {
+			live.QueuedPrompts = views
+			live.QueuePaused = queuePaused
+			live.QueuePauseReason = queuePauseReason
 		}
 		return live
 	}
@@ -2507,7 +2544,7 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 			lastErr = ""
 			lastErrAt = 0
 		}
-		return attachPendingRewind(&protocol.SessionLiveState{
+		return attachWatcherState(&protocol.SessionLiveState{
 			AgentType: agentType,
 			SessionID: sessionID,
 			Status:    status,
@@ -2547,7 +2584,7 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 			}
 		}
 	}
-	return attachPendingRewind(live), rpcErr
+	return attachWatcherState(live), rpcErr
 }
 
 func (m *Manager) SetSessionConfig(ctx context.Context, agentType, sessionID, projectPath string, patch runtime.ConfigPatch) (*protocol.SessionConfigState, *protocol.RPCError) {
@@ -2813,32 +2850,8 @@ func derivePromptTitle(input runtime.PromptInput) string {
 	return "New Session"
 }
 
-func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SendPromptResponse, *protocol.RPCError) {
-	key := m.runs.Key(agentType, sessionID)
-	if !m.tryAcquireSessionOp(key) {
-		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "another session mutation is already in progress"}
-	}
-	defer m.releaseSessionOp(key)
-
-	cs, st, rpcErr := m.lookupSessionForAction(agentType, sessionID)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	adapter := m.adapters[agentType]
-	if busyErr := m.checkSessionIdle(agentType, sessionID, cs); busyErr != nil {
-		return nil, busyErr
-	}
-
-	// ACP lazy in-place rebind: user clicked Back earlier and is now sending the revised message.
-	if st != nil && st.PendingRewindBeforeSeq > 0 {
-		return m.executeACPRebindSend(ctx, agentType, sessionID, cs, st, text, attachments, patch)
-	}
-
-	// Compute next user message seq for pre-turn workspace checkpoint anchoring
-	// and baseline user message count for transient pending overlay reconciliation.
-	var nextUserSeq int64 = 1
-	var curUserCount int
-	var curLastSeq int64
+func (m *Manager) computeNextPromptSeq(agentType, sessionID string, cs cachedSession, st *store.SessionState) (nextUserSeq int64, curUserCount int, curLastSeq int64) {
+	nextUserSeq = 1
 	if curMsgs, err := m.readFullDisplayMessages(agentType, sessionID, cs, st, true); err == nil {
 		curUserCount = countUserMessages(curMsgs)
 		if len(curMsgs) > 0 {
@@ -2856,6 +2869,99 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 		} else {
 			curLastSeq = max(cs.rec.LatestUserSeq, cs.rec.LatestAssistantSeq)
 		}
+	}
+	return nextUserSeq, curUserCount, curLastSeq
+}
+
+func (m *Manager) executeNativeSend(
+	ctx context.Context,
+	agentType, sessionID string,
+	cs cachedSession,
+	st *store.SessionState,
+	rawText string,
+	input runtime.PromptInput,
+	patch runtime.ConfigPatch,
+	markRemoteOrigin bool,
+) *protocol.RPCError {
+	rt := m.runtimeMgr()
+	if rt == nil || !rt.HasNativeDriver(agentType) {
+		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "native interactive runtime unavailable for " + agentType}
+	}
+	key := m.runs.Key(agentType, sessionID)
+	nextUserSeq, curUserCount, curLastSeq := m.computeNextPromptSeq(agentType, sessionID, cs, st)
+	pendingMarkdown := formatPendingUserMarkdown(rawText, len(input.Images), input.Files)
+
+	// If this is the first prompt on a mid-history ACP fork, inject its seeded context once.
+	clearSeed := false
+	if st != nil && st.PendingContextSeed {
+		if envelope := buildRebindContextEnvelope(parseHistoryPrefix(st.HistoryPrefixJSON)); envelope != "" {
+			if strings.TrimSpace(input.Text) != "" {
+				input.Text = envelope + "\n\n" + input.Text
+			} else {
+				input.Text = envelope
+			}
+			clearSeed = true
+		}
+	}
+	cpID := m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
+	m.cancelGraceTimer(key)
+	pendingID := m.enqueuePendingUserMessage(key, pendingMarkdown, curUserCount, curLastSeq, false)
+	if rpcErr := rt.SendPrompt(ctx, agentType, sessionID, cs.rec.ProjectPath, input, patch); rpcErr != nil {
+		m.removePendingUserMessage(key, pendingID)
+		if rpcErr.Code != protocol.ErrBadRequest {
+			m.NotifySessionStateChanged(ctx, agentType, sessionID)
+		}
+		if cpID != "" && m.state != nil {
+			if pruned, _ := m.state.PruneCheckpointsFromSeq(agentType, sessionID, nextUserSeq); len(pruned) > 0 {
+				if cpMgr := m.checkpointMgr(); cpMgr != nil {
+					cpMgr.DeleteRefs(ctx, cs.rec.ProjectPath, pruned)
+				}
+			}
+		}
+		return rpcErr
+	}
+	if clearSeed && m.state != nil {
+		_ = m.state.ClearPendingContextSeed(agentType, sessionID)
+	}
+	if markRemoteOrigin && m.state != nil {
+		_ = m.state.MarkRemoteOrigin(agentType, sessionID, true)
+	}
+	if len(input.Images) > 0 || len(input.Files) > 0 {
+		m.recordAudit("send_prompt_attachments", "ok", fmt.Sprintf("agent=%s session=%s images=%d files=%d", agentType, sessionID, len(input.Images), len(input.Files)))
+	}
+	m.clearStaleRunning(key)
+	m.ClearNativeTurnError(agentType, sessionID)
+	return nil
+}
+
+func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SendPromptResponse, *protocol.RPCError) {
+	key := m.runs.Key(agentType, sessionID)
+	if !m.tryAcquireSessionOp(key) {
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "another session mutation is already in progress"}
+	}
+	defer m.releaseSessionOp(key)
+
+	cs, st, rpcErr := m.lookupSessionForAction(agentType, sessionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	adapter := m.adapters[agentType]
+	busyErr := m.checkSessionIdle(agentType, sessionID, cs)
+	queueEligible := m.isPromptQueueEligible(agentType, cs, st)
+	if busyErr != nil {
+		rt := m.runtimeMgr()
+		if !queueEligible || rt == nil || !rt.IsSessionBusy(agentType, sessionID) {
+			return nil, busyErr
+		}
+		return m.enqueueQueuedPrompt(ctx, agentType, sessionID, cs, text, attachments, patch)
+	}
+	if queueEligible && m.hasQueuedOrDraining(key) {
+		return m.enqueueQueuedPrompt(ctx, agentType, sessionID, cs, text, attachments, patch)
+	}
+
+	// ACP lazy in-place rebind: user clicked Back earlier and is now sending the revised message.
+	if st != nil && st.PendingRewindBeforeSeq > 0 {
+		return m.executeACPRebindSend(ctx, agentType, sessionID, cs, st, text, attachments, patch)
 	}
 
 	if cs.mode == "local_tmux" && cs.paneID != "" && m.tmux != nil {
@@ -2880,6 +2986,7 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 				if len(attachments) > 0 {
 					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "attachments require native interactive runtime; switch to Native Takeover first"}
 				}
+				nextUserSeq, curUserCount, curLastSeq := m.computeNextPromptSeq(agentType, sessionID, cs, st)
 				m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
 				m.cancelGraceTimer(key)
 				pendingID := m.enqueuePendingUserMessage(key, formatPendingUserMarkdown(text, 0, nil), curUserCount, curLastSeq, true)
@@ -2902,44 +3009,9 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
-		pendingMarkdown := formatPendingUserMarkdown(text, len(input.Images), input.Files)
-		// If this is the first prompt on a mid-history ACP fork, inject its seeded context once.
-		clearSeed := false
-		if st != nil && st.PendingContextSeed {
-			if envelope := buildRebindContextEnvelope(parseHistoryPrefix(st.HistoryPrefixJSON)); envelope != "" {
-				if strings.TrimSpace(input.Text) != "" {
-					input.Text = envelope + "\n\n" + input.Text
-				} else {
-					input.Text = envelope
-				}
-				clearSeed = true
-			}
-		}
-		cpID := m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
-		m.cancelGraceTimer(key)
-		pendingID := m.enqueuePendingUserMessage(key, pendingMarkdown, curUserCount, curLastSeq, false)
-		if rpcErr := rt.SendPrompt(ctx, agentType, sessionID, cs.rec.ProjectPath, input, patch); rpcErr != nil {
-			m.removePendingUserMessage(key, pendingID)
-			if rpcErr.Code != protocol.ErrBadRequest {
-				m.NotifySessionStateChanged(ctx, agentType, sessionID)
-			}
-			if cpID != "" && m.state != nil {
-				if pruned, _ := m.state.PruneCheckpointsFromSeq(agentType, sessionID, nextUserSeq); len(pruned) > 0 {
-					if cpMgr := m.checkpointMgr(); cpMgr != nil {
-						cpMgr.DeleteRefs(ctx, cs.rec.ProjectPath, pruned)
-					}
-				}
-			}
+		if rpcErr := m.executeNativeSend(ctx, agentType, sessionID, cs, st, text, input, patch, false); rpcErr != nil {
 			return nil, rpcErr
 		}
-		if clearSeed && m.state != nil {
-			_ = m.state.ClearPendingContextSeed(agentType, sessionID)
-		}
-		if len(input.Images) > 0 || len(input.Files) > 0 {
-			m.recordAudit("send_prompt_attachments", "ok", fmt.Sprintf("agent=%s session=%s images=%d files=%d", agentType, sessionID, len(input.Images), len(input.Files)))
-		}
-		m.clearStaleRunning(key)
-		m.ClearNativeTurnError(agentType, sessionID)
 		return &protocol.SendPromptResponse{OK: true}, nil
 	}
 
@@ -2963,6 +3035,7 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 	if err != nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 	}
+	nextUserSeq, curUserCount, curLastSeq := m.computeNextPromptSeq(agentType, sessionID, cs, st)
 	m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
 	m.cancelGraceTimer(key)
 	pendingID := m.enqueuePendingUserMessage(key, formatPendingUserMarkdown(text, 0, nil), curUserCount, curLastSeq, true)
@@ -3185,6 +3258,9 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 func (m *Manager) AbortSession(ctx context.Context, agentType, sessionID string) *protocol.RPCError {
 	m.ClearNativeTurnError(agentType, sessionID)
 	hadPending := m.ClearPendingUserMessages(agentType, sessionID)
+	// Plain user Stop pauses any pending prompt queue and clears any Insert target
+	// BEFORE cancelling the runtime turn so OnTurnFinished never auto-dispatches.
+	m.pauseSessionPromptQueue(ctx, agentType, sessionID, "Session was stopped")
 	if rt := m.runtimeMgr(); rt != nil && rt.IsSessionBusy(agentType, sessionID) {
 		return rt.CancelTurn(ctx, agentType, sessionID)
 	}

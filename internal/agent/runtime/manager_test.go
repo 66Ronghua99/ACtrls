@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/store"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/store"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 type fakeDriver struct {
@@ -410,8 +410,8 @@ func TestManagerSecurityHardeningSingleFlightAndCancel(t *testing.T) {
 }
 
 func TestLiveCLICatalogSmoke(t *testing.T) {
-	if os.Getenv("ACTRLS_LIVE_CLI_SMOKE") != "1" {
-		t.Skip("set ACTRLS_LIVE_CLI_SMOKE=1 to run live CLI catalog smoke test")
+	if os.Getenv("HYDRA_LIVE_CLI_SMOKE") != "1" && os.Getenv("ACTRLS_LIVE_CLI_SMOKE") != "1" {
+		t.Skip("set HYDRA_LIVE_CLI_SMOKE=1 to run live CLI catalog smoke test")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

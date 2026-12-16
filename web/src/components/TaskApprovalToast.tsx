@@ -26,16 +26,16 @@ export function TaskApprovalToast({ toasts, onViewTasks, onDismiss }: Props) {
           key={toast.id}
           role="status"
           data-testid={`task-approval-toast-${toast.id}`}
-          className="pointer-events-auto rounded-xl border border-amber-500/35 bg-[#12141B]/95 backdrop-blur-md p-3 shadow-2xl space-y-2"
+          className="pointer-events-auto rounded-xl border border-warning-line bg-surface/95 backdrop-blur-md p-3 shadow-2xl space-y-2"
         >
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
-              <AlertCircle className="h-3.5 w-3.5 text-amber-400 shrink-0" aria-hidden="true" />
-              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-300 shrink-0">
+              <AlertCircle className="h-3.5 w-3.5 text-warning shrink-0" aria-hidden="true" />
+              <span className="rounded bg-warning-subtle px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-warning shrink-0">
                 {toast.label}
               </span>
               {toast.subtitle && (
-                <span className="text-[11px] text-zinc-400 truncate">{toast.subtitle}</span>
+                <span className="text-[11px] text-fg-muted truncate">{toast.subtitle}</span>
               )}
             </div>
             <button
@@ -43,16 +43,16 @@ export function TaskApprovalToast({ toasts, onViewTasks, onDismiss }: Props) {
               onClick={() => onDismiss(toast.id)}
               aria-label="Dismiss notification"
               title="Dismiss"
-              className="h-5 w-5 inline-flex items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition shrink-0"
+              className="h-5 w-5 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
 
           <div className="space-y-0.5">
-            <p className="text-xs font-semibold text-zinc-100 line-clamp-1">{toast.title}</p>
+            <p className="text-xs font-semibold text-fg line-clamp-1">{toast.title}</p>
             {toast.detail && (
-              <p className="text-[11px] text-zinc-400 line-clamp-2">{toast.detail}</p>
+              <p className="text-[11px] text-fg-muted line-clamp-2">{toast.detail}</p>
             )}
           </div>
 
@@ -60,7 +60,7 @@ export function TaskApprovalToast({ toasts, onViewTasks, onDismiss }: Props) {
             <button
               type="button"
               onClick={() => onViewTasks(toast)}
-              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/15 hover:bg-amber-500/25 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition"
+              className="inline-flex items-center gap-1 rounded-lg border border-warning-line bg-warning-subtle hover:opacity-90 px-2.5 py-1 text-[11px] font-medium text-warning transition"
             >
               <span>View Tasks</span>
               <ArrowRight className="h-3 w-3" aria-hidden="true" />

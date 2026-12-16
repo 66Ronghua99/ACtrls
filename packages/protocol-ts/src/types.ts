@@ -75,6 +75,7 @@ export interface SessionSummary {
   effort?: string;
   agent_mode?: string;
   pending_interaction_count?: number;
+  queued_prompt_count?: number;
   last_content_seq: number;
   last_read_seq: number;
   last_user_seq?: number;
@@ -209,6 +210,9 @@ export interface SessionLiveState {
   available_commands?: SlashCommand[];
   pending_rewind_before_seq?: number;
   pending_rewind_prompt?: string;
+  queued_prompts?: QueuedPromptView[];
+  queue_paused?: boolean;
+  queue_pause_reason?: string;
   last_error?: string;
   last_error_at?: number;
 }
@@ -305,10 +309,54 @@ export interface DismissErrorResponse {
   ok: boolean;
 }
 
+export const ActionCancelQueuedPrompt = "cancel_queued_prompt" as const;
+export const ActionInsertQueuedPrompt = "insert_queued_prompt" as const;
+export const EventSessionQueueUpdated = "session.queue_updated" as const;
+
+export type QueuedPromptState = "queued" | "dispatching" | "paused";
+
+export interface QueuedPromptView {
+  queue_id: string;
+  text: string;
+  preview: string;
+  attachment_count?: number;
+  image_count?: number;
+  file_paths?: string[];
+  created_at: number;
+  state: QueuedPromptState;
+}
+
+export interface QueuedPromptActionRequest {
+  agent: string;
+  session_id: string;
+  queue_id: string;
+}
+
+export interface QueuedPromptActionResponse {
+  ok: boolean;
+  queued_prompts: QueuedPromptView[];
+  queue_paused?: boolean;
+  pause_reason?: string;
+}
+
+export interface SessionQueueUpdatedEvent {
+  machine_id: string;
+  agent_type: string;
+  session_id: string;
+  queued_prompts: QueuedPromptView[];
+  queue_paused?: boolean;
+  pause_reason?: string;
+}
+
 export interface SendPromptResponse {
   ok: boolean;
   rebound_session_id?: string;
   summary?: SessionSummary;
+  queued?: boolean;
+  queued_prompt?: QueuedPromptView;
+  queued_prompts?: QueuedPromptView[];
+  queue_paused?: boolean;
+  pause_reason?: string;
 }
 
 export interface SessionReboundEvent {

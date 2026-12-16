@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
@@ -19,7 +19,7 @@ import (
 var (
 	ErrNotFound  = errors.New("not found")
 	ErrConflict  = errors.New("conflict")
-	ErrGroupBusy = errors.New("task group has active running tasks")
+	ErrGroupBusy = errors.New("task group has non-terminal tasks")
 )
 
 type Store struct {
@@ -1482,7 +1482,8 @@ func (s *Store) ActivateTaskGroupAndPromote(
 }
 
 // ArchiveTaskGroup atomically verifies the task group exists, matches allowedFrom (if non-empty),
-// has zero tasks in running or gate_checking status, and transitions the group to archived.
+// has zero non-terminal member tasks, transitions the group to archived, and cascade-archives
+// all unarchived terminal member tasks in the same transaction.
 func (s *Store) ArchiveTaskGroup(ctx context.Context, groupID string, allowedFrom []string) (*TaskGroup, error) {
 	if strings.TrimSpace(groupID) == "" {
 		return nil, fmt.Errorf("task group id is required")
@@ -1506,15 +1507,15 @@ func (s *Store) ArchiveTaskGroup(ctx context.Context, groupID string, allowedFro
 		return nil, fmt.Errorf("task group %q is in status %q: %w", existing.ID, existing.Status, ErrConflict)
 	}
 
-	var activeCount int
+	var nonTerminalCount int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM tasks
-		WHERE task_group_id = ? AND status IN (?, ?)`,
-		groupID, TaskStatusRunning, TaskStatusGateChecking,
-	).Scan(&activeCount); err != nil {
+		WHERE task_group_id = ? AND status NOT IN (?, ?, ?)`,
+		groupID, TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled,
+	).Scan(&nonTerminalCount); err != nil {
 		return nil, err
 	}
-	if activeCount > 0 {
+	if nonTerminalCount > 0 {
 		return nil, ErrGroupBusy
 	}
 
@@ -1524,6 +1525,14 @@ func (s *Store) ArchiveTaskGroup(ctx context.Context, groupID string, allowedFro
 		UPDATE task_groups SET status = ?, updated_at = ?
 		WHERE id = ?`,
 		existing.Status, existing.UpdatedAt, existing.ID,
+	); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET archived = 1, updated_at = ?
+		WHERE task_group_id = ? AND archived = 0 AND status IN (?, ?, ?)`,
+		existing.UpdatedAt, existing.ID,
+		TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled,
 	); err != nil {
 		return nil, err
 	}

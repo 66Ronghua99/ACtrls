@@ -25,7 +25,7 @@ export default defineConfig({
   plugins: [react(), tailwindcss(), preserveGitkeep(outDir)],
   resolve: {
     alias: {
-      "@actrls/protocol": path.resolve(__dirname, "../packages/protocol-ts/src/index.ts"),
+      "@hydra/protocol": path.resolve(__dirname, "../packages/protocol-ts/src/index.ts"),
     },
   },
   build: {

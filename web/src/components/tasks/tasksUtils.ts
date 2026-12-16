@@ -1,15 +1,17 @@
 import {
   EventTaskAskOpened,
   EventTaskGroupUpdated,
-  type ACtrlsClient,
+  type BotSummary,
+  type HydraClient,
   type InitBotPackRequest,
+  type ProjectScopeSummary,
   type TaskAskItem,
   type TaskAskOpenedEvent,
   type TaskGroupSummary,
   type TaskSummary,
   type VaultKeyManager,
   type WireFrame,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 
 export const STARTER_PACKS: Array<{
   id: InitBotPackRequest["pack"];
@@ -96,8 +98,94 @@ export function formatContextChips(
   return out;
 }
 
+export interface FormattedTaskGroupContext {
+  branchLabel: string | null;
+  otherChips: Array<{ key: string; value: string }>;
+}
+
+export function formatTaskGroupContext(
+  context?: Record<string, unknown>
+): FormattedTaskGroupContext {
+  const allChips = formatContextChips(context);
+  let baseBranch = "";
+  let targetBranch = "";
+  const otherChips: Array<{ key: string; value: string }> = [];
+
+  for (const chip of allChips) {
+    if (chip.key === "base_branch") {
+      baseBranch = chip.value;
+    } else if (chip.key === "target_branch") {
+      targetBranch = chip.value;
+    } else {
+      otherChips.push(chip);
+    }
+  }
+
+  let branchLabel: string | null = null;
+  if (targetBranch && baseBranch) {
+    branchLabel = `${targetBranch} → ${baseBranch}`;
+  } else if (targetBranch) {
+    branchLabel = targetBranch;
+  } else if (baseBranch) {
+    branchLabel = baseBranch;
+  }
+
+  return { branchLabel, otherChips };
+}
+
+export function filterVisibleTaskScopes(
+  scopes: ReadonlyArray<ProjectScopeSummary>,
+  allTasks: ReadonlyArray<TaskSummary>,
+  taskGroups: ReadonlyArray<TaskGroupSummary>,
+  selectedScope: string
+): ProjectScopeSummary[] {
+  const activeProjectRoots = new Set<string>();
+  for (const t of allTasks) {
+    if (t.project_root) activeProjectRoots.add(t.project_root);
+  }
+  for (const g of taskGroups) {
+    if (g.project_root) activeProjectRoots.add(g.project_root);
+  }
+  return scopes.filter((sc) => {
+    if (sc.scope_root === "") return true;
+    if (sc.scope_root === selectedScope) return true;
+    if (sc.bot_count > 0 || sc.running_tasks > 0 || sc.needs_you_count > 0) return true;
+    return activeProjectRoots.has(sc.scope_root);
+  });
+}
+
+export interface BotsHealthSummary {
+  total: number;
+  enabled: number;
+  running: number;
+  untrusted: number;
+  errored: number;
+  needsAttention: boolean;
+}
+
+export function summarizeBotsHealth(bots: ReadonlyArray<BotSummary>): BotsHealthSummary {
+  let enabled = 0;
+  let running = 0;
+  let untrusted = 0;
+  let errored = 0;
+  for (const b of bots) {
+    if (b.trust_status === "trusted" && b.enabled) enabled++;
+    if (b.active_runs > 0) running += b.active_runs;
+    if (b.trust_status !== "trusted") untrusted++;
+    if (b.validation_error) errored++;
+  }
+  return {
+    total: bots.length,
+    enabled,
+    running,
+    untrusted,
+    errored,
+    needsAttention: untrusted > 0 || errored > 0,
+  };
+}
+
 export async function dispatchSignedTaskAction(opts: {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machineId: string;
   action: string;
@@ -309,4 +397,74 @@ export function enqueueTaskApprovalToast(
   const next = combined.slice(0, maxItems);
   const evictedIds = combined.slice(maxItems).map((t) => t.id);
   return { accepted: true, next, evictedIds };
+}
+
+export type WaitingReasonKind = "lock" | "deps" | "group" | "other";
+
+export function statusBadgeClass(status: string): string {
+  switch (status) {
+    case "completed":
+      return "bg-success-subtle text-success border-success-line";
+    case "running":
+    case "gate_checking":
+      return "bg-info-subtle text-info border-info-line";
+    case "ready":
+    case "queued":
+      return "bg-accent-subtle text-accent-text border-accent-line";
+    case "staged":
+      return "bg-elevated text-fg-secondary border-line";
+    case "needs_you":
+    case "waiting_human":
+    case "pending_approval":
+      return "bg-warning-subtle text-warning border-warning-line";
+    case "failed":
+      return "bg-danger-subtle text-danger border-danger-line";
+    case "cancelled":
+      return "bg-elevated text-fg-muted border-line";
+    default:
+      return "bg-elevated text-fg-secondary border-line";
+  }
+}
+
+export function taskGroupStatusBadgeClass(status: string): string {
+  switch (status) {
+    case "active":
+      return "bg-success-subtle text-success border-success-line";
+    case "paused":
+    case "pending_approval":
+      return "bg-warning-subtle text-warning border-warning-line";
+    case "draft":
+      return "bg-accent-subtle text-accent-text border-accent-line";
+    case "archived":
+      return "bg-elevated text-fg-muted border-line";
+    default:
+      return "bg-elevated text-fg-secondary border-line";
+  }
+}
+
+export function waitingReasonBadgeClass(kind: WaitingReasonKind): string {
+  switch (kind) {
+    case "lock":
+      return "bg-warning-subtle text-warning border-warning-line";
+    case "deps":
+      return "bg-accent-subtle text-accent-text border-accent-line";
+    case "group":
+      return "bg-info-subtle text-info border-info-line";
+    default:
+      return "bg-elevated text-fg-secondary border-line";
+  }
+}
+
+export function botTrustBadgeClass(trustStatus: string, enabled?: boolean): string {
+  switch (trustStatus) {
+    case "trusted":
+      return enabled === false
+        ? "border-line bg-elevated text-fg-muted hover:text-fg-secondary hover:bg-hover"
+        : "border-success-line bg-success-subtle text-success hover:opacity-90";
+    case "modified":
+    case "untrusted":
+      return "border-warning-line bg-warning-subtle text-warning";
+    default:
+      return "border-line bg-elevated text-fg-muted";
+  }
 }
