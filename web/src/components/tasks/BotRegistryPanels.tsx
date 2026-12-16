@@ -31,10 +31,10 @@ export function ColdStartCard({
 }: ColdStartCardProps) {
   return (
     <div className="rounded-2xl border border-line bg-surface p-4 space-y-3">
-      <div className="flex items-start justify-between gap-3">
-        <div>
+      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5 sm:gap-3">
+        <div className="min-w-0">
           <div className="flex items-center gap-2 text-sm font-semibold text-fg">
-            <Sparkles className="h-4 w-4 text-accent-text" />
+            <Sparkles className="h-4 w-4 text-accent-text shrink-0" />
             <span>Initialize Bots ({targetScope ? targetScope.split("/").pop() : "Global"})</span>
           </div>
           <p className="text-xs text-fg-muted mt-1">
@@ -47,7 +47,7 @@ export function ColdStartCard({
         <button
           type="button"
           onClick={onCopyInitPrompt}
-          className="h-7 shrink-0 rounded-lg border border-accent-line bg-accent-subtle hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-text"
+          className="h-7 shrink-0 self-start sm:self-auto rounded-lg border border-accent-line bg-accent-subtle hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-text"
         >
           {copiedPrompt ? "Copied Skill Prompt!" : "Copy hydra-bot-init Prompt"}
         </button>
@@ -131,7 +131,7 @@ export function BotCardView({
           aria-expanded={expanded}
           title={headerTooltip}
           onClick={onToggleExpand}
-          className="min-w-0 flex-1 flex items-center gap-1.5 text-left"
+          className="min-w-0 flex-1 overflow-hidden flex items-center gap-1.5 text-left"
         >
           {expanded ? (
             <ChevronDown className="h-3.5 w-3.5 text-fg-muted shrink-0" />
@@ -165,11 +165,12 @@ export function BotCardView({
           <button
             type="button"
             onClick={() => onOpenMemory({ scopeRoot: b.scope_root, botId: b.id })}
+            aria-label={`Memory for ${b.name}`}
             title="View/Edit MEMORY.md"
             className="h-6 inline-flex items-center gap-1 rounded border border-line bg-surface-subtle hover:bg-hover px-1.5 text-[10.5px] text-fg-secondary"
           >
             <BookOpen className="h-3 w-3" />
-            <span>Memory</span>
+            <span className="hidden sm:inline">Memory</span>
           </button>
 
           {b.trust_status !== "trusted" ? (

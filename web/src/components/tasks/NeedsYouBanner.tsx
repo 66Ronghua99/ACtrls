@@ -59,8 +59,8 @@ function renderNeedsYouBody({
                 data-testid={`pending-group-${group.id}`}
                 className="rounded-lg border border-warning-line bg-surface p-3 space-y-2.5"
               >
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
+                  <div className="w-full sm:w-auto min-w-0 sm:flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                       <span className="inline-flex items-center gap-1 rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 font-mono text-[10px] text-warning">
                         <Layers className="h-3 w-3" />
@@ -99,7 +99,7 @@ function renderNeedsYouBody({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center justify-end sm:justify-start gap-1.5 shrink-0">
                     <button
                       type="button"
                       disabled={busyAction}
@@ -193,12 +193,12 @@ function renderNeedsYouBody({
             return (
               <div
                 key={ask.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-line bg-surface px-3 py-2"
+                className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 rounded-lg border border-warning-line bg-surface px-3 py-2"
               >
                 <button
                   type="button"
                   onClick={() => onSelectTask(ask.task_id)}
-                  className="min-w-0 flex-1 text-left"
+                  className="w-full sm:w-auto min-w-0 sm:flex-1 text-left"
                 >
                   <div className="flex items-center gap-1.5 text-[11px] text-warning">
                     <span className="font-mono">{ask.kind}</span>
@@ -213,7 +213,7 @@ function renderNeedsYouBody({
                   </div>
                   <p className="text-xs text-fg-secondary truncate mt-0.5">{ask.prompt}</p>
                 </button>
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center justify-end sm:justify-start gap-1.5 shrink-0">
                   {ask.kind === "gate_exhausted" ? (
                     <button
                       type="button"
@@ -427,12 +427,14 @@ export function NeedsYouBanner({
       data-testid="needs-you-banner"
       className="rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2.5"
     >
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2 text-xs font-semibold text-warning">
-          <ShieldAlert className="h-4 w-4 text-warning" />
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs font-semibold text-warning shrink-0">
+          <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
           <span>Needs You ({totalCount})</span>
         </div>
-        <span className="text-[11px] text-warning/80">Ed25519 Owner decision required</span>
+        <span className="hidden sm:inline text-[11px] text-warning/80">
+          Ed25519 Owner decision required
+        </span>
       </div>
 
       {renderNeedsYouBody({

@@ -26,6 +26,7 @@ import {
   writeStoredTasksViewMode,
 } from "./TasksView.js";
 import tasksViewSource from "./TasksView.tsx?raw";
+import taskDetailDrawerSource from "../components/TaskDetailDrawer.tsx?raw";
 import {
   botTrustBadgeClass,
   computeNeedsYouCount,
@@ -60,6 +61,7 @@ import {
   deriveBotSessionStatus,
   formatWaitingReason,
   statusBadgeClass,
+  TaskDetailDrawer,
   TaskDetailWaitingCallout,
   TaskGroupBadge,
 } from "../components/TaskDetailDrawer.js";
@@ -1529,7 +1531,7 @@ describe("TasksView [Blocks | Workflow] switcher & localStorage persistence", ()
     );
     expect(blocksHtml).toContain('data-testid="tasks-view-mode-switcher"');
     expect(blocksHtml).toContain('data-view-mode="blocks"');
-    expect(blocksHtml).toContain("overflow-y-auto p-4 space-y-4");
+    expect(blocksHtml).toContain("overflow-y-auto p-2.5 pb-20 sm:p-4 sm:pb-20 md:pb-4 space-y-3 sm:space-y-4");
     expect(blocksHtml).toContain("Tasks Across Projects (0)");
     expect(blocksHtml).toContain('data-testid="global-bots-section"');
     expect(blocksHtml.indexOf("Tasks Across Projects (0)")).toBeLessThan(
@@ -1578,7 +1580,7 @@ describe("TasksView [Blocks | Workflow] switcher & localStorage persistence", ()
     expect(projectBlocksHtml).toContain('data-testid="tasks-view-mode-switcher"');
     expect(projectBlocksHtml).toContain("View: Causal Tree");
     expect(projectBlocksHtml).toContain('data-view-mode="blocks"');
-    expect(projectBlocksHtml).toContain("overflow-y-auto p-4 space-y-4");
+    expect(projectBlocksHtml).toContain("overflow-y-auto p-2.5 pb-20 sm:p-4 sm:pb-20 md:pb-4 space-y-3 sm:space-y-4");
     expect(projectBlocksHtml).not.toContain('data-testid="workflow-graph-panel"');
 
     const workflowStore = makeMemoryStorage({ [TASKS_VIEW_MODE_STORAGE_KEY]: "workflow" });
@@ -1618,7 +1620,7 @@ describe("TasksView [Blocks | Workflow] switcher & localStorage persistence", ()
       />
     );
     expect(groupsSubTabHtml).toContain('data-view-mode="blocks"');
-    expect(groupsSubTabHtml).toContain("overflow-y-auto p-4 space-y-4");
+    expect(groupsSubTabHtml).toContain("overflow-y-auto p-2.5 pb-20 sm:p-4 sm:pb-20 md:pb-4 space-y-3 sm:space-y-4");
     expect(groupsSubTabHtml).not.toContain('data-testid="workflow-graph-panel"');
 
     const worktreesSubTabHtml = renderToStaticMarkup(
@@ -1766,5 +1768,240 @@ describe("NeedsYouBanner compactCollapsible mode", () => {
     });
     findButtonsByText(expandedTree, "Collapse")[0]!.props.onClick?.();
     expect(onToggle).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("Tasks & Bots mobile responsive layout regressions", () => {
+  it("stacks TaskGroupCard header on mobile without title/action overlap and truncates long branch chips", () => {
+    const group = makeGroup({
+      id: "tg-mobile-1",
+      title: "Very Long Task Group Title That Must Not Collapse On Mobile",
+      status: "active",
+      context: {
+        base_branch: "origin/dev",
+        target_branch: "fix/extremely-long-mobile-responsive-layout-branch-name",
+      },
+    });
+    const html = renderToStaticMarkup(
+      <TaskGroupCard
+        group={group}
+        tasks={[]}
+        collapsed={false}
+        busyAction={false}
+        onToggleCollapse={() => {}}
+        onSignedAction={() => {}}
+        onAddTask={() => {}}
+        renderTasks={() => null}
+      />
+    );
+    expect(html).toContain("px-2.5 py-1.5 sm:px-3 sm:py-2 space-y-1.5 bg-surface-subtle");
+    expect(html).toContain(
+      "flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-2"
+    );
+    expect(html).toContain(
+      "w-full sm:w-auto sm:flex-1 min-w-0 overflow-hidden flex items-center gap-1.5 text-left"
+    );
+    expect(html).toContain("min-w-0 max-w-full inline-flex items-center gap-1");
+    expect(html).toContain(
+      '<span class="max-w-full truncate">fix/extremely-long-mobile-responsive-layout-branch-name → origin/dev</span>'
+    );
+  });
+
+  it("wraps TaskChainRow step chips inside max-w-full without shrink-0 clipping and stacks header on mobile", () => {
+    const step1 = makeTask({
+      id: "tsk-c-1",
+      root_id: "tsk-c-1",
+      type: "dev.code",
+      title: "Audit mobile layout overflow across TasksView",
+      status: "completed",
+    });
+    const step2 = makeTask({
+      id: "tsk-c-2",
+      root_id: "tsk-c-1",
+      hop_count: 1,
+      type: "code.review",
+      title: "Review mobile layout fixes",
+      status: "completed",
+    });
+    const step3 = makeTask({
+      id: "tsk-c-3",
+      root_id: "tsk-c-1",
+      hop_count: 2,
+      type: "feature.merge",
+      title: "Merge into feature branch",
+      status: "running",
+    });
+
+    const html = renderToStaticMarkup(
+      <TaskChainRow
+        rootId="tsk-c-1"
+        items={[step1, step2, step3]}
+        expanded={false}
+        onToggleExpand={() => {}}
+        onSelectTask={() => {}}
+      />
+    );
+    expect(html).toContain(
+      "flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 px-2.5 py-1.5"
+    );
+    expect(html).toContain("min-w-0 w-full sm:w-auto sm:flex-1 flex items-center gap-1.5");
+    expect(html).toContain(
+      "flex flex-wrap items-center justify-start sm:justify-end gap-1 min-w-0 max-w-full pl-6 sm:pl-0"
+    );
+    expect(html).not.toContain("justify-end gap-1 shrink-0");
+    expect(html).toContain("whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] font-mono");
+  });
+
+  it("uses compact 2-row mobile / 1-row sm+ layout for TaskRow without duplicating waiting-reason-badge", () => {
+    const waitingTask = makeTask({
+      id: "tsk-wait-mobile",
+      type: "feature.pr",
+      title: "Open PR: Add Telemetry Flow and Mobile Responsive Polish",
+      status: "ready",
+      waiting_reason: "waiting_dependencies",
+      open_ask_count: 1,
+    });
+    const html = renderToStaticMarkup(<TaskRow task={waitingTask} onSelectTask={() => {}} />);
+
+    expect(html).toContain(
+      "w-full flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-2"
+    );
+    expect(html).toContain("w-full sm:w-auto min-w-0 sm:flex-1 flex items-center gap-1.5 sm:gap-2");
+    expect(html).toContain(
+      "w-full sm:w-auto flex flex-wrap items-center justify-between sm:justify-end gap-1.5 sm:shrink-0"
+    );
+    const badgeMatches = html.match(/data-testid="waiting-reason-badge"/g) ?? [];
+    expect(badgeMatches).toHaveLength(1);
+  });
+
+  it("stacks NeedsYouBanner pending groups and open asks cleanly on mobile", () => {
+    const pendingGroup = makeGroup({
+      id: "tg-mob-pending",
+      title: "Mobile Approval Batch",
+      status: "pending_approval",
+      counts: { total: 1, staged: 1 },
+    });
+    const ask: TaskAskItem = {
+      id: "ask-mob-1",
+      task_id: "tsk-mob-1",
+      kind: "approval_complete",
+      prompt: "Please confirm merge to feature branch",
+      status: "open",
+      created_at: 1796220000,
+    };
+    const task = makeTask({
+      id: "tsk-mob-1",
+      title: "Merge mobile fixes",
+      task_group_id: pendingGroup.id,
+      status: "staged",
+    });
+
+    const html = renderToStaticMarkup(
+      <NeedsYouBanner
+        asks={[ask]}
+        pendingGroups={[pendingGroup]}
+        allTasks={[task]}
+        taskById={new Map([[task.id, task]])}
+        busyAction={false}
+        onSelectTask={() => {}}
+        onSignedAction={() => {}}
+      />
+    );
+
+    expect(html).toContain("flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2");
+    expect(html).toContain(
+      "flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 rounded-lg border border-warning-line bg-surface px-3 py-2"
+    );
+    expect(html).toContain("w-full sm:w-auto min-w-0 sm:flex-1 text-left");
+    expect(html).toContain("justify-end sm:justify-start");
+  });
+
+  it("prevents BotCardView badge overflow, uses responsive Memory label with bot context, and stacks ColdStartCard on mobile", () => {
+    const bot = makeBot({ id: "dev-bot", name: "Very Long Feature Developer Bot Name" });
+    const html = renderToStaticMarkup(
+      <BotCardView
+        bot={bot}
+        showScopeBadge
+        expanded={false}
+        onToggleExpand={() => {}}
+        busyAction={false}
+        onOpenMemory={() => {}}
+        onSignedAction={() => {}}
+      />
+    );
+    expect(html).toContain("min-w-0 flex-1 overflow-hidden flex items-center gap-1.5 text-left");
+    expect(html).toContain('aria-label="Memory for Very Long Feature Developer Bot Name"');
+    expect(html).toContain('<span class="hidden sm:inline">Memory</span>');
+
+    const coldStartHtml = renderToStaticMarkup(
+      <ColdStartCard
+        targetScope="/repo/hydra"
+        copiedPrompt={false}
+        busyAction={false}
+        onCopyInitPrompt={() => {}}
+        onSignedAction={() => {}}
+      />
+    );
+    expect(coldStartHtml).toContain(
+      "flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5 sm:gap-3"
+    );
+  });
+
+  it("keeps TasksView toolbar compact on 1 row, Insights horizontally scrollable & keyboard focusable, and TaskDetailDrawer header compact on mobile", () => {
+    const html = renderToStaticMarkup(
+      <TasksView
+        client={mockClient()}
+        vault={mockVault()}
+        machines={[onlineMachine]}
+        selectedMachineId="m-1"
+        onOpenBotSession={() => {}}
+        onRequestUnlock={() => {}}
+        onOpenMachineSettings={() => {}}
+      />
+    );
+
+    // Compact 1-row mobile toolbar with short labels on <sm, full labels on sm+, and accessible icon-only labels
+    expect(html).toContain("px-3 sm:px-4 py-2 border-b border-line-subtle bg-surface-subtle flex");
+    expect(html).toContain("items-center justify-between gap-2 shrink-0");
+    expect(html).toContain('aria-label="Skills"');
+    expect(html).toContain('aria-label="Archive done tasks"');
+    expect(html).toContain('<span class="sm:hidden">Tasks</span>');
+    expect(html).toContain('<span class="hidden sm:inline">Task Hub &amp; Bots</span>');
+    expect(html).toContain('<span class="sm:hidden">Task</span>');
+    expect(html).toContain('<span class="hidden sm:inline">New Task</span>');
+
+    // Confirm-archive state allows wrapping on narrow mobile viewports to avoid clipping New Task
+    expect(tasksViewSource).toContain('confirmArchive ? "flex-wrap" : ""');
+
+    // Insights strip horizontally scrollable on mobile and keyboard accessible
+    expect(tasksViewSource).toContain('role="region"');
+    expect(tasksViewSource).toContain('aria-label="Task insights"');
+    expect(tasksViewSource).toContain("tabIndex={0}");
+    expect(tasksViewSource).toContain(
+      "px-3 sm:px-4 py-1.5 border-b border-line-subtle bg-surface flex flex-nowrap sm:flex-wrap items-center gap-3 sm:gap-4 overflow-x-auto text-[11px] text-fg-muted shrink-0"
+    );
+    expect(tasksViewSource).toContain("shrink-0 whitespace-nowrap");
+
+    // TaskDetailDrawer rendered responsive header padding & compact mobile button label
+    const drawerHtml = renderToStaticMarkup(
+      <TaskDetailDrawer
+        client={mockClient()}
+        vault={mockVault()}
+        machineId="m-1"
+        taskId="tsk-1"
+        onClose={() => {}}
+        onSelectTask={() => {}}
+        onOpenBotSession={() => {}}
+        onRequestUnlock={() => {}}
+        onMutated={() => {}}
+      />
+    );
+    expect(drawerHtml).toContain(
+      "px-3 sm:px-4 py-2.5 sm:py-3 border-b border-line-subtle flex items-center justify-between gap-2 shrink-0 bg-surface-subtle"
+    );
+    expect(taskDetailDrawerSource).toContain('<span className="sm:hidden">Session</span>');
+    expect(taskDetailDrawerSource).toContain(
+      '<span className="hidden sm:inline">Open Bot Session</span>'
+    );
   });
 });
