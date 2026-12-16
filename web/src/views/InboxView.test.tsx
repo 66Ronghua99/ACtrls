@@ -68,6 +68,9 @@ describe("InboxView quick Dismiss action", () => {
     const dismissMatches = html.match(/data-testid="inbox-dismiss-error-button"/g) ?? [];
     expect(dismissMatches).toHaveLength(1);
     expect(html).toContain('aria-label="Dismiss error"');
+    expect(html).toContain('title="Dismiss error"');
+    expect(html).toContain('<span class="hidden sm:inline">Dismiss</span>');
+    expect(html).toContain("px-1.5 sm:px-2");
     expect(html).toContain("API error 502 Bad Gateway");
     expect(html).toContain("Unread reply");
 

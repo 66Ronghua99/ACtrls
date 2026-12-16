@@ -117,7 +117,7 @@ export function QueuedPromptsDock({
             <div
               key={item.queue_id}
               data-testid={`queued-prompt-item-${item.queue_id}`}
-              className="flex items-start justify-between gap-2.5 px-3 py-2 bg-surface hover:bg-hover transition"
+              className="flex items-start justify-between gap-2 sm:gap-2.5 px-2.5 sm:px-3 py-2 bg-surface hover:bg-hover transition"
             >
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex items-start gap-2 min-w-0">
@@ -170,14 +170,16 @@ export function QueuedPromptsDock({
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
                 {isDispatching && (
                   <span
+                    role="status"
                     data-testid={`queued-prompt-dispatching-${item.queue_id}`}
-                    className="inline-flex items-center gap-1 px-1.5 text-[11px] font-medium text-info"
+                    title="Sending..."
+                    className="inline-flex items-center gap-1 px-1 sm:px-1.5 text-[11px] font-medium text-info"
                   >
-                    <Loader2 className="h-3 w-3 animate-spin shrink-0" />
-                    <span>Sending...</span>
+                    <Loader2 className="h-3 w-3 animate-spin shrink-0" aria-hidden="true" />
+                    <span className="sr-only sm:not-sr-only">Sending...</span>
                   </span>
                 )}
                 <button
@@ -186,7 +188,7 @@ export function QueuedPromptsDock({
                   disabled={actionDisabled}
                   onClick={() => onInsert(item.queue_id)}
                   title={insertTitle}
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium disabled:opacity-40 transition ${
+                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 sm:px-2 py-1 text-[11px] font-medium disabled:opacity-40 transition ${
                     paused && !isActiveTurn
                       ? "border-warning-line bg-warning-subtle hover:opacity-90 text-warning"
                       : "border-info-line bg-info-subtle hover:opacity-90 text-info"

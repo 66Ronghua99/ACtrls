@@ -2901,7 +2901,7 @@ export function SessionChatView({
                       : "Slash commands & skills (/)"
               }
               aria-label="Slash commands and skills"
-              className="h-11 w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
             >
               <Slash className="h-4 w-4" />
             </button>
@@ -2923,7 +2923,7 @@ export function SessionChatView({
                     : `Attach image (${attachedImages.length}/${MAX_PROMPT_IMAGES})`
               }
               aria-label="Attach image"
-              className="h-11 w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
             >
               {processingImages ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -2946,7 +2946,7 @@ export function SessionChatView({
                   : `Mention project file (@) (${attachedFiles.length}/${MAX_PROMPT_FILES})`
               }
               aria-label="Attach project file"
-              className="h-11 w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
             >
               <AtSign className="h-4 w-4" />
             </button>
@@ -3021,12 +3021,12 @@ export function SessionChatView({
               title={queueDisabledReason ?? composerQueue.submitTitle}
               className={`h-11 shrink-0 inline-flex items-center justify-center gap-1 rounded-xl font-medium transition ${
                 composerQueue.willQueue
-                  ? "px-3 bg-info-solid hover:opacity-90 disabled:bg-hover disabled:text-fg-faint text-accent-fg text-xs"
+                  ? "w-11 sm:w-auto sm:px-3 bg-info-solid hover:opacity-90 disabled:bg-hover disabled:text-fg-faint text-accent-fg text-xs"
                   : "w-11 bg-accent hover:bg-accent-hover disabled:bg-hover disabled:text-fg-faint text-accent-fg"
               }`}
             >
               <ArrowUp className="h-4 w-4 stroke-[2.25] shrink-0" />
-              {composerQueue.willQueue && <span>Queue</span>}
+              {composerQueue.willQueue && <span className="hidden sm:inline">Queue</span>}
             </button>
           </div>
         </div>
