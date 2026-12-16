@@ -43,9 +43,9 @@ export function TaskRow({ task: t, onSelectTask }: TaskRowProps) {
       type="button"
       onClick={() => onSelectTask(t.id)}
       title={rowTooltip}
-      className="w-full flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-surface hover:bg-hover px-2.5 py-1.5 text-left transition"
+      className="w-full flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-2 rounded-lg border border-line-subtle bg-surface hover:bg-hover px-2.5 py-1.5 text-left transition"
     >
-      <div className="min-w-0 flex-1 flex items-center gap-2">
+      <div className="w-full sm:w-auto min-w-0 sm:flex-1 flex items-center gap-1.5 sm:gap-2">
         <span className="shrink-0 rounded bg-accent-subtle px-1.5 py-0.5 font-mono text-[10px] text-accent-text">
           {t.type}
         </span>
@@ -72,7 +72,7 @@ export function TaskRow({ task: t, onSelectTask }: TaskRowProps) {
           </span>
         )}
       </div>
-      <div className="flex items-center justify-end gap-1.5 shrink-0">
+      <div className="w-full sm:w-auto flex flex-wrap items-center justify-between sm:justify-end gap-1.5 sm:shrink-0">
         <WaitingReasonPill task={t} />
         {(t.open_ask_count ?? 0) > 0 && (
           <span className="rounded-full bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] font-semibold text-warning">
@@ -80,7 +80,7 @@ export function TaskRow({ task: t, onSelectTask }: TaskRowProps) {
           </span>
         )}
         <span
-          className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${statusBadgeClass(
+          className={`ml-auto sm:ml-0 rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${statusBadgeClass(
             t.status
           )}`}
         >
@@ -119,8 +119,8 @@ export function TaskChainRow({
       data-testid={`task-chain-${rootId}`}
       className="rounded-lg border border-line bg-surface-subtle"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
-        <div className="min-w-0 flex-1 flex items-center gap-1.5">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 px-2.5 py-1.5">
+        <div className="min-w-0 w-full sm:w-auto sm:flex-1 flex items-center gap-1.5">
           <button
             type="button"
             aria-expanded={expanded}
@@ -147,10 +147,10 @@ export function TaskChainRow({
         </div>
 
         {/* Chain attention badges & pipeline step chips */}
-        <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
+        <div className="flex flex-wrap items-center justify-start sm:justify-end gap-1 min-w-0 max-w-full pl-6 sm:pl-0">
           {waitingStep && <WaitingReasonPill task={waitingStep} />}
           {chainHasNeedsYou && (
-            <span className="rounded-full bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] font-semibold text-warning">
+            <span className="rounded-full bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] font-semibold text-warning whitespace-nowrap">
               Needs You
             </span>
           )}
@@ -162,7 +162,7 @@ export function TaskChainRow({
                 aria-label={`${step.type}: ${step.title} (${step.status})`}
                 title={`[${step.id}] ${step.title} (${step.status})`}
                 onClick={() => onSelectTask(step.id)}
-                className={`rounded border px-1.5 py-0.5 text-[10px] font-mono transition hover:opacity-90 ${statusBadgeClass(
+                className={`whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] font-mono transition hover:opacity-90 ${statusBadgeClass(
                   step.status
                 )}`}
               >

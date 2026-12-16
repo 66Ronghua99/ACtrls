@@ -289,7 +289,7 @@ export function TaskDetailDrawer({
         className="w-full max-w-2xl h-full bg-surface border-l border-line flex flex-col overflow-hidden shadow-2xl"
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-line-subtle flex items-center justify-between gap-2 shrink-0 bg-surface-subtle">
+        <div className="px-3 sm:px-4 py-2.5 sm:py-3 border-b border-line-subtle flex items-center justify-between gap-2 shrink-0 bg-surface-subtle">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-mono text-[11px] text-fg-muted">{taskId}</span>
@@ -328,10 +328,13 @@ export function TaskDetailDrawer({
                     status: deriveBotSessionStatus(latestSessionRun.status, detail?.task.status),
                   })
                 }
-                className="h-7 inline-flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-2.5 text-xs font-medium text-accent-text transition"
+                aria-label="Open Bot Session"
+                title="Open Bot Session"
+                className="h-7 inline-flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-2 sm:px-2.5 text-xs font-medium text-accent-text transition"
               >
-                <ExternalLink className="h-3 w-3" />
-                <span>Open Bot Session</span>
+                <ExternalLink className="h-3 w-3 shrink-0" />
+                <span className="sm:hidden">Session</span>
+                <span className="hidden sm:inline">Open Bot Session</span>
               </button>
             )}
             <button

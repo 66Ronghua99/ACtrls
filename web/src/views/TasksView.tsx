@@ -542,17 +542,29 @@ export function TasksView({
   return (
     <div className="h-full flex flex-col bg-canvas text-fg overflow-hidden">
       {/* Top Toolbar */}
-      <div className="px-4 py-2.5 border-b border-line-subtle bg-surface-subtle flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <div
+        className={`px-3 sm:px-4 py-2 border-b border-line-subtle bg-surface-subtle flex ${
+          confirmArchive ? "flex-wrap" : ""
+        } items-center justify-between gap-2 shrink-0`}
+      >
+        <div className="flex items-center gap-2 min-w-0">
           <Bot className="h-4 w-4 text-accent-text shrink-0" />
-          <h1 className="text-sm font-semibold text-fg">Task Hub & Bots</h1>
+          <h1 className="text-sm font-semibold text-fg truncate">
+            <span className="sm:hidden">Tasks</span>
+            <span className="hidden sm:inline">Task Hub & Bots</span>
+          </h1>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div
+          className={`flex ${
+            confirmArchive ? "flex-wrap" : ""
+          } items-center gap-1.5 shrink-0 max-w-full`}
+        >
           {onOpenMachineSettings && (
             <button
               type="button"
               onClick={onOpenMachineSettings}
+              aria-label={skillsNeedsUpdate ? "Install or update skills" : "Skills"}
               title="Install or update Hydra Platform Skills on this machine"
               className={`h-7 inline-flex items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition ${
                 skillsNeedsUpdate
@@ -568,7 +580,10 @@ export function TasksView({
           )}
           {confirmArchive ? (
             <div className="inline-flex items-center gap-1 rounded-md border border-warning-line bg-warning-subtle px-2 py-0.5 text-[11px] text-warning">
-              <span>{isGlobalView ? "Archive ALL projects?" : "Archive done?"}</span>
+              <span className="sm:hidden">Archive?</span>
+              <span className="hidden sm:inline">
+                {isGlobalView ? "Archive ALL projects?" : "Archive done?"}
+              </span>
               <button
                 type="button"
                 disabled={busyAction}
@@ -596,6 +611,7 @@ export function TasksView({
               type="button"
               disabled={busyAction}
               onClick={() => setConfirmArchive(true)}
+              aria-label="Archive done tasks"
               title="Archive completed/failed/cancelled tasks"
               className="h-7 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-xs text-fg-secondary"
             >
@@ -614,41 +630,47 @@ export function TasksView({
           <button
             type="button"
             onClick={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
-            className="h-7 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-3 text-xs font-medium text-accent-fg"
+            className="h-7 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2.5 sm:px-3 text-xs font-medium text-accent-fg"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>New Task</span>
+            <span className="sm:hidden">Task</span>
+            <span className="hidden sm:inline">New Task</span>
           </button>
         </div>
       </div>
 
       {/* Phase 3 Insights Metrics Strip */}
       {metrics && (
-        <div className="px-4 py-2 border-b border-line-subtle bg-surface flex flex-wrap items-center gap-4 text-[11px] text-fg-muted shrink-0">
-          <span className="inline-flex items-center gap-1 text-fg-secondary font-medium">
+        <div
+          role="region"
+          aria-label="Task insights"
+          tabIndex={0}
+          className="px-3 sm:px-4 py-1.5 border-b border-line-subtle bg-surface flex flex-nowrap sm:flex-wrap items-center gap-3 sm:gap-4 overflow-x-auto text-[11px] text-fg-muted shrink-0"
+        >
+          <span className="inline-flex items-center gap-1 text-fg-secondary font-medium shrink-0 whitespace-nowrap">
             <BarChart3 className="h-3.5 w-3.5 text-accent-text" />
             Insights:
           </span>
-          <span>
+          <span className="shrink-0 whitespace-nowrap">
             Running <strong className="text-info tabular-nums">{metrics.running_tasks}</strong>
           </span>
-          <span>
+          <span className="shrink-0 whitespace-nowrap">
             Queued <strong className="text-fg tabular-nums">{metrics.queued_tasks}</strong>
           </span>
-          <span>
+          <span className="shrink-0 whitespace-nowrap">
             Needs You{" "}
             <strong className="text-warning tabular-nums">{metrics.needs_you_tasks}</strong>
           </span>
-          <span>
+          <span className="shrink-0 whitespace-nowrap">
             Success{" "}
             <strong className="text-success tabular-nums">
               {metrics.success_rate_pct.toFixed(0)}%
             </strong>
           </span>
-          <span>
+          <span className="shrink-0 whitespace-nowrap">
             Avg Run <strong className="text-fg">{formatDuration(metrics.avg_duration_sec)}</strong>
           </span>
-          <span>
+          <span className="shrink-0 whitespace-nowrap">
             Gate Block{" "}
             <strong className="text-danger tabular-nums">
               {metrics.gate_block_pct.toFixed(0)}%
@@ -728,7 +750,7 @@ export function TasksView({
           className={
             isWorkflowActive
               ? "flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden p-4 gap-3"
-              : "flex-1 min-w-0 overflow-y-auto p-4 space-y-4"
+              : "flex-1 min-w-0 overflow-y-auto p-2.5 pb-20 sm:p-4 sm:pb-20 md:pb-4 space-y-3 sm:space-y-4"
           }
         >
           <NeedsYouBanner
@@ -1016,12 +1038,12 @@ export function TasksView({
                     worktrees.map((wt) => (
                       <div
                         key={wt.worktree_path}
-                        className="rounded-xl border border-line-subtle bg-surface p-3 flex flex-wrap items-center justify-between gap-2"
+                        className="rounded-xl border border-line-subtle bg-surface p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
                       >
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="flex items-center gap-2 text-xs">
+                        <div className="w-full sm:w-auto min-w-0 sm:flex-1 space-y-0.5">
+                          <div className="flex items-center gap-2 text-xs min-w-0">
                             <GitBranch className="h-3.5 w-3.5 text-info shrink-0" />
-                            <span className="font-mono text-info">{wt.branch_name}</span>
+                            <span className="font-mono text-info truncate">{wt.branch_name}</span>
                             {wt.task_status && (
                               <span
                                 className={`rounded border px-1.5 py-0.5 text-[10px] ${statusBadgeClass(

@@ -143,7 +143,7 @@ export function GlobalMachineSelector({
       title={settingsTitle}
       aria-label="Settings"
       className={`relative shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-surface text-fg-muted hover:bg-elevated hover:text-fg text-[11px] font-medium transition ${
-        compact ? "h-8 w-8" : "h-7 px-2"
+        compact ? "h-7 w-7 sm:h-8 sm:w-8" : "h-7 px-2"
       }`}
     >
       <Settings className="h-3.5 w-3.5" />
@@ -163,12 +163,12 @@ export function GlobalMachineSelector({
 
   if (machines.length === 0) {
     return (
-      <div className="flex items-center gap-1.5 shrink-0">
+      <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
         <button
           type="button"
           onClick={onOpenAddMachine}
-          className={`inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated px-2.5 text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0 ${
-            compact ? "h-8" : "h-7"
+          className={`inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0 ${
+            compact ? "h-7 sm:h-8 px-2 sm:px-2.5" : "h-7 px-2.5"
           }`}
         >
           <Plus className="h-3.5 w-3.5" />
@@ -180,8 +180,13 @@ export function GlobalMachineSelector({
   }
 
   return (
-    <div className="flex items-center gap-1.5 min-w-0">
-      <div ref={containerRef} className="relative min-w-0">
+    <div
+      className={`flex items-center gap-1 sm:gap-1.5 min-w-0 ${compact ? "flex-1" : ""}`}
+    >
+      <div
+        ref={containerRef}
+        className={`relative min-w-0 ${compact ? "flex-1 max-w-[165px]" : "max-w-[260px]"}`}
+      >
         <button
           ref={triggerRef}
           type="button"
@@ -189,8 +194,8 @@ export function GlobalMachineSelector({
           aria-haspopup="menu"
           aria-expanded={open}
           aria-label="Select active machine"
-          className={`inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs text-fg transition min-w-0 ${
-            compact ? "h-8 px-2 max-w-[165px]" : "h-7 px-2.5 max-w-[260px]"
+          className={`w-full max-w-full overflow-hidden inline-flex items-center gap-1 sm:gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs text-fg transition min-w-0 ${
+            compact ? "h-7 sm:h-8 px-1.5 sm:px-2" : "h-7 px-2.5"
           }`}
         >
           <span
@@ -199,7 +204,7 @@ export function GlobalMachineSelector({
             }`}
           />
           {!compact && <Server className="h-3 w-3 text-fg-muted shrink-0" />}
-          <span className="truncate font-medium">
+          <span className={`truncate font-medium min-w-0 ${compact ? "flex-1 text-left" : ""}`}>
             {activeMachine?.name ?? "Select machine"}
           </span>
           {!compact && activeMachine?.os && (
@@ -243,8 +248,8 @@ export function GlobalMachineSelector({
             ref={menuRef}
             role="menu"
             aria-label="Machines"
-            className={`absolute left-0 z-50 mt-1.5 w-64 max-h-[calc(100dvh-4rem)] flex flex-col rounded-xl border border-line bg-surface p-1.5 shadow-2xl ${
-              compact ? "top-8" : "top-7"
+            className={`absolute left-0 z-50 mt-1.5 w-64 max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-4rem)] flex flex-col rounded-xl border border-line bg-surface p-1.5 shadow-2xl ${
+              compact ? "top-7 sm:top-8" : "top-7"
             }`}
           >
             <div className="px-2.5 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-fg-muted shrink-0">
@@ -341,7 +346,7 @@ export function GlobalMachineSelector({
           }
           aria-label={isRO ? "Switch machine to Control mode" : "Switch machine to Read-Only mode"}
           className={`shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border text-[11px] font-medium transition ${
-            compact ? "h-8 w-8" : "h-7 px-2"
+            compact ? "h-7 w-7 sm:h-8 sm:w-8" : "h-7 px-2"
           } ${
             isRO
               ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"

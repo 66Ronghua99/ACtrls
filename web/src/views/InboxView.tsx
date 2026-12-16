@@ -133,10 +133,10 @@ export function InboxView({
                       title="Dismiss error"
                       aria-label="Dismiss error"
                       data-testid="inbox-dismiss-error-button"
-                      className="inline-flex items-center gap-1 rounded-lg border border-danger-line bg-danger-subtle hover:opacity-90 disabled:opacity-50 px-2 py-1.5 text-[11px] font-medium text-danger transition mt-0.5"
+                      className="inline-flex items-center gap-1 rounded-lg border border-danger-line bg-danger-subtle hover:opacity-90 disabled:opacity-50 px-1.5 sm:px-2 py-1.5 text-[11px] font-medium text-danger transition mt-0.5"
                     >
                       <X className="h-3 w-3 shrink-0" />
-                      <span>Dismiss</span>
+                      <span className="hidden sm:inline">Dismiss</span>
                     </button>
                   )}
                   <button
