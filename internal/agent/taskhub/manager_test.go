@@ -2723,10 +2723,13 @@ budget: { max_concurrency: 2, max_retries: 0 }
 		t.Fatalf("expected EventTaskGroupUpdated emissions")
 	}
 
-	// Archive completed group succeeds and hides it from default ListTaskGroups.
+	// Archive completed group succeeds and hides both the group and its member tasks from default lists.
 	archived, err := mgr.ArchiveTaskGroup(ctx, protocol.ArchiveTaskGroupRequest{TaskGroupID: devGroup.ID})
 	if err != nil || archived.Status != TaskGroupStatusArchived {
 		t.Fatalf("ArchiveTaskGroup failed: %+v err=%v", archived, err)
+	}
+	if archived.Counts.Total != 6 || archived.Counts.Completed != 6 {
+		t.Fatalf("expected archived group summary to preserve counts (6/6), got %+v", archived.Counts)
 	}
 	listResp, err := mgr.ListTaskGroups(ctx, protocol.ListTaskGroupsRequest{ProjectRoot: repo})
 	if err != nil {
@@ -2736,6 +2739,31 @@ budget: { max_concurrency: 2, max_retries: 0 }
 		if gItem.ID == devGroup.ID {
 			t.Fatalf("archived group %s should not appear in default ListTaskGroups", devGroup.ID)
 		}
+	}
+	defaultTaskList, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo})
+	if err != nil {
+		t.Fatalf("ListTasks(default): %v", err)
+	}
+	for _, tItem := range defaultTaskList.Tasks {
+		if tItem.TaskGroupID == devGroup.ID {
+			t.Fatalf("archived group %s member task %s should not appear in default ListTasks", devGroup.ID, tItem.ID)
+		}
+	}
+	archivedTaskList, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo, IncludeArchived: true})
+	if err != nil {
+		t.Fatalf("ListTasks(include_archived): %v", err)
+	}
+	archivedGroupTasks := 0
+	for _, tItem := range archivedTaskList.Tasks {
+		if tItem.TaskGroupID == devGroup.ID {
+			if !tItem.Archived {
+				t.Fatalf("expected archived member task %s to have archived=true", tItem.ID)
+			}
+			archivedGroupTasks++
+		}
+	}
+	if archivedGroupTasks != 6 {
+		t.Fatalf("expected 6 archived member tasks in ListTasks(include_archived=true), got %d", archivedGroupTasks)
 	}
 }
 
@@ -4032,4 +4060,157 @@ func TestResolveCLIBinaryNonPATHAndReadOnlyPolicy(t *testing.T) {
 		}
 		assertPrefixAutoApproved(t, "home local bin hydra", mgr.runCLIPrefix(tokenFile))
 	})
+}
+
+func TestManagerArchiveTaskGroupRejectsNonTerminalAndCascadesTerminal(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: filepath.Join(globalDir, "worktrees"),
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		RunSockPath: filepath.Join(globalDir, "run.sock"),
+	})
+
+	assertSessionBusy := func(t *testing.T, label string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected ErrSessionBusy, got nil", label)
+		}
+		var rpcErr *protocol.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrSessionBusy {
+			t.Fatalf("%s: expected RPCError(%s), got %v", label, protocol.ErrSessionBusy, err)
+		}
+	}
+
+	// 1. Draft group with a staged task must fail ArchiveTaskGroup with ErrSessionBusy.
+	draftGrp, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Draft Staged Group",
+		Draft:       true,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Staged member",
+		ProjectRoot: repo,
+		TaskGroupID: draftGrp.ID,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.ArchiveTaskGroup(ctx, protocol.ArchiveTaskGroupRequest{TaskGroupID: draftGrp.ID})
+	assertSessionBusy(t, "staged member", err)
+
+	// 2. Active group with ready, pending_approval, and needs_you member tasks must fail ArchiveTaskGroup.
+	activeGrp, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Active Non-Terminal Group",
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Ready member",
+		ProjectRoot: repo,
+		TaskGroupID: activeGrp.ID,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stVal := range []string{TaskStatusReady, TaskStatusPendingApproval, TaskStatusNeedsYou} {
+		if err := st.UpdateTaskStatus(ctx, memberTask.ID, stVal); err != nil {
+			t.Fatal(err)
+		}
+		_, err = mgr.ArchiveTaskGroup(ctx, protocol.ArchiveTaskGroupRequest{TaskGroupID: activeGrp.ID})
+		assertSessionBusy(t, stVal+" member", err)
+	}
+
+	// 3. Create an unrelated group whose completed task must remain visible when activeGrp is archived.
+	otherGrp, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Other Active Group",
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Other group completed member",
+		ProjectRoot: repo,
+		TaskGroupID: otherGrp.ID,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, otherTask.ID, TaskStatusCompleted); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Transition activeGrp member to terminal (cancelled via CancelTaskGroup) and archive activeGrp.
+	if _, err := mgr.CancelTaskGroup(ctx, protocol.CancelTaskGroupRequest{
+		TaskGroupID: activeGrp.ID,
+		Reason:      "ready to archive",
+	}); err != nil {
+		t.Fatalf("CancelTaskGroup: %v", err)
+	}
+	archivedSummary, err := mgr.ArchiveTaskGroup(ctx, protocol.ArchiveTaskGroupRequest{TaskGroupID: activeGrp.ID})
+	if err != nil {
+		t.Fatalf("ArchiveTaskGroup after cancel: %v", err)
+	}
+	if archivedSummary.Status != TaskGroupStatusArchived || archivedSummary.Counts.Total != 1 || archivedSummary.Counts.Cancelled != 1 {
+		t.Fatalf("unexpected archived summary: %+v", archivedSummary)
+	}
+
+	// Default ListTasks must exclude activeGrp's archived member while keeping stagedTask and otherTask.
+	defaultTasks, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo})
+	if err != nil {
+		t.Fatalf("ListTasks(default): %v", err)
+	}
+	seenIDs := make(map[string]bool, len(defaultTasks.Tasks))
+	for _, tk := range defaultTasks.Tasks {
+		seenIDs[tk.ID] = true
+		if tk.TaskGroupID == activeGrp.ID {
+			t.Fatalf("archived group member %s leaked into default ListTasks", tk.ID)
+		}
+	}
+	if !seenIDs[stagedTask.ID] || !seenIDs[otherTask.ID] {
+		t.Fatalf("expected unrelated tasks (%s, %s) to remain in default ListTasks, got %+v", stagedTask.ID, otherTask.ID, seenIDs)
+	}
+
+	// IncludeArchived=true and GetTaskGroupDetail must still preserve the archived member and group counts.
+	allTasks, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo, IncludeArchived: true})
+	if err != nil {
+		t.Fatalf("ListTasks(include_archived): %v", err)
+	}
+	foundArchivedMember := false
+	for _, tk := range allTasks.Tasks {
+		if tk.ID == memberTask.ID {
+			if !tk.Archived {
+				t.Fatalf("expected %s archived=true", tk.ID)
+			}
+			foundArchivedMember = true
+		}
+	}
+	if !foundArchivedMember {
+		t.Fatalf("expected archived member %s in ListTasks(include_archived=true)", memberTask.ID)
+	}
+	det, err := mgr.GetTaskGroupDetail(ctx, activeGrp.ID)
+	if err != nil {
+		t.Fatalf("GetTaskGroupDetail: %v", err)
+	}
+	if det.Group.Counts.Total != 1 || det.Group.Counts.Cancelled != 1 || len(det.Tasks) != 1 {
+		t.Fatalf("expected GetTaskGroupDetail to preserve archived tasks and counts, got %+v", det)
+	}
 }

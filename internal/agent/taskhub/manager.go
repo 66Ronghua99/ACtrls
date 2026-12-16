@@ -4989,7 +4989,7 @@ func mapStoreErr(err error) error {
 		return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "resource not found"}
 	}
 	if errors.Is(err, ErrGroupBusy) {
-		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "cannot archive task group with active running tasks; cancel it first"}
+		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "cannot archive task group with non-terminal tasks; cancel it first"}
 	}
 	if errors.Is(err, ErrConflict) {
 		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
