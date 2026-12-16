@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 import type { WorkbenchPaneState, WorkbenchTab } from "../workbench/types.js";
 import {
   WorkbenchAllTabsMenu,
@@ -35,7 +35,7 @@ const SAMPLE_SESSION: SessionSummary = {
   machine_id: "m-1",
   agent_type: "agy",
   project_id: "p-1",
-  project_name: "ACtrls",
+  project_name: "Hydra",
   project_path: "/repo",
   is_git_repo: true,
   session_id: "s-1",
@@ -323,7 +323,7 @@ describe("WorkbenchPaneTabBar & All Tabs overflow dropdown rendering and dismiss
         agentType: "agy",
         sessionId: "s-1",
         projectId: "p-1",
-        projectName: "ACtrls",
+        projectName: "Hydra",
         projectPath: "/repo",
         title: "Stale Title",
       },

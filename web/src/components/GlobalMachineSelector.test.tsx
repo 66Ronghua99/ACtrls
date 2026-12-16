@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { MachineInfo } from "@actrls/protocol";
+import type { MachineInfo } from "@hydra/protocol";
 import { GlobalMachineSelector } from "./GlobalMachineSelector.js";
 import { DesktopSidebar } from "./DesktopSidebar.js";
 import { WorkspaceView } from "../views/WorkspaceView.js";
@@ -59,7 +59,7 @@ describe("GlobalMachineSelector & single-source machine selection", () => {
       />
     );
     expect(triggerHtml).toContain('data-testid="other-machine-needs-you-dot"');
-    expect(triggerHtml).toContain("bg-amber-400");
+    expect(triggerHtml).toContain("bg-warning-solid");
     expect(triggerHtml).toContain("4 task approval(s) on other machine(s)");
     expect(triggerHtml).toContain("3 unread on other machine(s)");
 
@@ -94,9 +94,9 @@ describe("GlobalMachineSelector & single-source machine selection", () => {
     expect(openHtml).toContain('title="2 task(s) need you"');
     expect(openHtml).toContain('data-testid="machine-needs-you-m-2"');
     expect(openHtml).toContain('title="4 task(s) need you"');
-    expect(openHtml).toContain("bg-amber-500/15");
-    expect(openHtml).toContain("text-amber-300");
-    expect(openHtml).toContain("bg-emerald-500/15");
+    expect(openHtml).toContain("bg-warning-subtle");
+    expect(openHtml).toContain("text-warning");
+    expect(openHtml).toContain("bg-success-subtle");
   });
 
   it("renders Add Machine CTA when no machines are enrolled", () => {
@@ -162,7 +162,7 @@ describe("GlobalMachineSelector & single-source machine selection", () => {
       />
     );
     expect(skillsDotHtml).toContain('data-testid="settings-update-dot"');
-    expect(skillsDotHtml).toContain("Platform Skills");
+    expect(skillsDotHtml).toContain("Hydra Platform Skills");
   });
 
   it("omits local machine selectors from DesktopSidebar and WorkspaceView", () => {

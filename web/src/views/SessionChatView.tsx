@@ -22,14 +22,18 @@ import {
   Terminal,
 } from "lucide-react";
 import {
+  ActionCancelQueuedPrompt,
   ActionDismissError,
-  type ACtrlsClient,
+  ActionInsertQueuedPrompt,
+  EventSessionQueueUpdated,
+  type HydraClient,
   type ContentMessage,
   type FileTreeEntry,
   type ForkSessionResponse,
   type InteractionRequestedEvent,
   type InteractionResolvedEvent,
   type LiveActivity,
+  type MachineInfo,
   type ParsedFileLink,
   type PendingInteraction,
   type RewindSessionResponse,
@@ -37,10 +41,11 @@ import {
   type SessionConfigState,
   type SessionLiveState,
   type SessionLiveUpdateEvent,
+  type SessionQueueUpdatedEvent,
   type SessionSummary,
   type SlashCommand,
   type VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { MarkdownContent } from "../components/MarkdownContent.js";
 import { FileViewerModal } from "../components/FileViewerModal.js";
 import { GitDiffModal } from "../components/GitDiffModal.js";
@@ -111,6 +116,26 @@ import {
   type OptimisticUserMessage,
 } from "../utils/optimisticMessages.js";
 import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
+import { QueuedPromptsDock } from "../components/QueuedPromptsDock.js";
+import {
+  EMPTY_PROMPT_QUEUE_STATE,
+  applyQueueActionResponse,
+  applyQueueFromLiveState,
+  applyQueueUpdatedEvent,
+  applySendPromptQueueResponse,
+  beginLiveStateQueueSync,
+  beginMutationQueueSync,
+  commitLiveStateQueueSync,
+  commitMutationQueueSync,
+  createPromptQueueSyncCursor,
+  executeSignedQueuedPromptAction,
+  getComposerQueuePresentation,
+  matchesQueueEventSession,
+  recordQueueEventSync,
+  resetPromptQueueSync,
+  type PromptQueueState,
+  type PromptQueueSyncCursor,
+} from "../utils/promptQueue.js";
 
 const TMUX_QUICK_KEYS = ["y", "n", "Enter", "C-c"] as const;
 const BOTTOM_STICKY_PX = 100;
@@ -123,9 +148,10 @@ export interface ExternalFileAttachmentRequest {
 }
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   session: SessionSummary;
+  machine?: MachineInfo | null;
   pinnedSessions: SessionSummary[];
   embeddedInTab?: boolean;
   onBack: () => void;
@@ -177,7 +203,7 @@ export function OptimisticUserMessageBubble({
   const rel = formatRelativeTime(message.timestamp);
   return (
     <div data-testid="optimistic-user-message" className="group flex justify-end">
-      <div className="max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md border border-white/[0.07] bg-[#171A21] px-3.5 py-2.5 space-y-1 transition">
+      <div className="max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md border border-line-subtle bg-elevated px-3.5 py-2.5 space-y-1 transition">
         <MarkdownContent
           markdown={message.markdown}
           projectPath={projectPath}
@@ -190,10 +216,10 @@ export function OptimisticUserMessageBubble({
               onClick={() => onCopy(message.id, message.markdown)}
               title={isCopied ? "Copied" : "Copy message"}
               aria-label={isCopied ? "Copied message" : "Copy message"}
-              className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.09] px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:text-zinc-100 transition"
+              className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
             >
               {isCopied ? (
-                <Check className="h-2.5 w-2.5 text-emerald-400" />
+                <Check className="h-2.5 w-2.5 text-success" />
               ) : (
                 <Copy className="h-2.5 w-2.5" />
               )}
@@ -203,7 +229,7 @@ export function OptimisticUserMessageBubble({
               type="button"
               disabled
               title="Wait for message to be recorded"
-              className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-zinc-300 transition"
+              className="inline-flex items-center gap-1 rounded-md border border-line bg-surface disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary transition"
             >
               <RotateCcw className="h-2.5 w-2.5" />
               <span>Back</span>
@@ -213,15 +239,15 @@ export function OptimisticUserMessageBubble({
                 type="button"
                 disabled
                 title="Wait for message to be recorded"
-                className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-zinc-300 transition"
+                className="inline-flex items-center gap-1 rounded-md border border-line bg-surface disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary transition"
               >
                 <GitBranch className="h-2.5 w-2.5" />
                 <span>Fork</span>
               </button>
             )}
           </div>
-          <div className="flex items-center justify-end gap-1.5 text-[10px] text-zinc-500 tabular-nums">
-            <span className="text-zinc-400">remote</span>
+          <div className="flex items-center justify-end gap-1.5 text-[10px] text-fg-muted tabular-nums">
+            <span>remote</span>
             {rel && <span>{rel}</span>}
           </div>
         </div>
@@ -234,6 +260,7 @@ export function SessionChatView({
   client,
   vault,
   session,
+  machine = null,
   pinnedSessions,
   embeddedInTab = false,
   onBack,
@@ -337,6 +364,10 @@ export function SessionChatView({
     [session, effectiveStatus]
   );
   const [pendingInteractions, setPendingInteractions] = useState<PendingInteraction[]>([]);
+  const [promptQueue, setPromptQueue] = useState<PromptQueueState>(EMPTY_PROMPT_QUEUE_STATE);
+  const [queueBusyIds, setQueueBusyIds] = useState<Set<string>>(() => new Set());
+  const queueBusyIdsRef = useRef<Set<string>>(new Set());
+  const queueSyncRef = useRef<PromptQueueSyncCursor>(createPromptQueueSyncCursor());
   const [liveActivity, setLiveActivity] = useState<LiveActivity | null>(null);
   const [liveError, setLiveError] = useState<{ message: string; at?: number } | null>(null);
   const [dismissedErrorKey, setDismissedErrorKey] = useState("");
@@ -639,6 +670,8 @@ export function SessionChatView({
 
   const loadLiveState = useCallback(async () => {
     const reqId = ++liveReqSeqRef.current;
+    const liveQueueSync = beginLiveStateQueueSync(queueSyncRef.current);
+    queueSyncRef.current = liveQueueSync.cursor;
     try {
       const resp = await client.rpc<SessionLiveState>(
         session.machine_id,
@@ -654,6 +687,11 @@ export function SessionChatView({
         const payloadStatus = resp.payload.status;
         const isTerminalPayload = payloadStatus === "idle" || payloadStatus === "error";
         setLiveConfig(resp.payload.config);
+        const queueCommit = commitLiveStateQueueSync(queueSyncRef.current, liveQueueSync.token);
+        queueSyncRef.current = queueCommit.cursor;
+        if (queueCommit.applied) {
+          setPromptQueue(applyQueueFromLiveState(resp.payload));
+        }
         if (payloadStatus) {
           setLiveStatusOverride({ key: sessionKey, status: payloadStatus });
         }
@@ -739,6 +777,10 @@ export function SessionChatView({
     prevPropStatusRef.current = { key: sessionKey, status: session.status };
     prevEffectiveStatusRef.current = { key: sessionKey, status: session.status };
     setPendingInteractions([]);
+    queueSyncRef.current = resetPromptQueueSync(queueSyncRef.current);
+    setPromptQueue(EMPTY_PROMPT_QUEUE_STATE);
+    queueBusyIdsRef.current = new Set();
+    setQueueBusyIds(new Set());
     setLiveActivity(null);
     setLiveError(null);
     setDismissedErrorKey("");
@@ -926,6 +968,13 @@ export function SessionChatView({
         if (Array.isArray(ev.available_commands)) {
           setAvailableCommands(ev.available_commands);
         }
+      } else if (frame.action === EventSessionQueueUpdated) {
+        const ev = frame.payload as Partial<SessionQueueUpdatedEvent> | undefined;
+        if (!matchesQueueEventSession(frame.machine_id, ev, session)) {
+          return;
+        }
+        queueSyncRef.current = recordQueueEventSync(queueSyncRef.current);
+        setPromptQueue(applyQueueUpdatedEvent(ev));
       }
     });
   }, [client, session.agent_type, session.machine_id, session.session_id, sessionKey]);
@@ -1514,6 +1563,15 @@ export function SessionChatView({
     });
   }, [input, supportsFileContext]);
 
+  const machineReadOnly = machine?.mode === "readonly";
+  const machineOffline = Boolean(machine && !machine.online);
+  const queueActionsDisabled = machineReadOnly || machineOffline;
+  const queueDisabledReason = machineOffline
+    ? "Machine is offline"
+    : machineReadOnly
+      ? "Machine is in read-only mode"
+      : undefined;
+
   const hasSendableContent =
     input.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
 
@@ -1523,11 +1581,14 @@ export function SessionChatView({
     const sentFiles = attachedFilesRef.current;
     const attachments = toProtocolAttachments(sentImages, sentFiles);
     if (!trimmed && attachments.length === 0) return;
+    if (queueActionsDisabled) return;
     if (!vault.isUnlocked()) {
       onRequestUnlock();
       return;
     }
     const sentSessionKey = sessionKey;
+    const mutationSync = beginMutationQueueSync(queueSyncRef.current);
+    queueSyncRef.current = mutationSync.cursor;
     const baseUserCount = countUserMessages(messagesRef.current);
     const baseLastSeq = maxMessageSeq(messagesRef.current);
     const optimisticMarkdown = formatOptimisticUserMarkdown(trimmed, sentImages.length, sentFiles);
@@ -1536,9 +1597,6 @@ export function SessionChatView({
 
     setSending(true);
     setErr("");
-    if (isAbortingSession(abortStateRef.current, sentSessionKey)) {
-      clearAbortState();
-    }
     try {
       const payload: Record<string, unknown> = {
         agent: session.agent_type,
@@ -1557,7 +1615,9 @@ export function SessionChatView({
       const signed = await vault.signWriteEnvelope(session.machine_id, "send_prompt", payload);
       const resp = await client.rpc<SendPromptResponse>(session.machine_id, "send_prompt", signed);
       if (unmountedRef.current || activeSessionKeyRef.current !== sentSessionKey) {
-        onSessionChanged();
+        if (!resp.payload?.queued) {
+          onSessionChanged();
+        }
         return;
       }
       if (resp.error) {
@@ -1581,6 +1641,28 @@ export function SessionChatView({
 
         setActiveMention(null);
         setActiveSlash(null);
+
+        if (resp.payload?.queued === true) {
+          const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
+          queueSyncRef.current = queueCommit.cursor;
+          if (queueCommit.applied) {
+            const queuedPayload = resp.payload;
+            setPromptQueue((prev) => applySendPromptQueueResponse(prev, queuedPayload));
+          }
+          return;
+        }
+
+        if (isAbortingSession(abortStateRef.current, sentSessionKey)) {
+          clearAbortState();
+        }
+        if (resp.payload && Array.isArray(resp.payload.queued_prompts)) {
+          const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
+          queueSyncRef.current = queueCommit.cursor;
+          if (queueCommit.applied) {
+            const immediatePayload = resp.payload;
+            setPromptQueue((prev) => applySendPromptQueueResponse(prev, immediatePayload));
+          }
+        }
         setPendingRewind(null);
         setUndoRestoreCheckpointId(null);
         setLiveError(null);
@@ -1625,6 +1707,83 @@ export function SessionChatView({
       }
     }
   };
+
+  const runQueuedPromptAction = async (
+    action: typeof ActionInsertQueuedPrompt | typeof ActionCancelQueuedPrompt,
+    queueId: string,
+    fallbackError: string
+  ) => {
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+    if (queueActionsDisabled || queueBusyIdsRef.current.has(queueId)) {
+      return;
+    }
+    const startedSessionKey = sessionKey;
+    const mutationSync = beginMutationQueueSync(queueSyncRef.current);
+    queueSyncRef.current = mutationSync.cursor;
+    const nextBusy = new Set(queueBusyIdsRef.current);
+    nextBusy.add(queueId);
+    queueBusyIdsRef.current = nextBusy;
+    setQueueBusyIds(nextBusy);
+    setErr("");
+    try {
+      const resp = await executeSignedQueuedPromptAction({
+        client,
+        vault,
+        machineId: session.machine_id,
+        agent: session.agent_type,
+        sessionId: session.session_id,
+        queueId,
+        action,
+      });
+      if (unmountedRef.current || activeSessionKeyRef.current !== startedSessionKey) {
+        return;
+      }
+      if (resp.error) {
+        setErr(`${resp.error.code}: ${resp.error.message}`);
+      } else if (resp.payload) {
+        const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
+        queueSyncRef.current = queueCommit.cursor;
+        if (queueCommit.applied) {
+          setPromptQueue(applyQueueActionResponse(resp.payload));
+        }
+        if (action === ActionInsertQueuedPrompt) {
+          if (isAbortingSession(abortStateRef.current, startedSessionKey)) {
+            clearAbortState();
+          }
+          setLiveError(null);
+          setDismissedErrorKey("");
+        }
+      }
+    } catch (e) {
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setErr(e instanceof Error ? e.message : fallbackError);
+      }
+    } finally {
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        const cleared = new Set(queueBusyIdsRef.current);
+        cleared.delete(queueId);
+        queueBusyIdsRef.current = cleared;
+        setQueueBusyIds(cleared);
+      }
+    }
+  };
+
+  const insertQueuedPrompt = (queueId: string) =>
+    runQueuedPromptAction(
+      ActionInsertQueuedPrompt,
+      queueId,
+      "Failed to insert queued message"
+    );
+
+  const cancelQueuedPrompt = (queueId: string) =>
+    runQueuedPromptAction(
+      ActionCancelQueuedPrompt,
+      queueId,
+      "Failed to cancel queued message"
+    );
 
   const confirmRewind = async (opts: RewindConfirmOptions) => {
     if (!rewindTarget) return;
@@ -1861,6 +2020,16 @@ export function SessionChatView({
     effectiveStatus === "waiting_input" ||
     pendingInteractions.length > 0;
 
+  const composerQueue = getComposerQueuePresentation({
+    isActiveTurn,
+    hasPendingInteractions: pendingInteractions.length > 0,
+    controlMode: session.control_mode,
+    supportsSlashCommands,
+    allowDollarSkill,
+    supportsFileContext,
+    queuePaused: promptQueue.paused,
+  });
+
   useEffect(() => {
     const next = reconcileAbortState(abortState, {
       sessionKey,
@@ -1986,16 +2155,16 @@ export function SessionChatView({
   ]);
 
   return (
-    <div className="flex flex-col h-dvh md:h-full bg-[#090A0D]">
+    <div className="flex flex-col h-dvh md:h-full bg-canvas">
       {/* Single-row compact Header */}
-      <header className="relative z-20 h-11 md:h-9 shrink-0 flex items-center justify-between gap-2 border-b border-white/[0.06] bg-[#0D0F14]/95 backdrop-blur px-2.5 md:px-3">
+      <header className="relative z-20 h-11 md:h-9 shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle/95 backdrop-blur px-2.5 md:px-3">
         <div className="flex items-center gap-2 min-w-0">
           {!embeddedInTab && (
             <button
               type="button"
               onClick={onBack}
               aria-label="Back"
-              className="h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition"
+              className="h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition"
             >
               <ArrowLeft className="h-4 w-4" />
             </button>
@@ -2004,27 +2173,27 @@ export function SessionChatView({
             <div className="flex items-center gap-2 min-w-0 overflow-hidden text-[11px]">
               <AgentBadge agent={session.agent_type} compact />
               {externalSourceLabel && (
-                <span className="rounded border border-sky-500/30 bg-sky-950/35 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 shrink-0">
+                <span className="rounded border border-info-line bg-info-subtle px-1.5 py-0.5 text-[10px] font-medium text-info shrink-0">
                   {externalSourceLabel}
                 </span>
               )}
-              <span className="truncate text-zinc-400 font-medium">{session.project_name}</span>
+              <span className="truncate text-fg-muted font-medium">{session.project_name}</span>
               <StatusIndicator session={effectiveSession} />
             </div>
           ) : (
             <div className="min-w-0">
               <div className="flex items-center gap-2 min-w-0">
-                <span className="text-[13px] font-semibold tracking-tight text-zinc-100 truncate">
+                <span className="text-[13px] font-semibold tracking-tight text-fg truncate">
                   {session.title || session.session_id}
                 </span>
                 {externalSourceLabel && (
-                  <span className="rounded border border-sky-500/30 bg-sky-950/35 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 shrink-0">
+                  <span className="rounded border border-info-line bg-info-subtle px-1.5 py-0.5 text-[10px] font-medium text-info shrink-0">
                     {externalSourceLabel}
                   </span>
                 )}
                 <StatusIndicator session={effectiveSession} />
               </div>
-              <div className="flex items-center gap-1.5 text-[11px] text-zinc-500 min-w-0">
+              <div className="flex items-center gap-1.5 text-[11px] text-fg-muted min-w-0">
                 <AgentBadge agent={session.agent_type} compact />
                 <span className="truncate">{session.project_name}</span>
               </div>
@@ -2041,8 +2210,8 @@ export function SessionChatView({
             aria-label={session.pinned ? "Unpin session" : "Pin session"}
             className={`h-7 w-7 inline-flex items-center justify-center rounded-lg transition ${
               session.pinned
-                ? "bg-white/[0.09] text-zinc-100"
-                : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+                ? "bg-active text-fg"
+                : "text-fg-muted hover:bg-hover hover:text-fg"
             }`}
           >
             <Pin className={`h-3.5 w-3.5 ${session.pinned ? "fill-current" : ""}`} />
@@ -2060,8 +2229,8 @@ export function SessionChatView({
                 embeddedInTab ? "w-7 justify-center px-0" : "px-2"
               } ${
                 session.watched
-                  ? "border-sky-500/30 bg-sky-950/30 text-sky-300"
-                  : "border-white/[0.07] text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                  ? "border-accent-line bg-accent-subtle text-accent-text"
+                  : "border-line-subtle text-fg-muted hover:bg-hover hover:text-fg"
               }`}
             >
               {session.watched ? (
@@ -2076,7 +2245,7 @@ export function SessionChatView({
               onClick={() => (onOpenFilesPanel ? onOpenFilesPanel() : setFileModal({}))}
               title="Toggle Project File Tree"
               aria-label="Files"
-              className={`h-7 inline-flex items-center gap-1 rounded-lg border border-white/[0.07] text-[11px] text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition ${
+              className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg transition ${
                 embeddedInTab ? "w-7 justify-center px-0" : "px-2"
               }`}
             >
@@ -2089,7 +2258,7 @@ export function SessionChatView({
                 onClick={() => (onOpenDiffTab ? onOpenDiffTab() : setShowDiff(true))}
                 title="Open Git Diff tab"
                 aria-label="Diff"
-                className={`h-7 inline-flex items-center gap-1 rounded-lg border border-white/[0.07] text-[11px] text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition ${
+                className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg transition ${
                   embeddedInTab ? "w-7 justify-center px-0" : "px-2"
                 }`}
               >
@@ -2109,7 +2278,7 @@ export function SessionChatView({
                     : "Fork new session from current conversation"
               }
               aria-label="Fork session"
-              className={`h-7 inline-flex items-center gap-1 rounded-lg border border-white/[0.07] text-[11px] text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 disabled:opacity-40 transition ${
+              className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition ${
                 embeddedInTab ? "w-7 justify-center px-0" : "px-2"
               }`}
             >
@@ -2128,8 +2297,8 @@ export function SessionChatView({
                 aria-label={`tmux ${session.pane_id}`}
                 className={`h-7 inline-flex items-center gap-1 rounded-lg border px-2 text-[11px] font-mono transition ${
                   showTmux
-                    ? "border-amber-500/30 bg-amber-950/30 text-amber-200"
-                    : "border-white/[0.07] text-zinc-300 hover:bg-white/[0.05]"
+                    ? "border-warning-line bg-warning-subtle text-warning"
+                    : "border-line-subtle text-fg-secondary hover:bg-hover hover:text-fg"
                 }`}
               >
                 <Terminal className="h-3.5 w-3.5 shrink-0" />
@@ -2144,7 +2313,7 @@ export function SessionChatView({
               data-testid="session-stop-button"
               disabled={abortBusy}
               onClick={() => void abortRun()}
-              className="h-8 min-w-[64px] inline-flex items-center justify-center gap-1 rounded-lg bg-rose-600/90 hover:bg-rose-500 disabled:opacity-50 px-2.5 text-[11px] font-medium text-white transition"
+              className="h-8 min-w-[64px] inline-flex items-center justify-center gap-1 rounded-lg border border-danger-line bg-danger-subtle hover:bg-surface disabled:opacity-50 px-2.5 text-[11px] font-semibold text-danger transition"
             >
               <Square className="h-3 w-3 shrink-0 fill-current" />
               <span>{abortBusy ? "..." : "Stop"}</span>
@@ -2157,7 +2326,7 @@ export function SessionChatView({
             onClick={() => setMenuOpen((v) => !v)}
             aria-label="Session tools"
             aria-expanded={menuOpen}
-            className="md:hidden h-8 w-8 inline-flex items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition"
+            className="md:hidden h-8 w-8 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition"
           >
             <MoreHorizontal className="h-4 w-4" />
           </button>
@@ -2168,14 +2337,14 @@ export function SessionChatView({
       {menuOpen && (
         <div className="md:hidden">
           <div
-            className="fixed inset-0 z-40 bg-black/30"
+            className="fixed inset-0 z-40 bg-overlay/50"
             onClick={() => setMenuOpen(false)}
             aria-hidden="true"
           />
           <div
             role="menu"
             aria-label="Session tools menu"
-            className="fixed right-2.5 top-[52px] z-50 w-52 rounded-xl border border-white/[0.1] bg-[#111318] p-1.5 shadow-2xl space-y-0.5 text-xs"
+            className="fixed right-2.5 top-[52px] z-50 w-52 rounded-xl border border-line bg-surface p-1.5 shadow-2xl space-y-0.5 text-xs"
           >
             <button
               type="button"
@@ -2185,13 +2354,13 @@ export function SessionChatView({
                 setMenuOpen(false);
                 void toggleWatch();
               }}
-              className="w-full min-h-10 flex items-center justify-between rounded-lg px-2.5 py-2 text-zinc-200 hover:bg-white/[0.06]"
+              className="w-full min-h-10 flex items-center justify-between rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
             >
               <span className="flex items-center gap-2">
-                <Bell className="h-3.5 w-3.5 text-zinc-400" />
+                <Bell className="h-3.5 w-3.5 text-fg-muted" />
                 <span>Watch alerts</span>
               </span>
-              <span className={session.watched ? "text-emerald-400" : "text-zinc-500"}>
+              <span className={session.watched ? "text-success" : "text-fg-muted"}>
                 {session.watched ? "On" : "Off"}
               </span>
             </button>
@@ -2202,9 +2371,9 @@ export function SessionChatView({
                 setMenuOpen(false);
                 setFileModal({});
               }}
-              className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-zinc-200 hover:bg-white/[0.06]"
+              className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
             >
-              <FileCode2 className="h-3.5 w-3.5 text-zinc-400" />
+              <FileCode2 className="h-3.5 w-3.5 text-fg-muted" />
               <span>Browse Files</span>
             </button>
             {session.is_git_repo && (
@@ -2215,9 +2384,9 @@ export function SessionChatView({
                   setMenuOpen(false);
                   setShowDiff(true);
                 }}
-                className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-zinc-200 hover:bg-white/[0.06]"
+                className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
               >
-                <GitCompare className="h-3.5 w-3.5 text-zinc-400" />
+                <GitCompare className="h-3.5 w-3.5 text-fg-muted" />
                 <span>Git Diff</span>
               </button>
             )}
@@ -2229,9 +2398,9 @@ export function SessionChatView({
                 setMenuOpen(false);
                 void forkFrom();
               }}
-              className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-zinc-200 hover:bg-white/[0.06] disabled:opacity-40"
+              className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-fg hover:bg-hover disabled:opacity-40 transition"
             >
-              <GitBranch className="h-3.5 w-3.5 text-zinc-400" />
+              <GitBranch className="h-3.5 w-3.5 text-fg-muted" />
               <span>Fork Session</span>
             </button>
             {hasLocalTmux && (
@@ -2242,13 +2411,13 @@ export function SessionChatView({
                   setMenuOpen(false);
                   setShowTmux((v) => !v);
                 }}
-                className="w-full min-h-10 flex items-center justify-between rounded-lg px-2.5 py-2 text-zinc-200 hover:bg-white/[0.06]"
+                className="w-full min-h-10 flex items-center justify-between rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
               >
                 <span className="flex items-center gap-2">
-                  <Terminal className="h-3.5 w-3.5 text-zinc-400" />
+                  <Terminal className="h-3.5 w-3.5 text-fg-muted" />
                   <span>tmux {session.pane_id}</span>
                 </span>
-                <span className="text-zinc-500">{showTmux ? "Hide" : "Show"}</span>
+                <span className="text-fg-muted">{showTmux ? "Hide" : "Show"}</span>
               </button>
             )}
           </div>
@@ -2257,7 +2426,7 @@ export function SessionChatView({
 
       {/* Mobile quick-switcher across pinned sessions */}
       {pinnedSessions.length >= 2 && (
-        <div className="md:hidden shrink-0 border-b border-white/[0.05] bg-[#0D0F14]/70 px-2.5 py-1.5">
+        <div className="md:hidden shrink-0 border-b border-line-subtle bg-surface-subtle px-2.5 py-1.5">
           <PinnedStrip
             pinnedSessions={pinnedSessions}
             activeSessionKey={sessionKey}
@@ -2268,9 +2437,9 @@ export function SessionChatView({
 
       {/* Optional local_tmux tail drawer */}
       {hasLocalTmux && showTmux && (
-        <section className="shrink-0 border-b border-white/[0.06] bg-[#0D0F14] px-3 py-2.5 space-y-2">
+        <section className="shrink-0 border-b border-line-subtle bg-surface-subtle px-3 py-2.5 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] font-mono text-amber-300">
+            <span className="text-[11px] font-mono text-warning">
               local tmux {session.pane_id} (last 20 lines)
             </span>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -2280,7 +2449,7 @@ export function SessionChatView({
                   type="button"
                   disabled={tmuxBusyKey !== null}
                   onClick={() => void sendTmuxKey(key)}
-                  className="rounded border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] disabled:opacity-50 px-2 py-0.5 text-[11px] font-mono text-zinc-200"
+                  className="rounded border border-line bg-surface hover:bg-hover disabled:opacity-50 px-2 py-0.5 text-[11px] font-mono text-fg transition"
                 >
                   {key}
                 </button>
@@ -2289,13 +2458,13 @@ export function SessionChatView({
                 type="button"
                 disabled={tmuxLoading}
                 onClick={() => void loadTmuxTail()}
-                className="rounded border border-white/[0.08] px-2 py-0.5 text-[11px] text-zinc-400 hover:text-zinc-100 disabled:opacity-50"
+                className="rounded border border-line bg-surface hover:bg-hover px-2 py-0.5 text-[11px] text-fg-muted hover:text-fg disabled:opacity-50 transition"
               >
                 {tmuxLoading ? "..." : "Refresh"}
               </button>
             </div>
           </div>
-          <pre className="max-h-44 overflow-auto rounded-lg border border-white/[0.06] bg-[#090A0D] p-2.5 font-mono text-[11px] leading-4 text-zinc-300 whitespace-pre-wrap break-all">
+          <pre className="max-h-44 overflow-auto rounded-lg border border-line-subtle bg-code p-2.5 font-mono text-[11px] leading-4 text-code-fg whitespace-pre-wrap break-all">
             {tmuxTail || (tmuxLoading ? "Capturing tmux pane..." : "(empty pane output)")}
           </pre>
         </section>
@@ -2317,13 +2486,13 @@ export function SessionChatView({
               messages.length === 0 &&
               visibleOptimisticUserMsgs.length === 0 &&
               !streamingMarkdown && (
-                <p className="text-xs text-zinc-500 text-center py-8">Loading conversation...</p>
+                <p className="text-xs text-fg-muted text-center py-8">Loading conversation...</p>
               )}
             {!loadingMessages &&
               messages.length === 0 &&
               visibleOptimisticUserMsgs.length === 0 &&
               !streamingMarkdown && (
-                <p className="text-xs text-zinc-500 text-center py-8">
+                <p className="text-xs text-fg-muted text-center py-8">
                   No conversation messages recorded yet.
                 </p>
               )}
@@ -2350,10 +2519,10 @@ export function SessionChatView({
                     className="group flex justify-end"
                   >
                     <div
-                      className={`max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md border bg-[#171A21] px-3.5 py-2.5 space-y-1 transition ${
+                      className={`max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md border bg-elevated px-3.5 py-2.5 space-y-1 transition ${
                         highlightedTurnSeq === m.seq
-                          ? "border-sky-400/60 ring-2 ring-sky-400/35"
-                          : "border-white/[0.07]"
+                          ? "border-accent ring-2 ring-accent-line"
+                          : "border-line-subtle"
                       }`}
                     >
                       <MarkdownContent
@@ -2368,10 +2537,10 @@ export function SessionChatView({
                             onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
                             title={isCopied ? "Copied" : "Copy message"}
                             aria-label={isCopied ? "Copied message" : "Copy message"}
-                            className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.09] px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:text-zinc-100 transition"
+                            className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
                           >
                             {isCopied ? (
-                              <Check className="h-2.5 w-2.5 text-emerald-400" />
+                              <Check className="h-2.5 w-2.5 text-success" />
                             ) : (
                               <Copy className="h-2.5 w-2.5" />
                             )}
@@ -2391,7 +2560,7 @@ export function SessionChatView({
                                   ? "Wait for current turn to finish"
                                   : "Back to this message (rewind conversation and/or workspace)"
                             }
-                            className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.09] disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:text-zinc-100 transition"
+                            className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
                           >
                             <RotateCcw className="h-2.5 w-2.5" />
                             <span>Back</span>
@@ -2406,7 +2575,7 @@ export function SessionChatView({
                                   ? "Wait for message to be recorded"
                                   : "Fork a new session from this turn"
                               }
-                              className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.09] disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:text-zinc-100 transition"
+                              className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
                             >
                               {forkBusySeq === m.seq ? (
                                 <Loader2 className="h-2.5 w-2.5 animate-spin" />
@@ -2417,16 +2586,16 @@ export function SessionChatView({
                             </button>
                           )}
                         </div>
-                        <div className="flex items-center justify-end gap-1.5 text-[10px] text-zinc-500 tabular-nums">
+                        <div className="flex items-center justify-end gap-1.5 text-[10px] text-fg-muted tabular-nums">
                           {m.has_checkpoint && (
                             <span
                               title="Workspace checkpoint recorded before this turn"
-                              className="inline-flex items-center text-amber-400/80"
+                              className="inline-flex items-center text-warning"
                             >
                               <History className="h-2.5 w-2.5" />
                             </span>
                           )}
-                          {m.origin === "remote" && <span className="text-zinc-400">remote</span>}
+                          {m.origin === "remote" && <span>remote</span>}
                           {rel && <span>{rel}</span>}
                         </div>
                       </div>
@@ -2441,17 +2610,17 @@ export function SessionChatView({
                     projectPath={session.project_path}
                     onOpenFileLink={handleOpenFileLink}
                   />
-                  <div className="flex items-center gap-1.5 text-[11px] text-zinc-500 tabular-nums">
+                  <div className="flex items-center gap-1.5 text-[11px] text-fg-muted tabular-nums">
                     {rel && <span>{rel}</span>}
                     <button
                       type="button"
                       onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
                       title={isCopied ? "Copied" : "Copy reply"}
                       aria-label={isCopied ? "Copied reply" : "Copy reply"}
-                      className="inline-flex items-center gap-1 rounded-md border border-white/[0.07] bg-white/[0.02] hover:bg-white/[0.08] px-1.5 py-0.5 text-[10.5px] text-zinc-400 hover:text-zinc-100 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
+                      className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
                     >
                       {isCopied ? (
-                        <Check className="h-2.5 w-2.5 text-emerald-400" />
+                        <Check className="h-2.5 w-2.5 text-success" />
                       ) : (
                         <Copy className="h-2.5 w-2.5" />
                       )}
@@ -2467,7 +2636,7 @@ export function SessionChatView({
                             ? "Fork a new session from here"
                             : "Fork a new session from this reply"
                         }
-                        className="inline-flex items-center gap-1 rounded-md border border-white/[0.07] bg-white/[0.02] hover:bg-white/[0.08] disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-zinc-400 hover:text-zinc-100 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
+                        className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
                       >
                         {forkBusySeq === m.seq ? (
                           <Loader2 className="h-2.5 w-2.5 animate-spin" />
@@ -2503,7 +2672,7 @@ export function SessionChatView({
                   projectPath={session.project_path}
                   onOpenFileLink={handleOpenFileLink}
                 />
-                <div className="inline-flex items-center gap-1.5 text-[11px] text-sky-400/90">
+                <div className="inline-flex items-center gap-1.5 text-[11px] text-info">
                   <Loader2 className="h-3 w-3 animate-spin" />
                   <span>Streaming...</span>
                 </div>
@@ -2526,7 +2695,7 @@ export function SessionChatView({
           <button
             type="button"
             onClick={() => scrollToBottom("smooth", true)}
-            className="absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full border border-white/[0.14] bg-[#171A21]/95 backdrop-blur px-3.5 py-2 text-xs font-medium text-zinc-100 shadow-lg hover:bg-[#1E222B] transition"
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full border border-line bg-elevated/95 backdrop-blur px-3.5 py-2 text-xs font-medium text-fg shadow-lg hover:bg-active transition"
           >
             <ArrowDown className="h-3.5 w-3.5" />
             <span>Latest</span>
@@ -2536,8 +2705,8 @@ export function SessionChatView({
 
       {/* Interactive Confirmation Dock + Direct Runtime Controls + Composer */}
       <div
-        className={`shrink-0 border-t border-white/[0.06] bg-[#0D0F14]/95 backdrop-blur px-3 pt-2 safe-pb transition ${
-          dragActive ? "ring-2 ring-inset ring-sky-400/60 bg-sky-950/20" : ""
+        className={`shrink-0 border-t border-line-subtle bg-surface-subtle/95 backdrop-blur px-3 pt-2 safe-pb transition ${
+          dragActive ? "ring-2 ring-inset ring-accent bg-accent-subtle" : ""
         }`}
         onDragOver={(e) => {
           if (sending || !supportsImages || !Array.from(e.dataTransfer.types).includes("Files")) return;
@@ -2569,13 +2738,13 @@ export function SessionChatView({
           {err && (
             <div
               role="alert"
-              className="rounded-lg border border-rose-500/30 bg-rose-950/40 px-3 py-1.5 text-xs text-rose-200 flex items-center justify-between gap-2"
+              className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-1.5 text-xs text-danger flex items-center justify-between gap-2"
             >
               <span className="font-mono break-all">{err}</span>
               <button
                 type="button"
                 onClick={() => setErr("")}
-                className="text-[11px] text-rose-300 hover:text-white shrink-0"
+                className="text-[11px] text-danger/80 hover:text-danger shrink-0 transition"
               >
                 Dismiss
               </button>
@@ -2583,9 +2752,9 @@ export function SessionChatView({
           )}
 
           {pendingRewind && (
-            <div className="rounded-lg border border-sky-500/30 bg-sky-950/35 px-3 py-1.5 text-[11.5px] text-sky-200 flex items-center justify-between gap-2">
+            <div className="rounded-lg border border-info-line bg-info-subtle px-3 py-1.5 text-[11.5px] text-info flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 truncate">
-                <RotateCcw className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                <RotateCcw className="h-3.5 w-3.5 text-info shrink-0" />
                 <span className="truncate">
                   Rewound to earlier point · Edit and send to continue from here
                 </span>
@@ -2594,7 +2763,7 @@ export function SessionChatView({
                 type="button"
                 disabled={rewindBusy || sending}
                 onClick={() => void cancelPendingRewind()}
-                className="shrink-0 rounded-md border border-sky-400/30 bg-sky-900/40 hover:bg-sky-800/50 disabled:opacity-40 px-2 py-0.5 text-[11px] font-medium text-sky-100 transition"
+                className="shrink-0 rounded-md border border-info-line bg-surface hover:bg-hover disabled:opacity-40 px-2 py-0.5 text-[11px] font-medium text-info transition"
               >
                 Cancel
               </button>
@@ -2602,9 +2771,9 @@ export function SessionChatView({
           )}
 
           {undoRestoreCheckpointId && (
-            <div className="rounded-lg border border-amber-500/30 bg-amber-950/35 px-3 py-1.5 text-[11.5px] text-amber-200 flex items-center justify-between gap-2">
+            <div className="rounded-lg border border-warning-line bg-warning-subtle px-3 py-1.5 text-[11.5px] text-warning flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 truncate">
-                <History className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                <History className="h-3.5 w-3.5 text-warning shrink-0" />
                 <span className="truncate">Workspace files restored to checkpoint</span>
               </span>
               <div className="flex items-center gap-2 shrink-0">
@@ -2612,14 +2781,14 @@ export function SessionChatView({
                   type="button"
                   disabled={rewindBusy}
                   onClick={() => void undoWorkspaceRestore()}
-                  className="rounded-md border border-amber-400/30 bg-amber-900/40 hover:bg-amber-800/50 disabled:opacity-40 px-2 py-0.5 text-[11px] font-medium text-amber-100 transition"
+                  className="rounded-md border border-warning-line bg-surface hover:bg-hover disabled:opacity-40 px-2 py-0.5 text-[11px] font-medium text-warning transition"
                 >
                   Undo restore
                 </button>
                 <button
                   type="button"
                   onClick={() => setUndoRestoreCheckpointId(null)}
-                  className="text-[11px] text-amber-300/80 hover:text-white"
+                  className="text-[11px] text-warning/80 hover:text-warning transition"
                 >
                   Dismiss
                 </button>
@@ -2649,6 +2818,18 @@ export function SessionChatView({
               onRespond={(ans) => void respondToInteraction(ans)}
             />
           )}
+
+          <QueuedPromptsDock
+            items={promptQueue.items}
+            paused={promptQueue.paused}
+            pauseReason={promptQueue.pauseReason}
+            isActiveTurn={isActiveTurn}
+            busyIds={queueBusyIds}
+            disabled={queueActionsDisabled}
+            disabledReason={queueDisabledReason}
+            onInsert={(queueId) => void insertQueuedPrompt(queueId)}
+            onCancel={(queueId) => void cancelQueuedPrompt(queueId)}
+          />
 
           {/* Direct Permission / Model / Effort / Mode strip (Desktop & Mobile unified) */}
           <ComposerControlStrip
@@ -2720,7 +2901,7 @@ export function SessionChatView({
                       : "Slash commands & skills (/)"
               }
               aria-label="Slash commands and skills"
-              className="h-11 w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] text-zinc-400 hover:text-zinc-100 disabled:opacity-40 transition"
+              className="h-11 w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
             >
               <Slash className="h-4 w-4" />
             </button>
@@ -2742,7 +2923,7 @@ export function SessionChatView({
                     : `Attach image (${attachedImages.length}/${MAX_PROMPT_IMAGES})`
               }
               aria-label="Attach image"
-              className="h-11 w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] text-zinc-400 hover:text-zinc-100 disabled:opacity-40 transition"
+              className="h-11 w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
             >
               {processingImages ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -2765,7 +2946,7 @@ export function SessionChatView({
                   : `Mention project file (@) (${attachedFiles.length}/${MAX_PROMPT_FILES})`
               }
               aria-label="Attach project file"
-              className="h-11 w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] text-zinc-400 hover:text-zinc-100 disabled:opacity-40 transition"
+              className="h-11 w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
             >
               <AtSign className="h-4 w-4" />
             </button>
@@ -2815,38 +2996,37 @@ export function SessionChatView({
                   hasSendableContent &&
                   !sending &&
                   !processingImages &&
+                  !queueActionsDisabled &&
                   pendingInteractions.length === 0
                 ) {
                   e.preventDefault();
                   void sendPrompt(input);
                 }
               }}
-              placeholder={
-                pendingInteractions.length > 0
-                  ? "请先在上方卡片中确认或回答问题..."
-                  : supportsSlashCommands
-                    ? allowDollarSkill
-                      ? "Send instruction... (/ commands & skills, $ skills, @ files, paste images)"
-                      : "Send instruction... (/ commands & skills, @ files, paste images)"
-                    : supportsFileContext
-                      ? "Send instruction... (@ for project files, paste or drop images)"
-                      : "Send next instruction..."
-              }
-              className="flex-1 resize-none rounded-xl border border-white/[0.08] bg-[#111318] px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 disabled:opacity-50 focus:border-white/25 focus:outline-none leading-snug"
+              placeholder={composerQueue.placeholder}
+              className="flex-1 min-w-0 resize-none rounded-xl border border-line bg-input px-3.5 py-2.5 text-sm text-fg placeholder:text-fg-faint disabled:opacity-50 focus:border-line-strong focus:outline-none leading-snug"
             />
             <button
               type="button"
+              data-testid="composer-submit-button"
               disabled={
                 sending ||
                 processingImages ||
                 !hasSendableContent ||
+                queueActionsDisabled ||
                 pendingInteractions.length > 0
               }
               onClick={() => void sendPrompt(input)}
-              aria-label="Send"
-              className="h-11 w-11 shrink-0 inline-flex items-center justify-center rounded-xl bg-zinc-100 hover:bg-white disabled:bg-white/[0.06] disabled:text-zinc-500 text-zinc-950 transition"
+              aria-label={composerQueue.submitLabel}
+              title={queueDisabledReason ?? composerQueue.submitTitle}
+              className={`h-11 shrink-0 inline-flex items-center justify-center gap-1 rounded-xl font-medium transition ${
+                composerQueue.willQueue
+                  ? "px-3 bg-info-solid hover:opacity-90 disabled:bg-hover disabled:text-fg-faint text-accent-fg text-xs"
+                  : "w-11 bg-accent hover:bg-accent-hover disabled:bg-hover disabled:text-fg-faint text-accent-fg"
+              }`}
             >
-              <ArrowUp className="h-4 w-4 stroke-[2.25]" />
+              <ArrowUp className="h-4 w-4 stroke-[2.25] shrink-0" />
+              {composerQueue.willQueue && <span>Queue</span>}
             </button>
           </div>
         </div>

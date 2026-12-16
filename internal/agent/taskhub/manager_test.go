@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 var tokenFileExtractRe = regexp.MustCompile(`--token-file\s+"([^"]+)"`)
@@ -2723,10 +2723,13 @@ budget: { max_concurrency: 2, max_retries: 0 }
 		t.Fatalf("expected EventTaskGroupUpdated emissions")
 	}
 
-	// Archive completed group succeeds and hides it from default ListTaskGroups.
+	// Archive completed group succeeds and hides both the group and its member tasks from default lists.
 	archived, err := mgr.ArchiveTaskGroup(ctx, protocol.ArchiveTaskGroupRequest{TaskGroupID: devGroup.ID})
 	if err != nil || archived.Status != TaskGroupStatusArchived {
 		t.Fatalf("ArchiveTaskGroup failed: %+v err=%v", archived, err)
+	}
+	if archived.Counts.Total != 6 || archived.Counts.Completed != 6 {
+		t.Fatalf("expected archived group summary to preserve counts (6/6), got %+v", archived.Counts)
 	}
 	listResp, err := mgr.ListTaskGroups(ctx, protocol.ListTaskGroupsRequest{ProjectRoot: repo})
 	if err != nil {
@@ -2736,6 +2739,31 @@ budget: { max_concurrency: 2, max_retries: 0 }
 		if gItem.ID == devGroup.ID {
 			t.Fatalf("archived group %s should not appear in default ListTaskGroups", devGroup.ID)
 		}
+	}
+	defaultTaskList, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo})
+	if err != nil {
+		t.Fatalf("ListTasks(default): %v", err)
+	}
+	for _, tItem := range defaultTaskList.Tasks {
+		if tItem.TaskGroupID == devGroup.ID {
+			t.Fatalf("archived group %s member task %s should not appear in default ListTasks", devGroup.ID, tItem.ID)
+		}
+	}
+	archivedTaskList, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo, IncludeArchived: true})
+	if err != nil {
+		t.Fatalf("ListTasks(include_archived): %v", err)
+	}
+	archivedGroupTasks := 0
+	for _, tItem := range archivedTaskList.Tasks {
+		if tItem.TaskGroupID == devGroup.ID {
+			if !tItem.Archived {
+				t.Fatalf("expected archived member task %s to have archived=true", tItem.ID)
+			}
+			archivedGroupTasks++
+		}
+	}
+	if archivedGroupTasks != 6 {
+		t.Fatalf("expected 6 archived member tasks in ListTasks(include_archived=true), got %d", archivedGroupTasks)
 	}
 }
 
@@ -3773,11 +3801,18 @@ func TestBuildBotPreambleForbidsBuiltinQuestionTools(t *testing.T) {
 	}
 	defer st.Close()
 
+	// 1. Primary hydra CLI when available in PATH.
 	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
 		GlobalDir:   globalDir,
 		WorktreeDir: filepath.Join(globalDir, "worktrees"),
 		TokenDir:    filepath.Join(globalDir, "tokens"),
 		RunSockPath: filepath.Join(globalDir, "run.sock"),
+		LookPath: func(name string) (string, error) {
+			if name == "hydra" {
+				return "/usr/local/bin/hydra", nil
+			}
+			return "", fmt.Errorf("not found")
+		},
 	})
 
 	preamble := mgr.buildBotPreamble(
@@ -3789,15 +3824,394 @@ func TestBuildBotPreambleForbidsBuiltinQuestionTools(t *testing.T) {
 	)
 
 	for _, want := range []string{
-		"## ACtrls Task Control CLI (Mandatory Protocol)",
+		"You are operating as an autonomous Hydra Bot.",
+		"## Hydra Task Control CLI (Mandatory Protocol)",
 		"ask_question",
 		"ask_user_question",
 		"requestUserInput",
-		"actrl task ask",
+		"hydra task ask",
+		"hydra --sock ",
 	} {
 		if !strings.Contains(preamble, want) {
 			t.Fatalf("expected buildBotPreamble to contain %q, got:\n%s", want, preamble)
 		}
+	}
+
+	// 2. Fallback to legacy actrl CLI when hydra is absent from PATH.
+	legacyMgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: filepath.Join(globalDir, "worktrees"),
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		RunSockPath: filepath.Join(globalDir, "run.sock"),
+		LookPath: func(name string) (string, error) {
+			if name == "actrl" {
+				return "/usr/local/bin/actrl", nil
+			}
+			return "", fmt.Errorf("not found")
+		},
+	})
+	legacyPreamble := legacyMgr.buildBotPreamble(
+		Task{ID: "tsk-2", RootID: "tsk-2", Type: "dev.code", Title: "Fix bug", ProjectRoot: globalDir},
+		TaskRun{ID: "run-2", Attempt: 1},
+		BotSpec{ID: "dev-bot", SoulMD: "Test soul"},
+		nil,
+		&RunTokenContext{TokenFile: filepath.Join(globalDir, "run-2.tok")},
+	)
+	for _, want := range []string{
+		"## Hydra Task Control CLI (Mandatory Protocol)",
+		"actrl task ask",
+		"actrl --sock ",
+	} {
+		if !strings.Contains(legacyPreamble, want) {
+			t.Fatalf("expected legacy fallback buildBotPreamble to contain %q, got:\n%s", want, legacyPreamble)
+		}
+	}
+}
+
+func TestResolveCLIBinaryNonPATHAndReadOnlyPolicy(t *testing.T) {
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	makeExec := func(t *testing.T, dir, name string, mode os.FileMode) string {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	sockPath := filepath.Join(globalDir, "run.sock")
+	tokenFile := filepath.Join(globalDir, "run-1.tok")
+
+	assertPrefixAutoApproved := func(t *testing.T, label, prefix string) {
+		t.Helper()
+		for _, sub := range []string{
+			`task progress --message "checking"`,
+			`task emit --type code.review --title "Review"`,
+			`task ask --prompt "Proceed?" --option "Approve" --option "Reject"`,
+			`task complete --summary "done"`,
+		} {
+			cmd := prefix + " " + sub
+			if !runtime.IsReadOnlyAutoApprovedCommand(cmd) {
+				t.Fatalf("%s: expected generated command to pass IsReadOnlyAutoApprovedCommand, got rejected: %s", label, cmd)
+			}
+		}
+	}
+
+	// 1. Live self-update transition: hydra extracted alongside agent-server (not in PATH),
+	// while legacy actrl IS in PATH. Must prefer runnable absolute hydra path over actrl,
+	// while keeping short display name "hydra" in prose.
+	t.Run("NonPATHHydraAlongsideAgentServerPreferredOverPATHActrl", func(t *testing.T) {
+		companionDir := filepath.Join(t.TempDir(), "agent-bin")
+		hydraPath := makeExec(t, companionDir, "hydra", 0o755)
+
+		mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+			GlobalDir:     globalDir,
+			RunSockPath:   sockPath,
+			CLISearchDirs: []string{companionDir},
+			LookPath: func(name string) (string, error) {
+				if name == "actrl" {
+					return "/usr/local/bin/actrl", nil
+				}
+				return "", fmt.Errorf("not found")
+			},
+		})
+
+		gotCmd, gotDisplay := mgr.resolveCLIBinary()
+		if gotCmd != hydraPath || gotDisplay != "hydra" {
+			t.Fatalf("resolveCLIBinary() = (%q, %q), want (%q, %q)", gotCmd, gotDisplay, hydraPath, "hydra")
+		}
+		prefix := mgr.runCLIPrefix(tokenFile)
+		if !strings.HasPrefix(prefix, hydraPath+" --sock ") {
+			t.Fatalf("expected runCLIPrefix to start with %q, got %q", hydraPath+" --sock ", prefix)
+		}
+		assertPrefixAutoApproved(t, "companion hydra", prefix)
+
+		preamble := mgr.buildBotPreamble(
+			Task{ID: "tsk-1", RootID: "tsk-1", Type: "dev.code", Title: "Fix", ProjectRoot: globalDir},
+			TaskRun{ID: "run-1", Attempt: 1},
+			BotSpec{ID: "dev-bot", SoulMD: "Test"},
+			nil,
+			&RunTokenContext{TokenFile: tokenFile},
+		)
+		if !strings.Contains(preamble, prefix+" task complete") {
+			t.Fatalf("expected preamble to contain runnable prefix %q, got:\n%s", prefix, preamble)
+		}
+		if !strings.Contains(preamble, "always use `hydra task ask`") {
+			t.Fatalf("expected preamble prose to use short display name `hydra task ask`, got:\n%s", preamble)
+		}
+	})
+
+	// 2. Non-PATH hydra in a directory containing spaces / quotes is properly shell-quoted
+	// and remains compatible with runtime.IsReadOnlyAutoApprovedCommand.
+	t.Run("NonPATHHydraWithSpacesQuotedAndAutoApproved", func(t *testing.T) {
+		spacedDir := filepath.Join(t.TempDir(), "My Hydra's Bin")
+		hydraPath := makeExec(t, spacedDir, "hydra", 0o755)
+		wantQuoted := "'" + strings.ReplaceAll(hydraPath, "'", `'\''`) + "'"
+
+		mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+			GlobalDir:     globalDir,
+			RunSockPath:   sockPath,
+			CLISearchDirs: []string{spacedDir},
+			LookPath: func(string) (string, error) {
+				return "", fmt.Errorf("not found")
+			},
+		})
+
+		gotCmd, gotDisplay := mgr.resolveCLIBinary()
+		if gotCmd != wantQuoted || gotDisplay != "hydra" {
+			t.Fatalf("resolveCLIBinary() = (%q, %q), want (%q, %q)", gotCmd, gotDisplay, wantQuoted, "hydra")
+		}
+		prefix := mgr.runCLIPrefix(tokenFile)
+		assertPrefixAutoApproved(t, "spaced hydra path", prefix)
+	})
+
+	// 3. Fallback to non-PATH legacy actrl when neither hydra nor actrl is in PATH.
+	t.Run("NonPATHLegacyActrlFallback", func(t *testing.T) {
+		legacyDir := filepath.Join(t.TempDir(), "legacy bin")
+		actrlPath := makeExec(t, legacyDir, "actrl", 0o755)
+		wantQuoted := "'" + actrlPath + "'"
+
+		mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+			GlobalDir:     globalDir,
+			RunSockPath:   sockPath,
+			CLISearchDirs: []string{legacyDir},
+			LookPath: func(string) (string, error) {
+				return "", fmt.Errorf("not found")
+			},
+		})
+
+		gotCmd, gotDisplay := mgr.resolveCLIBinary()
+		if gotCmd != wantQuoted || gotDisplay != "actrl" {
+			t.Fatalf("resolveCLIBinary() = (%q, %q), want (%q, %q)", gotCmd, gotDisplay, wantQuoted, "actrl")
+		}
+		prefix := mgr.runCLIPrefix(tokenFile)
+		assertPrefixAutoApproved(t, "non-PATH actrl", prefix)
+
+		preamble := mgr.buildBotPreamble(
+			Task{ID: "tsk-2", RootID: "tsk-2", Type: "dev.code", Title: "Fix", ProjectRoot: globalDir},
+			TaskRun{ID: "run-2", Attempt: 1},
+			BotSpec{ID: "dev-bot", SoulMD: "Test"},
+			nil,
+			&RunTokenContext{TokenFile: tokenFile},
+		)
+		if !strings.Contains(preamble, "always use `actrl task ask`") {
+			t.Fatalf("expected legacy prose to use short display name `actrl task ask`, got:\n%s", preamble)
+		}
+	})
+
+	// 4. Non-executable hydra file is ignored, falling back to PATH actrl; when neither exists, default to bare hydra.
+	t.Run("NonExecutableIgnoredAndDefaultHydra", func(t *testing.T) {
+		dir := t.TempDir()
+		makeExec(t, dir, "hydra", 0o644) // not executable
+
+		mgrFallback := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+			GlobalDir:     globalDir,
+			RunSockPath:   sockPath,
+			CLISearchDirs: []string{dir},
+			LookPath: func(name string) (string, error) {
+				if name == "actrl" {
+					return "/usr/local/bin/actrl", nil
+				}
+				return "", fmt.Errorf("not found")
+			},
+		})
+		if cmd, display := mgrFallback.resolveCLIBinary(); cmd != "actrl" || display != "actrl" {
+			t.Fatalf("expected non-executable hydra to fall back to PATH actrl, got (%q, %q)", cmd, display)
+		}
+
+		mgrDefault := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+			GlobalDir:     globalDir,
+			RunSockPath:   sockPath,
+			CLISearchDirs: []string{dir},
+			LookPath: func(string) (string, error) {
+				return "", fmt.Errorf("not found")
+			},
+		})
+		if cmd, display := mgrDefault.resolveCLIBinary(); cmd != "hydra" || display != "hydra" {
+			t.Fatalf("expected default (hydra, hydra) when no CLI binary found, got (%q, %q)", cmd, display)
+		}
+	})
+
+	// 5. Default production lookup (nil LookPath / nil CLISearchDirs) discovers ~/.local/bin/hydra.
+	t.Run("DefaultHomeLocalBinDiscovery", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		emptyPathDir := t.TempDir()
+		hydraPath := makeExec(t, filepath.Join(fakeHome, ".local", "bin"), "hydra", 0o755)
+		t.Setenv("HOME", fakeHome)
+		t.Setenv("PATH", emptyPathDir)
+
+		mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+			GlobalDir:   globalDir,
+			RunSockPath: sockPath,
+		})
+		gotCmd, gotDisplay := mgr.resolveCLIBinary()
+		if gotCmd != hydraPath || gotDisplay != "hydra" {
+			t.Fatalf("resolveCLIBinary() with HOME/.local/bin/hydra = (%q, %q), want (%q, %q)", gotCmd, gotDisplay, hydraPath, "hydra")
+		}
+		assertPrefixAutoApproved(t, "home local bin hydra", mgr.runCLIPrefix(tokenFile))
+	})
+}
+
+func TestManagerArchiveTaskGroupRejectsNonTerminalAndCascadesTerminal(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: filepath.Join(globalDir, "worktrees"),
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		RunSockPath: filepath.Join(globalDir, "run.sock"),
+	})
+
+	assertSessionBusy := func(t *testing.T, label string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected ErrSessionBusy, got nil", label)
+		}
+		var rpcErr *protocol.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrSessionBusy {
+			t.Fatalf("%s: expected RPCError(%s), got %v", label, protocol.ErrSessionBusy, err)
+		}
+	}
+
+	// 1. Draft group with a staged task must fail ArchiveTaskGroup with ErrSessionBusy.
+	draftGrp, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Draft Staged Group",
+		Draft:       true,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Staged member",
+		ProjectRoot: repo,
+		TaskGroupID: draftGrp.ID,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.ArchiveTaskGroup(ctx, protocol.ArchiveTaskGroupRequest{TaskGroupID: draftGrp.ID})
+	assertSessionBusy(t, "staged member", err)
+
+	// 2. Active group with ready, pending_approval, and needs_you member tasks must fail ArchiveTaskGroup.
+	activeGrp, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Active Non-Terminal Group",
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Ready member",
+		ProjectRoot: repo,
+		TaskGroupID: activeGrp.ID,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stVal := range []string{TaskStatusReady, TaskStatusPendingApproval, TaskStatusNeedsYou} {
+		if err := st.UpdateTaskStatus(ctx, memberTask.ID, stVal); err != nil {
+			t.Fatal(err)
+		}
+		_, err = mgr.ArchiveTaskGroup(ctx, protocol.ArchiveTaskGroupRequest{TaskGroupID: activeGrp.ID})
+		assertSessionBusy(t, stVal+" member", err)
+	}
+
+	// 3. Create an unrelated group whose completed task must remain visible when activeGrp is archived.
+	otherGrp, err := mgr.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
+		ProjectRoot: repo,
+		Title:       "Other Active Group",
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Other group completed member",
+		ProjectRoot: repo,
+		TaskGroupID: otherGrp.ID,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, otherTask.ID, TaskStatusCompleted); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Transition activeGrp member to terminal (cancelled via CancelTaskGroup) and archive activeGrp.
+	if _, err := mgr.CancelTaskGroup(ctx, protocol.CancelTaskGroupRequest{
+		TaskGroupID: activeGrp.ID,
+		Reason:      "ready to archive",
+	}); err != nil {
+		t.Fatalf("CancelTaskGroup: %v", err)
+	}
+	archivedSummary, err := mgr.ArchiveTaskGroup(ctx, protocol.ArchiveTaskGroupRequest{TaskGroupID: activeGrp.ID})
+	if err != nil {
+		t.Fatalf("ArchiveTaskGroup after cancel: %v", err)
+	}
+	if archivedSummary.Status != TaskGroupStatusArchived || archivedSummary.Counts.Total != 1 || archivedSummary.Counts.Cancelled != 1 {
+		t.Fatalf("unexpected archived summary: %+v", archivedSummary)
+	}
+
+	// Default ListTasks must exclude activeGrp's archived member while keeping stagedTask and otherTask.
+	defaultTasks, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo})
+	if err != nil {
+		t.Fatalf("ListTasks(default): %v", err)
+	}
+	seenIDs := make(map[string]bool, len(defaultTasks.Tasks))
+	for _, tk := range defaultTasks.Tasks {
+		seenIDs[tk.ID] = true
+		if tk.TaskGroupID == activeGrp.ID {
+			t.Fatalf("archived group member %s leaked into default ListTasks", tk.ID)
+		}
+	}
+	if !seenIDs[stagedTask.ID] || !seenIDs[otherTask.ID] {
+		t.Fatalf("expected unrelated tasks (%s, %s) to remain in default ListTasks, got %+v", stagedTask.ID, otherTask.ID, seenIDs)
+	}
+
+	// IncludeArchived=true and GetTaskGroupDetail must still preserve the archived member and group counts.
+	allTasks, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo, IncludeArchived: true})
+	if err != nil {
+		t.Fatalf("ListTasks(include_archived): %v", err)
+	}
+	foundArchivedMember := false
+	for _, tk := range allTasks.Tasks {
+		if tk.ID == memberTask.ID {
+			if !tk.Archived {
+				t.Fatalf("expected %s archived=true", tk.ID)
+			}
+			foundArchivedMember = true
+		}
+	}
+	if !foundArchivedMember {
+		t.Fatalf("expected archived member %s in ListTasks(include_archived=true)", memberTask.ID)
+	}
+	det, err := mgr.GetTaskGroupDetail(ctx, activeGrp.ID)
+	if err != nil {
+		t.Fatalf("GetTaskGroupDetail: %v", err)
+	}
+	if det.Group.Counts.Total != 1 || det.Group.Counts.Cancelled != 1 || len(det.Tasks) != 1 {
+		t.Fatalf("expected GetTaskGroupDetail to preserve archived tasks and counts, got %+v", det)
 	}
 }
 

@@ -17,8 +17,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/updater"
 	"gopkg.in/yaml.v3"
 )
 
@@ -35,8 +35,8 @@ const (
 
 	DefaultUpdateRepo   = "66Ronghua99/Hydra"
 	legacyUpdateRepo    = "66Ronghua99/ACtrls"
-	DefaultServiceLabel = "com.actrls.agent"
-	DefaultServiceName  = "actrls-agent"
+	DefaultServiceLabel = "com.hydra.agent"
+	DefaultServiceName  = "hydra-agent"
 
 	maxEnrollResponseBytes = 1 << 20 // 1 MiB
 )
@@ -133,10 +133,10 @@ func (c *Config) EffectiveNetworkConfig(cliOverride *updater.NetworkConfig) (upd
 		return normalizeIfValidNetworkConfig(*cliOverride), "flag"
 	}
 	envCfg := updater.NetworkConfig{
-		Mode:      updater.NetworkMode(os.Getenv("ACTRLS_UPDATE_MODE")),
-		ProxyURL:  os.Getenv("ACTRLS_UPDATE_PROXY"),
-		MirrorURL: os.Getenv("ACTRLS_UPDATE_MIRROR"),
-		NoProxy:   os.Getenv("ACTRLS_NO_PROXY"),
+		Mode:      updater.NetworkMode(getenvFallback("HYDRA_UPDATE_MODE", "ACTRLS_UPDATE_MODE")),
+		ProxyURL:  getenvFallback("HYDRA_UPDATE_PROXY", "ACTRLS_UPDATE_PROXY"),
+		MirrorURL: getenvFallback("HYDRA_UPDATE_MIRROR", "ACTRLS_UPDATE_MIRROR"),
+		NoProxy:   getenvFallback("HYDRA_NO_PROXY", "ACTRLS_NO_PROXY"),
 	}
 	if hasNetworkConfigOverride(envCfg) {
 		return normalizeIfValidNetworkConfig(envCfg), "env"
@@ -243,6 +243,7 @@ var defaultDeniedDirNames = map[string]bool{
 	".gnupg":     true,
 	".aws":       true,
 	".kube":      true,
+	".hydra":     true,
 	".actrl":     true,
 	".docker":    true,
 	".azure":     true,
@@ -258,6 +259,7 @@ var defaultDeniedDirNameList = []string{
 	".gnupg",
 	".aws",
 	".kube",
+	".hydra",
 	".actrl",
 	".docker",
 	".azure",
@@ -419,12 +421,31 @@ func DefaultSecretDenyGlobs() []string {
 	}
 }
 
+func getenvFallback(primary, legacy string) string {
+	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv(legacy))
+}
+
+// DefaultConfigDir returns the Hydra agent data directory (~/.hydra).
+// For backward compatibility during migration from ACtrls, if ~/.hydra/config.yaml
+// does not exist while legacy ~/.actrl/config.yaml does exist, it returns ~/.actrl
+// so existing enrolled hosts continue operating seamlessly on upgrade.
 func DefaultConfigDir() string {
 	home, err := os.UserHomeDir()
-	if err != nil {
-		return ".actrl"
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ".hydra"
 	}
-	return filepath.Join(home, ".actrl")
+	hydraDir := filepath.Join(home, ".hydra")
+	if _, err := os.Stat(filepath.Join(hydraDir, "config.yaml")); err == nil {
+		return hydraDir
+	}
+	legacyDir := filepath.Join(home, ".actrl")
+	if _, err := os.Stat(filepath.Join(legacyDir, "config.yaml")); err == nil {
+		return legacyDir
+	}
+	return hydraDir
 }
 
 func Load(path string) (*Config, error) {

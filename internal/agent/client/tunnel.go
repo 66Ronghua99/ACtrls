@@ -17,18 +17,18 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/files"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/agent/skillsmgr"
-	"github.com/cory/actrls/internal/agent/store"
-	"github.com/cory/actrls/internal/agent/taskhub"
-	"github.com/cory/actrls/internal/agent/tmux"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/protocol"
-	"github.com/cory/actrls/internal/updater"
-	"github.com/cory/actrls/internal/version"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/files"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/agent/skillsmgr"
+	"github.com/66Ronghua99/Hydra/internal/agent/store"
+	"github.com/66Ronghua99/Hydra/internal/agent/taskhub"
+	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 const (
@@ -69,6 +69,9 @@ type SessionProvider interface {
 	RewindSession(ctx context.Context, req protocol.RewindSessionPayload) (*protocol.RewindSessionResponse, *protocol.RPCError)
 	ForkSession(ctx context.Context, req protocol.ForkSessionPayload) (*protocol.ForkSessionResponse, *protocol.RPCError)
 	AbortSession(ctx context.Context, agentType, sessionID string) *protocol.RPCError
+	CancelQueuedPrompt(ctx context.Context, agentType, sessionID, queueID string) (*protocol.QueuedPromptActionResponse, *protocol.RPCError)
+	InsertQueuedPrompt(ctx context.Context, agentType, sessionID, queueID string) (*protocol.QueuedPromptActionResponse, *protocol.RPCError)
+	PauseAllPromptQueues(ctx context.Context, reason string)
 }
 
 // SelfUpdater abstracts atomic self-update execution (implemented by *updater.Updater).
@@ -1426,6 +1429,9 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 			if th := tc.taskHub(); th != nil {
 				th.AbortAllActiveRuns(ctx, "machine switched to read-only kill-switch mode")
 			}
+			if sp := tc.sessionProvider(); sp != nil {
+				sp.PauseAllPromptQueues(ctx, "Machine switched to read-only mode")
+			}
 		}
 		_ = tc.EmitEvent(ctx, "machine.status", map[string]any{
 			"machine_id": tc.cfg.MachineID,
@@ -1741,6 +1747,46 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 			return nil, rpcErr
 		}
 		return map[string]any{"ok": true}, nil
+
+	case protocol.ActionCancelQueuedPrompt:
+		var p protocol.QueuedPromptActionRequest
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid cancel_queued_prompt"}
+		}
+		p.Agent = strings.TrimSpace(p.Agent)
+		p.SessionID = strings.TrimSpace(p.SessionID)
+		p.QueueID = strings.TrimSpace(p.QueueID)
+		if p.Agent == "" || p.SessionID == "" || p.QueueID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and queue_id are required"}
+		}
+		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
+			return nil, rpcErr
+		}
+		sp := tc.sessionProvider()
+		if sp == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
+		}
+		return sp.CancelQueuedPrompt(ctx, p.Agent, p.SessionID, p.QueueID)
+
+	case protocol.ActionInsertQueuedPrompt:
+		var p protocol.QueuedPromptActionRequest
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid insert_queued_prompt"}
+		}
+		p.Agent = strings.TrimSpace(p.Agent)
+		p.SessionID = strings.TrimSpace(p.SessionID)
+		p.QueueID = strings.TrimSpace(p.QueueID)
+		if p.Agent == "" || p.SessionID == "" || p.QueueID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and queue_id are required"}
+		}
+		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
+			return nil, rpcErr
+		}
+		sp := tc.sessionProvider()
+		if sp == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
+		}
+		return sp.InsertQueuedPrompt(ctx, p.Agent, p.SessionID, p.QueueID)
 
 	case protocol.ActionCreateTask:
 		th := tc.taskHub()

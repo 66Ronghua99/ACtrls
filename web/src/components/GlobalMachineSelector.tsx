@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Plus, Server, Settings, Shield, ShieldOff } from "lucide-react";
-import type { MachineInfo } from "@actrls/protocol";
+import type { MachineInfo } from "@hydra/protocol";
 
 const EMPTY_COUNTS: Record<string, number> = {};
 
@@ -133,7 +133,7 @@ export function GlobalMachineSelector({
       : releaseUpdateAvailable
       ? "Settings (System Update available)"
       : showSkillsDot
-      ? "Settings (ACtrls Platform Skills install/update available)"
+      ? "Settings (Hydra Platform Skills install/update available)"
       : "Settings";
 
   const settingsButton = onOpenSettings ? (
@@ -142,7 +142,7 @@ export function GlobalMachineSelector({
       onClick={onOpenSettings}
       title={settingsTitle}
       aria-label="Settings"
-      className={`relative shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-white/[0.08] bg-[#13161E] text-zinc-400 hover:bg-[#191D28] hover:text-zinc-100 text-[11px] font-medium transition ${
+      className={`relative shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-surface text-fg-muted hover:bg-elevated hover:text-fg text-[11px] font-medium transition ${
         compact ? "h-8 w-8" : "h-7 px-2"
       }`}
     >
@@ -153,7 +153,7 @@ export function GlobalMachineSelector({
           <span
             data-testid="settings-update-dot"
             aria-hidden="true"
-            className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-amber-400 ring-2 ring-[#0D0F14]"
+            className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warning-solid ring-2 ring-surface-subtle"
           />
           <span className="sr-only">Update available</span>
         </>
@@ -167,7 +167,7 @@ export function GlobalMachineSelector({
         <button
           type="button"
           onClick={onOpenAddMachine}
-          className={`inline-flex items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.04] hover:bg-white/[0.08] px-2.5 text-xs font-medium text-zinc-200 transition shrink-0 ${
+          className={`inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated px-2.5 text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0 ${
             compact ? "h-8" : "h-7"
           }`}
         >
@@ -189,26 +189,26 @@ export function GlobalMachineSelector({
           aria-haspopup="menu"
           aria-expanded={open}
           aria-label="Select active machine"
-          className={`inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#13161E] hover:bg-[#191D28] text-xs text-zinc-100 transition min-w-0 ${
+          className={`inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs text-fg transition min-w-0 ${
             compact ? "h-8 px-2 max-w-[165px]" : "h-7 px-2.5 max-w-[260px]"
           }`}
         >
           <span
             className={`h-2 w-2 rounded-full shrink-0 ${
-              activeMachine?.online ? "bg-emerald-400" : "bg-zinc-600"
+              activeMachine?.online ? "bg-success-solid" : "bg-fg-faint"
             }`}
           />
-          {!compact && <Server className="h-3 w-3 text-zinc-500 shrink-0" />}
+          {!compact && <Server className="h-3 w-3 text-fg-muted shrink-0" />}
           <span className="truncate font-medium">
             {activeMachine?.name ?? "Select machine"}
           </span>
           {!compact && activeMachine?.os && (
-            <span className="text-[10px] text-zinc-500 shrink-0 hidden sm:inline">
+            <span className="text-[10px] text-fg-muted shrink-0 hidden sm:inline">
               {activeMachine.os}
             </span>
           )}
           {!activeMachine?.online && (
-            <span className="text-[10px] text-zinc-500 shrink-0 hidden sm:inline">offline</span>
+            <span className="text-[10px] text-fg-muted shrink-0 hidden sm:inline">offline</span>
           )}
           {otherTasksNeedsYouCount > 0 && (
             <>
@@ -216,7 +216,7 @@ export function GlobalMachineSelector({
                 data-testid="other-machine-needs-you-dot"
                 title={`${otherTasksNeedsYouCount} task approval(s) on other machine(s)`}
                 aria-hidden="true"
-                className="h-1.5 w-1.5 rounded-full bg-amber-400 shrink-0"
+                className="h-1.5 w-1.5 rounded-full bg-warning-solid shrink-0"
               />
               <span className="sr-only">
                 {otherTasksNeedsYouCount} task approval(s) on other machine(s)
@@ -228,14 +228,14 @@ export function GlobalMachineSelector({
               <span
                 title={`${otherUnreadCount} unread on other machine(s)`}
                 aria-hidden="true"
-                className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"
+                className="h-1.5 w-1.5 rounded-full bg-success-solid shrink-0"
               />
               <span className="sr-only">
                 {otherUnreadCount} unread on other machine(s)
               </span>
             </>
           )}
-          <ChevronDown className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+          <ChevronDown className="h-3.5 w-3.5 text-fg-muted shrink-0" />
         </button>
 
         {open && (
@@ -243,11 +243,11 @@ export function GlobalMachineSelector({
             ref={menuRef}
             role="menu"
             aria-label="Machines"
-            className={`absolute left-0 z-50 mt-1.5 w-64 max-h-[calc(100dvh-4rem)] flex flex-col rounded-xl border border-white/[0.09] bg-[#111318] p-1.5 shadow-2xl ${
+            className={`absolute left-0 z-50 mt-1.5 w-64 max-h-[calc(100dvh-4rem)] flex flex-col rounded-xl border border-line bg-surface p-1.5 shadow-2xl ${
               compact ? "top-8" : "top-7"
             }`}
           >
-            <div className="px-2.5 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-500 shrink-0">
+            <div className="px-2.5 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-fg-muted shrink-0">
               <span>Machines</span>
               <span className="tabular-nums">
                 {onlineCount}/{machines.length} online
@@ -270,22 +270,22 @@ export function GlobalMachineSelector({
                       setOpen(false);
                       triggerRef.current?.focus();
                     }}
-                    className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition focus:outline-none focus:ring-1 focus:ring-indigo-400/60 ${
+                    className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition focus:outline-none focus:ring-1 focus:ring-accent-line ${
                       isSelected
-                        ? "bg-white/[0.08] text-zinc-100"
-                        : "text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100"
+                        ? "bg-active text-fg"
+                        : "text-fg-secondary hover:bg-hover hover:text-fg"
                     }`}
                   >
                     <span className="flex items-center gap-2 min-w-0">
                       <span
                         className={`h-2 w-2 rounded-full shrink-0 ${
-                          m.online ? "bg-emerald-400" : "bg-zinc-600"
+                          m.online ? "bg-success-solid" : "bg-fg-faint"
                         }`}
                       />
                       <span className="truncate font-medium">{m.name}</span>
-                      {m.os && <span className="text-[10px] text-zinc-500 shrink-0">{m.os}</span>}
+                      {m.os && <span className="text-[10px] text-fg-muted shrink-0">{m.os}</span>}
                       {m.online && m.mode === "readonly" && (
-                        <span className="rounded bg-amber-500/15 px-1 py-0.2 text-[9.5px] font-medium text-amber-300 shrink-0">
+                        <span className="rounded bg-warning-subtle px-1 py-0.2 text-[9.5px] font-medium text-warning shrink-0">
                           RO
                         </span>
                       )}
@@ -295,24 +295,24 @@ export function GlobalMachineSelector({
                         <span
                           data-testid={`machine-needs-you-${m.machine_id}`}
                           title={`${needsYou} task(s) need you`}
-                          className="tabular-nums rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                          className="tabular-nums rounded bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning"
                         >
                           {needsYou}
                         </span>
                       )}
                       {unread > 0 && (
-                        <span className="tabular-nums rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                        <span className="tabular-nums rounded bg-success-subtle px-1.5 py-0.5 text-[10px] font-medium text-success">
                           {unread}
                         </span>
                       )}
-                      {isSelected && <Check className="h-3.5 w-3.5 text-indigo-400" />}
+                      {isSelected && <Check className="h-3.5 w-3.5 text-accent-text" />}
                     </span>
                   </button>
                 );
               })}
             </div>
 
-            <div className="pt-1 mt-1 border-t border-white/[0.06] shrink-0">
+            <div className="pt-1 mt-1 border-t border-line-subtle shrink-0">
               <button
                 type="button"
                 role="menuitem"
@@ -320,7 +320,7 @@ export function GlobalMachineSelector({
                   setOpen(false);
                   onOpenAddMachine();
                 }}
-                className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100 transition focus:outline-none focus:ring-1 focus:ring-indigo-400/60"
+                className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-fg-secondary hover:bg-hover hover:text-fg transition focus:outline-none focus:ring-1 focus:ring-accent-line"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>Enroll New Machine</span>
@@ -344,8 +344,8 @@ export function GlobalMachineSelector({
             compact ? "h-8 w-8" : "h-7 px-2"
           } ${
             isRO
-              ? "border-amber-500/30 bg-amber-950/30 text-amber-300 hover:bg-amber-950/45"
-              : "border-white/[0.08] bg-[#13161E] text-zinc-400 hover:bg-[#191D28] hover:text-zinc-200"
+              ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
+              : "border-line bg-surface text-fg-muted hover:bg-elevated hover:text-fg"
           }`}
         >
           {isRO ? <ShieldOff className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}

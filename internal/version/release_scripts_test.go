@@ -20,7 +20,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func repoRoot(t *testing.T) string {
@@ -400,8 +400,8 @@ func TestBuildReleaseScriptSmoke(t *testing.T) {
 		return entries
 	}
 
-	hubEntries := checkArtifact(hubKey, fmt.Sprintf("actrls-hub-%s-%s.tar.gz", runtime.GOOS, runtime.GOARCH), []string{"hub"})
-	checkArtifact(agentKey, fmt.Sprintf("actrls-agent-%s-%s.tar.gz", runtime.GOOS, runtime.GOARCH), []string{"actrl", "agent-server"})
+	hubEntries := checkArtifact(hubKey, fmt.Sprintf("hydra-hub-%s-%s.tar.gz", runtime.GOOS, runtime.GOARCH), []string{"hub"})
+	checkArtifact(agentKey, fmt.Sprintf("hydra-agent-%s-%s.tar.gz", runtime.GOOS, runtime.GOARCH), []string{"agent-server", "hydra"})
 
 	// Verify ldflags metadata actually made it into the compiled hub binary.
 	extractedHub := filepath.Join(outDir, "hub-extracted")
@@ -575,5 +575,81 @@ func TestGitHubWorkflowsYAMLAndGuards(t *testing.T) {
 	}
 	if pubRel.Permissions["contents"] != "write" || len(pubRel.Permissions) != 1 {
 		t.Fatalf("release.yml publish-release permissions = %v, want {contents: write}", pubRel.Permissions)
+	}
+	var pubRelRun strings.Builder
+	for _, step := range pubRel.Steps {
+		pubRelRun.WriteString(step.Run)
+		pubRelRun.WriteByte('\n')
+	}
+	if !strings.Contains(pubRelRun.String(), `--title "Hydra ${TAG}"`) {
+		t.Fatalf("release.yml publish-release must set --title \"Hydra ${TAG}\"")
+	}
+}
+
+func TestAllShellScriptsSyntaxAndCaddyBlockMigration(t *testing.T) {
+	root := repoRoot(t)
+	matches, err := filepath.Glob(filepath.Join(root, "scripts", "*.sh"))
+	if err != nil {
+		t.Fatalf("glob scripts/*.sh: %v", err)
+	}
+	if len(matches) == 0 {
+		t.Fatal("expected at least one scripts/*.sh file")
+	}
+	for _, script := range matches {
+		t.Run("syntax/"+filepath.Base(script), func(t *testing.T) {
+			runCmd(t, root, "bash", "-n", script)
+		})
+	}
+
+	// Verify both Caddy-managing scripts strip both # BEGIN HYDRA and legacy # BEGIN ACTRLS blocks.
+	for _, name := range []string{"setup-caddy.sh", "install-hub.sh"} {
+		t.Run("caddy-migration/"+name, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join(root, "scripts", name))
+			if err != nil {
+				t.Fatalf("read %s: %v", name, err)
+			}
+			src := string(raw)
+			if !strings.Contains(src, `/^# BEGIN (HYDRA|ACTRLS)$/ { skip=1; next }`) ||
+				!strings.Contains(src, `/^# END (HYDRA|ACTRLS)$/ { skip=0; next }`) {
+				t.Fatalf("%s must strip both # BEGIN HYDRA and legacy # BEGIN ACTRLS blocks", name)
+			}
+			if !strings.Contains(src, "# BEGIN HYDRA\n") || !strings.Contains(src, "# END HYDRA\n") {
+				t.Fatalf("%s must write # BEGIN HYDRA / # END HYDRA markers", name)
+			}
+		})
+	}
+
+	// Smoke-test the exact awk block-stripping filter against a Caddyfile containing
+	// an unrelated site, a legacy ACTRLS block, and an existing HYDRA block.
+	sample := strings.Join([]string{
+		"other.example.com {",
+		"\trespond \"keep\"",
+		"}",
+		"# BEGIN ACTRLS",
+		"old.example.com {",
+		"\treverse_proxy 127.0.0.1:8080",
+		"}",
+		"# END ACTRLS",
+		"# BEGIN HYDRA",
+		"hub.example.com {",
+		"\treverse_proxy 127.0.0.1:8080",
+		"}",
+		"# END HYDRA",
+		"tail.example.com {",
+		"\trespond \"still here\"",
+		"}",
+		"",
+	}, "\n")
+	samplePath := filepath.Join(t.TempDir(), "Caddyfile")
+	if err := os.WriteFile(samplePath, []byte(sample), 0o644); err != nil {
+		t.Fatalf("write sample Caddyfile: %v", err)
+	}
+	out := runCmd(t, root, "awk", `/^# BEGIN (HYDRA|ACTRLS)$/ { skip=1; next } /^# END (HYDRA|ACTRLS)$/ { skip=0; next } !skip { print }`, samplePath)
+	if strings.Contains(out, "old.example.com") || strings.Contains(out, "hub.example.com") ||
+		strings.Contains(out, "BEGIN ACTRLS") || strings.Contains(out, "BEGIN HYDRA") {
+		t.Fatalf("awk filter failed to strip managed blocks:\n%s", out)
+	}
+	if !strings.Contains(out, "other.example.com") || !strings.Contains(out, "tail.example.com") {
+		t.Fatalf("awk filter accidentally removed unrelated site blocks:\n%s", out)
 	}
 }

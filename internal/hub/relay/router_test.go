@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -17,14 +18,15 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/hub/auth"
-	"github.com/cory/actrls/internal/hub/notify"
-	"github.com/cory/actrls/internal/hub/store"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/hub/auth"
+	"github.com/66Ronghua99/Hydra/internal/hub/notify"
+	"github.com/66Ronghua99/Hydra/internal/hub/store"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 type testHubEnv struct {
+	dbPath     string
 	st         *store.Store
 	authSvc    *auth.Service
 	rt         *Router
@@ -41,7 +43,8 @@ type testHubEnv struct {
 func newTestHubEnv(t *testing.T) *testHubEnv {
 	t.Helper()
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "hub.db"))
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
@@ -71,6 +74,7 @@ func newTestHubEnv(t *testing.T) *testHubEnv {
 	}
 
 	env := &testHubEnv{
+		dbPath:     dbPath,
 		st:         st,
 		totpSecret: totpSecret,
 		ownerPub:   ownerPub,
@@ -2037,6 +2041,246 @@ func TestRouterOnMachineConnectedCallback(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for OnMachineConnected callback")
+	}
+}
+
+func TestPromptQueueActionGatingRelayAndEventPassThrough(t *testing.T) {
+	for _, action := range []string{protocol.ActionCancelQueuedPrompt, protocol.ActionInsertQueuedPrompt} {
+		if !isKnownAction(action) {
+			t.Fatalf("expected Hub router allowlist to accept %q", action)
+		}
+		if !protocol.IsControlWriteAction(action) {
+			t.Fatalf("expected %q to be classified as control write action", action)
+		}
+	}
+
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "queue-box")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	defer agentConn.CloseNow()
+
+	var receivedPayloads sync.Map
+	go func() {
+		for {
+			_, raw, err := agentConn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var req protocol.WireFrame
+			if err := json.Unmarshal(raw, &req); err != nil || req.Type != protocol.FrameTypeRPCRequest {
+				continue
+			}
+			var respPayload json.RawMessage
+			switch req.Action {
+			case protocol.ActionCancelQueuedPrompt, protocol.ActionInsertQueuedPrompt:
+				receivedPayloads.Store(req.Action, string(req.Payload))
+				var signedEnv protocol.SignedWriteEnvelope
+				if err := json.Unmarshal(req.Payload, &signedEnv); err != nil {
+					respPayload = json.RawMessage(`{"error":"bad envelope"}`)
+				} else if canon, err := protocol.CanonicalWriteBytes(signedEnv); err == nil && crypto.VerifyBytes(env.ownerPub, canon, signedEnv.OwnerSig) {
+					respPayload, _ = json.Marshal(protocol.QueuedPromptActionResponse{
+						OK: true,
+						QueuedPrompts: []protocol.QueuedPromptView{
+							{
+								QueueID:   "q-remaining",
+								Text:      "next queued prompt",
+								Preview:   "next queued prompt",
+								CreatedAt: 1796220405,
+								State:     "queued",
+							},
+						},
+					})
+				} else {
+					respPayload = json.RawMessage(`{"error":"invalid signature"}`)
+				}
+			default:
+				respPayload = json.RawMessage(`{}`)
+			}
+			respBytes, _ := json.Marshal(protocol.WireFrame{
+				Type:      protocol.FrameTypeRPCResponse,
+				ID:        req.ID,
+				Action:    req.Action,
+				MachineID: machineID,
+				Payload:   respPayload,
+			})
+			if err := agentConn.Write(ctx, websocket.MessageText, respBytes); err != nil {
+				return
+			}
+		}
+	}()
+
+	doRPC := func(body []byte) (*http.Response, protocol.WireFrame) {
+		req, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/api/machines/"+machineID+"/rpc", bytes.NewReader(body))
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("rpc request: %v", err)
+		}
+		defer resp.Body.Close()
+		var wf protocol.WireFrame
+		_ = json.NewDecoder(resp.Body).Decode(&wf)
+		return resp, wf
+	}
+
+	// 1. Both actions must reject unsigned, wrong-machine, and mismatched-action payloads.
+	for _, action := range []string{protocol.ActionCancelQueuedPrompt, protocol.ActionInsertQueuedPrompt} {
+		unsignedBody, _ := json.Marshal(rpcHTTPRequest{
+			Action:  action,
+			Payload: json.RawMessage(`{"agent":"codex","session_id":"s1","queue_id":"q1"}`),
+		})
+		resp, wf := doRPC(unsignedBody)
+		if resp.StatusCode != http.StatusBadRequest || wf.Error == nil || wf.Error.Code != protocol.ErrInvalidSignature {
+			t.Fatalf("expected 400 ERR_INVALID_SIGNATURE for unsigned %s, got status=%d frame=%+v", action, resp.StatusCode, wf)
+		}
+
+		wrongMachineBody, _ := json.Marshal(rpcHTTPRequest{
+			Action:  action,
+			Payload: json.RawMessage(`{"req_id":"r1","machine_id":"m_other","action":"` + action + `","issued_at":1796220400,"nonce":"n1","owner_sig":"sig","payload":{"agent":"codex","session_id":"s1","queue_id":"q1"}}`),
+		})
+		resp, wf = doRPC(wrongMachineBody)
+		if resp.StatusCode != http.StatusBadRequest || wf.Error == nil || wf.Error.Code != protocol.ErrInvalidSignature {
+			t.Fatalf("expected 400 ERR_INVALID_SIGNATURE for wrong machine_id on %s, got status=%d frame=%+v", action, resp.StatusCode, wf)
+		}
+
+		wrongActionBody, _ := json.Marshal(rpcHTTPRequest{
+			Action:  action,
+			Payload: json.RawMessage(`{"req_id":"r1","machine_id":"` + machineID + `","action":"send_prompt","issued_at":1796220400,"nonce":"n1","owner_sig":"sig","payload":{"agent":"codex","session_id":"s1","queue_id":"q1"}}`),
+		})
+		resp, wf = doRPC(wrongActionBody)
+		if resp.StatusCode != http.StatusBadRequest || wf.Error == nil || wf.Error.Code != protocol.ErrInvalidSignature {
+			t.Fatalf("expected 400 ERR_INVALID_SIGNATURE for action mismatch on %s, got status=%d frame=%+v", action, resp.StatusCode, wf)
+		}
+	}
+
+	// 2. Valid signed envelopes for both actions are relayed verbatim without re-marshaling.
+	for i, action := range []string{protocol.ActionCancelQueuedPrompt, protocol.ActionInsertQueuedPrompt} {
+		payloadRaw := json.RawMessage(`{"queue_id":"q-001","session_id":"sess-q-1","agent":"codex"}`)
+		signedEnv := protocol.SignedWriteEnvelope{
+			ReqID:     fmt.Sprintf("req-q-%d", i),
+			MachineID: machineID,
+			Action:    action,
+			IssuedAt:  time.Now().Unix(),
+			Nonce:     fmt.Sprintf("nonce-q-%d", i),
+			Payload:   payloadRaw,
+		}
+		canon, err := protocol.CanonicalWriteBytes(signedEnv)
+		if err != nil {
+			t.Fatalf("CanonicalWriteBytes(%s): %v", action, err)
+		}
+		signedEnv.OwnerSig = crypto.SignBytes(env.ownerPriv, canon)
+
+		// Deliberately use non-alphabetical key order to prove Hub forwards req.Payload verbatim.
+		rawVerbatim := `{"owner_sig":"` + signedEnv.OwnerSig + `","nonce":"` + signedEnv.Nonce + `","issued_at":` +
+			jsonNumber(signedEnv.IssuedAt) + `,"action":"` + action + `","machine_id":"` +
+			machineID + `","req_id":"` + signedEnv.ReqID + `","payload":` + string(payloadRaw) + `}`
+		httpBody := []byte(`{"action":"` + action + `","payload":` + rawVerbatim + `}`)
+
+		resp, wf := doRPC(httpBody)
+		if resp.StatusCode != http.StatusOK || wf.Error != nil {
+			t.Fatalf("signed %s failed: status=%d frame=%+v", action, resp.StatusCode, wf)
+		}
+		var actionResp protocol.QueuedPromptActionResponse
+		if err := json.Unmarshal(wf.Payload, &actionResp); err != nil {
+			t.Fatalf("unmarshal %s response: %v", action, err)
+		}
+		if !actionResp.OK || len(actionResp.QueuedPrompts) != 1 || actionResp.QueuedPrompts[0].QueueID != "q-remaining" {
+			t.Fatalf("unexpected %s response: %+v", action, actionResp)
+		}
+		gotVerbatim, _ := receivedPayloads.Load(action)
+		if gotVerbatim != rawVerbatim {
+			t.Fatalf("signed write payload for %s was mutated during relay:\ngot:  %v\nwant: %s", action, gotVerbatim, rawVerbatim)
+		}
+	}
+
+	// 3. session.queue_updated passes through handleAgentEvent -> broadcastToClients verbatim with zero Hub disk persistence.
+	clientURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/client"
+	hdr := http.Header{}
+	for _, c := range cookies {
+		hdr.Add("Cookie", c.String())
+	}
+	clientConn, _, err := websocket.Dial(ctx, clientURL, &websocket.DialOptions{HTTPHeader: hdr})
+	if err != nil {
+		t.Fatalf("dial client WS: %v", err)
+	}
+	defer func() { _ = clientConn.CloseNow() }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		env.rt.mu.RLock()
+		n := len(env.rt.clients)
+		env.rt.mu.RUnlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	secretPromptMarker := "TOP_SECRET_QUEUED_PROMPT_NEVER_PERSIST_ON_HUB_9f42a"
+	queuePayloadRaw := json.RawMessage(`{"machine_id":"` + machineID + `","agent_type":"codex","session_id":"sess-q-1","queued_prompts":[{"queue_id":"q-live-1","text":"` + secretPromptMarker + `","preview":"` + secretPromptMarker + `","attachment_count":1,"image_count":1,"file_paths":["README.md"],"created_at":1796220410,"state":"queued"}],"queue_paused":false}`)
+	eventFrameBytes, _ := json.Marshal(protocol.WireFrame{
+		Type:      protocol.FrameTypeEvent,
+		Action:    protocol.EventSessionQueueUpdated,
+		MachineID: machineID,
+		Payload:   queuePayloadRaw,
+	})
+	if err := agentConn.Write(ctx, websocket.MessageText, eventFrameBytes); err != nil {
+		t.Fatalf("write session.queue_updated event: %v", err)
+	}
+
+	_, rawClientEvent, err := clientConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("client read session.queue_updated: %v", err)
+	}
+	var gotFrame protocol.WireFrame
+	if err := json.Unmarshal(rawClientEvent, &gotFrame); err != nil {
+		t.Fatalf("unmarshal client event frame: %v", err)
+	}
+	if gotFrame.Type != protocol.FrameTypeEvent || gotFrame.Action != protocol.EventSessionQueueUpdated || gotFrame.MachineID != machineID {
+		t.Fatalf("unexpected client event frame metadata: %+v", gotFrame)
+	}
+	if !bytes.Equal(gotFrame.Payload, queuePayloadRaw) {
+		t.Fatalf("session.queue_updated payload was not relayed verbatim:\ngot:  %s\nwant: %s", string(gotFrame.Payload), string(queuePayloadRaw))
+	}
+
+	// Disconnect client and emit another session.queue_updated to verify zero offline push and zero disk persistence.
+	_ = clientConn.CloseNow()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		env.rt.mu.RLock()
+		n := len(env.rt.clients)
+		env.rt.mu.RUnlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := agentConn.Write(ctx, websocket.MessageText, eventFrameBytes); err != nil {
+		t.Fatalf("write offline session.queue_updated event: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if env.pushHits.Load() != 0 {
+		t.Fatalf("expected session.queue_updated to trigger 0 offline pushes, got %d", env.pushHits.Load())
+	}
+
+	// Pure Relay Hub invariant: verify Hub SQLite files contain zero bytes of prompt text/preview.
+	for _, p := range []string{env.dbPath, env.dbPath + "-wal", env.dbPath + "-shm"} {
+		data, readErr := os.ReadFile(p)
+		if readErr != nil {
+			continue
+		}
+		if bytes.Contains(data, []byte(secretPromptMarker)) {
+			t.Fatalf("Pure Relay Hub violation: found queued prompt text persisted in %s", p)
+		}
 	}
 }
 

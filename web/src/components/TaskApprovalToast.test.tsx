@@ -7,7 +7,7 @@ import {
   type TaskAskOpenedEvent,
   type TaskGroupSummary,
   type WireFrame,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { TaskApprovalToast, type TaskApprovalToastItem } from "./TaskApprovalToast.js";
 import {
   classifyGlobalTaskEvent,

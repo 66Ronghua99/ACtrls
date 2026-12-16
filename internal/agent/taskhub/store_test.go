@@ -1025,7 +1025,7 @@ func TestStoreTaskGroupAtomicChecksAndCAS(t *testing.T) {
 	}
 
 	// Bot-emitted staged child (parent_id != '') IS allowed on active group.
-	if _, err := st.CreateTask(ctx, Task{
+	childStaged, err := st.CreateTask(ctx, Task{
 		RootID:      root1.ID,
 		ParentID:    root1.ID,
 		HopCount:    1,
@@ -1034,31 +1034,61 @@ func TestStoreTaskGroupAtomicChecksAndCAS(t *testing.T) {
 		ProjectRoot: "/repo/cas",
 		TaskGroupID: draftGrp.ID,
 		Status:      TaskStatusStaged,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("expected bot-emitted staged child allowed on active group, got %v", err)
 	}
 
-	// Atomic ArchiveTaskGroup MUST fail with ErrGroupBusy when any member task is running or gate_checking.
-	if err := st.UpdateTaskStatus(ctx, root1.ID, TaskStatusRunning); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.ArchiveTaskGroup(ctx, draftGrp.ID, nil); !errors.Is(err, ErrGroupBusy) {
-		t.Fatalf("expected ErrGroupBusy archiving group with running task, got %v", err)
-	}
-	if err := st.UpdateTaskStatus(ctx, root1.ID, TaskStatusGateChecking); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.ArchiveTaskGroup(ctx, draftGrp.ID, nil); !errors.Is(err, ErrGroupBusy) {
-		t.Fatalf("expected ErrGroupBusy archiving group with gate_checking task, got %v", err)
+	// Atomic ArchiveTaskGroup MUST fail with ErrGroupBusy when any member task is non-terminal
+	// (running, gate_checking, pending_approval, needs_you, ready, staged).
+	for _, stVal := range []string{
+		TaskStatusRunning,
+		TaskStatusGateChecking,
+		TaskStatusPendingApproval,
+		TaskStatusNeedsYou,
+	} {
+		if err := st.UpdateTaskStatus(ctx, root1.ID, stVal); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.ArchiveTaskGroup(ctx, draftGrp.ID, nil); !errors.Is(err, ErrGroupBusy) {
+			t.Fatalf("expected ErrGroupBusy archiving group with %s task, got %v", stVal, err)
+		}
 	}
 	if err := st.UpdateTaskStatus(ctx, root1.ID, TaskStatusCompleted); err != nil {
 		t.Fatal(err)
 	}
+	// root2 is still ready and childStaged is still staged.
+	if _, err := st.ArchiveTaskGroup(ctx, draftGrp.ID, nil); !errors.Is(err, ErrGroupBusy) {
+		t.Fatalf("expected ErrGroupBusy archiving group with ready/staged tasks, got %v", err)
+	}
+	if err := st.UpdateTaskStatus(ctx, root2.ID, TaskStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	// childStaged is still staged.
+	if _, err := st.ArchiveTaskGroup(ctx, draftGrp.ID, nil); !errors.Is(err, ErrGroupBusy) {
+		t.Fatalf("expected ErrGroupBusy archiving group with staged child task, got %v", err)
+	}
+	if err := st.UpdateTaskStatus(ctx, childStaged.ID, TaskStatusCancelled); err != nil {
+		t.Fatal(err)
+	}
 
-	// Archive succeeds once no task is running/gate_checking.
+	// Archive succeeds once all member tasks are terminal, and cascade-archives them atomically.
 	archGrp, err := st.ArchiveTaskGroup(ctx, draftGrp.ID, nil)
 	if err != nil || archGrp.Status != TaskGroupStatusArchived {
 		t.Fatalf("ArchiveTaskGroup failed: %+v err=%v", archGrp, err)
+	}
+	unarchivedMembers, err := st.ListTasksByGroup(ctx, draftGrp.ID, false)
+	if err != nil || len(unarchivedMembers) != 0 {
+		t.Fatalf("expected 0 unarchived member tasks after ArchiveTaskGroup, got %d err=%v", len(unarchivedMembers), err)
+	}
+	allMembers, err := st.ListTasksByGroup(ctx, draftGrp.ID, true)
+	if err != nil || len(allMembers) != 3 {
+		t.Fatalf("expected 3 archived member tasks with includeArchived=true, got %d err=%v", len(allMembers), err)
+	}
+	for _, m := range allMembers {
+		if !m.Archived {
+			t.Fatalf("expected member task %s (%s) archived=true after ArchiveTaskGroup", m.ID, m.Status)
+		}
 	}
 
 	// TransitionTaskGroupStatus with non-archived allowedFrom MUST NOT resurrect archived group.
@@ -1184,5 +1214,170 @@ func TestStoreCountNeedsYou(t *testing.T) {
 	cnt, err = st.CountNeedsYou(ctx)
 	if err != nil || cnt != 4 {
 		t.Fatalf("CountNeedsYou: got (%d, %v), want (4, nil)", cnt, err)
+	}
+}
+
+func TestArchiveTaskGroupRejectsEveryNonTerminalAndCascadesTerminal(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	const proj = "/repo/archive-guard"
+
+	// 1. Every individual non-terminal task status must cause ErrGroupBusy and leave
+	// both the group and any terminal sibling tasks untouched (archived = 0).
+	nonTerminalStatuses := []string{
+		TaskStatusStaged,
+		TaskStatusPendingApproval,
+		TaskStatusReady,
+		TaskStatusRunning,
+		TaskStatusGateChecking,
+		TaskStatusNeedsYou,
+	}
+	for _, ntStatus := range nonTerminalStatuses {
+		t.Run("reject_"+ntStatus, func(t *testing.T) {
+			grpStatus := TaskGroupStatusActive
+			if ntStatus == TaskStatusStaged {
+				grpStatus = TaskGroupStatusDraft
+			}
+			grp, err := st.CreateTaskGroup(ctx, TaskGroup{
+				ProjectRoot: proj,
+				Title:       "Group " + ntStatus,
+				Status:      grpStatus,
+			})
+			if err != nil {
+				t.Fatalf("CreateTaskGroup: %v", err)
+			}
+			doneSibling, err := st.CreateTask(ctx, Task{
+				Type:        "general.task",
+				Title:       "Completed sibling",
+				ProjectRoot: proj,
+				TaskGroupID: grp.ID,
+				Status:      TaskStatusCompleted,
+			})
+			if err != nil {
+				t.Fatalf("CreateTask(doneSibling): %v", err)
+			}
+			ntTask, err := st.CreateTask(ctx, Task{
+				Type:        "general.task",
+				Title:       "Non-terminal " + ntStatus,
+				ProjectRoot: proj,
+				TaskGroupID: grp.ID,
+				Status:      ntStatus,
+			})
+			if err != nil {
+				t.Fatalf("CreateTask(%s): %v", ntStatus, err)
+			}
+
+			if _, err := st.ArchiveTaskGroup(ctx, grp.ID, nil); !errors.Is(err, ErrGroupBusy) {
+				t.Fatalf("expected ErrGroupBusy for %s task, got %v", ntStatus, err)
+			}
+			curGrp, err := st.GetTaskGroup(ctx, grp.ID)
+			if err != nil || curGrp.Status != grpStatus {
+				t.Fatalf("expected group status %q unchanged after ErrGroupBusy, got %+v err=%v", grpStatus, curGrp, err)
+			}
+			curSibling, err := st.GetTask(ctx, doneSibling.ID)
+			if err != nil || curSibling.Archived {
+				t.Fatalf("expected terminal sibling untouched (archived=false) after ErrGroupBusy, got %+v err=%v", curSibling, err)
+			}
+			curNT, err := st.GetTask(ctx, ntTask.ID)
+			if err != nil || curNT.Archived {
+				t.Fatalf("expected non-terminal task untouched (archived=false) after ErrGroupBusy, got %+v err=%v", curNT, err)
+			}
+		})
+	}
+
+	// 2. Archiving a group with mixed terminal tasks (completed, failed, cancelled)
+	// atomically archives all three without affecting tasks in other groups or standalone tasks.
+	targetGrp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: proj,
+		Title:       "Terminal Target Group",
+		Status:      TaskGroupStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("CreateTaskGroup(target): %v", err)
+	}
+	otherGrp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: proj,
+		Title:       "Other Active Group",
+		Status:      TaskGroupStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("CreateTaskGroup(other): %v", err)
+	}
+
+	var targetTaskIDs []string
+	for _, termStatus := range []string{TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled} {
+		tk, err := st.CreateTask(ctx, Task{
+			Type:        "general.task",
+			Title:       "Target " + termStatus,
+			ProjectRoot: proj,
+			TaskGroupID: targetGrp.ID,
+			Status:      termStatus,
+		})
+		if err != nil {
+			t.Fatalf("CreateTask(target %s): %v", termStatus, err)
+		}
+		targetTaskIDs = append(targetTaskIDs, tk.ID)
+	}
+	otherGrpTask, err := st.CreateTask(ctx, Task{
+		Type:        "general.task",
+		Title:       "Other group completed",
+		ProjectRoot: proj,
+		TaskGroupID: otherGrp.ID,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask(otherGrpTask): %v", err)
+	}
+	standaloneTask, err := st.CreateTask(ctx, Task{
+		Type:        "general.task",
+		Title:       "Standalone completed",
+		ProjectRoot: proj,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask(standaloneTask): %v", err)
+	}
+
+	archGrp, err := st.ArchiveTaskGroup(ctx, targetGrp.ID, nil)
+	if err != nil || archGrp.Status != TaskGroupStatusArchived {
+		t.Fatalf("ArchiveTaskGroup(target): grp=%+v err=%v", archGrp, err)
+	}
+
+	// Default ListTasks (IncludeArchived=false) must omit all targetGrp tasks, while keeping otherGrpTask and standaloneTask.
+	defaultTasks, err := st.ListTasks(ctx, TaskFilter{ProjectRoot: proj, TaskGroupID: targetGrp.ID})
+	if err != nil || len(defaultTasks) != 0 {
+		t.Fatalf("expected 0 tasks in default ListTasks for archived group, got %d err=%v", len(defaultTasks), err)
+	}
+	unarchivedByGroup, err := st.ListTasksByGroup(ctx, targetGrp.ID, false)
+	if err != nil || len(unarchivedByGroup) != 0 {
+		t.Fatalf("expected 0 tasks in ListTasksByGroup(false), got %d err=%v", len(unarchivedByGroup), err)
+	}
+
+	// IncludeArchived=true must still return all 3 terminal target tasks with Archived=true.
+	archivedByGroup, err := st.ListTasksByGroup(ctx, targetGrp.ID, true)
+	if err != nil || len(archivedByGroup) != len(targetTaskIDs) {
+		t.Fatalf("expected %d tasks in ListTasksByGroup(true), got %d err=%v", len(targetTaskIDs), len(archivedByGroup), err)
+	}
+	for _, tk := range archivedByGroup {
+		if !tk.Archived {
+			t.Fatalf("expected task %s (%s) to have archived=true", tk.ID, tk.Status)
+		}
+	}
+	withArchived, err := st.ListTasks(ctx, TaskFilter{ProjectRoot: proj, TaskGroupID: targetGrp.ID, IncludeArchived: true})
+	if err != nil || len(withArchived) != len(targetTaskIDs) {
+		t.Fatalf("expected %d tasks in ListTasks(IncludeArchived=true), got %d err=%v", len(targetTaskIDs), len(withArchived), err)
+	}
+
+	// Tasks in other groups and standalone tasks must remain unarchived.
+	for _, keepID := range []string{otherGrpTask.ID, standaloneTask.ID} {
+		cur, err := st.GetTask(ctx, keepID)
+		if err != nil || cur.Archived {
+			t.Fatalf("expected unrelated task %s to remain archived=false, got %+v err=%v", keepID, cur, err)
+		}
 	}
 }

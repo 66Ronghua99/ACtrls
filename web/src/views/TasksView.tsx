@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import {
   ActionListTaskGroups,
-  type ACtrlsClient,
+  type HydraClient,
   type BotSummary,
   type ListBotsResponse,
   type ListTaskGroupsResponse,
@@ -26,24 +26,30 @@ import {
   type TaskSummary,
   type VaultKeyManager,
   type WorktreeInfo,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { BotMemoryModal } from "../components/BotMemoryModal.js";
 import { NewTaskModal } from "../components/NewTaskModal.js";
-import { statusBadgeClass, TaskDetailDrawer } from "../components/TaskDetailDrawer.js";
-import { BotCard, BotGroupCard, ColdStartCard } from "../components/tasks/BotRegistryPanels.js";
+import { TaskDetailDrawer } from "../components/TaskDetailDrawer.js";
+import {
+  BotGroupCard,
+  ColdStartCard,
+  GlobalBotsSection,
+} from "../components/tasks/BotRegistryPanels.js";
 import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
 import { TaskGroupsAndStandaloneSection } from "../components/tasks/TaskGroupSection.js";
 import { TaskList } from "../components/tasks/TaskList.js";
 import {
   computeNeedsYouCount,
   dispatchSignedTaskAction,
+  filterVisibleTaskScopes,
   formatDuration,
   shouldRefreshTasksOnEvent,
+  statusBadgeClass,
   TASK_STATUS_FILTER_OPTIONS,
 } from "../components/tasks/tasksUtils.js";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machines: MachineInfo[];
   selectedMachineId: string | null;
@@ -116,6 +122,9 @@ export function TasksView({
   } | null>(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [confirmCancelGroupId, setConfirmCancelGroupId] = useState<string | null>(null);
+  const [globalBotsExpandedOverride, setGlobalBotsExpandedOverride] = useState<boolean | null>(
+    null
+  );
 
   const reqSeqRef = useRef(0);
   const copiedPromptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -143,6 +152,7 @@ export function TasksView({
     setMemoryTarget(null);
     setConfirmArchive(false);
     setConfirmCancelGroupId(null);
+    setGlobalBotsExpandedOverride(null);
   }, [machineId]);
 
   const refreshAll = useCallback(async () => {
@@ -264,6 +274,20 @@ export function TasksView({
   const allGroups = botsData?.groups ?? [];
   const allTaskTypes = botsData?.task_types ?? [];
 
+  const visibleScopes = useMemo(
+    () => filterVisibleTaskScopes(scopes, allTasks, taskGroups, selectedScope),
+    [scopes, allTasks, taskGroups, selectedScope]
+  );
+
+  const taskCountByScope = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const t of allTasks) {
+      if (!t.project_root) continue;
+      map.set(t.project_root, (map.get(t.project_root) ?? 0) + 1);
+    }
+    return map;
+  }, [allTasks]);
+
   const isGlobalView = selectedScope === "";
 
   const scopedBots = useMemo(
@@ -370,7 +394,7 @@ export function TasksView({
 
   const copyInitPrompt = () => {
     const text =
-      "Use the actrl-bot-init skill to inspect this repository, ask me 2-3 preferences, and generate .actrl/task-types.yaml and .actrl/bots/*/bot.yaml + SOUL.md validated with `actrl bot validate`.";
+      "Use the hydra-bot-init skill to inspect this repository, ask me 2-3 preferences, and generate .hydra/task-types.yaml and .hydra/bots/*/bot.yaml + SOUL.md validated with `hydra bot validate`.";
     if (typeof navigator !== "undefined" && navigator.clipboard) {
       void navigator.clipboard.writeText(text);
     }
@@ -386,7 +410,7 @@ export function TasksView({
 
   if (!activeMachine) {
     return (
-      <div className="h-full flex items-center justify-center p-6 text-xs text-zinc-500">
+      <div className="h-full flex items-center justify-center p-6 text-xs text-fg-muted">
         No machines enrolled yet. Enroll an agent-server to use the Task Hub.
       </div>
     );
@@ -394,9 +418,9 @@ export function TasksView({
 
   if (!activeMachine.online) {
     return (
-      <div className="h-full flex items-center justify-center p-6 text-xs text-zinc-500 text-center">
+      <div className="h-full flex items-center justify-center p-6 text-xs text-fg-muted text-center">
         <span>
-          <strong className="text-zinc-300">{activeMachine.name}</strong> is currently offline.
+          <strong className="text-fg-secondary">{activeMachine.name}</strong> is currently offline.
           Switch to an online machine in the header to manage tasks and bots.
         </span>
       </div>
@@ -408,12 +432,12 @@ export function TasksView({
   };
 
   return (
-    <div className="h-full flex flex-col bg-[#0B0D12] text-zinc-100 overflow-hidden">
+    <div className="h-full flex flex-col bg-canvas text-fg overflow-hidden">
       {/* Top Toolbar */}
-      <div className="px-4 py-2.5 border-b border-white/[0.07] bg-[#0D0F14] flex flex-wrap items-center justify-between gap-2 shrink-0">
+      <div className="px-4 py-2.5 border-b border-line-subtle bg-surface-subtle flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <Bot className="h-4 w-4 text-indigo-400 shrink-0" />
-          <h1 className="text-sm font-semibold text-zinc-100">Task Hub & Bots</h1>
+          <Bot className="h-4 w-4 text-accent-text shrink-0" />
+          <h1 className="text-sm font-semibold text-fg">Task Hub & Bots</h1>
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -421,11 +445,11 @@ export function TasksView({
             <button
               type="button"
               onClick={onOpenMachineSettings}
-              title="Install or update ACtrls Platform Skills on this machine"
+              title="Install or update Hydra Platform Skills on this machine"
               className={`h-7 inline-flex items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition ${
                 skillsNeedsUpdate
-                  ? "border-amber-500/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
-                  : "border-white/[0.08] bg-white/[0.03] text-zinc-300 hover:bg-white/[0.07]"
+                  ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
+                  : "border-line bg-surface text-fg-secondary hover:bg-hover"
               }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
@@ -435,7 +459,7 @@ export function TasksView({
             </button>
           )}
           {confirmArchive ? (
-            <div className="inline-flex items-center gap-1 rounded-md border border-amber-500/35 bg-amber-950/30 px-2 py-0.5 text-[11px] text-amber-200">
+            <div className="inline-flex items-center gap-1 rounded-md border border-warning-line bg-warning-subtle px-2 py-0.5 text-[11px] text-warning">
               <span>{isGlobalView ? "Archive ALL projects?" : "Archive done?"}</span>
               <button
                 type="button"
@@ -447,14 +471,14 @@ export function TasksView({
                     older_than_hours: 0,
                   });
                 }}
-                className="rounded bg-amber-600 hover:bg-amber-500 px-1.5 py-0.5 text-[10.5px] font-medium text-white"
+                className="rounded bg-warning-solid hover:opacity-90 px-1.5 py-0.5 text-[10.5px] font-medium text-accent-fg"
               >
                 Confirm
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmArchive(false)}
-                className="text-zinc-400 hover:text-zinc-200 px-1"
+                className="text-fg-muted hover:text-fg px-1"
               >
                 Cancel
               </button>
@@ -465,7 +489,7 @@ export function TasksView({
               disabled={busyAction}
               onClick={() => setConfirmArchive(true)}
               title="Archive completed/failed/cancelled tasks"
-              className="h-7 inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] px-2 text-xs text-zinc-300"
+              className="h-7 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-xs text-fg-secondary"
             >
               <Archive className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Archive Done</span>
@@ -475,14 +499,14 @@ export function TasksView({
             type="button"
             onClick={() => void refreshAll()}
             aria-label="Refresh Task Hub"
-            className="h-7 w-7 inline-flex items-center justify-center rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] text-zinc-300"
+            className="h-7 w-7 inline-flex items-center justify-center rounded-md border border-line bg-surface hover:bg-hover text-fg-secondary"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
           </button>
           <button
             type="button"
             onClick={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
-            className="h-7 inline-flex items-center gap-1 rounded-md bg-indigo-600 hover:bg-indigo-500 px-3 text-xs font-medium text-white"
+            className="h-7 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-3 text-xs font-medium text-accent-fg"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>New Task</span>
@@ -492,33 +516,33 @@ export function TasksView({
 
       {/* Phase 3 Insights Metrics Strip */}
       {metrics && (
-        <div className="px-4 py-2 border-b border-white/[0.06] bg-[#0E1017] flex flex-wrap items-center gap-4 text-[11px] text-zinc-400 shrink-0">
-          <span className="inline-flex items-center gap-1 text-zinc-300 font-medium">
-            <BarChart3 className="h-3.5 w-3.5 text-indigo-400" />
+        <div className="px-4 py-2 border-b border-line-subtle bg-surface flex flex-wrap items-center gap-4 text-[11px] text-fg-muted shrink-0">
+          <span className="inline-flex items-center gap-1 text-fg-secondary font-medium">
+            <BarChart3 className="h-3.5 w-3.5 text-accent-text" />
             Insights:
           </span>
           <span>
-            Running <strong className="text-sky-300 tabular-nums">{metrics.running_tasks}</strong>
+            Running <strong className="text-info tabular-nums">{metrics.running_tasks}</strong>
           </span>
           <span>
-            Queued <strong className="text-zinc-200 tabular-nums">{metrics.queued_tasks}</strong>
+            Queued <strong className="text-fg tabular-nums">{metrics.queued_tasks}</strong>
           </span>
           <span>
             Needs You{" "}
-            <strong className="text-amber-300 tabular-nums">{metrics.needs_you_tasks}</strong>
+            <strong className="text-warning tabular-nums">{metrics.needs_you_tasks}</strong>
           </span>
           <span>
             Success{" "}
-            <strong className="text-emerald-300 tabular-nums">
+            <strong className="text-success tabular-nums">
               {metrics.success_rate_pct.toFixed(0)}%
             </strong>
           </span>
           <span>
-            Avg Run <strong className="text-zinc-200">{formatDuration(metrics.avg_duration_sec)}</strong>
+            Avg Run <strong className="text-fg">{formatDuration(metrics.avg_duration_sec)}</strong>
           </span>
           <span>
             Gate Block{" "}
-            <strong className="text-rose-300 tabular-nums">
+            <strong className="text-danger tabular-nums">
               {metrics.gate_block_pct.toFixed(0)}%
             </strong>
           </span>
@@ -526,56 +550,63 @@ export function TasksView({
       )}
 
       {err && (
-        <div className="mx-4 mt-3 rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-200 shrink-0">
+        <div className="mx-4 mt-3 rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger shrink-0">
           {err}
         </div>
       )}
 
       {/* Main 2-column layout inside standalone Tasks Tab: Scope Rail + Content */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
-        {/* Left/Top Scope Navigation Rail (Global + Projects/Git Repos) */}
+        {/* Left/Top Scope Navigation Rail (Global + Active Projects/Git Repos) */}
         <aside
           aria-label="Task scopes"
-          className="md:w-56 shrink-0 border-b md:border-b-0 md:border-r border-white/[0.06] bg-[#0D0F14] p-2 flex md:flex-col gap-1 overflow-x-auto md:overflow-y-auto"
+          className="md:w-56 shrink-0 border-b md:border-b-0 md:border-r border-line-subtle bg-surface-subtle p-2 flex md:flex-col gap-1 overflow-x-auto md:overflow-y-auto"
         >
-          {scopes.map((sc) => {
+          {visibleScopes.map((sc) => {
             const active = selectedScope === sc.scope_root;
             const isGlob = sc.scope_root === "";
             const scopeNeedsYou = isGlob
               ? computeNeedsYouCount(allOpenAsks, taskGroups)
               : sc.needs_you_count + (pendingGroupsByScope.get(sc.scope_root) ?? 0);
+            const scopeTaskCount = isGlob
+              ? allTasks.length
+              : (taskCountByScope.get(sc.scope_root) ?? 0);
             return (
               <button
                 key={sc.scope_root || "__global"}
                 type="button"
+                title={`${scopeTaskCount} task${scopeTaskCount === 1 ? "" : "s"} · ${sc.bot_count} bot${sc.bot_count === 1 ? "" : "s"}`}
                 onClick={() => {
                   setSelectedScope(sc.scope_root);
                   setGroupFilter("all");
                 }}
                 className={`shrink-0 md:w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs transition ${
                   active
-                    ? "bg-white/[0.08] text-zinc-100 font-medium"
-                    : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                    ? "bg-active text-fg font-medium"
+                    : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
                 }`}
               >
                 <span className="flex items-center gap-2 min-w-0">
                   {isGlob ? (
-                    <Globe className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
+                    <Globe className="h-3.5 w-3.5 text-accent-text shrink-0" />
                   ) : (
-                    <FolderGit2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                    <FolderGit2 className="h-3.5 w-3.5 text-success shrink-0" />
                   )}
                   <span className="truncate">{isGlob ? "Global" : sc.name}</span>
                 </span>
                 <span className="flex items-center gap-1 shrink-0">
                   {sc.running_tasks > 0 && (
-                    <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+                    <span
+                      title={`${sc.running_tasks} running`}
+                      className="h-1.5 w-1.5 rounded-full bg-info-solid animate-pulse"
+                    />
                   )}
                   {scopeNeedsYou > 0 && (
-                    <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums">
+                    <span className="rounded-full bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] font-semibold text-warning tabular-nums">
                       {scopeNeedsYou}
                     </span>
                   )}
-                  <span className="text-[10px] text-zinc-500 tabular-nums">{sc.bot_count}</span>
+                  <span className="text-[10px] text-fg-muted tabular-nums">{scopeTaskCount}</span>
                 </span>
               </button>
             );
@@ -595,47 +626,17 @@ export function TasksView({
           />
 
           {isGlobalView ? (
-            /* ---- GLOBAL VIEW: Pure flat Bot list + cross-project Tasks overview ---- */
-            <div className="space-y-5">
+            /* ---- GLOBAL VIEW: Task-first cross-project overview + collapsible Bots below ---- */
+            <div className="space-y-4">
               <section className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                    All Bots ({allBots.length})
-                  </h2>
-                </div>
-                {allBots.length === 0 ? (
-                  <ColdStartCard
-                    targetScope=""
-                    copiedPrompt={copiedPrompt}
-                    busyAction={busyAction}
-                    onCopyInitPrompt={copyInitPrompt}
-                    onSignedAction={sendSigned}
-                  />
-                ) : (
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-                    {allBots.map((b) => (
-                      <BotCard
-                        key={`${b.scope_root}|${b.id}`}
-                        bot={b}
-                        showScopeBadge
-                        busyAction={busyAction}
-                        onOpenMemory={setMemoryTarget}
-                        onSignedAction={sendSigned}
-                      />
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              <section className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-fg-muted">
                     Tasks Across Projects ({scopedTasks.length})
                   </h2>
                   <select
                     value={statusFilter}
                     onChange={(e) => setStatusFilter(e.target.value)}
-                    className="rounded-md border border-white/[0.08] bg-[#13161F] px-2 py-1 text-xs text-zinc-300"
+                    className="rounded-md border border-line bg-input px-2 py-1 text-xs text-fg"
                   >
                     {TASK_STATUS_FILTER_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -648,22 +649,22 @@ export function TasksView({
                 {globalTasksByProject.length === 0 ? (
                   <TaskList tasks={[]} causalMode={causalMode} onSelectTask={setDetailTaskId} />
                 ) : (
-                  <div className="space-y-4">
+                  <div className="space-y-3">
                     {globalTasksByProject.map((sec) => (
                       <div key={sec.root || "__global"} className="space-y-1.5">
                         <div className="flex items-center justify-between">
                           <button
                             type="button"
                             onClick={() => setSelectedScope(sec.root)}
-                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-200 hover:text-indigo-300"
+                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-fg hover:text-accent-text"
                           >
                             {sec.root ? (
-                              <FolderGit2 className="h-3.5 w-3.5 text-emerald-400" />
+                              <FolderGit2 className="h-3.5 w-3.5 text-success" />
                             ) : (
-                              <Globe className="h-3.5 w-3.5 text-indigo-400" />
+                              <Globe className="h-3.5 w-3.5 text-accent-text" />
                             )}
                             <span>{sec.name}</span>
-                            <span className="text-zinc-500 font-normal">({sec.tasks.length})</span>
+                            <span className="text-fg-muted font-normal">({sec.tasks.length})</span>
                           </button>
                         </div>
                         <TaskGroupsAndStandaloneSection
@@ -695,11 +696,23 @@ export function TasksView({
                   </div>
                 )}
               </section>
+
+              <GlobalBotsSection
+                bots={allBots}
+                hasAnyTasksOrGroups={allTasks.length > 0 || taskGroups.length > 0}
+                expandedOverride={globalBotsExpandedOverride}
+                onToggleExpanded={setGlobalBotsExpandedOverride}
+                copiedPrompt={copiedPrompt}
+                busyAction={busyAction}
+                onCopyInitPrompt={copyInitPrompt}
+                onOpenMemory={setMemoryTarget}
+                onSignedAction={sendSigned}
+              />
             </div>
           ) : (
             /* ---- PROJECT / GIT REPO VIEW: Tasks | Bot Groups | Worktrees ---- */
             <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle pb-2">
                 <div className="flex items-center gap-1">
                   {(
                     [
@@ -714,8 +727,8 @@ export function TasksView({
                       onClick={() => setProjectSubTab(t.id)}
                       className={`h-7 rounded-lg px-3 text-xs font-medium transition ${
                         projectSubTab === t.id
-                          ? "bg-white/[0.09] text-zinc-100"
-                          : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                          ? "bg-active text-fg"
+                          : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
                       }`}
                     >
                       {t.label}
@@ -729,7 +742,7 @@ export function TasksView({
                       <select
                         value={groupFilter}
                         onChange={(e) => setGroupFilter(e.target.value)}
-                        className="rounded-md border border-white/[0.08] bg-[#13161F] px-2 py-1 text-xs text-zinc-300"
+                        className="rounded-md border border-line bg-input px-2 py-1 text-xs text-fg"
                       >
                         <option value="all">All Bot Groups</option>
                         {scopedGroups.map((g) => (
@@ -742,7 +755,7 @@ export function TasksView({
                     <select
                       value={statusFilter}
                       onChange={(e) => setStatusFilter(e.target.value)}
-                      className="rounded-md border border-white/[0.08] bg-[#13161F] px-2 py-1 text-xs text-zinc-300"
+                      className="rounded-md border border-line bg-input px-2 py-1 text-xs text-fg"
                     >
                       {TASK_STATUS_FILTER_OPTIONS.map((opt) => (
                         <option key={opt.value} value={opt.value}>
@@ -753,7 +766,7 @@ export function TasksView({
                     <button
                       type="button"
                       onClick={() => setCausalMode((v) => !v)}
-                      className="h-7 rounded-md border border-white/[0.08] bg-[#13161F] px-2.5 text-xs text-zinc-300 hover:bg-white/[0.06]"
+                      className="h-7 rounded-md border border-line bg-input px-2.5 text-xs text-fg-secondary hover:bg-hover"
                     >
                       {causalMode ? "View: Causal Tree" : "View: Flat List"}
                     </button>
@@ -816,19 +829,19 @@ export function TasksView({
               {projectSubTab === "worktrees" && (
                 <div className="space-y-2">
                   {worktrees.length === 0 ? (
-                    <div className="rounded-xl border border-dashed border-white/[0.08] p-8 text-center text-xs text-zinc-500">
+                    <div className="rounded-xl border border-dashed border-line p-8 text-center text-xs text-fg-muted">
                       No managed worktrees recorded for this project.
                     </div>
                   ) : (
                     worktrees.map((wt) => (
                       <div
                         key={wt.worktree_path}
-                        className="rounded-xl border border-white/[0.07] bg-[#13161F] p-3 flex flex-wrap items-center justify-between gap-2"
+                        className="rounded-xl border border-line-subtle bg-surface p-3 flex flex-wrap items-center justify-between gap-2"
                       >
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex items-center gap-2 text-xs">
-                            <GitBranch className="h-3.5 w-3.5 text-sky-400 shrink-0" />
-                            <span className="font-mono text-sky-300">{wt.branch_name}</span>
+                            <GitBranch className="h-3.5 w-3.5 text-info shrink-0" />
+                            <span className="font-mono text-info">{wt.branch_name}</span>
                             {wt.task_status && (
                               <span
                                 className={`rounded border px-1.5 py-0.5 text-[10px] ${statusBadgeClass(
@@ -839,10 +852,10 @@ export function TasksView({
                               </span>
                             )}
                             {!wt.exists_on_disk && (
-                              <span className="text-[10.5px] text-zinc-500">(cleaned)</span>
+                              <span className="text-[10.5px] text-fg-muted">(cleaned)</span>
                             )}
                           </div>
-                          <div className="font-mono text-[10.5px] text-zinc-500 truncate">
+                          <div className="font-mono text-[10.5px] text-fg-muted truncate">
                             {wt.worktree_path}
                           </div>
                         </div>
@@ -856,7 +869,7 @@ export function TasksView({
                                 project_root: wt.project_root,
                               })
                             }
-                            className="h-7 inline-flex items-center gap-1 rounded-md border border-rose-500/25 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 text-xs text-rose-200 disabled:opacity-50"
+                            className="h-7 inline-flex items-center gap-1 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2.5 text-xs text-danger disabled:opacity-50"
                           >
                             <Trash2 className="h-3 w-3" />
                             <span>Cleanup</span>

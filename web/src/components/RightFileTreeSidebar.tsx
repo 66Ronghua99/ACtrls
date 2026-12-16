@@ -12,12 +12,12 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import type { ACtrlsClient, FileTreeEntry } from "@actrls/protocol";
+import type { HydraClient, FileTreeEntry } from "@hydra/protocol";
 import type { ActiveProjectContext } from "../workbench/types.js";
 import { shortenPath } from "../views/sorting.js";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   project: ActiveProjectContext | null;
   availableProjects: ActiveProjectContext[];
   selectedFilePath: string | null;
@@ -111,8 +111,8 @@ export function RightFileTreeSidebar({
           <div
             className={`group flex items-center pr-1.5 transition ${
               isSelected
-                ? "bg-white/[0.08] text-zinc-100"
-                : "text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100"
+                ? "bg-active text-fg font-medium"
+                : "text-fg-secondary hover:bg-hover hover:text-fg"
             }`}
           >
             <button
@@ -123,7 +123,7 @@ export function RightFileTreeSidebar({
             >
               {e.is_dir ? (
                 <>
-                  <span className="text-zinc-500 shrink-0">
+                  <span className="text-fg-faint shrink-0">
                     {expanded[e.path] ? (
                       <ChevronDown className="h-3 w-3" />
                     ) : (
@@ -131,24 +131,24 @@ export function RightFileTreeSidebar({
                     )}
                   </span>
                   {expanded[e.path] ? (
-                    <FolderOpen className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                    <FolderOpen className="h-3.5 w-3.5 text-fg-muted shrink-0" />
                   ) : (
-                    <Folder className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                    <Folder className="h-3.5 w-3.5 text-fg-faint shrink-0" />
                   )}
                 </>
               ) : (
                 <>
                   <span className="w-3 shrink-0" />
                   {isMd ? (
-                    <FileText className="h-3.5 w-3.5 text-indigo-400/80 shrink-0" />
+                    <FileText className="h-3.5 w-3.5 text-accent-text shrink-0" />
                   ) : (
-                    <FileCode2 className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                    <FileCode2 className="h-3.5 w-3.5 text-fg-faint shrink-0" />
                   )}
                 </>
               )}
               <span className="truncate font-mono text-[11.5px]">{e.name}</span>
               {e.is_dir && loadingDirs[e.path] && (
-                <span className="ml-auto text-[10px] text-zinc-500">...</span>
+                <span className="ml-auto text-[10px] text-fg-muted">...</span>
               )}
             </button>
             {!e.is_dir && onAttachFile && (
@@ -157,7 +157,7 @@ export function RightFileTreeSidebar({
                 onClick={() => onAttachFile(e.path)}
                 title="Add file to chat context"
                 aria-label={`Add ${e.name} to chat context`}
-                className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-sky-400/80 hover:bg-sky-500/15 hover:text-sky-300 transition shrink-0"
+                className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-accent-text hover:bg-accent-subtle transition shrink-0"
               >
                 <Plus className="h-3 w-3" />
               </button>
@@ -168,7 +168,7 @@ export function RightFileTreeSidebar({
                 onClick={() => onOpenFile(e.path, "side")}
                 title="Open in side split pane"
                 aria-label={`Open ${e.name} to side`}
-                className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100 transition shrink-0"
+                className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
               >
                 <Columns2 className="h-3 w-3" />
               </button>
@@ -183,16 +183,16 @@ export function RightFileTreeSidebar({
   return (
     <aside
       aria-label="Project File Tree"
-      className="w-64 lg:w-72 shrink-0 h-full border-l border-white/[0.06] bg-[#0D0F14] flex flex-col select-none"
+      className="w-64 lg:w-72 shrink-0 h-full border-l border-line-subtle bg-surface-subtle flex flex-col select-none"
     >
       {/* Header */}
-      <div className="h-9 px-3 flex items-center justify-between gap-2 border-b border-white/[0.06] shrink-0">
+      <div className="h-9 px-3 flex items-center justify-between gap-2 border-b border-line-subtle shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 truncate">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-fg-muted truncate">
             Files
           </span>
           {project && (
-            <span className="text-[11px] text-zinc-500 truncate">· {project.projectName}</span>
+            <span className="text-[11px] text-fg-muted truncate">· {project.projectName}</span>
           )}
         </div>
         <div className="flex items-center gap-0.5 shrink-0">
@@ -203,7 +203,7 @@ export function RightFileTreeSidebar({
                 onClick={onOpenDiff}
                 title="Open Git Diff tab"
                 aria-label="Open Git Diff tab"
-                className="h-6 w-6 inline-flex items-center justify-center rounded text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition"
+                className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg transition"
               >
                 <GitCompare className="h-3.5 w-3.5" />
               </button>
@@ -212,7 +212,7 @@ export function RightFileTreeSidebar({
                 onClick={() => void loadDir(".")}
                 title="Refresh file tree"
                 aria-label="Refresh file tree"
-                className="h-6 w-6 inline-flex items-center justify-center rounded text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition"
+                className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg transition"
               >
                 <RefreshCw className={`h-3 w-3 ${loadingDirs["."] ? "animate-spin" : ""}`} />
               </button>
@@ -223,7 +223,7 @@ export function RightFileTreeSidebar({
             onClick={onClose}
             title="Collapse File Tree (Cmd/Ctrl+Shift+E)"
             aria-label="Close File Tree"
-            className="h-6 w-6 inline-flex items-center justify-center rounded text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition"
+            className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg transition"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -232,7 +232,7 @@ export function RightFileTreeSidebar({
 
       {!project ? (
         <div className="p-3 space-y-2.5">
-          <p className="text-xs text-zinc-500 leading-relaxed">
+          <p className="text-xs text-fg-muted leading-relaxed">
             Open a session or select a project below to inspect its read-only file tree.
           </p>
           {availableProjects.length > 0 && (
@@ -242,10 +242,10 @@ export function RightFileTreeSidebar({
                   key={`${p.machineId}:${p.projectPath}`}
                   type="button"
                   onClick={() => onSelectProject(p)}
-                  className="w-full text-left rounded-lg border border-white/[0.06] bg-[#111318] hover:bg-[#171A21] px-2.5 py-2 transition"
+                  className="w-full text-left rounded-lg border border-line-subtle bg-surface hover:bg-hover px-2.5 py-2 transition"
                 >
-                  <div className="text-xs font-medium text-zinc-200 truncate">{p.projectName}</div>
-                  <div className="text-[10.5px] font-mono text-zinc-500 truncate">
+                  <div className="text-xs font-medium text-fg truncate">{p.projectName}</div>
+                  <div className="text-[10.5px] font-mono text-fg-muted truncate">
                     {shortenPath(p.projectPath)}
                   </div>
                 </button>
@@ -255,8 +255,8 @@ export function RightFileTreeSidebar({
         </div>
       ) : (
         <>
-          <div className="px-2.5 py-2 border-b border-white/[0.06] space-y-1.5 shrink-0">
-            <div className="text-[10.5px] font-mono text-zinc-500 truncate" title={project.projectPath}>
+          <div className="px-2.5 py-2 border-b border-line-subtle space-y-1.5 shrink-0">
+            <div className="text-[10.5px] font-mono text-fg-muted truncate" title={project.projectPath}>
               {shortenPath(project.projectPath)}
             </div>
             <input
@@ -264,14 +264,14 @@ export function RightFileTreeSidebar({
               placeholder="Filter files..."
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              className="w-full rounded-md bg-[#090A0D] border border-white/[0.08] px-2 py-1 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none"
+              className="w-full rounded-md bg-input border border-line px-2 py-1 text-xs text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
             />
           </div>
 
           {err && (
             <div
               role="alert"
-              className="m-2 rounded-lg border border-amber-500/30 bg-amber-950/30 px-2.5 py-2 text-[11px] text-amber-200 font-mono"
+              className="m-2 rounded-lg border border-warning-line bg-warning-subtle px-2.5 py-2 text-[11px] text-warning font-mono"
             >
               {err}
             </div>
@@ -279,7 +279,7 @@ export function RightFileTreeSidebar({
 
           <div className="flex-1 min-h-0 overflow-y-auto py-1">
             {loadingDirs["."] && !treeMap["."] ? (
-              <p className="px-3 py-2 text-xs text-zinc-500">Loading project files...</p>
+              <p className="px-3 py-2 text-xs text-fg-muted">Loading project files...</p>
             ) : (
               renderTree(".", 0)
             )}

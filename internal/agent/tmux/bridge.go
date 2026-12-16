@@ -306,7 +306,7 @@ func (b *Bridge) SendPrompt(ctx context.Context, paneID, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return fmt.Errorf("prompt text must not be empty")
 	}
-	bufName := fmt.Sprintf("actrl_%d_%d_%d", os.Getpid(), time.Now().UnixNano(), b.bufSeq.Add(1))
+	bufName := fmt.Sprintf("hydra_%d_%d_%d", os.Getpid(), time.Now().UnixNano(), b.bufSeq.Add(1))
 	defer func() {
 		delCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

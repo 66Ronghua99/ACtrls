@@ -8,7 +8,8 @@ const ED25519_PKCS8_PREFIX = new Uint8Array([
   0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ]);
 
-const IDB_NAME = "actrls_vault_v1";
+const IDB_NAME = "hydra_vault_v1";
+const LEGACY_IDB_NAME = "actrls_vault_v1";
 const IDB_STORE = "keys";
 const IDB_KEY_ID = "owner_signing_key";
 
@@ -49,9 +50,22 @@ function toArrayBufferView(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   return copy;
 }
 
-function openVaultDB(): Promise<IDBDatabase> {
+async function hasIDBDatabase(dbName: string): Promise<boolean> {
+  if (typeof indexedDB === "undefined") return false;
+  if (typeof indexedDB.databases === "function") {
+    try {
+      const dbs = await indexedDB.databases();
+      return dbs.some((db) => db.name === dbName);
+    } catch {
+      // Fall back to direct open when databases() is unsupported or blocked.
+    }
+  }
+  return true;
+}
+
+function openVaultDB(dbName = IDB_NAME): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(IDB_NAME, 1);
+    const req = indexedDB.open(dbName, 1);
     req.onupgradeneeded = () => {
       if (!req.result.objectStoreNames.contains(IDB_STORE)) {
         req.result.createObjectStore(IDB_STORE);
@@ -62,8 +76,8 @@ function openVaultDB(): Promise<IDBDatabase> {
   });
 }
 
-async function saveKeyToIDB(key: CryptoKey): Promise<void> {
-  const db = await openVaultDB();
+async function saveKeyToIDB(key: CryptoKey, dbName = IDB_NAME): Promise<void> {
+  const db = await openVaultDB(dbName);
   try {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, "readwrite");
@@ -77,10 +91,13 @@ async function saveKeyToIDB(key: CryptoKey): Promise<void> {
   }
 }
 
-async function loadKeyFromIDB(): Promise<CryptoKey | null> {
+async function loadKeyFromIDB(dbName = IDB_NAME): Promise<CryptoKey | null> {
   if (typeof indexedDB === "undefined") return null;
-  const db = await openVaultDB();
+  const db = await openVaultDB(dbName);
   try {
+    if (!db.objectStoreNames.contains(IDB_STORE)) {
+      return null;
+    }
     return await new Promise<CryptoKey | null>((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, "readonly");
       const req = tx.objectStore(IDB_STORE).get(IDB_KEY_ID);
@@ -92,10 +109,13 @@ async function loadKeyFromIDB(): Promise<CryptoKey | null> {
   }
 }
 
-async function clearKeyFromIDB(): Promise<void> {
+async function clearKeyFromIDB(dbName = IDB_NAME): Promise<void> {
   if (typeof indexedDB === "undefined") return;
-  const db = await openVaultDB();
+  const db = await openVaultDB(dbName);
   try {
+    if (!db.objectStoreNames.contains(IDB_STORE)) {
+      return;
+    }
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, "readwrite");
       tx.objectStore(IDB_STORE).delete(IDB_KEY_ID);
@@ -105,6 +125,13 @@ async function clearKeyFromIDB(): Promise<void> {
     });
   } finally {
     db.close();
+  }
+}
+
+async function clearAllVaultKeysFromIDB(): Promise<void> {
+  await clearKeyFromIDB(IDB_NAME);
+  if (await hasIDBDatabase(LEGACY_IDB_NAME)) {
+    await clearKeyFromIDB(LEGACY_IDB_NAME);
   }
 }
 
@@ -137,17 +164,46 @@ export class VaultKeyManager {
   }
 
   async tryLoadPersisted(expectedOwnerPubKeyB64?: string): Promise<boolean> {
-    const key = await loadKeyFromIDB();
-    if (!key || key.extractable) {
+    const key = await loadKeyFromIDB(IDB_NAME);
+    if (key) {
+      if (key.extractable) {
+        return false;
+      }
+      if (expectedOwnerPubKeyB64) {
+        const valid = await verifyKeyMatchesPublicKey(key, expectedOwnerPubKeyB64);
+        if (!valid) {
+          return false;
+        }
+      }
+      this.signingKey = key;
+      return true;
+    }
+
+    if (!(await hasIDBDatabase(LEGACY_IDB_NAME))) {
+      return false;
+    }
+    const legacyKey = await loadKeyFromIDB(LEGACY_IDB_NAME);
+    if (!legacyKey || legacyKey.extractable) {
       return false;
     }
     if (expectedOwnerPubKeyB64) {
-      const valid = await verifyKeyMatchesPublicKey(key, expectedOwnerPubKeyB64);
+      const valid = await verifyKeyMatchesPublicKey(legacyKey, expectedOwnerPubKeyB64);
       if (!valid) {
         return false;
       }
     }
-    this.signingKey = key;
+
+    try {
+      await saveKeyToIDB(legacyKey, IDB_NAME);
+      try {
+        await clearKeyFromIDB(LEGACY_IDB_NAME);
+      } catch {
+        // Key is already safely persisted in hydra_vault_v1; ignore legacy cleanup error.
+      }
+    } catch {
+      // Keep legacy key intact so future loads can retry migration; still unlock in memory.
+    }
+    this.signingKey = legacyKey;
     return true;
   }
 
@@ -207,10 +263,17 @@ export class VaultKeyManager {
 
     if (persistIndexedDB) {
       if (typeof indexedDB !== "undefined") {
-        await saveKeyToIDB(key);
+        await saveKeyToIDB(key, IDB_NAME);
+        if (await hasIDBDatabase(LEGACY_IDB_NAME)) {
+          try {
+            await clearKeyFromIDB(LEGACY_IDB_NAME);
+          } catch {
+            // Key is already safely persisted in hydra_vault_v1; ignore legacy cleanup error.
+          }
+        }
       }
     } else {
-      await clearKeyFromIDB();
+      await clearAllVaultKeysFromIDB();
     }
     this.signingKey = key;
   }
@@ -218,7 +281,7 @@ export class VaultKeyManager {
   async lock(clearPersisted = false): Promise<void> {
     this.signingKey = null;
     if (clearPersisted) {
-      await clearKeyFromIDB();
+      await clearAllVaultKeysFromIDB();
     }
   }
 
