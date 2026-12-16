@@ -165,6 +165,45 @@ describe("GlobalMachineSelector & single-source machine selection", () => {
     expect(skillsDotHtml).toContain("Hydra Platform Skills");
   });
 
+  it("constrains containerRef and trigger button width in compact mode to avoid overlapping Shield and Settings", () => {
+    const compactHtml = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[
+          {
+            ...m1,
+            name: "very-long-development-machine-hostname-that-must-truncate",
+          },
+          m2,
+        ]}
+        activeMachine={{
+          ...m1,
+          name: "very-long-development-machine-hostname-that-must-truncate",
+        }}
+        unreadByMachine={{}}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+        onOpenSettings={() => {}}
+        compact
+        defaultOpen
+      />
+    );
+
+    // Outer wrapper and containerRef flex-shrink with explicit max-w cap so Shield & Settings stay unoccluded.
+    expect(compactHtml).toMatch(/<div class="[^"]*min-w-0[^"]*flex-1[^"]*max-w-\[165px\][^"]*">/);
+    // Trigger button fills its constrained container and clips overflow instead of overflowing into siblings.
+    expect(compactHtml).toMatch(
+      /<button[^>]*aria-label="Select active machine"[^>]*class="[^"]*w-full[^"]*max-w-full[^"]*overflow-hidden[^"]*h-7 sm:h-8[^"]*"/
+    );
+    // Shield and Settings buttons remain rendered alongside the selector at matching compact size.
+    expect(compactHtml).toContain('aria-label="Switch machine to Read-Only mode"');
+    expect(compactHtml).toContain('aria-label="Settings"');
+    expect(compactHtml).toContain("h-7 w-7 sm:h-8 sm:w-8");
+    // Dropdown menu clamps width to viewport on narrow phones and aligns with compact trigger height.
+    expect(compactHtml).toContain("max-w-[calc(100vw-1.5rem)]");
+    expect(compactHtml).toContain("top-7 sm:top-8");
+  });
+
   it("omits local machine selectors from DesktopSidebar and WorkspaceView", () => {
     const sidebarHtml = renderToStaticMarkup(
       <DesktopSidebar

@@ -407,7 +407,8 @@ describe("QueuedPromptsDock and SessionChatView busy composer UX", () => {
       />
     );
     expect(dispatchingHtml).toContain('data-testid="queued-prompt-dispatching-q-1"');
-    expect(dispatchingHtml).toContain("Sending...");
+    expect(dispatchingHtml).toContain('<span class="sr-only sm:not-sr-only">Sending...</span>');
+    expect(dispatchingHtml).toContain("px-1.5 sm:px-2");
     // Both q-1 (dispatching) and q-2 (in busyIds) have Insert & Cancel disabled -> 4 disabled buttons.
     expect((dispatchingHtml.match(/disabled=""/g) ?? []).length).toBe(4);
 
@@ -443,7 +444,9 @@ describe("QueuedPromptsDock and SessionChatView busy composer UX", () => {
     expect(busyNativeHtml).toContain('placeholder="Queue a follow-up message..."');
     expect(busyNativeHtml).toContain('aria-label="Queue"');
     expect(busyNativeHtml).toContain('title="Queue message (auto-sends after current turn)"');
-    expect(busyNativeHtml).toContain(">Queue<");
+    expect(busyNativeHtml).toContain('<span class="hidden sm:inline">Queue</span>');
+    expect(busyNativeHtml).toContain("w-11 sm:w-auto sm:px-3");
+    expect(busyNativeHtml).toContain("h-11 w-8 sm:w-9");
 
     const busyTmuxHtml = renderToStaticMarkup(
       <SessionChatView

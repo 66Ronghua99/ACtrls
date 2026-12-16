@@ -1379,8 +1379,8 @@ export function App() {
         /* Mobile (< 1024px): Global Header + Standalone Full-Screen Pages */
         <div className="h-dvh flex flex-col bg-canvas text-fg overflow-hidden">
           {!syncedActiveSession && (
-            <header className="h-12 shrink-0 border-b border-line-subtle bg-surface-subtle px-3 flex items-center justify-between gap-2 z-30">
-              <div className="flex items-center gap-2 min-w-0">
+            <header className="h-12 shrink-0 border-b border-line-subtle bg-surface-subtle px-2.5 sm:px-3 flex items-center justify-between gap-1.5 sm:gap-2 z-30">
+              <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
                 <div className="flex items-center gap-1.5 shrink-0">
                   <span
                     className={`h-2 w-2 rounded-full shrink-0 ${
@@ -1406,13 +1406,13 @@ export function App() {
                   compact
                 />
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={toggleUnlock}
                   aria-label={unlocked ? "Signing Key Unlocked" : "Unlock Signing Key"}
                   title={unlocked ? "Signing Key Unlocked" : "Unlock Signing Key"}
-                  className={`h-8 inline-flex items-center justify-center gap-1 rounded-lg border px-2 sm:px-2.5 text-[11px] font-medium transition ${
+                  className={`h-7 sm:h-8 inline-flex items-center justify-center gap-1 rounded-lg border px-1.5 sm:px-2.5 text-[11px] font-medium transition ${
                     unlocked
                       ? "border-success-line bg-success-subtle text-success"
                       : "border-warning-line bg-warning-subtle text-warning"
@@ -1425,7 +1425,7 @@ export function App() {
                   type="button"
                   onClick={() => void handleLogout()}
                   aria-label="Logout"
-                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
+                  className="h-7 w-7 sm:h-8 sm:w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                 </button>
@@ -1469,7 +1469,12 @@ export function App() {
               />
             </div>
           ) : (
-            <main ref={mainScrollRef} className="flex-1 min-h-0 overflow-y-auto pb-20">
+            <main
+              ref={mainScrollRef}
+              className={`flex-1 min-h-0 ${
+                nav.section === "tasks" ? "overflow-hidden" : "overflow-y-auto pb-20"
+              }`}
+            >
               {nav.section === "inbox" ? (
                 <InboxView
                   machines={machines}
