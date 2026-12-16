@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
 )
 
 func TestOMPStripsThinkingToolCallAndBash(t *testing.T) {

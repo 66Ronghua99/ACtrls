@@ -16,18 +16,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/agent/adapters/agy"
-	"github.com/cory/actrls/internal/agent/adapters/codex"
-	"github.com/cory/actrls/internal/agent/adapters/kimi"
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/files"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/agent/store"
-	"github.com/cory/actrls/internal/agent/tmux"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters/agy"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters/codex"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters/kimi"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/files"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/agent/store"
+	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/fsnotify/fsnotify"
 	_ "modernc.org/sqlite"
 )
@@ -581,6 +581,7 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 	}
 	rec := &eventRecorder{}
 	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(sessDir, binPath)}, rec.emit)
+	defer mgr.Stop()
 	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
 
 	mgr.scanAll(context.Background(), true)
@@ -612,6 +613,9 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 	waitForCondition(t, 5*time.Second, func() bool {
 		return !mgr.runs.IsRunning(key)
 	}, "managed run to stop after AbortSession")
+	// Drain the managed run's onExit callback (which invokes scanAll) before
+	// mutating cfg.AllowedRoots so it cannot race on cfg or evict the cached session.
+	mgr.bgWG.Wait()
 
 	// Disallowed project root must be rejected even if cached.
 	cfg.AllowedRoots = []string{t.TempDir()}

@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { MachineInfo } from "@actrls/protocol";
+import type { MachineInfo } from "@hydra/protocol";
 import { GlobalMachineSelector } from "./GlobalMachineSelector.js";
 import { DesktopSidebar } from "./DesktopSidebar.js";
 import { WorkspaceView } from "../views/WorkspaceView.js";
@@ -108,7 +108,7 @@ describe("GlobalMachineSelector & single-source machine selection", () => {
       />
     );
     expect(skillsDotHtml).toContain('data-testid="settings-update-dot"');
-    expect(skillsDotHtml).toContain("Platform Skills");
+    expect(skillsDotHtml).toContain("Hydra Platform Skills");
   });
 
   it("omits local machine selectors from DesktopSidebar and WorkspaceView", () => {

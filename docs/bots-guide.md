@@ -1,11 +1,11 @@
-# ACtrls Bots & Typed Task Hub Guide
+# Hydra Bots & Typed Task Hub Guide
 
-ACtrls lets you run autonomous CLI coding agent Bots (`agy`, `codex`, `omp`, `kimi-code`) locally on your development machines while keeping the **Pure Relay Hub** zero-persistence and requiring **Ed25519 Owner sign-off** for trusting Bot definitions and approving privileged mutations.
+Hydra lets you run autonomous CLI coding agent Bots (`agy`, `codex`, `omp`, `kimi-code`) locally on your development machines while keeping the **Pure Relay Hub** zero-persistence and requiring **Ed25519 Owner sign-off** for trusting Bot definitions and approving privileged mutations.
 
-Every Bot team is configured as plain YAML + Markdown under `<project>/.actrl/` (Project scope) or `~/.actrl/` (Global scope):
+Every Bot team is configured as plain YAML + Markdown under `<project>/.hydra/` (Project scope) or `~/.hydra/` (Global scope):
 
 ```text
-.actrl/
+.hydra/
 ├── task-types.yaml          # Typed task contracts (fields, defaults, required)
 └── bots/
     └── <bot-id>/
@@ -18,7 +18,7 @@ Every Bot team is configured as plain YAML + Markdown under `<project>/.actrl/` 
 
 ## 1. Choosing a Starter Pack
 
-Bootstrap a ready-to-validate team with `actrl bot init --pack <pack>` (pass `--project "$(pwd)"` for a project, or omit `--project` for Global scope `~/.actrl/`):
+Bootstrap a ready-to-validate team with `hydra bot init --pack <pack>` (pass `--project "$(pwd)"` for a project, or omit `--project` for Global scope `~/.hydra/`):
 
 | Starter Pack | Requires Git | Bots & Flow | Best For |
 | --- | --- | --- | --- |
@@ -30,22 +30,22 @@ Bootstrap a ready-to-validate team with `actrl bot init --pack <pack>` (pass `--
 
 ```bash
 # Initialize feature-branch-flow in a Git repository
-actrl bot init --pack feature-branch-flow --project "$(pwd)"
+hydra bot init --pack feature-branch-flow --project "$(pwd)"
 
 # Validate statically (must report valid=true with zero errors)
-actrl bot validate --project "$(pwd)"
+hydra bot validate --project "$(pwd)"
 ```
 
 After initializing or editing any Bot file, `agent-server` hashes `bot.yaml`, `SOUL.md`, and referenced Task Types into a SHA-256 fingerprint. Activate trust in the Web **`Tasks`** tab (Ed25519 **Trust** button) or locally on the host via `agent-server bot-trust --bot <bot-id> --project "$(pwd)"`.
 
 ### How `feature-branch-flow` Works
 
-1. **`dev-bot`** (`workspace: worktree`, `max_concurrency: 3`) implements subtasks concurrently on isolated branches (`actrl/dev-bot/<task-id>`) and emits `code.review`.
+1. **`dev-bot`** (`workspace: worktree`, `max_concurrency: 3`) implements subtasks concurrently on isolated branches (`hydra/dev-bot/<task-id>`) and emits `code.review`.
 2. **`review-bot`** (`workspace: inherit_worktree`, `cli_permission: readonly-auto`, `max_concurrency: 2`) inspects the developer's worktree read-only and either sends fixes back (`dev.code`) or approves integration (`branch.merge`).
 3. **`branch-merge-bot`** (`workspace: branch_worktree`, `branch_field: target_branch`, `create_from_field: base_branch`, `max_concurrency: 3`) checks out `target_branch` (creating it from `base_branch` if missing), merges the reviewed subtask, and releases the worktree immediately when clean. Tasks targeting the **same** feature branch serialize automatically via the implicit `git-branch:<target_branch>` lock, while distinct feature branches run in parallel.
 4. **`release-merge-bot`** (`workspace: branch_worktree`, `branch_field: target_branch`, `max_concurrency: 1`, `approval.on_complete: true`) holds cross-bot locks on **both** `git-branch:{{fields.branch}}` and `git-branch:{{fields.target_branch}}`, merges the completed feature branch into `dev`, and pauses for Owner sign-off.
 
-> **Branch default note**: `feature-branch-flow` defaults `base_branch` and `feature.merge.target_branch` to `dev`. If your repository integrates directly on `main`, either pass `--context base_branch=main` (and `--field target_branch=main` on `feature.merge`) or update the defaults in `.actrl/task-types.yaml`.
+> **Branch default note**: `feature-branch-flow` defaults `base_branch` and `feature.merge.target_branch` to `dev`. If your repository integrates directly on `main`, either pass `--context base_branch=main` (and `--field target_branch=main` on `feature.merge`) or update the defaults in `.hydra/task-types.yaml`.
 
 ---
 
@@ -58,7 +58,7 @@ Choose the narrowest `workspace.mode` that fits the Bot's role:
 | **`none`** | No | — | Empty ephemeral temp directory with no repo access. Ideal for pure synthesis, web/API tasks, or Global assistants. |
 | **`readonly`** | No | — | Read-only access to the project root (verified clean-tree on completion). Ideal for watchers, auditors, and health digests. |
 | **`direct`** | No | `workspace-direct:<project_root>` | Direct write access in the project root, serialized per directory. Ideal for non-Git folders (notes, docs, scripts, ops configs). |
-| **`worktree`** | Yes | — | Fresh managed Git worktree on a dedicated task branch (`actrl/<bot>/<task>`). Ideal for parallel feature/bugfix development. |
+| **`worktree`** | Yes | — | Fresh managed Git worktree on a dedicated task branch (`hydra/<bot>/<task>`). Ideal for parallel feature/bugfix development. |
 | **`inherit_worktree`** | Yes | — | Read-only attachment to the parent task's worktree (falls back to a detached worktree). Ideal for independent `readonly-auto` code review. |
 | **`branch_worktree`** | Yes | `git-branch:<target_branch>` | Managed Git worktree checking out a named branch (`branch_field`, optional `create_from_field`). Serialized per branch and released immediately when clean on completion. |
 
@@ -68,9 +68,9 @@ Choose the narrowest `workspace.mode` that fits the Bot's role:
 - **No branch stealing**: If the target branch is already checked out in another worktree (for example your main checkout or an uncleaned dirty worktree), `agent-server` fails closed without mutating it or burning retries, opening a **`Needs You`** card (`reason: "branch_checked_out"`) with the conflicting path. Switch or clean that checkout, then click **Retry**.
 - **Immediate clean release**: Once a run completes with a clean `git status`, `agent-server` removes the temporary branch worktree immediately so the next queued task on that branch can claim it right away.
 
-### Non-Git & Global Scope (`~/.actrl/`) Pattern
+### Non-Git & Global Scope (`~/.hydra/`) Pattern
 
-Non-Git directories and Global scope (`~/.actrl/`) cannot use Git worktree modes (`bot validate` rejects them statically). Use:
+Non-Git directories and Global scope (`~/.hydra/`) cannot use Git worktree modes (`bot validate` rejects them statically). Use:
 - `mode: "none"` for stateless assistants,
 - `mode: "readonly"` for inspection and cron digests,
 - `mode: "direct"` when editing files in place (automatically serialized per directory), combined with `budget.locks` when coordinating across multiple Bots or external resources.
@@ -99,9 +99,9 @@ Key rules:
   - `{{task.project_root}}` — canonical project root path
   - `{{task.type}}` — task type identifier
   - `{{task.id}}` — unique task ID
-- **Default & merge semantics**: `limit` defaults to `1` (mutex). When a task acquires both an implicit lock (e.g., `branch_worktree`'s `git-branch:<target_branch>`) and an explicit `budget.locks` entry with the same key, ACtrls deduplicates the key using the strictest `min(limit)`.
+- **Default & merge semantics**: `limit` defaults to `1` (mutex). When a task acquires both an implicit lock (e.g., `branch_worktree`'s `git-branch:<target_branch>`) and an explicit `budget.locks` entry with the same key, Hydra deduplicates the key using the strictest `min(limit)`.
 - **Fail-closed validation**: Unknown placeholders, non-primitive values, or templates resolving to empty strings are rejected instead of silently skipping the lock.
-- **Observability**: While a lock is saturated, queued tasks report `waiting_reason: "waiting_lock:<key>"` in `actrl task-group status`, `actrl task list`, and the Web UI.
+- **Observability**: While a lock is saturated, queued tasks report `waiting_reason: "waiting_lock:<key>"` in `hydra task-group status`, `hydra task list`, and the Web UI.
 
 Non-Git example (limiting concurrent deploys per environment across `build-bot` and `deploy-bot`):
 
@@ -121,7 +121,7 @@ For multi-task features, bugfixes, or refactors, group subtasks in a **Task Grou
 
 ```bash
 # 1. Create a draft Task Group with shared context (and optional per-bot throttling)
-TG_ID=$(actrl --json task-group create \
+TG_ID=$(hydra --json task-group create \
   --title "Add OAuth device flow" \
   --project "$(pwd)" \
   --context base_branch=dev \
@@ -129,7 +129,7 @@ TG_ID=$(actrl --json task-group create \
   --limit dev-bot=2 | jq -r '.id')
 
 # 2. Enqueue subtasks into the draft group (base_branch is inherited from --context)
-T1=$(actrl --json task create \
+T1=$(hydra --json task create \
   --task-group "$TG_ID" \
   --type dev.code \
   --title "Implement device code endpoint" \
@@ -138,7 +138,7 @@ T1=$(actrl --json task create \
   --field 'acceptance=["go test -race ./... passes"]' \
   --body-file /tmp/t1.md | jq -r '.id')
 
-T2=$(actrl --json task create \
+T2=$(hydra --json task create \
   --task-group "$TG_ID" \
   --type dev.code \
   --title "Add Web UI device flow screen" \
@@ -150,7 +150,7 @@ T2=$(actrl --json task create \
 
 # 3. Append a chain-aware fan-in merge into dev
 #    Explicit --field target_branch=dev overrides the group's target_branch=feat/oauth-device.
-actrl --json task create \
+hydra --json task create \
   --task-group "$TG_ID" \
   --type feature.merge \
   --title "Merge feat/oauth-device into dev" \
@@ -163,7 +163,7 @@ actrl --json task create \
   --body "Merge feat/oauth-device into dev after all subtask chains finish."
 
 # 4. Submit for 1-click Owner Ed25519 approval in the Web Tasks tab
-actrl task-group submit "$TG_ID"
+hydra task-group submit "$TG_ID"
 ```
 
 How Task Group primitives work together:
@@ -172,8 +172,8 @@ How Task Group primitives work together:
 - **Chain-aware fan-in (`--depends-mode chain`)**: Standard `--depends-mode task` unblocks as soon as each listed task finishes. `--depends-mode chain` (or shorthand `--depends-on-chain <id>`) holds the fan-in task until every listed task **and all downstream tasks emitted in its causal subtree** (`dev.code -> code.review -> branch.merge`) complete.
 - **Monitoring & diagnostics**:
   ```bash
-  actrl task-group list --project "$(pwd)"
-  actrl task-group status "$TG_ID"
+  hydra task-group list --project "$(pwd)"
+  hydra task-group status "$TG_ID"
   ```
   Queued tasks surface exact `waiting_reason` codes:
   - `waiting_group_approval` — group is `draft` or `pending_approval`
@@ -184,23 +184,23 @@ How Task Group primitives work together:
 
 ---
 
-## 5. Discovering Live Engine Capabilities (`actrl bot schema`)
+## 5. Discovering Live Engine Capabilities (`hydra bot schema`)
 
 Instead of relying on memorized YAML keys, query the running `agent-server` directly for its authoritative capability schema:
 
 ```bash
 # Human-readable overview
-actrl bot schema
+hydra bot schema
 
-# Machine-readable JSON (used automatically by bundled ACtrls Skills)
-actrl --json bot schema
+# Machine-readable JSON (used automatically by bundled Hydra Skills)
+hydra --json bot schema
 ```
 
-`actrl bot schema` returns the live list of supported:
+`hydra bot schema` returns the live list of supported:
 - `workspace_modes` (including `requires_git` and `implicit_lock`)
 - `cli_permissions` (`default`, `readonly-auto`, `workspace-write`, `full-access`)
 - `lock_placeholders` (`budget.locks` template allowlist)
 - `depends_modes` (`task`, `chain`)
 - `starter_packs` (`solo`, `dev-pr-flow`, `feature-branch-flow`, `cron-ops`, `pr-ci-hardened`)
 
-Combine `actrl bot schema` with `actrl bot validate --project "$(pwd)"` whenever authoring or customizing `.actrl/` configurations to guarantee compatibility with your installed `agent-server` version.
+Combine `hydra bot schema` with `hydra bot validate --project "$(pwd)"` whenever authoring or customizing `.hydra/` configurations to guarantee compatibility with your installed `agent-server` version.

@@ -9,16 +9,22 @@ import {
   canonicalWriteBytes,
   EventFleetUpdateProgress,
   VaultKeyManager,
-  type ACtrlsClient,
+  type HydraClient,
   type AgentSkillsTargetStatus,
   type FleetUpdateSnapshot,
   type MachineInfo,
   type NetworkAccelConfigView,
   type SessionSummary,
   type SystemUpdatesResponse,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { defaultSelectedAgents } from "./MachineSkillsSection.js";
 import { SettingsModal } from "./SettingsModal.js";
+import {
+  THEME_REGISTRY,
+  THEME_STORAGE_KEY,
+  ThemeProvider,
+  type ThemeDefinition,
+} from "../theme/index.js";
 import {
   buildSignedFleetUpdateRequest,
   buildSignedSetHubNetworkConfig,
@@ -58,19 +64,19 @@ const releaseResponse: SystemUpdatesResponse = {
     commit: "5026a8b91234567890abcdef1234567890abcdef",
     short_commit: "5026a8b",
     built_at: "2026-12-14T12:00:00Z",
-    release_url: "https://github.com/66Ronghua99/ACtrls/releases/tag/v0.2.0",
+    release_url: "https://github.com/66Ronghua99/Hydra/releases/tag/v0.2.0",
     notes:
-      "## What's New\n- One-click fleet updates\n- [Safe Link](https://github.com/66Ronghua99/ACtrls)\n- [Unsafe Link](javascript:alert(1))",
+      "## What's New\n- One-click fleet updates\n- [Safe Link](https://github.com/66Ronghua99/Hydra)\n- [Unsafe Link](javascript:alert(1))",
     artifacts: {
       "hub-linux-amd64": {
-        filename: "actrls-hub-linux-amd64.tar.gz",
-        url: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+        filename: "hydra-hub-linux-amd64.tar.gz",
+        url: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz",
         sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
         size: 18000000,
       },
       "agent-darwin-arm64": {
-        filename: "actrls-agent-darwin-arm64.tar.gz",
-        url: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-darwin-arm64.tar.gz",
+        filename: "hydra-agent-darwin-arm64.tar.gz",
+        url: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-darwin-arm64.tar.gz",
         sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         size: 21000000,
       },
@@ -88,8 +94,8 @@ const releaseResponse: SystemUpdatesResponse = {
     update_available: true,
     eligible: true,
     artifact: {
-      filename: "actrls-hub-linux-amd64.tar.gz",
-      url: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+      filename: "hydra-hub-linux-amd64.tar.gz",
+      url: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz",
       sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
       size: 18000000,
     },
@@ -108,8 +114,8 @@ const releaseResponse: SystemUpdatesResponse = {
       update_available: true,
       eligible: true,
       artifact: {
-        filename: "actrls-agent-darwin-arm64.tar.gz",
-        url: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-darwin-arm64.tar.gz",
+        filename: "hydra-agent-darwin-arm64.tar.gz",
+        url: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-darwin-arm64.tar.gz",
         sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         size: 21000000,
       },
@@ -154,7 +160,7 @@ const devResponse: SystemUpdatesResponse = {
     short_commit: "aaaa111",
     built_at: "2026-12-14T15:30:00Z",
     base_tag: "v0.1.0",
-    release_url: "https://github.com/66Ronghua99/ACtrls/releases/tag/dev-latest",
+    release_url: "https://github.com/66Ronghua99/Hydra/releases/tag/dev-latest",
     artifacts: {},
   },
   commits_since_current: [
@@ -200,7 +206,7 @@ function makeClient() {
     }),
     checkHealthz: vi.fn().mockResolvedValue(true),
     subscribeEvent: vi.fn(() => () => {}),
-  } as unknown as ACtrlsClient & {
+  } as unknown as HydraClient & {
     getSystemUpdates: ReturnType<typeof vi.fn>;
   };
 }
@@ -318,8 +324,8 @@ describe("SettingsModal — System Updates section", () => {
         machine_id: "m-mac",
         agent_type: "agy",
         project_id: "p1",
-        project_name: "ACtrls",
-        project_path: "/tmp/actrls",
+        project_name: "Hydra",
+        project_path: "/tmp/hydra",
         is_git_repo: true,
         session_id: "s1",
         title: "Running turn",
@@ -350,7 +356,7 @@ describe("SettingsModal — System Updates section", () => {
 
     expect(html).toContain("v0.2.0");
     expect(html).toContain("One-click fleet updates");
-    expect(html).toContain('href="https://github.com/66Ronghua99/ACtrls"');
+    expect(html).toContain('href="https://github.com/66Ronghua99/Hydra"');
     expect(html).not.toContain("javascript:alert(1)");
     expect(html).toContain("machine is in read-only mode");
     expect(html).toContain("machine is offline");
@@ -1307,5 +1313,190 @@ describe("Network acceleration validation, Ed25519 signing, and SettingsModal SS
     );
     expect(html).toContain('data-testid="fleet-rollout-progress"');
     expect(html).not.toContain(">Restarting<");
+  });
+});
+
+describe("SettingsModal — Appearance section", () => {
+  const customNordTheme: ThemeDefinition = {
+    id: "nord",
+    name: "Nord Polar",
+    description: "Arctic slate surfaces with frost accents",
+    appearance: "dark",
+    preview: {
+      canvas: "#2e3440",
+      surface: "#3b4252",
+      elevated: "#434c5e",
+      accent: "#88c0d0",
+      text: "#eceff4",
+    },
+  };
+
+  const customPaperTheme: ThemeDefinition = {
+    id: "paper",
+    name: "Warm Paper",
+    description: "Soft ivory paper surfaces with ink typography",
+    appearance: "light",
+    preview: {
+      canvas: "#faf7f2",
+      surface: "#fffdf9",
+      elevated: "#f2ece1",
+      accent: "#b45309",
+      text: "#1c1917",
+    },
+  };
+
+  it("defaults initialSection to machine_skills while exposing the Appearance nav item", () => {
+    const html = renderToStaticMarkup(
+      <ThemeProvider>
+        <SettingsModal
+          client={makeClient()}
+          vault={makeVault()}
+          machines={[mockMachine]}
+          activeMachine={mockMachine}
+          sessions={[]}
+          onToggleMode={() => {}}
+          onRequestUnlock={() => {}}
+          onClose={() => {}}
+        />
+      </ThemeProvider>
+    );
+
+    expect(html).toContain("Appearance");
+    expect(html).toContain("Machine &amp; Skills");
+    expect(html).toContain("System Updates");
+    expect(html).toContain("Control Enabled");
+    expect(html).not.toContain('data-testid="appearance-section"');
+  });
+
+  it("renders Follow System / Fixed Theme toggle, swatch previews, and Daytime/Nighttime pairing from THEME_REGISTRY", () => {
+    const html = renderToStaticMarkup(
+      <ThemeProvider>
+        <SettingsModal
+          client={makeClient()}
+          vault={makeVault()}
+          machines={[mockMachine]}
+          activeMachine={mockMachine}
+          sessions={[]}
+          initialSection="appearance"
+          onToggleMode={() => {}}
+          onRequestUnlock={() => {}}
+          onClose={() => {}}
+        />
+      </ThemeProvider>
+    );
+
+    expect(html).toContain('data-testid="appearance-section"');
+    expect(html).toContain("Theme &amp; Display Preferences");
+    expect(html).toContain("Follow System");
+    expect(html).toContain("Fixed Theme");
+    expect(html).toContain("Daytime (Light)");
+    expect(html).toContain("Nighttime (Dark)");
+    expect(html).toContain("saved locally in this browser");
+
+    for (const theme of THEME_REGISTRY) {
+      expect(html).toContain(`data-theme-card="${theme.id}"`);
+      expect(html).toContain(theme.name);
+      expect(html).toContain(theme.description);
+    }
+
+    expect(html).toContain('data-swatch="canvas"');
+    expect(html).toContain('data-swatch="surface"');
+    expect(html).toContain('data-swatch="elevated"');
+    expect(html).toContain('data-swatch="accent"');
+    expect(html).toContain('data-swatch="text"');
+  });
+
+  it("renders extended custom registries dynamically without hardcoding theme count", () => {
+    const extendedRegistry: readonly ThemeDefinition[] = [
+      ...THEME_REGISTRY,
+      customNordTheme,
+      customPaperTheme,
+    ];
+
+    const html = renderToStaticMarkup(
+      <ThemeProvider registry={extendedRegistry}>
+        <SettingsModal
+          client={makeClient()}
+          vault={makeVault()}
+          machines={[mockMachine]}
+          activeMachine={mockMachine}
+          sessions={[]}
+          initialSection="appearance"
+          onToggleMode={() => {}}
+          onRequestUnlock={() => {}}
+          onClose={() => {}}
+        />
+      </ThemeProvider>
+    );
+
+    expect(html).toContain('data-theme-card="dark"');
+    expect(html).toContain('data-theme-card="light"');
+    expect(html).toContain('data-theme-card="nord"');
+    expect(html).toContain('data-theme-card="paper"');
+    expect(html).toContain("Nord Polar");
+    expect(html).toContain("Warm Paper");
+  });
+
+  it("renders flat Fixed Theme presets grid when preference mode is fixed", () => {
+    const extendedRegistry: readonly ThemeDefinition[] = [
+      ...THEME_REGISTRY,
+      customNordTheme,
+      customPaperTheme,
+    ];
+    const storageMap = new Map<string, string>([
+      [
+        THEME_STORAGE_KEY,
+        JSON.stringify({
+          mode: "fixed",
+          themeId: "paper",
+          lightThemeId: "light",
+          darkThemeId: "dark",
+        }),
+      ],
+    ]);
+    const prevWindow = globalThis.window;
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        localStorage: {
+          getItem: (k: string) => storageMap.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            storageMap.set(k, v);
+          },
+        },
+        matchMedia: () => ({ matches: false }),
+      },
+    });
+
+    try {
+      const html = renderToStaticMarkup(
+        <ThemeProvider registry={extendedRegistry}>
+          <SettingsModal
+            client={makeClient()}
+            vault={makeVault()}
+            machines={[mockMachine]}
+            activeMachine={mockMachine}
+            sessions={[]}
+            initialSection="appearance"
+            onToggleMode={() => {}}
+            onRequestUnlock={() => {}}
+            onClose={() => {}}
+          />
+        </ThemeProvider>
+      );
+
+      expect(html).toContain('aria-label="Fixed theme presets"');
+      expect(html).toContain("4 themes");
+      expect(html).toContain("Fixed Theme · Active: Warm Paper");
+      expect(html).toContain('data-theme-card="paper"');
+      expect(html).not.toContain('aria-label="Daytime light theme"');
+    } finally {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: prevWindow,
+      });
+    }
   });
 });

@@ -13,11 +13,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cory/actrls/internal/hub/relay"
-	"github.com/cory/actrls/internal/hub/store"
-	"github.com/cory/actrls/internal/protocol"
-	selfupdater "github.com/cory/actrls/internal/updater"
-	"github.com/cory/actrls/internal/version"
+	"github.com/66Ronghua99/Hydra/internal/hub/relay"
+	"github.com/66Ronghua99/Hydra/internal/hub/store"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
+	selfupdater "github.com/66Ronghua99/Hydra/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 const (
@@ -447,8 +447,7 @@ func (s *ManifestService) buildHubNodeStatus(cur version.Info, channel string, m
 		return status
 	}
 
-	artifactKey := fmt.Sprintf("hub-%s-%s", cur.OS, cur.Arch)
-	art, hasArt := lookupArtifact(manifest.Artifacts, artifactKey)
+	art, hasArt := lookupArtifact(manifest.Artifacts, "hub", cur.OS, cur.Arch)
 	if hasArt {
 		artCopy := art
 		status.Artifact = &artCopy
@@ -504,8 +503,7 @@ func (s *ManifestService) buildMachineNodeStatuses(channel string, manifest *pro
 		}
 
 		if manifest != nil && st.OS != "" && st.Arch != "" {
-			artifactKey := fmt.Sprintf("agent-%s-%s", st.OS, st.Arch)
-			if art, ok := lookupArtifact(manifest.Artifacts, artifactKey); ok {
+			if art, ok := lookupArtifact(manifest.Artifacts, "agent", st.OS, st.Arch); ok {
 				artCopy := art
 				st.Artifact = &artCopy
 			}
@@ -547,18 +545,26 @@ func (s *ManifestService) buildMachineNodeStatuses(channel string, manifest *pro
 	return out, nil
 }
 
-func lookupArtifact(artifacts map[string]protocol.ReleaseArtifact, key string) (protocol.ReleaseArtifact, bool) {
+func lookupArtifact(artifacts map[string]protocol.ReleaseArtifact, role, osName, arch string) (protocol.ReleaseArtifact, bool) {
 	if len(artifacts) == 0 {
 		return protocol.ReleaseArtifact{}, false
 	}
-	art, ok := artifacts[key]
-	if !ok {
-		return protocol.ReleaseArtifact{}, false
+	candidates := []string{
+		fmt.Sprintf("%s-%s-%s", role, osName, arch),
+		fmt.Sprintf("hydra-%s-%s-%s", role, osName, arch),
+		fmt.Sprintf("actrls-%s-%s-%s", role, osName, arch),
 	}
-	if strings.TrimSpace(art.URL) == "" || strings.TrimSpace(art.SHA256) == "" {
-		return protocol.ReleaseArtifact{}, false
+	for _, key := range candidates {
+		art, ok := artifacts[key]
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(art.URL) == "" || strings.TrimSpace(art.SHA256) == "" {
+			continue
+		}
+		return art, true
 	}
-	return art, true
+	return protocol.ReleaseArtifact{}, false
 }
 
 // computeCommitsSinceCurrent slices manifest.Commits (newest-first) up to the first commit
@@ -685,7 +691,7 @@ func (s *ManifestService) fetchBytes(ctx context.Context, rawURL, accept string)
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	req.Header.Set("User-Agent", "actrls-hub/"+s.currentVersion().Version)
+	req.Header.Set("User-Agent", "hydra-hub/"+s.currentVersion().Version)
 
 	resp, err := client.Do(req)
 	if err != nil {
