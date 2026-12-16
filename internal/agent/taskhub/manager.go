@@ -78,6 +78,8 @@ type RunTokenContext struct {
 	BaselineGitStatus  string
 	ProjectRoot        string
 	BranchName         string
+	BaseRef            string
+	BaseCommit         string
 	CLI                string
 	SessionID          string
 	State              string // active | completing | closed
@@ -193,13 +195,13 @@ func NewManager(
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	m := &Manager{
-		cfg:              cfg,
-		guard:            g,
-		store:            st,
-		rt:               rt,
-		opts:             opts,
-		nowFunc:          nowFn,
-		wakeCh:           make(chan struct{}, 1),
+		cfg:                cfg,
+		guard:              g,
+		store:              st,
+		rt:                 rt,
+		opts:               opts,
+		nowFunc:            nowFn,
+		wakeCh:             make(chan struct{}, 1),
 		tokens:             make(map[string]*RunTokenContext),
 		runsByID:           make(map[string]*RunTokenContext),
 		runsBySession:      make(map[runtime.SessionKey]*RunTokenContext),
@@ -210,8 +212,8 @@ func NewManager(
 		resumingTasks:      make(map[string]bool),
 		untrustedAlert:     make(map[string]string),
 		knownProjects:      make(map[string]bool),
-		baseCtx:          baseCtx,
-		baseCancel:       baseCancel,
+		baseCtx:            baseCtx,
+		baseCancel:         baseCancel,
 	}
 	m.wt = NewWorktreeManager(opts.WorktreeDir, m.isPathAllowed)
 
@@ -1578,6 +1580,15 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 			m.triggerSchedule()
 		}
 	case AskKindBotQuestion:
+		if reason, _ := ask.Context["reason"].(string); reason == "remote_fetch_failed" {
+			if req.Decision == "approve" || req.Decision == "retry" || req.Decision == "reject" {
+				_ = m.store.CancelStagedChildren(ctx, task.ID)
+				_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
+				m.triggerSchedule()
+				break
+			}
+			return m.CancelTask(ctx, task.ID, req.Note)
+		}
 		if req.Decision == "cancel" {
 			return m.CancelTask(ctx, task.ID, req.Note)
 		}
@@ -2049,7 +2060,19 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 
 	patch := buildRuntimeConfigPatch(eff)
 
-	wantResume := run.Attempt > 1 &&
+	allowLocalFallback := m.hasApprovedLocalFallback(ctx, task.ID, run.Attempt)
+	if allowLocalFallback {
+		_, _ = m.store.AppendEvent(ctx, TaskEvent{
+			TaskID:  task.ID,
+			RunID:   run.ID,
+			Kind:    "lifecycle",
+			Summary: fmt.Sprintf("Owner approved one-shot local branch fallback for attempt %d after remote fetch failure", run.Attempt),
+			Detail:  map[string]any{"local_fallback": true, "attempt": run.Attempt},
+		})
+	}
+	var resolvedBase ResolvedBase
+
+	wantResume := !allowLocalFallback && run.Attempt > 1 &&
 		task.NextAttemptMode != RetryStrategyFresh &&
 		(task.NextAttemptMode == RetryStrategyResume || bot.Budget.EffectiveRetryStrategy() == RetryStrategyResume)
 	if wantResume {
@@ -2070,16 +2093,19 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 			m.failRunAndMaybeRetry(ctx, task, run, bot, "worktree mode requires a git project_root")
 			return
 		}
-		baseBranch := "HEAD"
-		if b, ok := task.Fields["base_branch"].(string); ok && strings.TrimSpace(b) != "" {
-			baseBranch = strings.TrimSpace(b)
-		}
+		baseBranch := m.resolveBaseBranch(ctx, task)
 		wtSlug := task.ID
 		if run.Attempt > 1 {
 			wtSlug = fmt.Sprintf("%s-a%d", task.ID, run.Attempt)
 		}
-		wtPath, branchName, err = m.wt.Provision(runCtx, task.ProjectRoot, bot.ID, wtSlug, baseBranch, bot.Workspace.SharedPaths)
+		wtPath, branchName, err = m.wt.Provision(runCtx, task.ProjectRoot, bot.ID, wtSlug, baseBranch, bot.Workspace.SharedPaths,
+			WithAllowLocalFallback(allowLocalFallback), WithResolvedBase(&resolvedBase))
 		if err != nil {
+			var fetchErr *ErrRemoteFetchFailed
+			if errors.As(err, &fetchErr) {
+				m.handleRemoteFetchFailed(ctx, task, run, bot, eff, fetchErr)
+				return
+			}
 			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("worktree provision failed: %v", err))
 			return
 		}
@@ -2090,7 +2116,12 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 			RunID:   run.ID,
 			Kind:    "lifecycle",
 			Summary: fmt.Sprintf("Worktree provisioned on branch %s", branchName),
-			Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName},
+			Detail: map[string]any{
+				"worktree_path": wtPath,
+				"branch":        branchName,
+				"base_ref":      resolvedBase.Ref,
+				"base_commit":   resolvedBase.Commit,
+			},
 		})
 	case WorkspaceBranchWorktree:
 		if task.ProjectRoot == "" || !isValidGitWorktree(runCtx, task.ProjectRoot) {
@@ -2112,11 +2143,17 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		if run.Attempt > 1 {
 			wtSlug = fmt.Sprintf("%s-a%d", task.ID, run.Attempt)
 		}
-		wtPath, branchName, err = m.wt.ProvisionBranch(runCtx, task.ProjectRoot, wtSlug, targetBranch, createFrom, bot.Workspace.SharedPaths)
+		wtPath, branchName, err = m.wt.ProvisionBranch(runCtx, task.ProjectRoot, wtSlug, targetBranch, createFrom, bot.Workspace.SharedPaths,
+			WithAllowLocalFallback(allowLocalFallback), WithResolvedBase(&resolvedBase))
 		if err != nil {
 			var checkedOutErr *ErrBranchCheckedOut
 			if errors.As(err, &checkedOutErr) {
 				m.handleBranchCheckedOut(ctx, task, run, bot, eff, checkedOutErr)
+				return
+			}
+			var fetchErr *ErrRemoteFetchFailed
+			if errors.As(err, &fetchErr) {
+				m.handleRemoteFetchFailed(ctx, task, run, bot, eff, fetchErr)
 				return
 			}
 			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("branch_worktree provision failed: %v", err))
@@ -2131,7 +2168,13 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 			RunID:   run.ID,
 			Kind:    "lifecycle",
 			Summary: fmt.Sprintf("Branch worktree provisioned on %s", branchName),
-			Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName, "mode": WorkspaceBranchWorktree},
+			Detail: map[string]any{
+				"worktree_path": wtPath,
+				"branch":        branchName,
+				"mode":          WorkspaceBranchWorktree,
+				"base_ref":      resolvedBase.Ref,
+				"base_commit":   resolvedBase.Commit,
+			},
 		})
 	case WorkspaceInheritWorktree:
 		if task.ProjectRoot == "" {
@@ -2139,8 +2182,13 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 			return
 		}
 		var fallbackReason string
-		wtPath, branchName, wtInherited, fallbackReason, err = m.resolveInheritedWorktree(runCtx, task, run, bot)
+		wtPath, branchName, wtInherited, fallbackReason, err = m.resolveInheritedWorktree(runCtx, task, run, bot, allowLocalFallback, &resolvedBase)
 		if err != nil {
+			var fetchErr *ErrRemoteFetchFailed
+			if errors.As(err, &fetchErr) {
+				m.handleRemoteFetchFailed(ctx, task, run, bot, eff, fetchErr)
+				return
+			}
 			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("inherit_worktree provision failed: %v", err))
 			return
 		}
@@ -2151,7 +2199,13 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 				RunID:   run.ID,
 				Kind:    "lifecycle",
 				Summary: fmt.Sprintf("Attached to parent worktree (branch %s)", branchName),
-				Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName, "inherited": true},
+				Detail: map[string]any{
+					"worktree_path": wtPath,
+					"branch":        branchName,
+					"inherited":     true,
+					"base_ref":      resolvedBase.Ref,
+					"base_commit":   resolvedBase.Commit,
+				},
 			})
 		} else {
 			_, _ = m.store.AppendEvent(ctx, TaskEvent{
@@ -2159,7 +2213,14 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 				RunID:   run.ID,
 				Kind:    "lifecycle",
 				Summary: fmt.Sprintf("Parent worktree unavailable (%s); provisioned detached fallback worktree at %s", fallbackReason, branchName),
-				Detail:  map[string]any{"worktree_path": wtPath, "branch": branchName, "inherited": false, "fallback_reason": fallbackReason},
+				Detail: map[string]any{
+					"worktree_path":   wtPath,
+					"branch":          branchName,
+					"inherited":       false,
+					"fallback_reason": fallbackReason,
+					"base_ref":        resolvedBase.Ref,
+					"base_commit":     resolvedBase.Commit,
+				},
 			})
 		}
 	case WorkspaceNone:
@@ -2200,6 +2261,8 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		rc.BaselineGitHEAD = baseHEAD
 		rc.BaselineGitStatus = baseStatus
 		rc.EphemeralDir = ephemeralDir
+		rc.BaseRef = resolvedBase.Ref
+		rc.BaseCommit = resolvedBase.Commit
 	}
 	m.mu.Unlock()
 
@@ -2337,7 +2400,21 @@ func gitRefMatchesWorktree(ctx context.Context, repoRoot, wtDir, wantBranch stri
 	return err1 == nil && err2 == nil && strings.TrimSpace(string(wtHead)) != "" && strings.TrimSpace(string(wtHead)) == strings.TrimSpace(string(wantHead))
 }
 
-func (m *Manager) resolveInheritedWorktree(ctx context.Context, task Task, run TaskRun, bot BotSpec) (wtPath, branchName string, inherited bool, fallbackReason string, err error) {
+func (m *Manager) resolveBaseBranch(ctx context.Context, task Task) string {
+	if b, ok := task.Fields["base_branch"].(string); ok && strings.TrimSpace(b) != "" {
+		return strings.TrimSpace(b)
+	}
+	if task.TaskGroupID != "" {
+		if tg, gErr := m.store.GetTaskGroup(ctx, task.TaskGroupID); gErr == nil && tg != nil {
+			if b, ok := tg.Context["base_branch"].(string); ok && strings.TrimSpace(b) != "" {
+				return strings.TrimSpace(b)
+			}
+		}
+	}
+	return "HEAD"
+}
+
+func (m *Manager) resolveInheritedWorktree(ctx context.Context, task Task, run TaskRun, bot BotSpec, allowLocalFallback bool, base *ResolvedBase) (wtPath, branchName string, inherited bool, fallbackReason string, err error) {
 	wantBranch := ""
 	if b, ok := task.Fields["branch"].(string); ok {
 		wantBranch = strings.TrimSpace(b)
@@ -2372,6 +2449,14 @@ func (m *Manager) resolveInheritedWorktree(ctx context.Context, task Task, run T
 					if wantBranch != "" {
 						resolvedBranch = wantBranch
 					}
+					if base != nil {
+						base.Ref, base.Commit = m.parentWorktreeBase(ctx, task.ParentID, parentWT)
+						if base.Ref == "" && wantBranch == "" {
+							if bb := m.resolveBaseBranch(ctx, task); bb != "HEAD" {
+								base.Ref = "origin/" + bb
+							}
+						}
+					}
 					return parentWT, resolvedBranch, true, "", nil
 				}
 			}
@@ -2380,23 +2465,36 @@ func (m *Manager) resolveInheritedWorktree(ctx context.Context, task Task, run T
 
 	targetRef := wantBranch
 	if targetRef == "" {
-		if b, ok := task.Fields["base_branch"].(string); ok && strings.TrimSpace(b) != "" {
-			targetRef = strings.TrimSpace(b)
-		}
-	}
-	if targetRef == "" {
-		targetRef = "HEAD"
+		targetRef = m.resolveBaseBranch(ctx, task)
 	}
 	wtSlug := task.ID
 	if run.Attempt > 1 {
 		wtSlug = fmt.Sprintf("%s-a%d", task.ID, run.Attempt)
 	}
-	wtDir, provErr := m.wt.ProvisionDetached(ctx, task.ProjectRoot, wtSlug, targetRef, bot.Workspace.SharedPaths)
+	wtDir, provErr := m.wt.ProvisionDetached(ctx, task.ProjectRoot, wtSlug, targetRef, bot.Workspace.SharedPaths,
+		WithAllowLocalFallback(allowLocalFallback), WithResolvedBase(base))
 	if provErr != nil {
 		return "", "", false, fallbackReason, provErr
 	}
 	_ = m.tryReserveWorktree(ctx, wtDir, run.ID)
 	return wtDir, targetRef, false, fallbackReason, nil
+}
+
+func (m *Manager) parentWorktreeBase(ctx context.Context, parentID, parentWT string) (string, string) {
+	if events, err := m.store.ListEvents(ctx, parentID, 200); err == nil {
+		for i := len(events) - 1; i >= 0; i-- {
+			ev := events[i]
+			if ev.Kind != "lifecycle" || ev.Detail == nil {
+				continue
+			}
+			if ref, ok := ev.Detail["base_ref"].(string); ok && ref != "" {
+				commit, _ := ev.Detail["base_commit"].(string)
+				return ref, commit
+			}
+		}
+	}
+	commit, _ := revParseCommit(ctx, parentWT, "HEAD")
+	return "", commit
 }
 
 func normalizeWorktreeKey(wtPath string) string {
@@ -2827,6 +2925,13 @@ func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *Sco
 			fmt.Fprintf(&b, "- Target Branch Worktree: `%s` (shared target branch; commit or clean working tree before completing)\n", rc.BranchName)
 		default:
 			fmt.Fprintf(&b, "- Isolated Branch: `%s`\n", rc.BranchName)
+		}
+	}
+	if rc.BaseRef != "" {
+		if rc.BaseCommit != "" {
+			fmt.Fprintf(&b, "- Base Ref: `%s` (`%.12s`)\n", rc.BaseRef, rc.BaseCommit)
+		} else {
+			fmt.Fprintf(&b, "- Base Ref: `%s`\n", rc.BaseRef)
 		}
 	}
 	if task.TaskGroupID != "" {
@@ -3364,6 +3469,84 @@ func (m *Manager) handleBranchCheckedOut(ctx context.Context, task Task, run Tas
 			Kind:    "ask",
 			Summary: fmt.Sprintf("Needs You: branch %q is already checked out at %q", checkedOutErr.Branch, conflictPath),
 			Detail:  map[string]any{"branch": checkedOutErr.Branch, "checked_out_path": conflictPath},
+		})
+		if updated, err := m.store.GetTask(ctx, task.ID); err == nil && updated != nil {
+			m.emitTaskUpdated(*updated)
+			if ask != nil {
+				m.emitAskOpened(*updated, *ask, eff.NotifyOwner)
+			}
+		}
+	}
+	m.triggerSchedule()
+}
+
+func (m *Manager) hasApprovedLocalFallback(ctx context.Context, taskID string, attempt int) bool {
+	if attempt <= 1 {
+		return false
+	}
+	asks, err := m.store.ListAsksByTask(ctx, taskID)
+	if err != nil {
+		return false
+	}
+	for _, ask := range asks {
+		if ask.Kind != AskKindBotQuestion || ask.Status != AskStatusResolved {
+			continue
+		}
+		if reason, _ := ask.Context["reason"].(string); reason != "remote_fetch_failed" {
+			continue
+		}
+		if askAttempt, ok := askContextInt(ask.Context["attempt"]); !ok || askAttempt != attempt-1 {
+			continue
+		}
+		if decision, _ := ask.Resolution["decision"].(string); decision == "approve" {
+			return true
+		}
+	}
+	return false
+}
+
+func askContextInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func (m *Manager) handleRemoteFetchFailed(ctx context.Context, task Task, run TaskRun, bot BotSpec, eff EffectivePolicy, fetchErr *ErrRemoteFetchFailed) {
+	m.revokeRun(run.ID, true)
+	_ = m.store.FinishRun(ctx, run.ID, RunStatusFailed, fetchErr.Error())
+	_ = m.store.CancelStagedChildren(ctx, task.ID)
+
+	prompt := fmt.Sprintf("Remote fetch failed for %s ref %q while provisioning worktree for task %q:\n%v\n\nChoose Retry Remote to fetch again, Use Local Branch to proceed once from the local branch, or Cancel.",
+		fetchErr.Remote, fetchErr.Ref, task.Title, fetchErr.Err)
+	ok, _ := m.store.UpdateTaskStatusIfNotCancelled(ctx, task.ID, TaskStatusNeedsYou, "")
+	if ok {
+		ask, _ := m.store.CreateAsk(ctx, TaskAsk{
+			TaskID:  task.ID,
+			RunID:   run.ID,
+			Kind:    AskKindBotQuestion,
+			Prompt:  prompt,
+			Options: []string{"Retry Remote", "Use Local Branch", "Cancel"},
+			Context: map[string]any{
+				"reason":  "remote_fetch_failed",
+				"remote":  fetchErr.Remote,
+				"ref":     fetchErr.Ref,
+				"bot_id":  bot.ID,
+				"attempt": run.Attempt,
+			},
+		})
+		_, _ = m.store.AppendEvent(ctx, TaskEvent{
+			TaskID:  task.ID,
+			RunID:   run.ID,
+			Kind:    "ask",
+			Summary: fmt.Sprintf("Needs You: remote fetch failed for %s ref %q", fetchErr.Remote, fetchErr.Ref),
+			Detail:  map[string]any{"remote": fetchErr.Remote, "ref": fetchErr.Ref, "error": fetchErr.Err.Error()},
 		})
 		if updated, err := m.store.GetTask(ctx, task.ID); err == nil && updated != nil {
 			m.emitTaskUpdated(*updated)

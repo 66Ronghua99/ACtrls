@@ -20,17 +20,17 @@ func BotSchema() protocol.BotSchemaResponse {
 			},
 			{
 				Name:        WorkspaceWorktree,
-				Description: "Isolated managed Git worktree on a new per-task branch (hydra/<bot>/<task>).",
+				Description: "Isolated managed Git worktree on a new per-task branch (hydra/<bot>/<task>), cut remote-first from origin/<base_branch> without mutating the main checkout; local-only branches fall back via ls-remote, and transport/auth fetch failures raise a Needs You choice (Retry Remote, Use Local Branch once, or Cancel).",
 				RequiresGit: true,
 			},
 			{
 				Name:        WorkspaceInheritWorktree,
-				Description: "Read-only attachment to the parent task's worktree (falls back to a detached worktree).",
+				Description: "Read-only attachment to the parent task's worktree (falls back to a remote-first detached worktree at branch or origin/<base_branch>).",
 				RequiresGit: true,
 			},
 			{
 				Name:         WorkspaceBranchWorktree,
-				Description:  "Managed Git worktree checking out a target branch (optionally created from create_from_field), serialized per branch and released immediately when clean on completion.",
+				Description:  "Managed Git worktree checking out a target branch remote-first from origin (tracking remote, fast-forwarding stale local branches, preserving unpushed local commits, and refusing diverged branches), or created with --no-track from freshly fetched create_from_field; serialized per branch and released immediately when clean on completion.",
 				RequiresGit:  true,
 				ImplicitLock: "git-branch:<target_branch>",
 			},
