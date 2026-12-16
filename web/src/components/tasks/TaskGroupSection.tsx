@@ -63,14 +63,14 @@ export function TaskGroupCard({
       data-testid={`task-group-card-${group.id}`}
       className="rounded-xl border border-line bg-surface overflow-hidden"
     >
-      <div className="px-3 py-2 space-y-1.5 bg-surface-subtle">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="px-2.5 py-1.5 sm:px-3 sm:py-2 space-y-1.5 bg-surface-subtle">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-2">
           <button
             type="button"
             aria-expanded={!collapsed}
             title={`${group.title} (${group.id})`}
             onClick={onToggleCollapse}
-            className="min-w-0 flex-1 flex items-center gap-1.5 text-left"
+            className="w-full sm:w-auto sm:flex-1 min-w-0 overflow-hidden flex items-center gap-1.5 text-left"
           >
             {collapsed ? (
               <ChevronRight className="h-3.5 w-3.5 text-fg-muted shrink-0" />
@@ -88,7 +88,7 @@ export function TaskGroupCard({
             </span>
           </button>
 
-          <div className="flex flex-wrap items-center gap-1 shrink-0">
+          <div className="flex flex-wrap items-center gap-1 max-w-full sm:shrink-0">
             {onAddTask && group.status !== "archived" && (
               <button
                 type="button"
@@ -224,20 +224,20 @@ export function TaskGroupCard({
 
         {/* Context chips & rollup progress counts */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="min-w-0 max-w-full flex flex-wrap items-center gap-1.5">
             {branchLabel && (
               <span
                 title={branchLabel}
-                className="inline-flex items-center gap-1 rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] text-info"
+                className="min-w-0 max-w-full inline-flex items-center gap-1 rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] text-info"
               >
                 <GitBranch className="h-2.5 w-2.5 shrink-0 text-info" />
-                <span>{branchLabel}</span>
+                <span className="max-w-full truncate">{branchLabel}</span>
               </span>
             )}
             {otherChips.map((c) => (
               <span
                 key={c.key}
-                className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] text-info"
+                className="max-w-full truncate rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] text-info"
               >
                 {c.key}: {c.value}
               </span>
