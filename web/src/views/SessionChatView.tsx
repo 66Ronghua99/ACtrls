@@ -2670,6 +2670,7 @@ export function SessionChatView({
                 <MarkdownContent
                   markdown={streamingMarkdown}
                   projectPath={session.project_path}
+                  isStreaming={true}
                   onOpenFileLink={handleOpenFileLink}
                 />
                 <div className="inline-flex items-center gap-1.5 text-[11px] text-info">

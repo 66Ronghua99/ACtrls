@@ -2,6 +2,7 @@ import React, { useCallback, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { parseProjectFileLink, type ParsedFileLink } from "@hydra/protocol";
+import { MermaidBlock, isMermaidLanguage } from "./MermaidBlock.js";
 
 const SAFE_EXTERNAL_HREF_RE = /^(https?:|mailto:)/i;
 const SAFE_IMAGE_SRC_RE = /^https?:/i;
@@ -34,6 +35,7 @@ export function classifyMarkdownHref(
 interface Props {
   markdown: string;
   projectPath: string;
+  isStreaming?: boolean;
   onOpenFileLink: (link: ParsedFileLink) => void;
 }
 
@@ -87,17 +89,6 @@ const STATIC_MARKDOWN_COMPONENTS: Components = {
   pre({ children }) {
     return <>{children}</>;
   },
-  code({ className, children }) {
-    const isBlock = Boolean(className) || String(children).includes("\n");
-    if (!isBlock) {
-      return (
-        <code className="rounded bg-code-inline border border-line-subtle px-1.5 py-0.5 font-mono text-[12px] text-code-fg">
-          {children}
-        </code>
-      );
-    }
-    return <CodeBlock className={className}>{children}</CodeBlock>;
-  },
   h1({ children }) {
     return <h1 className="text-lg font-semibold text-fg mt-3 mb-1">{children}</h1>;
   },
@@ -145,7 +136,7 @@ const STATIC_MARKDOWN_COMPONENTS: Components = {
   },
 };
 
-function MarkdownContentInner({ markdown, projectPath, onOpenFileLink }: Props) {
+function MarkdownContentInner({ markdown, projectPath, isStreaming = false, onOpenFileLink }: Props) {
   const projectPathRef = useRef(projectPath);
   projectPathRef.current = projectPath;
   const onOpenFileLinkRef = useRef(onOpenFileLink);
@@ -168,6 +159,21 @@ function MarkdownContentInner({ markdown, projectPath, onOpenFileLink }: Props) 
   const components = useMemo<Components>(
     () => ({
       ...STATIC_MARKDOWN_COMPONENTS,
+      code({ className, children }) {
+        const raw = String(children ?? "");
+        const isBlock = Boolean(className) || raw.includes("\n");
+        if (!isBlock) {
+          return (
+            <code className="rounded bg-code-inline border border-line-subtle px-1.5 py-0.5 font-mono text-[12px] text-code-fg">
+              {children}
+            </code>
+          );
+        }
+        if (isMermaidLanguage(className)) {
+          return <MermaidBlock text={raw.replace(/\n$/, "")} isStreaming={isStreaming} />;
+        }
+        return <CodeBlock className={className}>{children}</CodeBlock>;
+      },
       a({ href, children }) {
         const classified = classifyMarkdownHref(href, projectPathRef.current);
         if (classified.kind === "file") {
@@ -196,7 +202,7 @@ function MarkdownContentInner({ markdown, projectPath, onOpenFileLink }: Props) 
         return <span className="text-fg-muted">{children}</span>;
       },
     }),
-    []
+    [isStreaming]
   );
 
   return (
