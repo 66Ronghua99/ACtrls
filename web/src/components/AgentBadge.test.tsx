@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { MachineInfo, SessionSummary } from "@actrls/protocol";
+import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import { AgentBadge, AgentIcon, StatusDot, StatusIndicator } from "./AgentBadge.js";
 import { DesktopSidebar } from "./DesktopSidebar.js";
 import { PinnedStrip } from "./PinnedStrip.js";
@@ -30,8 +30,8 @@ function makeSession(overrides: Partial<SessionSummary>): SessionSummary {
     machine_id: "m-1",
     agent_type: "codex",
     project_id: "proj-1",
-    project_name: "ACtrls",
-    project_path: "/Users/dev/ACtrls",
+    project_name: "Hydra",
+    project_path: "/Users/dev/Hydra",
     is_git_repo: true,
     session_id: "sess-1",
     title: "Refactor badges",
@@ -73,17 +73,23 @@ describe("AgentIcon", () => {
   it("applies expected agent colors, sizes, and decorative accessibility attributes", () => {
     const codexHtml = renderToStaticMarkup(<AgentIcon agent="codex" size="xs" decorative />);
     expect(codexHtml).toContain("h-3 w-3");
-    expect(codexHtml).toContain("text-zinc-200");
+    expect(codexHtml).toContain("text-fg-secondary");
     expect(codexHtml).toContain('aria-hidden="true"');
     expect(codexHtml).not.toContain("<title>");
     expect(codexHtml).not.toContain("aria-label=");
 
     expect(renderToStaticMarkup(<AgentIcon agent="agy" size="md" />)).toContain("h-4 w-4");
-    expect(renderToStaticMarkup(<AgentIcon agent="agy" />)).toContain("text-violet-400");
-    expect(renderToStaticMarkup(<AgentIcon agent="kimi-code" />)).toContain("text-indigo-400");
-    expect(renderToStaticMarkup(<AgentIcon agent="omp" />)).toContain("text-teal-400");
+    expect(renderToStaticMarkup(<AgentIcon agent="agy" />)).toContain(
+      "text-violet-600 dark:text-violet-400"
+    );
+    expect(renderToStaticMarkup(<AgentIcon agent="kimi-code" />)).toContain(
+      "text-indigo-600 dark:text-indigo-400"
+    );
+    expect(renderToStaticMarkup(<AgentIcon agent="omp" />)).toContain(
+      "text-teal-600 dark:text-teal-400"
+    );
     expect(renderToStaticMarkup(<AgentIcon agent="custom" className="opacity-70" />)).toContain(
-      "text-slate-400 opacity-70"
+      "text-fg-muted opacity-70"
     );
   });
 });
@@ -106,49 +112,49 @@ describe("AgentBadge", () => {
 });
 
 describe("StatusDot & StatusIndicator", () => {
-  it("preserves blue pulsing for running and green for unread across both components", () => {
+  it("preserves semantic info pulsing for running and success for unread across both components", () => {
     const runningDot = renderToStaticMarkup(
       <StatusDot session={{ status: "running", has_unread: false }} />
     );
-    expect(runningDot).toContain("bg-sky-400 animate-pulse");
+    expect(runningDot).toContain("bg-info-solid animate-pulse");
 
     const runningIndicator = renderToStaticMarkup(
       <StatusIndicator session={{ status: "running", has_unread: false }} />
     );
-    expect(runningIndicator).toContain("bg-sky-400 animate-pulse");
+    expect(runningIndicator).toContain("bg-info-solid animate-pulse");
     expect(runningIndicator).toContain("Running");
 
     const unreadDot = renderToStaticMarkup(
       <StatusDot session={{ status: "idle", has_unread: true }} />
     );
-    expect(unreadDot).toContain("bg-emerald-400");
+    expect(unreadDot).toContain("bg-success-solid");
     expect(unreadDot).not.toContain("animate-pulse");
 
     const unreadIndicator = renderToStaticMarkup(
       <StatusIndicator session={{ status: "idle", has_unread: true }} />
     );
-    expect(unreadIndicator).toContain("bg-emerald-400");
+    expect(unreadIndicator).toContain("bg-success-solid");
     expect(unreadIndicator).toContain("Unread");
   });
 
   it("preserves waiting_input, error, and idle status semantics", () => {
     expect(
       renderToStaticMarkup(<StatusDot session={{ status: "waiting_input", has_unread: false }} />)
-    ).toContain("bg-amber-400 animate-pulse");
+    ).toContain("bg-warning-solid animate-pulse");
     const errDot = renderToStaticMarkup(
       <StatusDot session={{ status: "error", has_unread: false, last_error: "API EOF" }} />
     );
-    expect(errDot).toContain("bg-rose-400");
+    expect(errDot).toContain("bg-danger-solid");
     expect(errDot).toContain('title="API EOF"');
     const errIndicator = renderToStaticMarkup(
       <StatusIndicator session={{ status: "error", has_unread: false, last_error: "API EOF" }} />
     );
-    expect(errIndicator).toContain("bg-rose-400");
+    expect(errIndicator).toContain("bg-danger-solid");
     expect(errIndicator).toContain('title="API EOF"');
     expect(errIndicator).toContain("Error");
     expect(
       renderToStaticMarkup(<StatusDot session={{ status: "idle", has_unread: false }} />)
-    ).toContain("bg-zinc-600");
+    ).toContain("bg-fg-faint");
 
     expect(
       renderToStaticMarkup(<StatusIndicator session={{ status: "idle", has_unread: false }} />)
@@ -156,7 +162,7 @@ describe("StatusDot & StatusIndicator", () => {
     const idleIndicator = renderToStaticMarkup(
       <StatusIndicator session={{ status: "idle", has_unread: false }} showIdle />
     );
-    expect(idleIndicator).toContain("bg-zinc-600");
+    expect(idleIndicator).toContain("bg-fg-faint");
     expect(idleIndicator).toContain("Idle");
   });
 });
@@ -201,9 +207,9 @@ describe("Web UI surfaces use AgentIcon and preserve status lights", () => {
     expect(html).toContain('data-agent-icon="codex"');
     expect(html).toContain('data-agent-icon="agy"');
     expect(html).toContain('data-agent-icon="omp"');
-    expect(html).toContain("bg-sky-400 animate-pulse");
-    expect(html).toContain("bg-amber-400 animate-pulse");
-    expect(html).toContain("bg-emerald-400");
+    expect(html).toContain("bg-info-solid animate-pulse");
+    expect(html).toContain("bg-warning-solid animate-pulse");
+    expect(html).toContain("bg-success-solid");
     expect(html).toContain("1 unread");
   });
 
@@ -228,8 +234,8 @@ describe("Web UI surfaces use AgentIcon and preserve status lights", () => {
     expect(html).toContain('data-agent-icon="codex"');
     expect(html).toContain('data-agent-icon="agy"');
     expect(html).toContain('data-agent-icon="omp"');
-    expect(html).toContain("bg-sky-400 animate-pulse");
-    expect(html).toContain("bg-emerald-400");
+    expect(html).toContain("bg-info-solid animate-pulse");
+    expect(html).toContain("bg-success-solid");
   });
 
   it("PinnedStrip renders AgentIcon alongside StatusDot and agent label", () => {
@@ -237,7 +243,7 @@ describe("Web UI surfaces use AgentIcon and preserve status lights", () => {
       <PinnedStrip pinnedSessions={[sessions[0]]} onSelectSession={() => {}} />
     );
     expect(html).toContain('data-agent-icon="codex"');
-    expect(html).toContain("bg-sky-400 animate-pulse");
+    expect(html).toContain("bg-info-solid animate-pulse");
     expect(html).toContain(">codex<");
   });
 
@@ -262,8 +268,8 @@ describe("Web UI surfaces use AgentIcon and preserve status lights", () => {
     expect(html).toContain('data-agent-icon="codex"');
     expect(html).toContain('data-agent-icon="agy"');
     expect(html).toContain('data-agent-icon="omp"');
-    expect(html).toContain("bg-sky-400 animate-pulse");
-    expect(html).toContain("bg-emerald-400");
+    expect(html).toContain("bg-info-solid animate-pulse");
+    expect(html).toContain("bg-success-solid");
   });
 
   it("surfaces error counts and error snippets across WorkspaceView, DesktopSidebar, InboxView, and ProjectDetailView", () => {
@@ -294,7 +300,7 @@ describe("Web UI surfaces use AgentIcon and preserve status lights", () => {
       />
     );
     expect(workspaceHtml).toContain("1 error");
-    expect(workspaceHtml).toContain("bg-rose-400");
+    expect(workspaceHtml).toContain("bg-danger-solid");
     expect(workspaceHtml).toContain("API error (attempt 8/8): unexpected EOF");
 
     const sidebarHtml = renderToStaticMarkup(
@@ -315,7 +321,7 @@ describe("Web UI surfaces use AgentIcon and preserve status lights", () => {
       />
     );
     expect(sidebarHtml).toContain("1 interrupted by error");
-    expect(sidebarHtml).toContain("bg-rose-400");
+    expect(sidebarHtml).toContain("bg-danger-solid");
 
     const inboxHtml = renderToStaticMarkup(
       <InboxView

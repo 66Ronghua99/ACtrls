@@ -8,7 +8,7 @@ import {
   Inbox as InboxIcon,
   Pin,
 } from "lucide-react";
-import type { MachineInfo, SessionSummary } from "@actrls/protocol";
+import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import {
   filterPinnedSessions,
   formatRelativeTime,
@@ -97,18 +97,18 @@ export function DesktopSidebar({
         <div
           className={`group relative flex items-center rounded-lg transition ${
             isFocused
-              ? "bg-white/[0.07] text-zinc-100"
-              : "text-zinc-300 hover:bg-white/[0.04]"
+              ? "bg-active text-fg"
+              : "text-fg-secondary hover:bg-hover"
           }`}
         >
           {isFocused && (
-            <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-zinc-200" />
+            <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-accent" />
           )}
           <button
             type="button"
             onClick={() => onToggleExpandProject(group.machineId, group.projectId)}
             aria-label={isExpanded ? `Collapse ${group.projectName}` : `Expand ${group.projectName}`}
-            className="p-1.5 text-zinc-500 hover:text-zinc-200 shrink-0"
+            className="p-1.5 text-fg-muted hover:text-fg shrink-0"
           >
             {isExpanded ? (
               <ChevronDown className="h-3.5 w-3.5" />
@@ -122,7 +122,7 @@ export function DesktopSidebar({
             className="flex-1 min-w-0 flex items-center justify-between gap-1.5 py-1.5 pr-2 text-left"
           >
             <span className="flex items-center gap-1.5 min-w-0">
-              <Folder className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+              <Folder className="h-3.5 w-3.5 text-fg-muted shrink-0" />
               <span className="text-xs font-medium truncate">{group.projectName}</span>
             </span>
             <span className="flex items-center gap-1.5 shrink-0">
@@ -145,7 +145,7 @@ export function DesktopSidebar({
                   >
                     <span
                       aria-hidden="true"
-                      className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse"
+                      className="h-1.5 w-1.5 rounded-full bg-warning-solid animate-pulse"
                     />
                     <span className="sr-only">{group.waitingCount} waiting for input</span>
                   </span>
@@ -153,9 +153,9 @@ export function DesktopSidebar({
                 {group.errorCount > 0 && (
                   <span
                     title={`${group.errorCount} interrupted by error`}
-                    className="inline-flex items-center gap-0.5 tabular-nums text-[10px] font-medium text-rose-400"
+                    className="inline-flex items-center gap-0.5 tabular-nums text-[10px] font-medium text-danger"
                   >
-                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-rose-400" />
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-danger-solid" />
                     <span>{group.errorCount}</span>
                     <span className="sr-only">error</span>
                   </span>
@@ -167,7 +167,7 @@ export function DesktopSidebar({
                   >
                     <span
                       aria-hidden="true"
-                      className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse"
+                      className="h-1.5 w-1.5 rounded-full bg-info-solid animate-pulse"
                     />
                     <span className="sr-only">{group.runningCount} running</span>
                   </span>
@@ -175,14 +175,14 @@ export function DesktopSidebar({
                 {group.unreadCount > 0 ? (
                   <span
                     title={`${group.unreadCount} unread`}
-                    className="inline-flex items-center gap-1 tabular-nums text-[10px] font-medium text-emerald-400"
+                    className="inline-flex items-center gap-1 tabular-nums text-[10px] font-medium text-success"
                   >
-                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-success-solid" />
                     <span>{group.unreadCount}</span>
                     <span className="sr-only">unread</span>
                   </span>
                 ) : (
-                  <span className="tabular-nums text-[10px] text-zinc-600">
+                  <span className="tabular-nums text-[10px] text-fg-faint">
                     {badgeCount}
                   </span>
                 )}
@@ -192,12 +192,12 @@ export function DesktopSidebar({
         </div>
 
         {isExpanded && (
-          <div className="ml-4 pl-2 border-l border-white/[0.06] space-y-0.5">
+          <div className="ml-4 pl-2 border-l border-line-subtle space-y-0.5">
             {shownRecent.length === 0 ? (
               <button
                 type="button"
                 onClick={() => onOpenProjectHistory(group.machineId, group.projectId)}
-                className="w-full text-left px-2 py-1 text-[11px] text-zinc-500 hover:text-zinc-300"
+                className="w-full text-left px-2 py-1 text-[11px] text-fg-muted hover:text-fg-secondary"
               >
                 {group.automatedSessions.length > 0
                   ? `${group.automatedSessions.length} automated only`
@@ -216,8 +216,8 @@ export function DesktopSidebar({
                     onClick={() => onSelectSession(s)}
                     className={`relative w-full flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left transition ${
                       isSelected
-                        ? "bg-white/[0.08] text-zinc-100"
-                        : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                        ? "bg-active text-fg"
+                        : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
                     }`}
                   >
                     <StatusDot session={s} />
@@ -232,13 +232,13 @@ export function DesktopSidebar({
                             ? "Orca session (in-place)"
                             : `${s.external_source} session`
                         }
-                        className="rounded border border-sky-500/30 bg-sky-950/35 px-1 py-0.25 text-[9.5px] font-medium text-sky-300 shrink-0"
+                        className="rounded border border-info-line bg-info-subtle px-1 py-0.25 text-[9.5px] font-medium text-info shrink-0"
                       >
                         {s.external_source === "orca" ? "Orca" : s.external_source}
                       </span>
                     )}
                     {rel && (
-                      <span className="text-[10px] tabular-nums text-zinc-600 shrink-0">
+                      <span className="text-[10px] tabular-nums text-fg-faint shrink-0">
                         {rel}
                       </span>
                     )}
@@ -259,7 +259,7 @@ export function DesktopSidebar({
     return (
       <aside
         aria-label="Collapsed workspace sidebar"
-        className="flex flex-col items-center w-12 shrink-0 h-full border-r border-white/[0.06] bg-[#0D0F14] py-2.5 gap-2 select-none"
+        className="flex flex-col items-center w-12 shrink-0 h-full border-r border-line-subtle bg-surface-subtle py-2.5 gap-2 select-none"
       >
         <button
           type="button"
@@ -268,13 +268,13 @@ export function DesktopSidebar({
           aria-label="Inbox"
           className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
             inboxActive
-              ? "bg-white/[0.08] text-zinc-100"
-              : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+              ? "bg-active text-fg"
+              : "text-fg-muted hover:bg-hover hover:text-fg"
           }`}
         >
           <InboxIcon className="h-4 w-4" />
           {actionableCount > 0 && (
-            <span className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-emerald-500 px-1 text-[9px] font-bold text-zinc-950 flex items-center justify-center tabular-nums">
+            <span className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-success-solid px-1 text-[9px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
               {actionableCount > 9 ? "9+" : actionableCount}
             </span>
           )}
@@ -286,13 +286,13 @@ export function DesktopSidebar({
           aria-label="Tasks"
           className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
             tasksActive
-              ? "bg-white/[0.08] text-zinc-100"
-              : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+              ? "bg-active text-fg"
+              : "text-fg-muted hover:bg-hover hover:text-fg"
           }`}
         >
           <Bot className="h-4 w-4" />
           {tasksNeedsYouCount > 0 && (
-            <span className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-amber-500 px-1 text-[9px] font-bold text-zinc-950 flex items-center justify-center tabular-nums">
+            <span className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-warning-solid px-1 text-[9px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
               {tasksNeedsYouCount > 9 ? "9+" : tasksNeedsYouCount}
             </span>
           )}
@@ -304,7 +304,7 @@ export function DesktopSidebar({
   return (
     <aside
       aria-label="Projects and sessions sidebar"
-      className="flex flex-col w-68 shrink-0 h-full border-r border-white/[0.06] bg-[#0D0F14] select-none"
+      className="flex flex-col w-68 shrink-0 h-full border-r border-line-subtle bg-surface-subtle select-none"
     >
       {/* Scrollable Navigation Rail */}
       <div className="flex-1 overflow-y-auto px-2 py-2.5 space-y-4">
@@ -315,19 +315,19 @@ export function DesktopSidebar({
             onClick={onOpenInbox}
             className={`relative w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
               inboxActive
-                ? "bg-white/[0.07] text-zinc-100"
-                : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                ? "bg-active text-fg"
+                : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
             }`}
           >
             {inboxActive && (
-              <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-zinc-200" />
+              <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-accent" />
             )}
             <span className="flex items-center gap-2">
               <InboxIcon className="h-3.5 w-3.5" />
               <span>Inbox</span>
             </span>
             {actionableCount > 0 && (
-              <span className="tabular-nums rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-300">
+              <span className="tabular-nums rounded-md bg-success-subtle px-1.5 py-0.5 text-[10.5px] font-semibold text-success">
                 {actionableCount}
               </span>
             )}
@@ -337,19 +337,19 @@ export function DesktopSidebar({
             onClick={onOpenTasks}
             className={`relative w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
               tasksActive
-                ? "bg-white/[0.07] text-zinc-100"
-                : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                ? "bg-active text-fg"
+                : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
             }`}
           >
             {tasksActive && (
-              <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-indigo-400" />
+              <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-accent" />
             )}
             <span className="flex items-center gap-2">
               <Bot className="h-3.5 w-3.5" />
               <span>Tasks</span>
             </span>
             {tasksNeedsYouCount > 0 && (
-              <span className="tabular-nums rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-amber-300">
+              <span className="tabular-nums rounded-md bg-warning-subtle px-1.5 py-0.5 text-[10.5px] font-semibold text-warning">
                 {tasksNeedsYouCount}
               </span>
             )}
@@ -359,7 +359,7 @@ export function DesktopSidebar({
         {/* Pinned / Resident Sessions */}
         {pinnedSessions.length > 0 && (
           <div className="space-y-1">
-            <div className="px-2.5 flex items-center justify-between text-[10.5px] font-medium uppercase tracking-wider text-zinc-500">
+            <div className="px-2.5 flex items-center justify-between text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
               <span className="inline-flex items-center gap-1.5">
                 <Pin className="h-3 w-3" />
                 <span>Pinned</span>
@@ -379,12 +379,12 @@ export function DesktopSidebar({
                     onClick={() => onSelectSession(s)}
                     className={`relative w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${
                       isSelected
-                        ? "bg-white/[0.07] text-zinc-100"
-                        : "text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100"
+                        ? "bg-active text-fg"
+                        : "text-fg-secondary hover:bg-hover hover:text-fg"
                     }`}
                   >
                     {isSelected && (
-                      <span className="absolute left-0 top-1 bottom-1 w-0.5 rounded-r bg-zinc-200" />
+                      <span className="absolute left-0 top-1 bottom-1 w-0.5 rounded-r bg-accent" />
                     )}
                     <StatusDot session={s} />
                     <AgentIcon agent={s.agent_type} size="sm" />
@@ -392,7 +392,7 @@ export function DesktopSidebar({
                       {s.title || s.session_id}
                     </span>
                     {rel && (
-                      <span className="text-[10px] tabular-nums text-zinc-500 shrink-0">
+                      <span className="text-[10px] tabular-nums text-fg-muted shrink-0">
                         {rel}
                       </span>
                     )}
@@ -405,22 +405,22 @@ export function DesktopSidebar({
 
         {/* Workspace Projects Tree (indexed by the global header's active machine) */}
         <div className="space-y-1.5">
-          <div className="px-2.5 flex items-center justify-between text-[10.5px] font-medium uppercase tracking-wider text-zinc-500">
+          <div className="px-2.5 flex items-center justify-between text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
             <span>Workspace</span>
             {projectGroups.length > 0 && (
-              <span className="tabular-nums text-zinc-600">{projectGroups.length}</span>
+              <span className="tabular-nums text-fg-faint">{projectGroups.length}</span>
             )}
           </div>
 
           {/* Projects Tree */}
           {projectGroups.length === 0 ? (
-            <p className="px-2.5 py-2 text-[11px] text-zinc-500">
+            <p className="px-2.5 py-2 text-[11px] text-fg-muted">
               {machines.length === 0 ? "No machines enrolled." : "No projects on this machine."}
             </p>
           ) : (
             <div className="space-y-1.5">
               {activeProjects.length === 0 ? (
-                <p className="px-2.5 py-1.5 text-[11px] text-zinc-500">
+                <p className="px-2.5 py-1.5 text-[11px] text-fg-muted">
                   No active projects in the last 30 days.
                 </p>
               ) : (
@@ -430,12 +430,12 @@ export function DesktopSidebar({
               )}
 
               {inactiveProjects.length > 0 && (
-                <div className="pt-1 border-t border-white/[0.05] space-y-0.5">
+                <div className="pt-1 border-t border-line-subtle space-y-0.5">
                   <button
                     type="button"
                     onClick={() => setShowInactiveProjects((v) => !v)}
                     aria-expanded={showInactiveProjects}
-                    className="w-full flex items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-[11px] text-zinc-500 hover:bg-white/[0.04] hover:text-zinc-300 transition"
+                    className="w-full flex items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-[11px] text-fg-muted hover:bg-hover hover:text-fg-secondary transition"
                   >
                     <span className="inline-flex items-center gap-1.5 min-w-0">
                       {showInactiveProjects ? (

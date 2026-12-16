@@ -1,4 +1,4 @@
-import type { TaskGroupSummary, TaskSummary } from "@actrls/protocol";
+import type { TaskGroupSummary, TaskSummary } from "@hydra/protocol";
 
 export type WorkflowEdgeKind = "causal" | "rework" | "dep_task" | "dep_chain";
 

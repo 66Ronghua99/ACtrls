@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/updater"
 )
 
 func TestEnrollVerifiesPinnedOwnerFingerprintAndPermissions(t *testing.T) {
@@ -444,6 +444,7 @@ func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
 		filepath.Join(base, ".gnupg"),
 		filepath.Join(base, ".aws"),
 		filepath.Join(base, ".kube"),
+		filepath.Join(base, ".hydra"),
 		filepath.Join(base, ".actrl"),
 		linkToSSH,
 		filepath.Join(linkToSSH, "nonexistent"),
@@ -556,9 +557,9 @@ func TestSelfUpdateConfigDefaultsAndCustomOverrides(t *testing.T) {
 		t.Fatalf("legacy update_repo = %q, want migrated %q", migrated.UpdateRepo, DefaultUpdateRepo)
 	}
 
-	loaded.UpdateRepo = "example/custom-actrls"
-	loaded.ServiceLabel = "com.example.actrls.agent"
-	loaded.ServiceName = "custom-actrls-agent"
+	loaded.UpdateRepo = "example/custom-hydra"
+	loaded.ServiceLabel = "com.example.hydra.agent"
+	loaded.ServiceName = "custom-hydra-agent"
 	if err := Save(cfgPath, loaded); err != nil {
 		t.Fatalf("Save custom update config: %v", err)
 	}
@@ -566,8 +567,41 @@ func TestSelfUpdateConfigDefaultsAndCustomOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reload: %v", err)
 	}
-	if reloaded.UpdateRepo != "example/custom-actrls" || reloaded.ServiceLabel != "com.example.actrls.agent" || reloaded.ServiceName != "custom-actrls-agent" {
+	if reloaded.UpdateRepo != "example/custom-hydra" || reloaded.ServiceLabel != "com.example.hydra.agent" || reloaded.ServiceName != "custom-hydra-agent" {
 		t.Fatalf("unexpected custom update config: repo=%q label=%q service=%q", reloaded.UpdateRepo, reloaded.ServiceLabel, reloaded.ServiceName)
+	}
+}
+
+func TestDefaultConfigDirFallback(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	wantHydra := filepath.Join(home, ".hydra")
+	if got := DefaultConfigDir(); got != wantHydra {
+		t.Fatalf("fresh home DefaultConfigDir() = %q, want %q", got, wantHydra)
+	}
+
+	// Legacy ~/.actrl/config.yaml triggers fallback when ~/.hydra/config.yaml is absent.
+	legacyDir := filepath.Join(home, ".actrl")
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "config.yaml"), []byte("hub_url: https://hub.example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := DefaultConfigDir(); got != legacyDir {
+		t.Fatalf("legacy fallback DefaultConfigDir() = %q, want %q", got, legacyDir)
+	}
+
+	// Primary ~/.hydra/config.yaml takes precedence over legacy ~/.actrl/config.yaml.
+	if err := os.MkdirAll(wantHydra, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wantHydra, "config.yaml"), []byte("hub_url: https://hub.example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := DefaultConfigDir(); got != wantHydra {
+		t.Fatalf("migrated DefaultConfigDir() = %q, want %q", got, wantHydra)
 	}
 }
 
@@ -668,6 +702,10 @@ func TestNetworkConfigYAMLRoundTripAndValidation(t *testing.T) {
 }
 
 func TestEffectiveNetworkConfigPrecedence(t *testing.T) {
+	t.Setenv("HYDRA_UPDATE_MODE", "")
+	t.Setenv("HYDRA_UPDATE_PROXY", "")
+	t.Setenv("HYDRA_UPDATE_MIRROR", "")
+	t.Setenv("HYDRA_NO_PROXY", "")
 	t.Setenv("ACTRLS_UPDATE_MODE", "")
 	t.Setenv("ACTRLS_UPDATE_PROXY", "")
 	t.Setenv("ACTRLS_UPDATE_MIRROR", "")
@@ -680,10 +718,19 @@ func TestEffectiveNetworkConfigPrecedence(t *testing.T) {
 		t.Fatalf("expected default direct, got (%+v, %q)", got, src)
 	}
 
-	// 2. Env overrides default.
+	// 2a. Legacy ACTRLS_* env fallback works when HYDRA_* is unset.
 	t.Setenv("ACTRLS_UPDATE_MODE", "mirror")
-	t.Setenv("ACTRLS_UPDATE_MIRROR", "https://env-mirror.example.com/")
-	t.Setenv("ACTRLS_NO_PROXY", "env.local")
+	t.Setenv("ACTRLS_UPDATE_MIRROR", "https://legacy-mirror.example.com/")
+	t.Setenv("ACTRLS_NO_PROXY", "legacy.local")
+	got, src = cfg.EffectiveNetworkConfig(nil)
+	if src != "env" || got.Mode != updater.NetworkModeMirror || got.MirrorURL != "https://legacy-mirror.example.com" || got.NoProxy != "legacy.local" {
+		t.Fatalf("expected legacy env mirror config, got (%+v, %q)", got, src)
+	}
+
+	// 2b. Primary HYDRA_* env overrides legacy ACTRLS_* env.
+	t.Setenv("HYDRA_UPDATE_MODE", "mirror")
+	t.Setenv("HYDRA_UPDATE_MIRROR", "https://env-mirror.example.com/")
+	t.Setenv("HYDRA_NO_PROXY", "env.local")
 	got, src = cfg.EffectiveNetworkConfig(nil)
 	if src != "env" || got.Mode != updater.NetworkModeMirror || got.MirrorURL != "https://env-mirror.example.com" || got.NoProxy != "env.local" {
 		t.Fatalf("expected env mirror config, got (%+v, %q)", got, src)
@@ -708,9 +755,11 @@ func TestEffectiveNetworkConfigPrecedence(t *testing.T) {
 	}
 
 	// 5. Env proxy without explicit mode infers proxy mode.
+	t.Setenv("HYDRA_UPDATE_MODE", "")
+	t.Setenv("HYDRA_UPDATE_MIRROR", "")
 	t.Setenv("ACTRLS_UPDATE_MODE", "")
 	t.Setenv("ACTRLS_UPDATE_MIRROR", "")
-	t.Setenv("ACTRLS_UPDATE_PROXY", "http://127.0.0.1:7890")
+	t.Setenv("HYDRA_UPDATE_PROXY", "http://127.0.0.1:7890")
 	unsetCfg := &Config{HubURL: "https://hub.example.com"}
 	got, src = unsetCfg.EffectiveNetworkConfig(nil)
 	if src != "env" || got.Mode != updater.NetworkModeProxy || got.ProxyURL != "http://127.0.0.1:7890" {

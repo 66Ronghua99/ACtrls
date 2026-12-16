@@ -14,7 +14,7 @@ import {
   type SessionSummary,
   type TaskGroupSummary,
   type TaskSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { formatContextChips } from "../tasksUtils.js";
 import { WorkflowEdgeLayer } from "./WorkflowEdgeLayer.js";
 import { WorkflowMiniMap } from "./WorkflowMiniMap.js";

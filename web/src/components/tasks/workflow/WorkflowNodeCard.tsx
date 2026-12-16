@@ -9,7 +9,7 @@ import {
   User,
   XCircle,
 } from "lucide-react";
-import type { SessionSummary, TaskStatus } from "@actrls/protocol";
+import type { SessionSummary, TaskStatus } from "@hydra/protocol";
 import { AgentIcon } from "../../AgentBadge.js";
 import { formatWaitingReason, type WaitingReasonMeta } from "../../TaskDetailDrawer.js";
 import type { WorkflowNode } from "./workflowTypes.js";

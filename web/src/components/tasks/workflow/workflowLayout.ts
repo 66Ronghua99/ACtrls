@@ -3,7 +3,7 @@ import type {
   TaskGroupSummary,
   TaskStatus,
   TaskSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import type {
   ViewportTransform,
   WorkflowCluster,

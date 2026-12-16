@@ -348,6 +348,8 @@ func TestIsControlWriteAction(t *testing.T) {
 		ActionTakeoverNative,
 		ActionRewindSession,
 		ActionForkSession,
+		ActionCancelQueuedPrompt,
+		ActionInsertQueuedPrompt,
 	}
 	for _, a := range writeActions {
 		if !IsControlWriteAction(a) {
@@ -576,7 +578,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "5026a8b91234567890abcdef1234567890abcdef",
-		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz",
 		SHA256:   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	}
 	rawReq, err := json.Marshal(req)
@@ -605,7 +607,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CanonicalWriteBytes(self_update): %v", err)
 	}
-	wantAgent := `{"action":"self_update","issued_at":1796220100,"machine_id":"m-01","nonce":"nonce-su-1","payload":{"asset_url":"https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-agent-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","version":"v0.2.0"},"req_id":"req-su-1"}`
+	wantAgent := `{"action":"self_update","issued_at":1796220100,"machine_id":"m-01","nonce":"nonce-su-1","payload":{"asset_url":"https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","version":"v0.2.0"},"req_id":"req-su-1"}`
 	if string(canonAgent) != wantAgent {
 		t.Fatalf("canonical self_update mismatch:\ngot:  %s\nwant: %s", string(canonAgent), wantAgent)
 	}
@@ -614,7 +616,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 		Channel:  "release",
 		Version:  "v0.2.0",
 		Commit:   "5026a8b91234567890abcdef1234567890abcdef",
-		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz",
 		SHA256:   "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
 	}
 	rawHubReq, err := json.Marshal(hubReq)
@@ -634,7 +636,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CanonicalWriteBytes(hub_self_update): %v", err)
 	}
-	wantHub := `{"action":"hub_self_update","issued_at":1796220101,"machine_id":"hub","nonce":"nonce-hub-1","payload":{"asset_url":"https://github.com/66Ronghua99/ACtrls/releases/download/v0.2.0/actrls-hub-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","version":"v0.2.0"},"req_id":"req-hub-1"}`
+	wantHub := `{"action":"hub_self_update","issued_at":1796220101,"machine_id":"hub","nonce":"nonce-hub-1","payload":{"asset_url":"https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-hub-linux-amd64.tar.gz","channel":"release","commit":"5026a8b91234567890abcdef1234567890abcdef","sha256":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","version":"v0.2.0"},"req_id":"req-hub-1"}`
 	if string(canonHub) != wantHub {
 		t.Fatalf("canonical hub_self_update mismatch:\ngot:  %s\nwant: %s", string(canonHub), wantHub)
 	}
@@ -669,7 +671,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 		Commit:        "5026a8b9",
 		ShortCommit:   "5026a8b",
 		BuiltAt:       "2026-12-14T12:00:00Z",
-		ReleaseURL:    "https://github.com/66Ronghua99/ACtrls/releases/tag/v0.2.0",
+		ReleaseURL:    "https://github.com/66Ronghua99/Hydra/releases/tag/v0.2.0",
 		BaseTag:       "v0.1.0",
 		Notes:         "## What's New",
 		Commits: []ReleaseCommit{
@@ -677,7 +679,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 		},
 		Artifacts: map[string]ReleaseArtifact{
 			"hub-linux-amd64": {
-				Filename: "actrls-hub-linux-amd64.tar.gz",
+				Filename: "hydra-hub-linux-amd64.tar.gz",
 				URL:      hubReq.AssetURL,
 				SHA256:   hubReq.SHA256,
 				Size:     18234567,
@@ -692,7 +694,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 		CommitsSinceCurrent: manifest.Commits,
 		Hub: UpdateNodeStatus{
 			Role:            "hub",
-			Name:            "ACtrls Hub",
+			Name:            "Hydra Hub",
 			Online:          true,
 			Version:         "v0.1.0",
 			Channel:         "release",
@@ -726,7 +728,7 @@ func TestSelfUpdateProtocolSerializationAndCanonicalization(t *testing.T) {
 			UpdatedAt:            1796220105,
 			Hub: &FleetNodeProgress{
 				Role:            "hub",
-				Name:            "ACtrls Hub",
+				Name:            "Hydra Hub",
 				Status:          "pending",
 				PreviousVersion: "v0.1.0",
 				TargetVersion:   "v0.2.0",
@@ -1072,5 +1074,205 @@ func TestTaskGroupAndBotSchemaProtocolContracts(t *testing.T) {
 	}
 	if decodedBot.Workspace.Mode != "branch_worktree" || decodedBot.Workspace.BranchField != "branch" || decodedBot.Workspace.CreateFromField != "base_branch" || len(decodedBot.Locks) != 1 || decodedBot.Locks[0].Key != "branch:{{field:branch}}" || decodedBot.Locks[0].Limit != 1 {
 		t.Fatalf("unexpected decoded BotSummary: %+v", decodedBot)
+	}
+}
+
+func TestPendingPromptQueueProtocolContracts(t *testing.T) {
+	if ActionCancelQueuedPrompt != "cancel_queued_prompt" {
+		t.Fatalf("ActionCancelQueuedPrompt = %q, want %q", ActionCancelQueuedPrompt, "cancel_queued_prompt")
+	}
+	if ActionInsertQueuedPrompt != "insert_queued_prompt" {
+		t.Fatalf("ActionInsertQueuedPrompt = %q, want %q", ActionInsertQueuedPrompt, "insert_queued_prompt")
+	}
+	if EventSessionQueueUpdated != "session.queue_updated" {
+		t.Fatalf("EventSessionQueueUpdated = %q, want %q", EventSessionQueueUpdated, "session.queue_updated")
+	}
+	if !IsControlWriteAction(ActionCancelQueuedPrompt) {
+		t.Fatalf("expected %q to require signed write", ActionCancelQueuedPrompt)
+	}
+	if !IsControlWriteAction(ActionInsertQueuedPrompt) {
+		t.Fatalf("expected %q to require signed write", ActionInsertQueuedPrompt)
+	}
+
+	// Verify canonical bytes for cancel_queued_prompt and insert_queued_prompt match TS parity vectors.
+	cancelReq := QueuedPromptActionRequest{
+		Agent:     "codex",
+		SessionID: "sess-q-1",
+		QueueID:   "q-001",
+	}
+	rawCancel, err := json.Marshal(cancelReq)
+	if err != nil {
+		t.Fatalf("marshal cancel QueuedPromptActionRequest: %v", err)
+	}
+	canonCancel, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-q-cancel",
+		MachineID: "m-01",
+		Action:    ActionCancelQueuedPrompt,
+		IssuedAt:  1796220400,
+		Nonce:     "nonce-q-cancel",
+		Payload:   rawCancel,
+		OwnerSig:  "ignored-sig",
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(cancel_queued_prompt): %v", err)
+	}
+	wantCancel := `{"action":"cancel_queued_prompt","issued_at":1796220400,"machine_id":"m-01","nonce":"nonce-q-cancel","payload":{"agent":"codex","queue_id":"q-001","session_id":"sess-q-1"},"req_id":"req-q-cancel"}`
+	if string(canonCancel) != wantCancel {
+		t.Fatalf("canonical cancel_queued_prompt mismatch:\ngot:  %s\nwant: %s", string(canonCancel), wantCancel)
+	}
+
+	insertReq := QueuedPromptActionRequest{
+		Agent:     "agy",
+		SessionID: "sess-q-2",
+		QueueID:   "q-002",
+	}
+	rawInsert, err := json.Marshal(insertReq)
+	if err != nil {
+		t.Fatalf("marshal insert QueuedPromptActionRequest: %v", err)
+	}
+	canonInsert, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-q-insert",
+		MachineID: "m-01",
+		Action:    ActionInsertQueuedPrompt,
+		IssuedAt:  1796220401,
+		Nonce:     "nonce-q-insert",
+		Payload:   rawInsert,
+		OwnerSig:  "ignored-sig",
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(insert_queued_prompt): %v", err)
+	}
+	wantInsert := `{"action":"insert_queued_prompt","issued_at":1796220401,"machine_id":"m-01","nonce":"nonce-q-insert","payload":{"agent":"agy","queue_id":"q-002","session_id":"sess-q-2"},"req_id":"req-q-insert"}`
+	if string(canonInsert) != wantInsert {
+		t.Fatalf("canonical insert_queued_prompt mismatch:\ngot:  %s\nwant: %s", string(canonInsert), wantInsert)
+	}
+
+	// Verify QueuedPromptView, QueuedPromptActionResponse, SessionQueueUpdatedEvent,
+	// SendPromptResponse, SessionLiveState, and SessionSummary wire fields & round-trips.
+	view := QueuedPromptView{
+		QueueID:         "q-001",
+		Text:            "Refactor queue handler and add tests",
+		Preview:         "Refactor queue handler and add tests",
+		AttachmentCount: 2,
+		ImageCount:      1,
+		FilePaths:       []string{"internal/protocol/types.go"},
+		CreatedAt:       1796220400,
+		State:           "queued",
+	}
+	viewBytes, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("marshal QueuedPromptView: %v", err)
+	}
+	if strings.Contains(string(viewBytes), "data_base64") {
+		t.Fatalf("QueuedPromptView must never contain data_base64: %s", viewBytes)
+	}
+	var decodedView QueuedPromptView
+	if err := json.Unmarshal(viewBytes, &decodedView); err != nil {
+		t.Fatalf("unmarshal QueuedPromptView: %v", err)
+	}
+	if decodedView.QueueID != view.QueueID || decodedView.Text != view.Text || decodedView.Preview != view.Preview ||
+		decodedView.AttachmentCount != 2 || decodedView.ImageCount != 1 || len(decodedView.FilePaths) != 1 ||
+		decodedView.FilePaths[0] != "internal/protocol/types.go" || decodedView.CreatedAt != view.CreatedAt || decodedView.State != "queued" {
+		t.Fatalf("QueuedPromptView round-trip mismatch: %+v", decodedView)
+	}
+
+	actionResp := QueuedPromptActionResponse{
+		OK:            true,
+		QueuedPrompts: []QueuedPromptView{view},
+		QueuePaused:   true,
+		PauseReason:   "pending_interaction",
+	}
+	actionRespBytes, err := json.Marshal(actionResp)
+	if err != nil {
+		t.Fatalf("marshal QueuedPromptActionResponse: %v", err)
+	}
+	var decodedActionResp QueuedPromptActionResponse
+	if err := json.Unmarshal(actionRespBytes, &decodedActionResp); err != nil {
+		t.Fatalf("unmarshal QueuedPromptActionResponse: %v", err)
+	}
+	if !decodedActionResp.OK || len(decodedActionResp.QueuedPrompts) != 1 || !decodedActionResp.QueuePaused || decodedActionResp.PauseReason != "pending_interaction" {
+		t.Fatalf("QueuedPromptActionResponse round-trip mismatch: %+v", decodedActionResp)
+	}
+
+	ev := SessionQueueUpdatedEvent{
+		MachineID:     "m-01",
+		AgentType:     "codex",
+		SessionID:     "sess-q-1",
+		QueuedPrompts: []QueuedPromptView{view},
+		QueuePaused:   true,
+		PauseReason:   "turn_error",
+	}
+	evBytes, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal SessionQueueUpdatedEvent: %v", err)
+	}
+	if strings.Contains(string(evBytes), "data_base64") {
+		t.Fatalf("SessionQueueUpdatedEvent must never contain data_base64: %s", evBytes)
+	}
+	var decodedEv SessionQueueUpdatedEvent
+	if err := json.Unmarshal(evBytes, &decodedEv); err != nil {
+		t.Fatalf("unmarshal SessionQueueUpdatedEvent: %v", err)
+	}
+	if decodedEv.MachineID != "m-01" || decodedEv.AgentType != "codex" || decodedEv.SessionID != "sess-q-1" ||
+		len(decodedEv.QueuedPrompts) != 1 || !decodedEv.QueuePaused || decodedEv.PauseReason != "turn_error" {
+		t.Fatalf("SessionQueueUpdatedEvent round-trip mismatch: %+v", decodedEv)
+	}
+
+	summary := SessionSummary{
+		MachineID:         "m-01",
+		AgentType:         "codex",
+		SessionID:         "sess-q-1",
+		Status:            "running",
+		ControlMode:       "native",
+		QueuedPromptCount: 2,
+	}
+	sendResp := SendPromptResponse{
+		OK:            true,
+		Summary:       &summary,
+		Queued:        true,
+		QueuedPrompt:  &view,
+		QueuedPrompts: []QueuedPromptView{view},
+		QueuePaused:   false,
+	}
+	sendRespBytes, err := json.Marshal(sendResp)
+	if err != nil {
+		t.Fatalf("marshal SendPromptResponse: %v", err)
+	}
+	var decodedSendResp SendPromptResponse
+	if err := json.Unmarshal(sendRespBytes, &decodedSendResp); err != nil {
+		t.Fatalf("unmarshal SendPromptResponse: %v", err)
+	}
+	if !decodedSendResp.OK || !decodedSendResp.Queued || decodedSendResp.QueuedPrompt == nil ||
+		decodedSendResp.QueuedPrompt.QueueID != "q-001" || len(decodedSendResp.QueuedPrompts) != 1 ||
+		decodedSendResp.Summary == nil || decodedSendResp.Summary.QueuedPromptCount != 2 {
+		t.Fatalf("SendPromptResponse round-trip mismatch: %+v", decodedSendResp)
+	}
+
+	liveState := SessionLiveState{
+		AgentType:           "codex",
+		SessionID:           "sess-q-1",
+		Status:              "running",
+		PendingInteractions: []PendingInteraction{},
+		QueuedPrompts:       []QueuedPromptView{view},
+		QueuePaused:         true,
+		QueuePauseReason:    "turn_aborted",
+	}
+	liveStateBytes, err := json.Marshal(liveState)
+	if err != nil {
+		t.Fatalf("marshal SessionLiveState: %v", err)
+	}
+	var liveStateMap map[string]any
+	if err := json.Unmarshal(liveStateBytes, &liveStateMap); err != nil {
+		t.Fatalf("unmarshal SessionLiveState map: %v", err)
+	}
+	if liveStateMap["queue_paused"] != true || liveStateMap["queue_pause_reason"] != "turn_aborted" {
+		t.Fatalf("unexpected SessionLiveState queue JSON keys: %s", liveStateBytes)
+	}
+	var decodedLiveState SessionLiveState
+	if err := json.Unmarshal(liveStateBytes, &decodedLiveState); err != nil {
+		t.Fatalf("unmarshal SessionLiveState: %v", err)
+	}
+	if len(decodedLiveState.QueuedPrompts) != 1 || !decodedLiveState.QueuePaused || decodedLiveState.QueuePauseReason != "turn_aborted" {
+		t.Fatalf("SessionLiveState round-trip mismatch: %+v", decodedLiveState)
 	}
 }

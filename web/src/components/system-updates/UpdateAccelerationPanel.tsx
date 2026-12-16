@@ -1,15 +1,15 @@
 import React, { useEffect, useId, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Globe, Server } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   MachineInfo,
   NetworkAccelConfigView,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { NetworkAccelCard } from "../NetworkAccelCard.js";
 
 export interface UpdateAccelerationPanelProps {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machines: MachineInfo[];
   onRequestUnlock: () => void;
@@ -68,21 +68,21 @@ export function UpdateAccelerationPanel({
   return (
     <div
       data-testid="update-acceleration-section"
-      className="rounded-xl border border-white/[0.07] bg-[#0D0F14]/70 overflow-hidden"
+      className="rounded-xl border border-line-subtle bg-surface-subtle overflow-hidden"
     >
       <button
         type="button"
         aria-expanded={accelOpen}
         onClick={() => setAccelOpen((prev) => !prev)}
-        className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-white/[0.02] transition"
+        className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-hover transition"
       >
         <div className="flex items-center gap-2 min-w-0">
-          <Globe className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
-          <span className="text-xs font-semibold text-zinc-100">
+          <Globe className="h-3.5 w-3.5 text-accent-text shrink-0" />
+          <span className="text-xs font-semibold text-fg">
             Update Acceleration — Hub &amp; Machines
           </span>
         </div>
-        <div className="flex items-center gap-2 shrink-0 text-[11px] text-zinc-400">
+        <div className="flex items-center gap-2 shrink-0 text-[11px] text-fg-muted">
           <span>
             Hub + {onlineMachineCount} online machine{onlineMachineCount === 1 ? "" : "s"}
           </span>
@@ -95,7 +95,7 @@ export function UpdateAccelerationPanel({
       </button>
 
       {accelOpen && (
-        <div className="border-t border-white/[0.06] p-3.5 space-y-3 bg-[#090A0D]/50">
+        <div className="border-t border-line-subtle p-3.5 space-y-3 bg-canvas">
           <NetworkAccelCard
             target="hub"
             client={client}
@@ -110,9 +110,9 @@ export function UpdateAccelerationPanel({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label
                   htmlFor={accelMachineSelectId}
-                  className="text-[11.5px] font-medium text-zinc-300 flex items-center gap-1.5"
+                  className="text-[11.5px] font-medium text-fg-secondary flex items-center gap-1.5"
                 >
-                  <Server className="h-3 w-3 text-indigo-400 shrink-0" />
+                  <Server className="h-3 w-3 text-accent-text shrink-0" />
                   <span>Machine Acceleration</span>
                 </label>
                 <select
@@ -120,7 +120,7 @@ export function UpdateAccelerationPanel({
                   aria-label="Select machine for network acceleration"
                   value={selectedAccelMachine?.machine_id ?? ""}
                   onChange={(e) => setSelectedAccelMachineId(e.target.value)}
-                  className="h-7 rounded-lg border border-white/[0.1] bg-[#111318] px-2 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none max-w-full"
+                  className="h-7 rounded-lg border border-line bg-input px-2 text-xs text-fg focus:border-accent-line focus:outline-none max-w-full"
                 >
                   {orderedAccelMachines.map((m) => (
                     <option key={m.machine_id} value={m.machine_id}>
@@ -155,7 +155,7 @@ export function UpdateAccelerationPanel({
               )}
             </div>
           ) : (
-            <div className="rounded-lg border border-dashed border-white/[0.08] px-3 py-2.5 text-xs text-zinc-500">
+            <div className="rounded-lg border border-dashed border-line px-3 py-2.5 text-xs text-fg-muted">
               No machines enrolled yet. Enroll a machine to configure per-machine proxy or mirror
               acceleration.
             </div>

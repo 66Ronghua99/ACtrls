@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpCircle, Loader2, RefreshCw, Server } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   FleetUpdateSnapshot,
   MachineInfo,
   NetworkAccelConfigView,
@@ -9,7 +9,7 @@ import type {
   SystemUpdatesResponse,
   UpdateNodeStatus,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import {
   buildSignedFleetUpdateRequest,
   countActiveSessions,
@@ -38,7 +38,7 @@ import {
 export type { ReconnectState, UpdateTab };
 
 export interface SystemUpdatesSectionProps {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machines: MachineInfo[];
   sessions: SessionSummary[];
@@ -344,8 +344,8 @@ export function SystemUpdatesSection({
   return (
     <div className="flex-1 min-h-0 flex flex-col">
       {/* Section Header + Channel Tabs */}
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] px-5 py-3 bg-[#0D0F14]/60">
-        <div className="inline-flex items-center rounded-lg border border-white/[0.08] bg-[#090A0D] p-0.5">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle px-5 py-3 bg-surface-subtle">
+        <div className="inline-flex items-center rounded-lg border border-line bg-canvas p-0.5">
           {(["release", "dev"] as const).map((tab) => {
             const isRelease = tab === "release";
             const hasDot = isRelease ? releaseUpdateAvail : devUpdateAvail;
@@ -360,8 +360,8 @@ export function SystemUpdatesSection({
                   isRelease ? "relative " : ""
                 }h-7 px-3 rounded-md text-xs font-medium transition inline-flex items-center gap-1.5 ${
                   activeTab === tab
-                    ? "bg-white/[0.1] text-zinc-100 shadow-xs"
-                    : "text-zinc-400 hover:text-zinc-200"
+                    ? "bg-elevated text-fg shadow-xs"
+                    : "text-fg-muted hover:text-fg-secondary"
                 }`}
               >
                 <span>{isRelease ? "Release" : "Dev"}</span>
@@ -369,7 +369,7 @@ export function SystemUpdatesSection({
                   <span
                     aria-hidden="true"
                     className={`h-1.5 w-1.5 rounded-full ${
-                      isRelease ? "bg-amber-400" : "bg-sky-400"
+                      isRelease ? "bg-warning-solid" : "bg-info-solid"
                     }`}
                   />
                 )}
@@ -380,7 +380,7 @@ export function SystemUpdatesSection({
 
         <div className="flex items-center gap-2">
           {hubSummaryNode && (
-            <span className="text-[11px] font-mono text-zinc-400 hidden sm:inline">
+            <span className="text-[11px] font-mono text-fg-muted hidden sm:inline">
               Hub {hubSummaryNode.version || "dev-local"}
               {hubSummaryNode.channel ? ` (${hubSummaryNode.channel})` : ""} ·{" "}
               {onlineMachineCount}/{machines.length} machines online
@@ -393,7 +393,7 @@ export function SystemUpdatesSection({
               onClick={() => void loadChannelUpdates("release", true)}
               title="Refresh Release updates"
               aria-label="Refresh Release updates"
-              className="h-7 px-2 inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] text-[11px] text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100 disabled:opacity-40 transition"
+              className="h-7 px-2 inline-flex items-center gap-1.5 rounded-lg border border-line text-[11px] text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition"
             >
               <RefreshCw className={`h-3 w-3 ${releaseState.loading ? "animate-spin" : ""}`} />
               <span>Refresh</span>
@@ -406,28 +406,28 @@ export function SystemUpdatesSection({
       <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
         {/* Current Fleet Banner */}
         {hubSummaryNode && (
-          <div className="rounded-xl border border-white/[0.07] bg-[#0D0F14] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="rounded-xl border border-line-subtle bg-surface-subtle px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <Server className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
-              <span className="font-semibold text-zinc-100">Current Hub:</span>
-              <code className="font-mono text-zinc-200">{hubSummaryNode.version || "dev-local"}</code>
+              <Server className="h-3.5 w-3.5 text-accent-text shrink-0" />
+              <span className="font-semibold text-fg">Current Hub:</span>
+              <code className="font-mono text-fg-secondary">{hubSummaryNode.version || "dev-local"}</code>
               {hubSummaryNode.channel && (
-                <span className="rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] text-zinc-300">
+                <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
                   {hubSummaryNode.channel}
                 </span>
               )}
               {hubSummaryNode.commit && (
-                <code className="font-mono text-[11px] text-zinc-500">
+                <code className="font-mono text-[11px] text-fg-muted">
                   {shortCommit(hubSummaryNode.commit)}
                 </code>
               )}
               {hubSummaryNode.os && hubSummaryNode.arch && (
-                <span className="text-[11px] text-zinc-500 font-mono">
+                <span className="text-[11px] text-fg-muted font-mono">
                   {hubSummaryNode.os}/{hubSummaryNode.arch}
                 </span>
               )}
             </div>
-            <span className="text-[11px] text-zinc-400 tabular-nums">
+            <span className="text-[11px] text-fg-muted tabular-nums">
               {onlineMachineCount}/{machines.length} machine{machines.length === 1 ? "" : "s"} online
             </span>
           </div>
@@ -448,7 +448,7 @@ export function SystemUpdatesSection({
         {activeChannel.error && (
           <div
             role="alert"
-            className="rounded-xl border border-rose-500/30 bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-200 font-mono break-words"
+            className="rounded-xl border border-danger-line bg-danger-subtle px-3.5 py-2.5 text-xs text-danger font-mono break-words"
           >
             {activeChannel.error}
           </div>
@@ -456,7 +456,7 @@ export function SystemUpdatesSection({
         {submitErr && (
           <div
             role="alert"
-            className="rounded-xl border border-rose-500/30 bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-200 font-mono break-words"
+            className="rounded-xl border border-danger-line bg-danger-subtle px-3.5 py-2.5 text-xs text-danger font-mono break-words"
           >
             {submitErr}
           </div>
@@ -502,8 +502,8 @@ export function SystemUpdatesSection({
       </div>
 
       {/* Section Footer */}
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.07] bg-[#0D0F14] px-5 py-3">
-        <div className="text-[11px] text-zinc-500">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle bg-surface-subtle px-5 py-3">
+        <div className="text-[11px] text-fg-muted">
           Every node independently verifies your Owner Ed25519 signature &amp; SHA-256 digest.
         </div>
 
@@ -518,7 +518,7 @@ export function SystemUpdatesSection({
             activeChannel.loading
           }
           onClick={() => void handleStartFleetUpdate()}
-          className="h-8 inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-40 px-3.5 text-xs font-semibold text-white transition"
+          className="h-8 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3.5 text-xs font-semibold text-accent-fg transition"
         >
           {submitting ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />

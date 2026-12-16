@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   FleetUpdateSnapshot,
   SystemVersionResponse,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { versionMatchesTarget } from "../../utils/systemUpdates.js";
 
 export type ReconnectState =
@@ -67,7 +67,7 @@ export function applyRollbackRolloutSnapshot(
 }
 
 export interface UseHubReconnectMonitorOptions {
-  client: ACtrlsClient;
+  client: HydraClient;
   rollout: FleetUpdateSnapshot | null;
   onReconcileRollout: (
     rolloutId: string,

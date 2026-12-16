@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cory/actrls/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
 	_ "modernc.org/sqlite"
 )
 

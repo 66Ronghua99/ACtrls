@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { TaskGroupSummary, TaskSummary } from "@actrls/protocol";
+import type { TaskGroupSummary, TaskSummary } from "@hydra/protocol";
 import {
   buildWorkflowGraph,
   COL_GAP,

@@ -1,4 +1,4 @@
-# Example Caddy v2 configuration for ACtrls Pure Relay Hub.
+# Example Caddy v2 configuration for Hydra Pure Relay Hub.
 # Replace hub.example.com with your own domain, or run:
 #   ./scripts/setup-caddy.sh hub.example.com
 

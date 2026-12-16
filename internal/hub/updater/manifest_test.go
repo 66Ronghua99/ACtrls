@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/protocol"
-	selfupdater "github.com/cory/actrls/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
+	selfupdater "github.com/66Ronghua99/Hydra/internal/updater"
 )
 
 func TestManifestServiceProxyModeSucceedsWhileDirectBlocksLoopback(t *testing.T) {
@@ -28,8 +28,8 @@ func TestManifestServiceProxyModeSucceedsWhileDirectBlocksLoopback(t *testing.T)
 		Commit:        "abc1234567890",
 		Artifacts: map[string]protocol.ReleaseArtifact{
 			"hub-linux-amd64": {
-				Filename: "actrls-hub-linux-amd64.tar.gz",
-				URL:      "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/actrls-hub-linux-amd64.tar.gz",
+				Filename: "hydra-hub-linux-amd64.tar.gz",
+				URL:      "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-hub-linux-amd64.tar.gz",
 				SHA256:   testSHA256,
 				Size:     1024,
 			},
@@ -175,8 +175,8 @@ func TestManifestServiceMirrorModeRewritesRejectsBadMirrorsAndInvalidatesCache(t
 				Tag:           ver,
 				Artifacts: map[string]protocol.ReleaseArtifact{
 					"hub-linux-amd64": {
-						Filename: "actrls-hub-linux-amd64.tar.gz",
-						URL:      "https://github.com/66Ronghua99/Hydra/releases/download/" + ver + "/actrls-hub-linux-amd64.tar.gz",
+						Filename: "hydra-hub-linux-amd64.tar.gz",
+						URL:      "https://github.com/66Ronghua99/Hydra/releases/download/" + ver + "/hydra-hub-linux-amd64.tar.gz",
 						SHA256:   testSHA256,
 						Size:     2048,
 					},
@@ -305,5 +305,39 @@ func TestManifestServiceMirrorModeRewritesRejectsBadMirrorsAndInvalidatesCache(t
 	// 5. Existing active config remains unchanged after rejected SetNetworkConfig.
 	if cfg := svc.NetworkConfig(); cfg.Mode != selfupdater.NetworkModeMirror || cfg.MirrorURL != "https://example.com" {
 		t.Fatalf("unexpected active network config after rejected updates: %+v", cfg)
+	}
+}
+
+func TestLookupArtifactSupportsCanonicalHydraAndLegacyActrlsKeys(t *testing.T) {
+	canonical := protocol.ReleaseArtifact{
+		Filename: "hydra-hub-linux-amd64.tar.gz",
+		URL:      "https://github.com/66Ronghua99/Hydra/releases/download/v1.0.0/hydra-hub-linux-amd64.tar.gz",
+		SHA256:   testSHA256,
+	}
+	hydraPrefixed := protocol.ReleaseArtifact{
+		Filename: "hydra-agent-darwin-arm64.tar.gz",
+		URL:      "https://github.com/66Ronghua99/Hydra/releases/download/v1.0.0/hydra-agent-darwin-arm64.tar.gz",
+		SHA256:   testSHA256,
+	}
+	legacyPrefixed := protocol.ReleaseArtifact{
+		Filename: "actrls-agent-linux-arm64.tar.gz",
+		URL:      "https://github.com/66Ronghua99/Hydra/releases/download/v0.9.0/actrls-agent-linux-arm64.tar.gz",
+		SHA256:   testSHA256,
+	}
+
+	artifacts := map[string]protocol.ReleaseArtifact{
+		"hub-linux-amd64":          canonical,
+		"hydra-agent-darwin-arm64": hydraPrefixed,
+		"actrls-agent-linux-arm64": legacyPrefixed,
+	}
+
+	if got, ok := lookupArtifact(artifacts, "hub", "linux", "amd64"); !ok || got.Filename != canonical.Filename {
+		t.Fatalf("canonical key lookup failed: got=%+v ok=%v", got, ok)
+	}
+	if got, ok := lookupArtifact(artifacts, "agent", "darwin", "arm64"); !ok || got.Filename != hydraPrefixed.Filename {
+		t.Fatalf("hydra-* prefixed key lookup failed: got=%+v ok=%v", got, ok)
+	}
+	if got, ok := lookupArtifact(artifacts, "agent", "linux", "arm64"); !ok || got.Filename != legacyPrefixed.Filename {
+		t.Fatalf("legacy actrls-* fallback key lookup failed: got=%+v ok=%v", got, ok)
 	}
 }
