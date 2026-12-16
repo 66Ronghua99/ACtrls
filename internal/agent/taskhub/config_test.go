@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cory/actrls/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
 )
 
 func initTempGitRepo(t *testing.T) string {
@@ -187,7 +187,7 @@ func TestInitStarterPack_FeatureBranchFlowValidatesCleanly(t *testing.T) {
 	}
 
 	repo := initTempGitRepo(t)
-	created, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackFeatureBranchFlow, cfg.EnabledCLIs)
+	created, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackFeatureBranchFlow, cfg.EnabledCLIs)
 	if err != nil {
 		t.Fatalf("InitStarterPack(%s): %v", PackFeatureBranchFlow, err)
 	}
@@ -239,7 +239,7 @@ func TestInitStarterPack_FeatureBranchFlowValidatesCleanly(t *testing.T) {
 	bmLocks, err := ResolveTaskLocks(bmBot, Task{
 		ID:     "tsk-bm",
 		Type:   "branch.merge",
-		Fields: map[string]any{"branch": "actrl/dev-bot/tsk-1", "target_branch": "feat/auth", "base_branch": "dev"},
+		Fields: map[string]any{"branch": "hydra/dev-bot/tsk-1", "target_branch": "feat/auth", "base_branch": "dev"},
 	}, nil)
 	if err != nil {
 		t.Fatalf("ResolveTaskLocks(branch-merge-bot): %v", err)
@@ -258,5 +258,47 @@ func TestInitStarterPack_FeatureBranchFlowValidatesCleanly(t *testing.T) {
 	}
 	if len(rmLocks) != 2 || rmLocks[0].Key != "git-branch:dev" || rmLocks[0].Limit != 1 || rmLocks[1].Key != "git-branch:feat/auth" || rmLocks[1].Limit != 1 {
 		t.Fatalf("unexpected release-merge-bot locks: %+v", rmLocks)
+	}
+}
+
+func TestLoadScopeRegistryPrefersHydraAndFallsBackToLegacyActrl(t *testing.T) {
+	globalDir := t.TempDir()
+
+	// 1. Legacy .actrl directory loads cleanly when .hydra is absent.
+	legacyRepo := initTempGitRepo(t)
+	if _, err := InitStarterPack(filepath.Join(legacyRepo, ".actrl"), PackSolo, []string{"agy"}); err != nil {
+		t.Fatalf("InitStarterPack(.actrl): %v", err)
+	}
+	legacyReg, err := LoadScopeRegistry(globalDir, legacyRepo)
+	if err != nil {
+		t.Fatalf("LoadScopeRegistry(legacy .actrl): %v", err)
+	}
+	if _, ok := legacyReg.Bots["solo-bot"]; !ok {
+		t.Fatalf("expected solo-bot loaded from legacy .actrl dir")
+	}
+
+	// 2. Primary .hydra directory takes precedence over legacy .actrl when both exist.
+	if _, err := InitStarterPack(filepath.Join(legacyRepo, ".hydra"), PackCronOps, []string{"agy"}); err != nil {
+		t.Fatalf("InitStarterPack(.hydra): %v", err)
+	}
+	hydraReg, err := LoadScopeRegistry(globalDir, legacyRepo)
+	if err != nil {
+		t.Fatalf("LoadScopeRegistry(.hydra precedence): %v", err)
+	}
+	if _, ok := hydraReg.Bots["ops-watch-bot"]; !ok {
+		t.Fatalf("expected ops-watch-bot loaded from .hydra dir, got bots=%v", hydraReg.Bots)
+	}
+	if _, ok := hydraReg.Bots["solo-bot"]; ok {
+		t.Fatalf("expected .hydra dir to take precedence over legacy .actrl dir")
+	}
+
+	// 3. Symlinked .hydra directory is rejected (fail closed without falling back to .actrl).
+	symRepo := initTempGitRepo(t)
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(symRepo, ".hydra")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadScopeRegistry(globalDir, symRepo); err == nil || !strings.Contains(err.Error(), "symlinked .hydra") {
+		t.Fatalf("expected symlinked .hydra rejection, got err=%v", err)
 	}
 }

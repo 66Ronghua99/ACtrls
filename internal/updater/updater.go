@@ -25,7 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cory/actrls/internal/version"
+	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 // Role identifies whether the updater manages a Hub or Agent Server binary.
@@ -38,10 +38,10 @@ const (
 
 const (
 	DefaultRepo         = "66Ronghua99/Hydra"
-	DefaultHubLabel     = "com.actrls.hub"
-	DefaultAgentLabel   = "com.actrls.agent"
-	DefaultHubService   = "actrls-hub"
-	DefaultAgentService = "actrls-agent"
+	DefaultHubLabel     = "com.hydra.hub"
+	DefaultAgentLabel   = "com.hydra.agent"
+	DefaultHubService   = "hydra-hub"
+	DefaultAgentService = "hydra-agent"
 	DefaultRestartDelay = 3 * time.Second
 
 	MaxDownloadBytes    = 128 << 20 // 128 MiB
@@ -97,7 +97,7 @@ type Options struct {
 	Role                 Role
 	Repo                 string
 	BinaryPath           string
-	CompanionActrlPath   string
+	CompanionCLIPath     string
 	ServiceLabel         string
 	ServiceName          string
 	SystemdSystem        bool
@@ -136,7 +136,8 @@ type Updater struct {
 	opts                  Options
 	repo                  string
 	binaryPath            string
-	companionActrlPath    string
+	companionCLIPath      string
+	legacyCompanionPath   string
 	serviceLabel          string
 	serviceName           string
 	restartDelay          time.Duration
@@ -201,9 +202,17 @@ func New(opts Options) *Updater {
 		binPath = filepath.Clean(binPath)
 	}
 
-	companionPath := strings.TrimSpace(opts.CompanionActrlPath)
-	if opts.Role == RoleAgent && companionPath == "" && binPath != "" {
-		companionPath = filepath.Join(filepath.Dir(binPath), "actrl")
+	companionPath := strings.TrimSpace(opts.CompanionCLIPath)
+	legacyCompanionPath := ""
+	if opts.Role == RoleAgent {
+		if companionPath == "" && binPath != "" {
+			companionPath = filepath.Join(filepath.Dir(binPath), "hydra")
+		} else if companionPath != "" {
+			companionPath = filepath.Clean(companionPath)
+		}
+		if companionPath != "" {
+			legacyCompanionPath = filepath.Join(filepath.Dir(companionPath), "actrl")
+		}
 	} else if companionPath != "" {
 		companionPath = filepath.Clean(companionPath)
 	}
@@ -211,7 +220,14 @@ func New(opts Options) *Updater {
 	logPath := strings.TrimSpace(opts.LogPath)
 	if logPath == "" {
 		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-			logPath = filepath.Join(home, ".actrl", "logs", "self-update.log")
+			dataDir := filepath.Join(home, ".hydra")
+			if _, err := os.Stat(filepath.Join(dataDir, "config.yaml")); err != nil {
+				legacyDir := filepath.Join(home, ".actrl")
+				if _, legErr := os.Stat(filepath.Join(legacyDir, "config.yaml")); legErr == nil {
+					dataDir = legacyDir
+				}
+			}
+			logPath = filepath.Join(dataDir, "logs", "self-update.log")
 		} else if binPath != "" {
 			logPath = filepath.Join(filepath.Dir(binPath), "self-update.log")
 		}
@@ -264,7 +280,8 @@ func New(opts Options) *Updater {
 		opts:                  opts,
 		repo:                  repo,
 		binaryPath:            binPath,
-		companionActrlPath:    companionPath,
+		companionCLIPath:      companionPath,
+		legacyCompanionPath:   legacyCompanionPath,
 		serviceLabel:          label,
 		serviceName:           serviceName,
 		restartDelay:          delay,
@@ -336,11 +353,11 @@ func (u *Updater) Eligible() (bool, string) {
 	if err := checkDirWritable(binDir); err != nil {
 		return false, fmt.Sprintf("binary directory %s is not writable: %v", binDir, err)
 	}
-	if u.opts.Role == RoleAgent && u.companionActrlPath != "" {
-		compDir := filepath.Dir(u.companionActrlPath)
+	if u.opts.Role == RoleAgent && u.companionCLIPath != "" {
+		compDir := filepath.Dir(u.companionCLIPath)
 		if compDir != binDir {
 			if err := checkDirWritable(compDir); err != nil {
-				return false, fmt.Sprintf("companion actrl directory %s is not writable: %v", compDir, err)
+				return false, fmt.Sprintf("companion CLI directory %s is not writable: %v", compDir, err)
 			}
 		}
 	}
@@ -378,27 +395,27 @@ func (u *Updater) Apply(ctx context.Context, params ApplyParams) (*Result, error
 	}
 	defer os.Remove(tmpTarPath)
 
-	stagedMain, stagedActrl, err := u.extractAllowlisted(tmpTarPath)
+	stagedMain, stagedCompName, stagedComp, compTargetPath, err := u.extractAllowlisted(tmpTarPath)
 	if err != nil {
 		return nil, err
 	}
 	keepMain := false
-	keepActrl := false
+	keepComp := false
 	defer func() {
 		if !keepMain && stagedMain != "" {
 			_ = os.Remove(stagedMain)
 		}
-		if !keepActrl && stagedActrl != "" {
-			_ = os.Remove(stagedActrl)
+		if !keepComp && stagedComp != "" {
+			_ = os.Remove(stagedComp)
 		}
 	}()
 
 	if err := u.runSmokeTest(ctx, stagedMain, "serve", "-h"); err != nil {
 		return nil, fmt.Errorf("smoke test failed for %s: %w", filepath.Base(u.binaryPath), err)
 	}
-	if stagedActrl != "" {
-		if err := u.runSmokeTest(ctx, stagedActrl, "--help"); err != nil {
-			return nil, fmt.Errorf("smoke test failed for actrl: %w", err)
+	if stagedComp != "" {
+		if err := u.runSmokeTest(ctx, stagedComp, "--help"); err != nil {
+			return nil, fmt.Errorf("smoke test failed for %s: %w", stagedCompName, err)
 		}
 	}
 
@@ -409,31 +426,37 @@ func (u *Updater) Apply(ctx context.Context, params ApplyParams) (*Result, error
 
 	var companionBackupPath string
 	companionSwapped := false
-	if stagedActrl != "" {
-		if info, statErr := os.Stat(u.companionActrlPath); statErr == nil && info.Mode().IsRegular() {
-			companionBackupPath = u.companionActrlPath + ".bak"
-			if err := copyFileAtomic(u.companionActrlPath, companionBackupPath, 0o755); err != nil {
-				return nil, fmt.Errorf("backup companion actrl binary: %w", err)
+	if stagedComp != "" {
+		if info, statErr := os.Stat(compTargetPath); statErr == nil && info.Mode().IsRegular() {
+			companionBackupPath = compTargetPath + ".bak"
+			if err := copyFileAtomic(compTargetPath, companionBackupPath, 0o755); err != nil {
+				return nil, fmt.Errorf("backup companion %s binary: %w", stagedCompName, err)
 			}
 		}
-		if err := os.Rename(stagedActrl, u.companionActrlPath); err != nil {
-			return nil, fmt.Errorf("swap companion actrl binary: %w", err)
+		if err := os.Rename(stagedComp, compTargetPath); err != nil {
+			return nil, fmt.Errorf("swap companion %s binary: %w", stagedCompName, err)
 		}
-		keepActrl = true
+		keepComp = true
 		companionSwapped = true
 	}
 
 	if err := os.Rename(stagedMain, u.binaryPath); err != nil {
 		if companionSwapped {
 			if companionBackupPath != "" {
-				_ = copyFileAtomic(companionBackupPath, u.companionActrlPath, 0o755)
+				_ = copyFileAtomic(companionBackupPath, compTargetPath, 0o755)
 			} else {
-				_ = os.Remove(u.companionActrlPath)
+				_ = os.Remove(compTargetPath)
 			}
 		}
 		return nil, fmt.Errorf("swap target binary: %w", err)
 	}
 	keepMain = true
+
+	effLabel := u.serviceLabel
+	effService := u.serviceName
+	if !u.opts.SkipServiceCheck {
+		effLabel, effService, _, _ = u.resolveInstalledService()
+	}
 
 	plan := RestartPlan{
 		Role:                u.opts.Role,
@@ -441,15 +464,15 @@ func (u *Updater) Apply(ctx context.Context, params ApplyParams) (*Result, error
 		BackupPath:          backupPath,
 		CompanionPath:       "",
 		CompanionBackupPath: companionBackupPath,
-		ServiceLabel:        u.serviceLabel,
-		ServiceName:         u.serviceName,
+		ServiceLabel:        effLabel,
+		ServiceName:         effService,
 		SystemdSystem:       u.opts.SystemdSystem,
 		HealthURL:           strings.TrimSpace(u.opts.HealthURL),
 		Delay:               u.restartDelay,
 		LogPath:             u.logPath,
 	}
 	if companionSwapped {
-		plan.CompanionPath = u.companionActrlPath
+		plan.CompanionPath = compTargetPath
 	}
 
 	restartFn := u.opts.RestartFn
@@ -461,9 +484,9 @@ func (u *Updater) Apply(ctx context.Context, params ApplyParams) (*Result, error
 		_ = copyFileAtomic(backupPath, u.binaryPath, 0o755)
 		if companionSwapped {
 			if companionBackupPath != "" {
-				_ = copyFileAtomic(companionBackupPath, u.companionActrlPath, 0o755)
+				_ = copyFileAtomic(companionBackupPath, compTargetPath, 0o755)
 			} else {
-				_ = os.Remove(u.companionActrlPath)
+				_ = os.Remove(compTargetPath)
 			}
 		}
 		return nil, fmt.Errorf("schedule detached restart: %w", err)
@@ -547,7 +570,7 @@ func isGoRunTempBinary(binPath string) bool {
 }
 
 func checkDirWritable(dir string) error {
-	f, err := os.CreateTemp(dir, ".actrl-write-check-*")
+	f, err := os.CreateTemp(dir, ".hydra-write-check-*")
 	if err != nil {
 		return err
 	}
@@ -825,7 +848,7 @@ func (u *Updater) downloadAndVerify(ctx context.Context, assetURL string, expect
 		stallTimeout = ReadStallTimeout
 	}
 
-	tmpFile, err := os.CreateTemp(tempDir, ".actrl-update-*.tar.gz")
+	tmpFile, err := os.CreateTemp(tempDir, ".hydra-update-*.tar.gz")
 	if err != nil {
 		return "", fmt.Errorf("create temp archive file: %w", err)
 	}
@@ -873,7 +896,7 @@ func (u *Updater) downloadAndVerify(ctx context.Context, assetURL string, expect
 			return false, fmt.Errorf("build download request: %w", err), nil
 		}
 		req.Header.Set("Accept", "application/octet-stream")
-		req.Header.Set("User-Agent", "actrls-updater/"+version.Current().Version)
+		req.Header.Set("User-Agent", "hydra-updater/"+version.Current().Version)
 		if offset > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 			if etag != "" {
@@ -1064,10 +1087,16 @@ func (u *Updater) allowlistedTarEntries() (allowed map[string]string, required s
 			"hub": u.binaryPath,
 		}, "hub"
 	case RoleAgent:
-		return map[string]string{
+		entries := map[string]string{
 			"agent-server": u.binaryPath,
-			"actrl":        u.companionActrlPath,
-		}, "agent-server"
+		}
+		if u.companionCLIPath != "" {
+			entries["hydra"] = u.companionCLIPath
+		}
+		if u.legacyCompanionPath != "" {
+			entries["actrl"] = u.legacyCompanionPath
+		}
+		return entries, "agent-server"
 	default:
 		return nil, ""
 	}
@@ -1093,16 +1122,16 @@ func validateTarEntryName(raw string) (string, error) {
 	return cleaned, nil
 }
 
-func (u *Updater) extractAllowlisted(archivePath string) (stagedMain string, stagedActrl string, err error) {
+func (u *Updater) extractAllowlisted(archivePath string) (stagedMain, stagedCompName, stagedComp, compTargetPath string, err error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
-		return "", "", fmt.Errorf("open verified archive: %w", err)
+		return "", "", "", "", fmt.Errorf("open verified archive: %w", err)
 	}
 	defer f.Close()
 
 	gz, err := gzip.NewReader(f)
 	if err != nil {
-		return "", "", fmt.Errorf("open gzip stream: %w", err)
+		return "", "", "", "", fmt.Errorf("open gzip stream: %w", err)
 	}
 	defer gz.Close()
 
@@ -1116,9 +1145,11 @@ func (u *Updater) extractAllowlisted(archivePath string) (stagedMain string, sta
 			_ = os.Remove(stagedMain)
 			stagedMain = ""
 		}
-		if stagedActrl != "" {
-			_ = os.Remove(stagedActrl)
-			stagedActrl = ""
+		if stagedComp != "" {
+			_ = os.Remove(stagedComp)
+			stagedComp = ""
+			stagedCompName = ""
+			compTargetPath = ""
 		}
 	}
 
@@ -1129,60 +1160,66 @@ func (u *Updater) extractAllowlisted(archivePath string) (stagedMain string, sta
 		}
 		if nextErr != nil {
 			cleanup()
-			return "", "", fmt.Errorf("read tar header: %w", nextErr)
+			return "", "", "", "", fmt.Errorf("read tar header: %w", nextErr)
 		}
 
 		if hdr.Typeflag != tar.TypeReg {
 			cleanup()
-			return "", "", fmt.Errorf("unsupported tar entry type %q for %q (only regular files allowed)", string(hdr.Typeflag), hdr.Name)
+			return "", "", "", "", fmt.Errorf("unsupported tar entry type %q for %q (only regular files allowed)", string(hdr.Typeflag), hdr.Name)
 		}
 
 		cleanName, nameErr := validateTarEntryName(hdr.Name)
 		if nameErr != nil {
 			cleanup()
-			return "", "", nameErr
+			return "", "", "", "", nameErr
 		}
 
 		targetPath, ok := allowed[cleanName]
 		if !ok || targetPath == "" {
 			cleanup()
-			return "", "", fmt.Errorf("unexpected tar entry %q not in allowlist", hdr.Name)
+			return "", "", "", "", fmt.Errorf("unexpected tar entry %q not in allowlist", hdr.Name)
 		}
 		if seen[cleanName] {
 			cleanup()
-			return "", "", fmt.Errorf("duplicate tar entry %q", cleanName)
+			return "", "", "", "", fmt.Errorf("duplicate tar entry %q", cleanName)
+		}
+		if cleanName != required && stagedComp != "" {
+			cleanup()
+			return "", "", "", "", fmt.Errorf("archive contains multiple companion binaries (%q and %q)", stagedCompName, cleanName)
 		}
 		seen[cleanName] = true
 
 		if hdr.Size < 0 || hdr.Size > u.maxEntryBytes {
 			cleanup()
-			return "", "", fmt.Errorf("tar entry %q size %d exceeds limit %d", cleanName, hdr.Size, u.maxEntryBytes)
+			return "", "", "", "", fmt.Errorf("tar entry %q size %d exceeds limit %d", cleanName, hdr.Size, u.maxEntryBytes)
 		}
 
 		stagedPath := fmt.Sprintf("%s.new.%d", targetPath, pid)
 		if err := extractSingleEntry(tr, stagedPath, u.maxEntryBytes); err != nil {
 			cleanup()
-			return "", "", fmt.Errorf("extract %q: %w", cleanName, err)
+			return "", "", "", "", fmt.Errorf("extract %q: %w", cleanName, err)
 		}
 
 		if cleanName == required {
 			stagedMain = stagedPath
-		} else if cleanName == "actrl" {
-			stagedActrl = stagedPath
+		} else if cleanName == "hydra" || cleanName == "actrl" {
+			stagedCompName = cleanName
+			stagedComp = stagedPath
+			compTargetPath = targetPath
 		}
 	}
 
 	if err := gz.Close(); err != nil {
 		cleanup()
-		return "", "", fmt.Errorf("verify gzip footer: %w", err)
+		return "", "", "", "", fmt.Errorf("verify gzip footer: %w", err)
 	}
 
 	if stagedMain == "" {
 		cleanup()
-		return "", "", fmt.Errorf("archive missing required binary %q", required)
+		return "", "", "", "", fmt.Errorf("archive missing required binary %q", required)
 	}
 
-	return stagedMain, stagedActrl, nil
+	return stagedMain, stagedCompName, stagedComp, compTargetPath, nil
 }
 
 func extractSingleEntry(r io.Reader, dstPath string, maxBytes int64) error {
@@ -1255,7 +1292,7 @@ func copyFileAtomic(srcPath, dstPath string, perm os.FileMode) error {
 	defer src.Close()
 
 	dir := filepath.Dir(dstPath)
-	tmp, err := os.CreateTemp(dir, ".actrl-bak-tmp-*")
+	tmp, err := os.CreateTemp(dir, ".hydra-bak-tmp-*")
 	if err != nil {
 		return err
 	}

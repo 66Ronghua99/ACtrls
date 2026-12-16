@@ -12,14 +12,14 @@ import {
   ShieldOff,
 } from "lucide-react";
 import type {
-  ACtrlsClient,
+  HydraClient,
   MachineInfo,
   NetworkAccelConfigView,
   NetworkAccelMode,
   SetHubNetworkConfigPayload,
   SetMachineNetworkConfigPayload,
   VaultKeyManager,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import {
   buildSignedSetHubNetworkConfig,
   buildSignedSetMachineNetworkConfig,
@@ -28,7 +28,7 @@ import {
 
 export interface NetworkAccelCardProps {
   target: "hub" | "machine";
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machine?: MachineInfo | null;
   onRequestUnlock: () => void;
@@ -51,11 +51,11 @@ function modeBadgeLabel(mode: NetworkAccelMode | string | undefined): string {
 function modeBadgeClass(mode: NetworkAccelMode | string | undefined): string {
   switch (mode) {
     case "proxy":
-      return "border-sky-500/35 bg-sky-500/15 text-sky-300";
+      return "border-info-line bg-info-subtle text-info";
     case "mirror":
-      return "border-emerald-500/35 bg-emerald-500/15 text-emerald-300";
+      return "border-success-line bg-success-subtle text-success";
     default:
-      return "border-white/[0.12] bg-white/[0.05] text-zinc-300";
+      return "border-line bg-elevated text-fg-secondary";
   }
 }
 
@@ -326,13 +326,13 @@ export function NetworkAccelCard({
   return (
     <div
       data-testid={target === "hub" ? "hub-network-accel-card" : "machine-network-accel-card"}
-      className="rounded-xl border border-white/[0.07] bg-[#0D0F14] p-4 space-y-3"
+      className="rounded-xl border border-line-subtle bg-surface-subtle p-4 space-y-3"
     >
       {/* Card Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <Globe className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
-          <span className="text-xs font-semibold text-zinc-100">{cardTitle}</span>
+          <Globe className="h-3.5 w-3.5 text-accent-text shrink-0" />
+          <span className="text-xs font-semibold text-fg">{cardTitle}</span>
           <span
             data-testid={`${target}-network-mode-badge`}
             className={`rounded-md border px-2 py-0.5 text-[10.5px] font-medium ${modeBadgeClass(
@@ -345,7 +345,7 @@ export function NetworkAccelCard({
             <span
               data-testid={`${target}-network-source-badge`}
               title={`Effective source: ${config.effective_source}`}
-              className="rounded-md border border-white/[0.09] bg-white/[0.03] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
+              className="rounded-md border border-line-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-fg-muted"
             >
               {config.effective_source}
             </span>
@@ -358,7 +358,7 @@ export function NetworkAccelCard({
           onClick={() => void loadConfig()}
           title={`Refresh ${target === "hub" ? "Hub" : "machine"} network config`}
           aria-label={`Refresh ${target === "hub" ? "Hub" : "machine"} network config`}
-          className="h-7 px-2 inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] text-[11px] text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100 disabled:opacity-40 transition shrink-0"
+          className="h-7 px-2 inline-flex items-center gap-1.5 rounded-lg border border-line text-[11px] text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition shrink-0"
         >
           <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
           <span>Refresh</span>
@@ -367,8 +367,8 @@ export function NetworkAccelCard({
 
       {/* Machine Offline / Read-Only Guards */}
       {isOffline && (
-        <div className="rounded-lg border border-dashed border-white/[0.1] bg-[#090A0D] px-3 py-2.5 text-xs text-zinc-400 flex items-center gap-2">
-          <AlertTriangle className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+        <div className="rounded-lg border border-dashed border-line bg-canvas px-3 py-2.5 text-xs text-fg-muted flex items-center gap-2">
+          <AlertTriangle className="h-3.5 w-3.5 text-fg-muted shrink-0" />
           <span>
             {machine
               ? `${machine.name} is offline. Bring it online to inspect or edit network acceleration settings.`
@@ -378,8 +378,8 @@ export function NetworkAccelCard({
       )}
 
       {isReadOnly && (
-        <div className="rounded-lg border border-amber-500/30 bg-amber-950/25 px-3 py-2.5 text-xs text-amber-200 flex items-center gap-2">
-          <ShieldOff className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+        <div className="rounded-lg border border-warning-line bg-warning-subtle px-3 py-2.5 text-xs text-warning flex items-center gap-2">
+          <ShieldOff className="h-3.5 w-3.5 text-warning shrink-0" />
           <span>
             Machine is in read-only mode. Switch to Control mode to modify network acceleration
             settings.
@@ -405,12 +405,12 @@ export function NetworkAccelCard({
               onClick={() => handleSelectMode(opt.id)}
               className={`rounded-lg border p-2.5 text-left transition disabled:opacity-55 disabled:cursor-not-allowed ${
                 selected
-                  ? "border-indigo-500/45 bg-indigo-500/[0.09] text-zinc-100"
-                  : "border-white/[0.07] bg-[#090A0D] text-zinc-300 hover:border-white/[0.14]"
+                  ? "border-accent-line bg-accent-subtle text-fg"
+                  : "border-line-subtle bg-canvas text-fg-secondary hover:border-line"
               }`}
             >
               <div className="text-xs font-semibold">{opt.label}</div>
-              <div className="text-[11px] text-zinc-400 mt-0.5 leading-snug">
+              <div className="text-[11px] text-fg-muted mt-0.5 leading-snug">
                 {target === "hub" ? opt.hubHint : opt.machineHint}
               </div>
             </button>
@@ -420,8 +420,8 @@ export function NetworkAccelCard({
 
       {/* Mode-Specific Inputs */}
       {mode === "direct" && (
-        <div className="rounded-lg border border-white/[0.06] bg-[#090A0D] px-3 py-2 text-[11.5px] text-zinc-400 flex items-center gap-2">
-          <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+        <div className="rounded-lg border border-line-subtle bg-canvas px-3 py-2 text-[11.5px] text-fg-muted flex items-center gap-2">
+          <ShieldCheck className="h-3.5 w-3.5 text-success shrink-0" />
           <span>
             Connects directly to GitHub release endpoints with strict SSRF protection enabled.
           </span>
@@ -429,16 +429,16 @@ export function NetworkAccelCard({
       )}
 
       {mode === "proxy" && (
-        <div className="space-y-3 rounded-lg border border-white/[0.06] bg-[#090A0D] p-3">
+        <div className="space-y-3 rounded-lg border border-line-subtle bg-canvas p-3">
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <label htmlFor={proxyInputId} className="text-[11.5px] font-medium text-zinc-200">
+              <label htmlFor={proxyInputId} className="text-[11.5px] font-medium text-fg-secondary">
                 Proxy URL
               </label>
               {preserveCredentials && (
                 <span
                   data-testid={`${target}-preserved-credentials-badge`}
-                  className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-300"
+                  className="inline-flex items-center gap-1 rounded-md border border-success-line bg-success-subtle px-2 py-0.5 text-[10.5px] font-medium text-success"
                 >
                   <KeyRound className="h-3 w-3 shrink-0" />
                   <span>Saved credentials preserved</span>
@@ -454,13 +454,13 @@ export function NetworkAccelCard({
               placeholder="http://127.0.0.1:17890 or socks5://127.0.0.1:1080"
               autoComplete="off"
               spellCheck={false}
-              className="w-full h-8 rounded-lg border border-white/[0.1] bg-[#111318] px-2.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500/60 focus:outline-none disabled:opacity-50"
+              className="w-full h-8 rounded-lg border border-line bg-input px-2.5 font-mono text-xs text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
             />
-            <p className="text-[11px] text-zinc-500 leading-relaxed">
-              Supports <code className="font-mono text-zinc-400">http://</code>,{" "}
-              <code className="font-mono text-zinc-400">https://</code>,{" "}
-              <code className="font-mono text-zinc-400">socks5://</code>, or{" "}
-              <code className="font-mono text-zinc-400">socks5h://</code>. Stored proxy credentials
+            <p className="text-[11px] text-fg-muted leading-relaxed">
+              Supports <code className="font-mono text-fg-secondary">http://</code>,{" "}
+              <code className="font-mono text-fg-secondary">https://</code>,{" "}
+              <code className="font-mono text-fg-secondary">socks5://</code>, or{" "}
+              <code className="font-mono text-fg-secondary">socks5h://</code>. Stored proxy credentials
               are never returned in plaintext; edit the URL to replace them.
             </p>
           </div>
@@ -468,7 +468,7 @@ export function NetworkAccelCard({
           {target === "machine" && (
             <>
               <label
-                className={`flex items-start gap-2.5 rounded-lg border border-white/[0.07] bg-[#111318] px-3 py-2.5 ${
+                className={`flex items-start gap-2.5 rounded-lg border border-line-subtle bg-surface px-3 py-2.5 ${
                   isEditingDisabled ? "opacity-60 cursor-not-allowed" : "cursor-pointer"
                 }`}
               >
@@ -480,28 +480,28 @@ export function NetworkAccelCard({
                     setApplyToRuntimes(e.target.checked);
                     setNotice("");
                   }}
-                  className="mt-0.5 h-3.5 w-3.5 rounded border-white/20 bg-zinc-900 accent-indigo-500 shrink-0"
+                  className="mt-0.5 h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent shrink-0"
                 />
                 <div className="space-y-0.5">
-                  <div className="text-xs font-medium text-zinc-200">
+                  <div className="text-xs font-medium text-fg">
                     Apply proxy to spawned CLI runtimes (
-                    <code className="font-mono text-[11px] text-zinc-300">agy</code>,{" "}
-                    <code className="font-mono text-[11px] text-zinc-300">codex</code>,{" "}
-                    <code className="font-mono text-[11px] text-zinc-300">omp</code>,{" "}
-                    <code className="font-mono text-[11px] text-zinc-300">kimi-code</code>)
+                    <code className="font-mono text-[11px] text-fg-secondary">agy</code>,{" "}
+                    <code className="font-mono text-[11px] text-fg-secondary">codex</code>,{" "}
+                    <code className="font-mono text-[11px] text-fg-secondary">omp</code>,{" "}
+                    <code className="font-mono text-[11px] text-fg-secondary">kimi-code</code>)
                   </div>
-                  <p className="text-[11px] text-zinc-500">
-                    Injects <code className="font-mono text-zinc-400">HTTP_PROXY</code> /{" "}
-                    <code className="font-mono text-zinc-400">HTTPS_PROXY</code> /{" "}
-                    <code className="font-mono text-zinc-400">ALL_PROXY</code> into newly spawned
+                  <p className="text-[11px] text-fg-muted">
+                    Injects <code className="font-mono text-fg-secondary">HTTP_PROXY</code> /{" "}
+                    <code className="font-mono text-fg-secondary">HTTPS_PROXY</code> /{" "}
+                    <code className="font-mono text-fg-secondary">ALL_PROXY</code> into newly spawned
                     agent processes.
                   </p>
                 </div>
               </label>
 
               <div className="space-y-1.5">
-                <label htmlFor={noProxyInputId} className="text-[11.5px] font-medium text-zinc-200">
-                  No Proxy <span className="text-zinc-500 font-normal">(optional, comma-separated)</span>
+                <label htmlFor={noProxyInputId} className="text-[11.5px] font-medium text-fg-secondary">
+                  No Proxy <span className="text-fg-muted font-normal">(optional, comma-separated)</span>
                 </label>
                 <input
                   id={noProxyInputId}
@@ -516,9 +516,9 @@ export function NetworkAccelCard({
                   placeholder="localhost,127.0.0.1,.internal"
                   autoComplete="off"
                   spellCheck={false}
-                  className="w-full h-8 rounded-lg border border-white/[0.1] bg-[#111318] px-2.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500/60 focus:outline-none disabled:opacity-50"
+                  className="w-full h-8 rounded-lg border border-line bg-input px-2.5 font-mono text-xs text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
                 />
-                <p className="text-[11px] text-zinc-400 leading-relaxed">
+                <p className="text-[11px] text-fg-muted leading-relaxed">
                   Loopback (127.0.0.1, localhost, ::1) and Hub address are always bypassed so your
                   machine never disconnects from Hub. Newly spawned CLI sessions inherit proxy env
                   immediately.
@@ -530,8 +530,8 @@ export function NetworkAccelCard({
       )}
 
       {mode === "mirror" && (
-        <div className="space-y-1.5 rounded-lg border border-white/[0.06] bg-[#090A0D] p-3">
-          <label htmlFor={mirrorInputId} className="text-[11.5px] font-medium text-zinc-200">
+        <div className="space-y-1.5 rounded-lg border border-line-subtle bg-canvas p-3">
+          <label htmlFor={mirrorInputId} className="text-[11.5px] font-medium text-fg-secondary">
             Mirror URL Prefix
           </label>
           <input
@@ -548,10 +548,10 @@ export function NetworkAccelCard({
             placeholder="https://gh-proxy.example.com"
             autoComplete="off"
             spellCheck={false}
-            className="w-full h-8 rounded-lg border border-white/[0.1] bg-[#111318] px-2.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500/60 focus:outline-none disabled:opacity-50"
+            className="w-full h-8 rounded-lg border border-line bg-input px-2.5 font-mono text-xs text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
           />
-          <p className="text-[11px] text-zinc-400 leading-relaxed flex items-start gap-1.5">
-            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+          <p className="text-[11px] text-fg-muted leading-relaxed flex items-start gap-1.5">
+            <ShieldCheck className="h-3.5 w-3.5 text-success shrink-0 mt-0.5" />
             <span>
               HTTPS only without embedded credentials, query string, or fragment. SHA-256 checksum
               verification and Owner Ed25519 signature checks remain strictly enforced.
@@ -564,7 +564,7 @@ export function NetworkAccelCard({
       {(validationErr || err) && (
         <div
           role="alert"
-          className="rounded-lg border border-rose-500/30 bg-rose-950/40 px-3 py-2 text-xs text-rose-200 font-mono break-words"
+          className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger font-mono break-words"
         >
           {validationErr || err}
         </div>
@@ -572,15 +572,15 @@ export function NetworkAccelCard({
 
       {/* Save Success Notice */}
       {notice && (
-        <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/35 px-3 py-2 text-xs text-emerald-200 flex items-center gap-2">
+        <div className="rounded-lg border border-success-line bg-success-subtle px-3 py-2 text-xs text-success flex items-center gap-2">
           <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
           <span>{notice}</span>
         </div>
       )}
 
       {/* Card Footer Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/[0.06]">
-        <span className="text-[11px] text-zinc-500">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-line-subtle">
+        <span className="text-[11px] text-fg-muted">
           {target === "hub"
             ? "Signed with Owner Ed25519 key (Hub)."
             : "Signed with Owner Ed25519 key & verified locally by ControlGuard."}
@@ -590,7 +590,7 @@ export function NetworkAccelCard({
           <button
             type="button"
             onClick={onRequestUnlock}
-            className="h-7 inline-flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/15 hover:bg-amber-500/25 px-3 text-xs font-medium text-amber-200 transition"
+            className="h-7 inline-flex items-center gap-1.5 rounded-lg border border-warning-line bg-warning-subtle hover:opacity-90 px-3 text-xs font-medium text-warning transition"
           >
             <Lock className="h-3 w-3" />
             <span>Unlock Vault to Save</span>
@@ -600,7 +600,7 @@ export function NetworkAccelCard({
             type="button"
             disabled={isOffline || isReadOnly || saving || loading}
             onClick={() => void handleSave()}
-            className="h-7 inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-40 disabled:cursor-not-allowed px-3 text-xs font-semibold text-white transition"
+            className="h-7 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed px-3 text-xs font-semibold text-accent-fg transition"
           >
             {saving ? (
               <Loader2 className="h-3 w-3 animate-spin" />

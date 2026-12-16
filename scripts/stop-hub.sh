@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TMUX_SESSION="${TMUX_SESSION:-actrls-hub}"
+TMUX_SESSION="${TMUX_SESSION:-hydra-hub}"
 
 if ! command -v tmux >/dev/null 2>&1; then
   echo "Error: tmux is not installed." >&2

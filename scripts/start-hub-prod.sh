@@ -8,7 +8,7 @@ DOMAIN="${1:-${DOMAIN:-}}"
 DB_PATH="${2:-${DB_PATH:-${ROOT_DIR}/hub.db}}"
 HUB_BIN="${HUB_BIN:-${ROOT_DIR}/bin/hub}"
 ADDR="${ADDR:-127.0.0.1:8080}"
-TMUX_SESSION="${TMUX_SESSION:-actrls-hub}"
+TMUX_SESSION="${TMUX_SESSION:-hydra-hub}"
 LOG_FILE="${LOG_FILE:-${ROOT_DIR}/logs/hub.log}"
 FOREGROUND="${FOREGROUND:-0}"
 
@@ -52,7 +52,7 @@ tmux new-session -d -s "${TMUX_SESSION}" "bash -lc $(printf '%q' "${CMD}")"
 
 for _ in $(seq 1 25); do
   if curl -fsS "http://${ADDR}/healthz" >/dev/null 2>&1; then
-    echo "ACtrls Hub (production HTTPS mode) is running."
+    echo "Hydra Hub (production HTTPS mode) is running."
     echo "  Listen:       ${ADDR} (--secure-cookies=true, behind TLS reverse proxy)"
     echo "  Public URL:   ${PUBLIC_URL}"
     echo "  Database:     ${DB_PATH}"

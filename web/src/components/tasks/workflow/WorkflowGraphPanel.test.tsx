@@ -6,7 +6,7 @@ import {
   ActionApproveTaskGroup,
   type TaskGroupSummary,
   type TaskSummary,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
 import { WorkflowEdgeLayer } from "./WorkflowEdgeLayer.js";
 import {
   computeBoundsForNodes,

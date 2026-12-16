@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func TestNewValidation(t *testing.T) {
@@ -561,8 +561,9 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 	base := t.TempDir()
 	projDir := filepath.Join(base, "work", "repo")
 	sshDir := filepath.Join(base, ".ssh")
+	hydraDir := filepath.Join(base, ".hydra")
 	actrlDir := filepath.Join(base, ".actrl")
-	for _, d := range []string{projDir, sshDir, actrlDir} {
+	for _, d := range []string{projDir, sshDir, hydraDir, actrlDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -590,7 +591,7 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 		t.Fatalf("expected ValidateCLIAndPath to allow %s, got %v", projDir, rpcErr)
 	}
 
-	for _, blocked := range []string{sshDir, actrlDir, linkToSSH, "/etc"} {
+	for _, blocked := range []string{sshDir, hydraDir, actrlDir, linkToSSH, "/etc"} {
 		if g.IsPathAllowed(blocked) {
 			t.Fatalf("expected sensitive path %q to be blocked under '/'", blocked)
 		}
@@ -671,7 +672,7 @@ func TestControlGuardSelfUpdateVerificationAndAudit(t *testing.T) {
 		Channel:  "release",
 		Version:  "v0.3.0",
 		Commit:   "1234567abcdef",
-		AssetURL: "https://github.com/66Ronghua99/ACtrls/releases/download/v0.3.0/actrls-agent.tar.gz",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.3.0/hydra-agent.tar.gz",
 		SHA256:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 	})
 	sign := func(priv []byte, nonce string) protocol.SignedWriteEnvelope {

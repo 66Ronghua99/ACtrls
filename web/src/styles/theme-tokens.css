@@ -1,12 +1,13 @@
-/* Semantic design tokens for the ACtrls Interactive Workflow / Task DAG canvas.
+/* Semantic design tokens for the Hydra Interactive Workflow / Task DAG canvas.
  *
  * Every workflow graph surface, card, edge, port, HUD control, and minimap
  * reads from these `--wf-*` custom properties so themes (dark, light, or
- * future custom themes via `[data-theme="..."]`) re-skin the graph with
- * zero hardcoded component colors.
+ * future custom themes via `[data-appearance="..."]` / `[data-theme="..."]`)
+ * re-skin the graph with zero hardcoded component colors.
  */
 
 :root,
+[data-appearance="dark"],
 [data-theme="dark"] {
   /* Surfaces */
   --wf-canvas-bg: #0b0d13;
@@ -88,6 +89,7 @@
   --wf-glow-opacity: 0.72;
 }
 
+[data-appearance="light"],
 [data-theme="light"] {
   /* Surfaces */
   --wf-canvas-bg: #f6f7fb;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 import {
   clampSplitRatio,
   closeWorkbenchTab,
@@ -23,8 +23,8 @@ const mockSession = (over: Partial<SessionSummary> = {}): SessionSummary => ({
   machine_id: "m1",
   agent_type: "agy",
   project_id: "p1",
-  project_name: "ACtrls",
-  project_path: "/Users/cory/codes/ACtrls",
+  project_name: "Hydra",
+  project_path: "/Users/cory/codes/Hydra",
   is_git_repo: true,
   session_id: "s1",
   title: "Workbench design",
@@ -52,8 +52,8 @@ describe("Desktop Workbench state machine", () => {
     // Opening the same file tab updates highlight in-place without duplicating
     const f1 = fileTab({
       machineId: "m1",
-      projectPath: "/Users/cory/codes/ACtrls",
-      projectName: "ACtrls",
+      projectPath: "/Users/cory/codes/Hydra",
+      projectName: "Hydra",
       filePath: "README.md",
       highlightStart: 10,
       highlightEnd: 15,
@@ -61,8 +61,8 @@ describe("Desktop Workbench state machine", () => {
     st = openWorkbenchTab(st, f1);
     const f1Updated = fileTab({
       machineId: "m1",
-      projectPath: "/Users/cory/codes/ACtrls",
-      projectName: "ACtrls",
+      projectPath: "/Users/cory/codes/Hydra",
+      projectName: "Hydra",
       filePath: "README.md",
       highlightStart: 42,
       highlightEnd: 42,
@@ -78,8 +78,8 @@ describe("Desktop Workbench state machine", () => {
     const sTab = sessionTabFromSummary(mockSession());
     const dTab = diffTab({
       machineId: "m1",
-      projectPath: "/Users/cory/codes/ACtrls",
-      projectName: "ACtrls",
+      projectPath: "/Users/cory/codes/Hydra",
+      projectName: "Hydra",
     });
 
     st = openWorkbenchTab(st, sTab, "active");
@@ -110,8 +110,8 @@ describe("Desktop Workbench state machine", () => {
     let st = createInitialWorkbenchState();
     const fTab = fileTab({
       machineId: "m1",
-      projectPath: "/Users/cory/codes/ACtrls",
-      projectName: "ACtrls",
+      projectPath: "/Users/cory/codes/Hydra",
+      projectName: "Hydra",
       filePath: "AGENTS.md",
     });
     st = openWorkbenchTab(st, fTab, "side");
@@ -132,20 +132,20 @@ describe("Desktop Workbench state machine", () => {
     const pTab = projectTab({
       machineId: "m1",
       projectId: "p1",
-      projectName: "ACtrls",
-      projectPath: "/Users/cory/codes/ACtrls",
+      projectName: "Hydra",
+      projectPath: "/Users/cory/codes/Hydra",
     });
     st = openWorkbenchTab(st, pTab, "side");
     expect(resolveActiveProjectContext(st)).toEqual({
       machineId: "m1",
       projectId: "p1",
-      projectName: "ACtrls",
-      projectPath: "/Users/cory/codes/ACtrls",
+      projectName: "Hydra",
+      projectPath: "/Users/cory/codes/Hydra",
     });
 
     // Even when Inbox is focused in primary, sibling project tab supplies right file-tree context
     st = focusWorkbenchPane(st, "primary");
-    expect(resolveActiveProjectContext(st)?.projectName).toBe("ACtrls");
+    expect(resolveActiveProjectContext(st)?.projectName).toBe("Hydra");
 
     expect(clampSplitRatio(0.1)).toBe(0.25);
     expect(clampSplitRatio(0.95)).toBe(0.75);
@@ -157,14 +157,14 @@ describe("Desktop Workbench state machine", () => {
     const sTab = sessionTabFromSummary(mockSession());
     const fTab = fileTab({
       machineId: "m1",
-      projectPath: "/Users/cory/codes/ACtrls",
-      projectName: "ACtrls",
+      projectPath: "/Users/cory/codes/Hydra",
+      projectName: "Hydra",
       filePath: "README.md",
     });
     const dTab = diffTab({
       machineId: "m1",
-      projectPath: "/Users/cory/codes/ACtrls",
-      projectName: "ACtrls",
+      projectPath: "/Users/cory/codes/Hydra",
+      projectName: "Hydra",
     });
     st = openWorkbenchTab(st, sTab);
     st = openWorkbenchTab(st, fTab);
@@ -245,8 +245,8 @@ describe("Desktop Workbench state machine", () => {
     const sTab = sessionTabFromSummary(mockSession());
     const fTab = fileTab({
       machineId: "m1",
-      projectPath: "/Users/cory/codes/ACtrls",
-      projectName: "ACtrls",
+      projectPath: "/Users/cory/codes/Hydra",
+      projectName: "Hydra",
       filePath: "README.md",
     });
     let st = openWorkbenchTab(single, sTab);

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Cpu, Gauge, Lock, Shield, ShieldAlert, Sparkles, Terminal, X } from "lucide-react";
-import type { SessionConfigState } from "@actrls/protocol";
+import type { SessionConfigState } from "@hydra/protocol";
 
 export interface ConfigUpdatePatch {
   permission_mode?: "default" | "full-access";
@@ -60,8 +60,8 @@ export function ComposerControlStrip({
   if (controlMode === "local_tmux") {
     return (
       <div className="flex items-center justify-between gap-2 text-[11px]">
-        <span className="inline-flex items-center gap-1.5 text-zinc-400 truncate">
-          <Terminal className="h-3.5 w-3.5 text-amber-300/80 shrink-0" />
+        <span className="inline-flex items-center gap-1.5 text-fg-muted truncate">
+          <Terminal className="h-3.5 w-3.5 text-warning shrink-0" />
           <span className="truncate">
             本地 tmux {paneId ?? ""} 控制中（模型与权限由原终端管理）
           </span>
@@ -71,7 +71,7 @@ export function ComposerControlStrip({
             type="button"
             disabled={takeoverBusy || busy}
             onClick={onTakeoverNative}
-            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-950/40 hover:bg-sky-900/50 disabled:opacity-50 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition"
+            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-accent-line bg-accent-subtle hover:bg-surface disabled:opacity-50 px-2.5 py-1 text-[11px] font-medium text-accent-text transition"
           >
             <Sparkles className="h-3 w-3" />
             <span>{takeoverBusy ? "接管中..." : "切为原生接管"}</span>
@@ -124,16 +124,16 @@ export function ComposerControlStrip({
           }
           className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${
             permMode === "full-access"
-              ? "border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
-              : "border-white/[0.1] bg-[#111318] text-zinc-200 hover:bg-white/[0.06]"
+              ? "border-warning-line bg-warning-subtle text-warning hover:bg-surface"
+              : "border-line bg-surface text-fg-secondary hover:bg-hover hover:text-fg"
           } disabled:opacity-45`}
         >
           {permMode === "full-access" ? (
-            <ShieldAlert className="h-3.5 w-3.5 text-amber-300" />
+            <ShieldAlert className="h-3.5 w-3.5 text-warning" />
           ) : !allowFull ? (
-            <Lock className="h-3 w-3 text-zinc-500" />
+            <Lock className="h-3 w-3 text-fg-faint" />
           ) : (
-            <Shield className="h-3.5 w-3.5 text-zinc-400" />
+            <Shield className="h-3.5 w-3.5 text-fg-muted" />
           )}
           <span>{permMode === "full-access" ? "Full Access" : "Default"}</span>
         </button>
@@ -146,11 +146,11 @@ export function ComposerControlStrip({
             onClick={() => setOpenPicker((p) => (p === "model" ? null : "model"))}
             aria-label="Select model"
             aria-expanded={openPicker === "model"}
-            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-white/[0.1] bg-[#111318] hover:bg-white/[0.06] disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-zinc-200 max-w-[190px] transition"
+            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg max-w-[190px] transition"
           >
-            <Cpu className="h-3 w-3 text-zinc-400 shrink-0" />
+            <Cpu className="h-3 w-3 text-fg-muted shrink-0" />
             <span className="truncate">{modelLabel}</span>
-            {models.length > 0 && <ChevronDown className="h-3 w-3 text-zinc-500 shrink-0" />}
+            {models.length > 0 && <ChevronDown className="h-3 w-3 text-fg-faint shrink-0" />}
           </button>
         )}
 
@@ -162,11 +162,11 @@ export function ComposerControlStrip({
             onClick={() => setOpenPicker((p) => (p === "effort" ? null : "effort"))}
             aria-label="Select reasoning effort"
             aria-expanded={openPicker === "effort"}
-            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-white/[0.1] bg-[#111318] hover:bg-white/[0.06] disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-zinc-200 transition"
+            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg transition"
           >
-            <Gauge className="h-3 w-3 text-zinc-400 shrink-0" />
+            <Gauge className="h-3 w-3 text-fg-muted shrink-0" />
             <span>{effortLabel || "Effort"}</span>
-            <ChevronDown className="h-3 w-3 text-zinc-500 shrink-0" />
+            <ChevronDown className="h-3 w-3 text-fg-faint shrink-0" />
           </button>
         )}
 
@@ -178,10 +178,10 @@ export function ComposerControlStrip({
             onClick={() => setOpenPicker((p) => (p === "mode" ? null : "mode"))}
             aria-label="Select agent mode"
             aria-expanded={openPicker === "mode"}
-            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-white/[0.1] bg-[#111318] hover:bg-white/[0.06] disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-zinc-300 transition"
+            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg transition"
           >
             <span>{activeModeObj?.name || config?.current_agent_mode || "Mode"}</span>
-            <ChevronDown className="h-3 w-3 text-zinc-500 shrink-0" />
+            <ChevronDown className="h-3 w-3 text-fg-faint shrink-0" />
           </button>
         )}
       </div>
@@ -191,7 +191,7 @@ export function ComposerControlStrip({
         const sheet = (
           <div>
             <div
-              className="fixed inset-0 z-40 bg-black/50 md:bg-black/20"
+              className="fixed inset-0 z-40 bg-overlay md:bg-overlay/40"
               onClick={() => setOpenPicker(null)}
               aria-hidden="true"
             />
@@ -204,10 +204,10 @@ export function ComposerControlStrip({
                     ? "Reasoning effort options"
                     : "Agent mode options"
               }
-              className="fixed inset-x-0 bottom-0 md:left-1/2 md:right-auto md:bottom-16 md:-translate-x-1/2 z-50 w-full md:w-80 max-h-[60dvh] md:max-h-80 overflow-y-auto rounded-t-2xl md:rounded-xl border border-white/[0.12] bg-[#13161D] p-2 shadow-2xl space-y-1 safe-pb"
+              className="fixed inset-x-0 bottom-0 md:left-1/2 md:right-auto md:bottom-16 md:-translate-x-1/2 z-50 w-full md:w-80 max-h-[60dvh] md:max-h-80 overflow-y-auto rounded-t-2xl md:rounded-xl border border-line bg-surface p-2 shadow-2xl space-y-1 safe-pb"
             >
-              <div className="flex items-center justify-between px-2 py-1 border-b border-white/[0.06] mb-1">
-                <span className="text-[11px] font-semibold text-zinc-300">
+              <div className="flex items-center justify-between px-2 py-1 border-b border-line-subtle mb-1">
+                <span className="text-[11px] font-semibold text-fg-secondary">
                   {openPicker === "model"
                     ? "切换模型"
                     : openPicker === "effort"
@@ -218,7 +218,7 @@ export function ComposerControlStrip({
                   type="button"
                   onClick={() => setOpenPicker(null)}
                   aria-label="Close selector"
-                  className="rounded p-0.5 text-zinc-400 hover:text-zinc-100"
+                  className="rounded p-0.5 text-fg-muted hover:text-fg transition"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -239,17 +239,17 @@ export function ComposerControlStrip({
                       }}
                       className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
                         selected
-                          ? "bg-white/[0.1] text-zinc-100"
-                          : "text-zinc-300 hover:bg-white/[0.05]"
+                          ? "bg-active text-fg"
+                          : "text-fg-secondary hover:bg-hover hover:text-fg"
                       }`}
                     >
                       <div className="min-w-0">
                         <div className="font-medium truncate">{m.name}</div>
                         {m.name !== m.id && (
-                          <div className="text-[10.5px] font-mono text-zinc-500 truncate">{m.id}</div>
+                          <div className="text-[10.5px] font-mono text-fg-muted truncate">{m.id}</div>
                         )}
                       </div>
-                      {selected && <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0" />}
+                      {selected && <Check className="h-3.5 w-3.5 text-success shrink-0" />}
                     </button>
                   );
                 })}
@@ -269,12 +269,12 @@ export function ComposerControlStrip({
                       }}
                       className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
                         selected
-                          ? "bg-white/[0.1] text-zinc-100"
-                          : "text-zinc-300 hover:bg-white/[0.05]"
+                          ? "bg-active text-fg"
+                          : "text-fg-secondary hover:bg-hover hover:text-fg"
                       }`}
                     >
                       <span className="font-medium">{formatEffortLabel(eff)}</span>
-                      {selected && <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0" />}
+                      {selected && <Check className="h-3.5 w-3.5 text-success shrink-0" />}
                     </button>
                   );
                 })}
@@ -294,19 +294,19 @@ export function ComposerControlStrip({
                       }}
                       className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
                         selected
-                          ? "bg-white/[0.1] text-zinc-100"
-                          : "text-zinc-300 hover:bg-white/[0.05]"
+                          ? "bg-active text-fg"
+                          : "text-fg-secondary hover:bg-hover hover:text-fg"
                       }`}
                     >
                       <div className="min-w-0">
                         <div className="font-medium truncate">{md.name}</div>
                         {md.description && (
-                          <div className="text-[10.5px] text-zinc-500 line-clamp-2">
+                          <div className="text-[10.5px] text-fg-muted line-clamp-2">
                             {md.description}
                           </div>
                         )}
                       </div>
-                      {selected && <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0" />}
+                      {selected && <Check className="h-3.5 w-3.5 text-success shrink-0" />}
                     </button>
                   );
                 })}
