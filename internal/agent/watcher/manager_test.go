@@ -1500,18 +1500,18 @@ func TestWatcherSyncAndResyncPrunesDeletedDirs(t *testing.T) {
 
 	roots := []string{filepath.Clean(root)}
 	watched := make(map[string]struct{})
-	addWatchTree(fw, root, roots, watched)
+	addWatchTreeWithFilter(fw, root, roots, watched, nil)
 
 	cleanSub := filepath.Clean(sub)
 	if _, ok := watched[cleanSub]; !ok {
 		t.Fatalf("expected %s to be watched", cleanSub)
 	}
 
-	// Remove subdir and verify syncWatchTrees prunes the dead entry.
+	// Remove subdir and verify syncWatchTreesWithFilter prunes the dead entry.
 	if err := os.RemoveAll(filepath.Join(root, "2026")); err != nil {
 		t.Fatal(err)
 	}
-	syncWatchTrees(fw, roots, watched)
+	syncWatchTreesWithFilter(fw, roots, watched, nil)
 	if _, ok := watched[cleanSub]; ok {
 		t.Fatalf("expected deleted dir %s to be pruned from watched map", cleanSub)
 	}
@@ -1519,11 +1519,11 @@ func TestWatcherSyncAndResyncPrunesDeletedDirs(t *testing.T) {
 		t.Fatalf("expected existing root %s to remain watched", root)
 	}
 
-	// Recreate subdir and verify resyncWatchTrees re-adds it cleanly.
+	// Recreate subdir and verify resyncWatchTreesWithFilter re-adds it cleanly.
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	resyncWatchTrees(fw, roots, watched)
+	resyncWatchTreesWithFilter(fw, roots, watched, nil)
 	if _, ok := watched[cleanSub]; !ok {
 		t.Fatalf("expected recreated dir %s to be re-watched after resync", cleanSub)
 	}
