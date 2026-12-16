@@ -285,12 +285,64 @@ verify_stable_running() {
   [[ -n "\${pid1}" && "\${pid1}" == "\${pid2}" ]] && printf '%s' "\${pid2}"
 }
 
+migrate_plist_abandon_process_group() {
+  [[ -f "\${PLIST_PATH}" ]] || return 1
+  if /usr/bin/grep -q '<key>AbandonProcessGroup</key>' "\${PLIST_PATH}" 2>/dev/null; then
+    return 1
+  fi
+  local tmp_plist="\${PLIST_PATH}.migrate.\$\$"
+  if ! cp -pf "\${PLIST_PATH}" "\${tmp_plist}"; then
+    rm -f "\${tmp_plist}"
+    log "WARN: failed copying \${PLIST_PATH} for AbandonProcessGroup migration"
+    return 1
+  fi
+  if ! /usr/libexec/PlistBuddy -c "Add :AbandonProcessGroup bool true" "\${tmp_plist}" >> "\${UPDATE_LOG}" 2>&1 \
+     && ! /usr/libexec/PlistBuddy -c "Set :AbandonProcessGroup true" "\${tmp_plist}" >> "\${UPDATE_LOG}" 2>&1; then
+    rm -f "\${tmp_plist}"
+    log "WARN: PlistBuddy failed adding AbandonProcessGroup to \${PLIST_PATH}"
+    return 1
+  fi
+  if ! /usr/bin/plutil -lint "\${tmp_plist}" >/dev/null 2>&1; then
+    rm -f "\${tmp_plist}"
+    log "WARN: plutil -lint failed after patching \${PLIST_PATH}; leaving original untouched"
+    return 1
+  fi
+  if ! mv -f "\${tmp_plist}" "\${PLIST_PATH}"; then
+    rm -f "\${tmp_plist}"
+    log "WARN: failed atomically replacing \${PLIST_PATH}"
+    return 1
+  fi
+  log "Migrated \${PLIST_PATH}: added AbandonProcessGroup=true"
+  return 0
+}
+
 log "Detached launchd updater started (delay=\${DELAY_SEC}s, target=\${TARGET})"
 if (( DELAY_SEC > 0 )); then
   sleep "\${DELAY_SEC}"
 fi
 
-if /bin/launchctl print "\${TARGET}" >/dev/null 2>&1; then
+if migrate_plist_abandon_process_group; then
+  if /bin/launchctl print "\${TARGET}" >/dev/null 2>&1; then
+    log "Reloading \${TARGET} via bootout/bootstrap to apply AbandonProcessGroup=true"
+    /bin/launchctl bootout "\${TARGET}" >> "\${UPDATE_LOG}" 2>&1 || true
+    for _ in \$(seq 1 25); do
+      if ! /bin/launchctl print "\${TARGET}" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.2
+    done
+  else
+    stop_legacy_unmanaged
+  fi
+  log "Bootstrapping migrated launchd service from \${PLIST_PATH}"
+  if ! /bin/launchctl bootstrap "\${DOMAIN}" "\${PLIST_PATH}" >> "\${UPDATE_LOG}" 2>&1; then
+    sleep 1
+    if ! /bin/launchctl bootstrap "\${DOMAIN}" "\${PLIST_PATH}" >> "\${UPDATE_LOG}" 2>&1; then
+      log "Bootstrap returned non-zero; attempting kickstart fallback"
+      /bin/launchctl kickstart -k -p "\${TARGET}" >> "\${UPDATE_LOG}" 2>&1 || true
+    fi
+  fi
+elif /bin/launchctl print "\${TARGET}" >/dev/null 2>&1; then
   log "Kickstarting managed launchd service \${TARGET}"
   /bin/launchctl kickstart -k -p "\${TARGET}" >> "\${UPDATE_LOG}" 2>&1 || true
 else
@@ -370,6 +422,7 @@ set -uo pipefail
 
 SERVICE_NAME=$(printf '%q' "${SERVICE_NAME}")
 UNIT_FILE=$(printf '%q' "${UNIT_FILE}")
+UNIT_PATH=$(printf '%q' "${UNIT_PATH}")
 HELPER_SCRIPT=$(printf '%q' "${HELPER_SCRIPT}")
 AGENT_BIN=$(printf '%q' "${AGENT_BIN}")
 UPDATE_LOG=$(printf '%q' "${UPDATE_LOG}")
@@ -435,6 +488,53 @@ verify_stable_active() {
   [[ "\${pid1}" == "\${pid2}" ]] && printf '%s' "\${pid2}"
 }
 
+migrate_unit_kill_mode() {
+  [[ -f "\${UNIT_PATH}" ]] || return 0
+  if grep -Eq '^KillMode=process$' "\${UNIT_PATH}" 2>/dev/null; then
+    return 0
+  fi
+  local tmp_unit="\${UNIT_PATH}.migrate.\$\$"
+  if ! cp -pf "\${UNIT_PATH}" "\${tmp_unit}"; then
+    rm -f "\${tmp_unit}"
+    log "WARN: failed copying \${UNIT_PATH} for KillMode=process migration"
+    return 1
+  fi
+  if awk '
+BEGIN { in_svc = 0; inserted = 0 }
+/^\[Service\][ \t\r]*$/ {
+  in_svc = 1
+  print
+  if (!inserted) {
+    print "KillMode=process"
+    inserted = 1
+  }
+  next
+}
+/^\[.*\][ \t\r]*$/ {
+  in_svc = 0
+  print
+  next
+}
+in_svc && /^[ \t\r]*KillMode=/ {
+  next
+}
+{ print }
+END {
+  if (!inserted) {
+    exit 1
+  }
+}
+' "\${UNIT_PATH}" > "\${tmp_unit}"; then
+    if mv -f "\${tmp_unit}" "\${UNIT_PATH}"; then
+      log "Migrated \${UNIT_PATH}: added KillMode=process"
+      return 0
+    fi
+  fi
+  rm -f "\${tmp_unit}"
+  log "WARN: failed migrating \${UNIT_PATH} to KillMode=process; leaving original untouched"
+  return 1
+}
+
 log "Detached systemd updater started (delay=\${DELAY_SEC}s, unit=\${UNIT_FILE})"
 if [[ "\${USE_INTERNAL_SLEEP}" == "1" ]] && (( DELAY_SEC > 0 )); then
   sleep "\${DELAY_SEC}"
@@ -444,6 +544,7 @@ if ! systemctl --user is-active --quiet "\${UNIT_FILE}"; then
   stop_legacy_unmanaged
 fi
 
+migrate_unit_kill_mode || true
 systemctl --user daemon-reload >> "\${UPDATE_LOG}" 2>&1 || true
 systemctl --user restart "\${UNIT_FILE}" >> "\${UPDATE_LOG}" 2>&1 || true
 

@@ -297,19 +297,50 @@ type Task struct {
 }
 
 type TaskRun struct {
-	ID           string `json:"id"`
-	TaskID       string `json:"task_id"`
-	BotID        string `json:"bot_id"`
-	Attempt      int    `json:"attempt"`
-	AgentType    string `json:"agent_type"`
-	SessionID    string `json:"session_id,omitempty"`
+	ID                string `json:"id"`
+	TaskID            string `json:"task_id"`
+	BotID             string `json:"bot_id"`
+	Attempt           int    `json:"attempt"`
+	AgentType         string `json:"agent_type"`
+	SessionID         string `json:"session_id,omitempty"`
 	WorktreePath      string `json:"worktree_path,omitempty"`
 	WorktreeInherited bool   `json:"worktree_inherited,omitempty"`
 	BranchName        string `json:"branch_name,omitempty"`
-	Status       string `json:"status"`
-	ErrorMsg     string `json:"error_msg,omitempty"`
-	StartedAt    int64  `json:"started_at"`
-	FinishedAt   int64  `json:"finished_at,omitempty"`
+	Status            string `json:"status"`
+	ErrorMsg          string `json:"error_msg,omitempty"`
+	CheckpointJSON    string `json:"-"`
+	StartedAt         int64  `json:"started_at"`
+	FinishedAt        int64  `json:"finished_at,omitempty"`
+}
+
+// RunCheckpoint persists non-secret runtime metadata for an active Bot run in
+// task_runs.checkpoint_json so agent-server can selectively rehydrate surviving
+// broker-backed Bot runs across restarts. Raw run tokens are NEVER persisted in
+// SQLite; only TokenSHA256 and TokenFile are stored.
+type RunCheckpoint struct {
+	TokenSHA256        string            `json:"token_sha256"`
+	TokenFile          string            `json:"token_file"`
+	EphemeralDir       string            `json:"ephemeral_dir,omitempty"`
+	ScopeRoot          string            `json:"scope_root,omitempty"`
+	RootID             string            `json:"root_id,omitempty"`
+	HopCount           int               `json:"hop_count,omitempty"`
+	MaxHops            int               `json:"max_hops,omitempty"`
+	CanEmit            bool              `json:"can_emit,omitempty"`
+	AllowedEmits       []string          `json:"allowed_emits,omitempty"`
+	CanNotify          bool              `json:"can_notify,omitempty"`
+	WorkDir            string            `json:"work_dir,omitempty"`
+	WorkspaceMode      string            `json:"workspace_mode,omitempty"`
+	WorktreeInherited  bool              `json:"worktree_inherited,omitempty"`
+	VerifyCleanTree    bool              `json:"verify_clean_tree,omitempty"`
+	BaselineGitHEAD    string            `json:"baseline_git_head,omitempty"`
+	BaselineGitStatus  string            `json:"baseline_git_status,omitempty"`
+	ProjectRoot        string            `json:"project_root,omitempty"`
+	BranchName         string            `json:"branch_name,omitempty"`
+	GateCommands       []CommandGateSpec `json:"gate_commands,omitempty"`
+	ApprovalOnComplete bool              `json:"approval_on_complete,omitempty"`
+	MaxRetries         int               `json:"max_retries,omitempty"`
+	ReminderSent       bool              `json:"reminder_sent,omitempty"`
+	DeadlineUnix       int64             `json:"deadline_unix,omitempty"`
 }
 
 type TaskEvent struct {

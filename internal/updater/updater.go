@@ -79,17 +79,18 @@ var (
 // RestartPlan captures all paths and OS service parameters needed to execute a
 // detached restart with health verification and automatic .bak rollback.
 type RestartPlan struct {
-	Role                Role
-	BinaryPath          string
-	BackupPath          string
-	CompanionPath       string
-	CompanionBackupPath string
-	ServiceLabel        string
-	ServiceName         string
-	SystemdSystem       bool
-	HealthURL           string
-	Delay               time.Duration
-	LogPath             string
+	Role                     Role
+	BinaryPath               string
+	BackupPath               string
+	CompanionPath            string
+	CompanionBackupPath      string
+	ServiceLabel             string
+	ServiceName              string
+	SystemdSystem            bool
+	PreserveDetachedChildren bool
+	HealthURL                string
+	Delay                    time.Duration
+	LogPath                  string
 }
 
 // Options configures a shared Updater instance.
@@ -459,17 +460,18 @@ func (u *Updater) Apply(ctx context.Context, params ApplyParams) (*Result, error
 	}
 
 	plan := RestartPlan{
-		Role:                u.opts.Role,
-		BinaryPath:          u.binaryPath,
-		BackupPath:          backupPath,
-		CompanionPath:       "",
-		CompanionBackupPath: companionBackupPath,
-		ServiceLabel:        effLabel,
-		ServiceName:         effService,
-		SystemdSystem:       u.opts.SystemdSystem,
-		HealthURL:           strings.TrimSpace(u.opts.HealthURL),
-		Delay:               u.restartDelay,
-		LogPath:             u.logPath,
+		Role:                     u.opts.Role,
+		BinaryPath:               u.binaryPath,
+		BackupPath:               backupPath,
+		CompanionPath:            "",
+		CompanionBackupPath:      companionBackupPath,
+		ServiceLabel:             effLabel,
+		ServiceName:              effService,
+		SystemdSystem:            u.opts.SystemdSystem,
+		PreserveDetachedChildren: u.opts.Role == RoleAgent,
+		HealthURL:                strings.TrimSpace(u.opts.HealthURL),
+		Delay:                    u.restartDelay,
+		LogPath:                  u.logPath,
 	}
 	if companionSwapped {
 		plan.CompanionPath = compTargetPath

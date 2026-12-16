@@ -120,6 +120,7 @@ func (s *Store) migrate() error {
 			branch_name TEXT NOT NULL DEFAULT '',
 			status TEXT NOT NULL,
 			error_msg TEXT NOT NULL DEFAULT '',
+			checkpoint_json TEXT NOT NULL DEFAULT '',
 			started_at INTEGER NOT NULL,
 			finished_at INTEGER NOT NULL DEFAULT 0,
 			FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
@@ -217,6 +218,7 @@ func (s *Store) migrate() error {
 		{"tasks", "superseded", "INTEGER NOT NULL DEFAULT 0"},
 		{"tasks", "task_group_id", "TEXT NOT NULL DEFAULT ''"},
 		{"task_runs", "worktree_inherited", "INTEGER NOT NULL DEFAULT 0"},
+		{"task_runs", "checkpoint_json", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, mig := range migrations {
 		if err := s.ensureColumn(mig.table, mig.column, mig.def); err != nil {
@@ -686,6 +688,21 @@ func (s *Store) UpdateRunDetails(ctx context.Context, runID, agentType, sessionI
 	return err
 }
 
+func (s *Store) UpdateRunCheckpoint(ctx context.Context, runID string, checkpointJSON string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE task_runs SET checkpoint_json = ? WHERE id = ?`,
+		checkpointJSON, runID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) FinishRun(ctx context.Context, runID, status, errMsg string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE task_runs SET status = ?, error_msg = ?, finished_at = ?
@@ -695,28 +712,42 @@ func (s *Store) FinishRun(ctx context.Context, runID, status, errMsg string) err
 	return err
 }
 
-func (s *Store) GetRun(ctx context.Context, runID string) (*TaskRun, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, worktree_inherited, branch_name, status, error_msg, started_at, finished_at
-		FROM task_runs WHERE id = ?`, runID)
+const taskRunSelectCols = `id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, worktree_inherited, branch_name, status, error_msg, checkpoint_json, started_at, finished_at`
+
+func scanTaskRun(scanner interface{ Scan(dest ...any) error }) (TaskRun, error) {
 	var (
 		r      TaskRun
 		inhInt int
 	)
-	err := row.Scan(&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID, &r.WorktreePath, &inhInt, &r.BranchName, &r.Status, &r.ErrorMsg, &r.StartedAt, &r.FinishedAt)
+	err := scanner.Scan(
+		&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID,
+		&r.WorktreePath, &inhInt, &r.BranchName, &r.Status, &r.ErrorMsg,
+		&r.CheckpointJSON, &r.StartedAt, &r.FinishedAt,
+	)
+	if err != nil {
+		return TaskRun{}, err
+	}
+	r.WorktreeInherited = inhInt != 0
+	return r, nil
+}
+
+func (s *Store) GetRun(ctx context.Context, runID string) (*TaskRun, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT `+taskRunSelectCols+`
+		FROM task_runs WHERE id = ?`, runID)
+	r, err := scanTaskRun(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	r.WorktreeInherited = inhInt != 0
 	return &r, nil
 }
 
 func (s *Store) ListRuns(ctx context.Context, taskID string) ([]TaskRun, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, worktree_inherited, branch_name, status, error_msg, started_at, finished_at
+		SELECT `+taskRunSelectCols+`
 		FROM task_runs WHERE task_id = ? ORDER BY attempt ASC`, taskID)
 	if err != nil {
 		return nil, err
@@ -724,14 +755,29 @@ func (s *Store) ListRuns(ctx context.Context, taskID string) ([]TaskRun, error) 
 	defer rows.Close()
 	out := make([]TaskRun, 0)
 	for rows.Next() {
-		var (
-			r      TaskRun
-			inhInt int
-		)
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID, &r.WorktreePath, &inhInt, &r.BranchName, &r.Status, &r.ErrorMsg, &r.StartedAt, &r.FinishedAt); err != nil {
+		r, err := scanTaskRun(rows)
+		if err != nil {
 			return nil, err
 		}
-		r.WorktreeInherited = inhInt != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListRunningRuns(ctx context.Context) ([]TaskRun, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+taskRunSelectCols+`
+		FROM task_runs WHERE status = ? ORDER BY started_at ASC, id ASC`, RunStatusRunning)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]TaskRun, 0)
+	for rows.Next() {
+		r, err := scanTaskRun(rows)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -2458,6 +2504,10 @@ func (s *Store) UpsertCronCursor(ctx context.Context, c CronCursor) error {
 }
 
 func (s *Store) RecoverInterruptedRuns(ctx context.Context) ([]TaskRun, error) {
+	return s.RecoverInterruptedRunsExcept(ctx, nil)
+}
+
+func (s *Store) RecoverInterruptedRunsExcept(ctx context.Context, keepRunIDs map[string]bool) ([]TaskRun, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -2465,22 +2515,23 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) ([]TaskRun, error) {
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, task_id, bot_id, attempt, agent_type, session_id, worktree_path, worktree_inherited, branch_name, status, error_msg, started_at, finished_at
+		SELECT `+taskRunSelectCols+`
 		FROM task_runs WHERE status = ?`, RunStatusRunning)
 	if err != nil {
 		return nil, err
 	}
 	stale := make([]TaskRun, 0)
+	keptTasks := make(map[string]bool)
 	for rows.Next() {
-		var (
-			r      TaskRun
-			inhInt int
-		)
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.BotID, &r.Attempt, &r.AgentType, &r.SessionID, &r.WorktreePath, &inhInt, &r.BranchName, &r.Status, &r.ErrorMsg, &r.StartedAt, &r.FinishedAt); err != nil {
+		r, err := scanTaskRun(rows)
+		if err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
-		r.WorktreeInherited = inhInt != 0
+		if keepRunIDs[r.ID] {
+			keptTasks[r.TaskID] = true
+			continue
+		}
 		stale = append(stale, r)
 	}
 	_ = rows.Close()
@@ -2497,9 +2548,14 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) ([]TaskRun, error) {
 			stale[i].Status, stale[i].ErrorMsg, now, stale[i].ID); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = ?, active_run_id = '', updated_at = ? WHERE id = ? AND status IN (?, ?)`,
-			TaskStatusFailed, now, stale[i].TaskID, TaskStatusRunning, TaskStatusGateChecking); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM task_run_locks WHERE run_id = ?`, stale[i].ID); err != nil {
 			return nil, err
+		}
+		if !keptTasks[stale[i].TaskID] {
+			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = ?, active_run_id = '', updated_at = ? WHERE id = ? AND status IN (?, ?)`,
+				TaskStatusFailed, now, stale[i].TaskID, TaskStatusRunning, TaskStatusGateChecking); err != nil {
+				return nil, err
+			}
 		}
 	}
 

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -152,4 +153,24 @@ type RevertableDriver interface {
 type ForkableDriver interface {
 	SupportsMidHistoryFork() bool
 	ForkSession(ctx context.Context, sessionID, projectPath, lastTurnID string, userTurnIndex int, policy config.CLIPolicy) (string, error)
+}
+
+// ReattachedSession describes a live session reconstructed from the detached runtime broker.
+type ReattachedSession struct {
+	SessionID   string
+	ProjectPath string
+	AppDataDir  string
+	Config      protocol.SessionConfigState
+	Commands    []protocol.SlashCommand
+	Running     bool
+	TurnID      string
+}
+
+// BrokerAttachableDriver is optionally implemented by Drivers that host CLI child processes
+// through the detached runtime broker and support seamless attach, replay, and detach.
+type BrokerAttachableDriver interface {
+	SetBrokerProvider(ensureFn func(ctx context.Context) (*broker.Client, error), registerConnFn func(procID string, conn *jsonrpcConn), unregisterConnFn func(procID string, conn *jsonrpcConn))
+	AttachFromBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession
+	ReplayFromBroker(ctx context.Context, client *broker.Client) error
+	Detach()
 }

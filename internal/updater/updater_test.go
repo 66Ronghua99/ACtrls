@@ -144,7 +144,7 @@ func TestUpdaterApplyHubHappyPath(t *testing.T) {
 	if restartCalls != 1 {
 		t.Fatalf("expected RestartFn called once, got %d", restartCalls)
 	}
-	if capturedPlan.Role != RoleHub || capturedPlan.BinaryPath != hubBin || capturedPlan.BackupPath != hubBin+".bak" || capturedPlan.HealthURL != "http://127.0.0.1:8080/healthz" || capturedPlan.Delay != 2*time.Second {
+	if capturedPlan.Role != RoleHub || capturedPlan.BinaryPath != hubBin || capturedPlan.BackupPath != hubBin+".bak" || capturedPlan.HealthURL != "http://127.0.0.1:8080/healthz" || capturedPlan.Delay != 2*time.Second || capturedPlan.PreserveDetachedChildren {
 		t.Fatalf("unexpected RestartPlan: %+v", capturedPlan)
 	}
 
@@ -217,8 +217,8 @@ func TestUpdaterApplyAgentHappyPathWithCompanionHydraAndLegacyActrl(t *testing.T
 			if res.Status != "restarting" || res.BackupPath != agentBin+".bak" {
 				t.Fatalf("unexpected result: %+v", res)
 			}
-			if capturedPlan.CompanionPath != compBin || capturedPlan.CompanionBackupPath != compBin+".bak" {
-				t.Fatalf("unexpected companion paths in plan: %+v", capturedPlan)
+			if capturedPlan.CompanionPath != compBin || capturedPlan.CompanionBackupPath != compBin+".bak" || !capturedPlan.PreserveDetachedChildren {
+				t.Fatalf("unexpected companion paths or PreserveDetachedChildren in plan: %+v", capturedPlan)
 			}
 
 			gotAgent, _ := os.ReadFile(agentBin)
@@ -1765,4 +1765,352 @@ func TestUpdaterSetNetworkConfigConcurrentSafety(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestRestartScriptProcessSurvivalMigration(t *testing.T) {
+	t.Run("darwin agent script migrates AbandonProcessGroup via bootout/bootstrap once then kickstarts", func(t *testing.T) {
+		dir := t.TempDir()
+		plistPath := filepath.Join(dir, "com.actrls.agent.test.plist")
+		restartPlistPath := filepath.Join(dir, "com.actrls.agent.test.restart.plist")
+		helperPath := filepath.Join(dir, "restart.sh")
+		logPath := filepath.Join(dir, "self-update.log")
+		callsLog := filepath.Join(dir, "launchctl.calls")
+		loadedFlag := filepath.Join(dir, "loaded.flag")
+
+		initialPlist := `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.actrls.agent.test</string>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+`
+		if err := os.WriteFile(plistPath, []byte(initialPlist), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(loadedFlag, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		mockLaunchctl := filepath.Join(dir, "mock-launchctl")
+		writeFakeBinary(t, mockLaunchctl, []byte(fmt.Sprintf(`#!/usr/bin/env bash
+CALLS=%s
+LOADED=%s
+echo "$*" >> "$CALLS"
+case "$1" in
+  print)
+    if [[ -f "$LOADED" ]]; then
+      echo "state = running"
+      echo "    pid = %d"
+      exit 0
+    fi
+    exit 1
+    ;;
+  bootout)
+    if [[ "$2" == */com.actrls.agent.test ]]; then
+      rm -f "$LOADED"
+    fi
+    exit 0
+    ;;
+  bootstrap)
+    echo "1" > "$LOADED"
+    exit 0
+    ;;
+  kickstart)
+    echo "1" > "$LOADED"
+    exit 0
+    ;;
+esac
+exit 0
+`, shellQuote(callsLog), shellQuote(loadedFlag), os.Getpid())))
+
+		hooks := scriptHooks{
+			launchctlBin:     mockLaunchctl,
+			curlBin:          "curl",
+			awkBin:           "awk",
+			checkIntervalSec: 0,
+			uid:              os.Getuid(),
+		}
+		if runtime.GOOS != "darwin" {
+			// Provide portable mocks when executing on non-macOS hosts.
+			mockPlistBuddy := filepath.Join(dir, "mock-plistbuddy")
+			writeFakeBinary(t, mockPlistBuddy, []byte(`#!/usr/bin/env bash
+FILE="${@: -1}"
+awk '/<\/dict>/ { print "  <key>AbandonProcessGroup</key>"; print "  <true/>" } { print }' "$FILE" > "${FILE}.pb" && mv -f "${FILE}.pb" "$FILE"
+`))
+			mockPlutil := filepath.Join(dir, "mock-plutil")
+			writeFakeBinary(t, mockPlutil, []byte("#!/usr/bin/env bash\nexit 0\n"))
+			hooks.plistBuddyBin = mockPlistBuddy
+			hooks.plutilBin = mockPlutil
+		}
+
+		plan := RestartPlan{
+			Role:                     RoleAgent,
+			BinaryPath:               filepath.Join(dir, "agent-server"),
+			ServiceLabel:             "com.actrls.agent.test",
+			ServiceName:              "actrls-agent-test",
+			PreserveDetachedChildren: true,
+			Delay:                    0,
+			LogPath:                  logPath,
+		}
+		script := renderDarwinRestartScript(plan, "com.actrls.agent.test.restart", plistPath, restartPlistPath, helperPath, hooks)
+		for _, want := range []string{"AbandonProcessGroup", "PlistBuddy", "plutil", "bootout", "bootstrap"} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("expected darwin agent restart script to contain %q", want)
+			}
+		}
+
+		// Run 1: plist lacks AbandonProcessGroup -> should patch, bootout, bootstrap.
+		if err := os.WriteFile(helperPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("/bin/bash", "-n", helperPath).CombinedOutput(); err != nil {
+			t.Fatalf("darwin agent script bash -n failed: %v (%s)", err, string(out))
+		}
+		if out, err := exec.Command("/bin/bash", helperPath).CombinedOutput(); err != nil {
+			logData, _ := os.ReadFile(logPath)
+			t.Fatalf("darwin agent script run 1 failed: %v\nout=%s\nlog=%s", err, string(out), string(logData))
+		}
+
+		patchedPlist, err := os.ReadFile(plistPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(patchedPlist), "<key>AbandonProcessGroup</key>") || !strings.Contains(string(patchedPlist), "<true/>") {
+			t.Fatalf("expected AbandonProcessGroup=true in migrated plist, got:\n%s", string(patchedPlist))
+		}
+		if runtime.GOOS == "darwin" {
+			if out, err := exec.Command("/usr/bin/plutil", "-lint", plistPath).CombinedOutput(); err != nil {
+				t.Fatalf("migrated plist failed plutil -lint: %v (%s)", err, string(out))
+			}
+		}
+		calls1, _ := os.ReadFile(callsLog)
+		calls1Str := string(calls1)
+		bootoutIdx := strings.Index(calls1Str, "bootout gui/")
+		bootstrapIdx := strings.Index(calls1Str, "bootstrap gui/")
+		if bootoutIdx < 0 || bootstrapIdx < 0 || bootoutIdx > bootstrapIdx {
+			t.Fatalf("expected bootout before bootstrap on first migration, got calls:\n%s", calls1Str)
+		}
+		if strings.Contains(calls1Str, "kickstart") {
+			t.Fatalf("expected no kickstart when migration succeeded via bootout/bootstrap, got calls:\n%s", calls1Str)
+		}
+
+		// Run 2: plist already has AbandonProcessGroup -> should kickstart directly without bootout/bootstrap.
+		if err := os.WriteFile(callsLog, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(helperPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("/bin/bash", helperPath).CombinedOutput(); err != nil {
+			logData, _ := os.ReadFile(logPath)
+			t.Fatalf("darwin agent script run 2 failed: %v\nout=%s\nlog=%s", err, string(out), string(logData))
+		}
+		calls2, _ := os.ReadFile(callsLog)
+		calls2Str := string(calls2)
+		if !strings.Contains(calls2Str, "kickstart -k -p") {
+			t.Fatalf("expected kickstart on already-migrated plist, got calls:\n%s", calls2Str)
+		}
+		if strings.Contains(calls2Str, "bootstrap gui/") {
+			t.Fatalf("expected no bootstrap on already-migrated plist, got calls:\n%s", calls2Str)
+		}
+	})
+
+	t.Run("darwin hub script omits AbandonProcessGroup migration", func(t *testing.T) {
+		dir := t.TempDir()
+		helperPath := filepath.Join(dir, "hub-restart.sh")
+		plan := RestartPlan{
+			Role:                     RoleHub,
+			BinaryPath:               filepath.Join(dir, "hub"),
+			ServiceLabel:             "com.actrls.hub.test",
+			ServiceName:              "actrls-hub-test",
+			PreserveDetachedChildren: false,
+			LogPath:                  filepath.Join(dir, "self-update.log"),
+		}
+		script := renderDarwinRestartScript(plan, "com.actrls.hub.test.restart", filepath.Join(dir, "hub.plist"), filepath.Join(dir, "restart.plist"), helperPath, defaultScriptHooks())
+		for _, forbidden := range []string{"AbandonProcessGroup", "PlistBuddy", "migrate_plist_abandon_process_group"} {
+			if strings.Contains(script, forbidden) {
+				t.Fatalf("darwin hub restart script must NOT contain %q", forbidden)
+			}
+		}
+		if err := os.WriteFile(helperPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("/bin/bash", "-n", helperPath).CombinedOutput(); err != nil {
+			t.Fatalf("darwin hub script bash -n failed: %v (%s)", err, string(out))
+		}
+	})
+
+	t.Run("linux user agent script migrates KillMode=process preserving permissions and reloads daemon", func(t *testing.T) {
+		dir := t.TempDir()
+		unitPath := filepath.Join(dir, "actrls-agent-test.service")
+		helperPath := filepath.Join(dir, "restart.sh")
+		logPath := filepath.Join(dir, "self-update.log")
+		callsLog := filepath.Join(dir, "systemctl.calls")
+
+		initialUnit := `[Unit]
+Description=ACtrls Agent Server
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/agent-server serve
+Restart=always
+
+[Install]
+WantedBy=default.target
+`
+		if err := os.WriteFile(unitPath, []byte(initialUnit), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(unitPath, 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		mockSystemctl := filepath.Join(dir, "mock-systemctl")
+		writeFakeBinary(t, mockSystemctl, []byte(fmt.Sprintf(`#!/usr/bin/env bash
+echo "$*" >> %s
+for arg in "$@"; do
+  case "$arg" in
+    is-active) exit 0 ;;
+    show) echo "4242"; exit 0 ;;
+  esac
+done
+exit 0
+`, shellQuote(callsLog))))
+
+		plan := RestartPlan{
+			Role:                     RoleAgent,
+			BinaryPath:               filepath.Join(dir, "agent-server"),
+			ServiceLabel:             "com.actrls.agent.test",
+			ServiceName:              "actrls-agent-test",
+			SystemdSystem:            false,
+			PreserveDetachedChildren: true,
+			Delay:                    0,
+			LogPath:                  logPath,
+		}
+		hooks := scriptHooks{
+			systemctlBin:     mockSystemctl,
+			curlBin:          "curl",
+			unitPath:         unitPath,
+			checkIntervalSec: 0,
+		}
+		script := renderLinuxRestartScript(plan, helperPath, hooks)
+		for _, want := range []string{"KillMode=process", "migrate_unit_kill_mode", "daemon-reload"} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("expected linux user agent restart script to contain %q", want)
+			}
+		}
+
+		if err := os.WriteFile(helperPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("/bin/bash", "-n", helperPath).CombinedOutput(); err != nil {
+			t.Fatalf("linux agent script bash -n failed: %v (%s)", err, string(out))
+		}
+		if out, err := exec.Command("/bin/bash", helperPath, "0").CombinedOutput(); err != nil {
+			logData, _ := os.ReadFile(logPath)
+			t.Fatalf("linux agent script failed: %v\nout=%s\nlog=%s", err, string(out), string(logData))
+		}
+
+		migratedUnit, err := os.ReadFile(unitPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(string(migratedUnit), "KillMode=process") != 1 {
+			t.Fatalf("expected exactly one KillMode=process line in migrated unit, got:\n%s", string(migratedUnit))
+		}
+		info, err := os.Stat(unitPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o640 {
+			t.Fatalf("expected unit permissions 0640 preserved, got %#o", info.Mode().Perm())
+		}
+
+		callsData, _ := os.ReadFile(callsLog)
+		callsStr := string(callsData)
+		reloadIdx := strings.Index(callsStr, "--user daemon-reload")
+		restartIdx := strings.Index(callsStr, "--user restart actrls-agent-test.service")
+		if reloadIdx < 0 || restartIdx < 0 || reloadIdx > restartIdx {
+			t.Fatalf("expected daemon-reload before restart, got calls:\n%s", callsStr)
+		}
+
+		// Idempotency check: second run leaves content identical with a single KillMode=process.
+		if err := os.WriteFile(helperPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("/bin/bash", helperPath, "0").CombinedOutput(); err != nil {
+			t.Fatalf("linux agent script run 2 failed: %v (%s)", err, string(out))
+		}
+		afterSecond, err := os.ReadFile(unitPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(afterSecond) != string(migratedUnit) {
+			t.Fatalf("expected idempotent unit migration, diff:\nbefore:\n%s\nafter:\n%s", string(migratedUnit), string(afterSecond))
+		}
+	})
+
+	t.Run("linux hub and system-level scripts omit KillMode=process migration", func(t *testing.T) {
+		dir := t.TempDir()
+		cases := []struct {
+			name string
+			plan RestartPlan
+		}{
+			{
+				name: "hub user systemd",
+				plan: RestartPlan{
+					Role:                     RoleHub,
+					BinaryPath:               filepath.Join(dir, "hub"),
+					ServiceName:              "actrls-hub-test",
+					SystemdSystem:            false,
+					PreserveDetachedChildren: false,
+					LogPath:                  filepath.Join(dir, "self-update.log"),
+				},
+			},
+			{
+				name: "hub system systemd",
+				plan: RestartPlan{
+					Role:                     RoleHub,
+					BinaryPath:               filepath.Join(dir, "hub"),
+					ServiceName:              "actrls-hub-test",
+					SystemdSystem:            true,
+					PreserveDetachedChildren: false,
+					LogPath:                  filepath.Join(dir, "self-update.log"),
+				},
+			},
+			{
+				name: "agent system systemd",
+				plan: RestartPlan{
+					Role:                     RoleAgent,
+					BinaryPath:               filepath.Join(dir, "agent-server"),
+					ServiceName:              "actrls-agent-test",
+					SystemdSystem:            true,
+					PreserveDetachedChildren: true,
+					LogPath:                  filepath.Join(dir, "self-update.log"),
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				helperPath := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".sh")
+				script := renderLinuxRestartScript(tc.plan, helperPath, defaultScriptHooks())
+				for _, forbidden := range []string{"KillMode=process", "migrate_unit_kill_mode"} {
+					if strings.Contains(script, forbidden) {
+						t.Fatalf("%s script must NOT contain %q", tc.name, forbidden)
+					}
+				}
+				if err := os.WriteFile(helperPath, []byte(script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := exec.Command("/bin/bash", "-n", helperPath).CombinedOutput(); err != nil {
+					t.Fatalf("%s script bash -n failed: %v (%s)", tc.name, err, string(out))
+				}
+			})
+		}
+	})
 }

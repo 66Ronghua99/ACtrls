@@ -215,6 +215,9 @@ case "${OS_NAME}" in
   <key>KeepAlive</key>
   <true/>
 
+  <key>AbandonProcessGroup</key>
+  <true/>
+
   <key>ThrottleInterval</key>
   <integer>3</integer>
 
@@ -288,6 +291,7 @@ Environment="HOME=$(systemd_escape "${HOME}")"
 Environment="PATH=$(systemd_escape "${EFFECTIVE_PATH}")"
 Environment="LANG=$(systemd_escape "${LANG:-C.UTF-8}")"
 ExecStart="$(systemd_escape "${AGENT_BIN}")" serve --config-dir "$(systemd_escape "${CONFIG_DIR}")"
+KillMode=process
 Restart=always
 RestartSec=3
 
