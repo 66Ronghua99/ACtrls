@@ -431,6 +431,8 @@ export function SessionChatView({
   const projectionRef = useRef<LiveProjectionState>(projection);
   projectionRef.current = projection;
   const liveWsEpochRef = useRef<number>(0);
+  const sessionStatusRef = useRef<SessionSummary["status"]>(session.status);
+  sessionStatusRef.current = session.status;
 
   const updateProjection = useCallback(
     (updater: (prev: LiveProjectionState) => LiveProjectionState) => {
@@ -438,7 +440,7 @@ export function SessionChatView({
         const base =
           curr.key === sessionKey
             ? curr.data
-            : createInitialLiveProjectionState(session.status);
+            : createInitialLiveProjectionState(sessionStatusRef.current);
         const next = updater(base);
         if (curr.key === sessionKey && next === base) {
           return curr;
@@ -446,7 +448,7 @@ export function SessionChatView({
         return { key: sessionKey, data: next };
       });
     },
-    [session.status, sessionKey]
+    [sessionKey]
   );
 
   const prevPropStatusRef = useRef<{ key: string; status: SessionSummary["status"] }>({
@@ -809,7 +811,9 @@ export function SessionChatView({
           const isFresh =
             typeof payload.live_revision === "number"
               ? payload.live_revision >= projectionRef.current.liveRevision
-              : rpcEpoch === liveWsEpochRef.current && projectionRef.current.liveRevision === 0;
+              : rpcEpoch === liveWsEpochRef.current &&
+                (projectionRef.current.liveRevision === 0 ||
+                  payload.config?.runtime_active === false);
           updateProjection((prev) =>
             applyLiveStateRPC(prev, payload, rpcEpoch, liveWsEpochRef.current)
           );
@@ -1047,7 +1051,10 @@ export function SessionChatView({
           return;
         }
         updateProjection((prev) => applyLiveUpdateEvent(prev, ev));
-        if (ev.activity?.phase === "error" || isAbnormalOutcome(ev.outcome)) {
+        if (
+          ev.activity?.phase === "error" ||
+          (Boolean(ev.reset_stream) && isAbnormalOutcome(ev.outcome))
+        ) {
           setDismissedErrorKey("");
         }
         if (
@@ -2235,9 +2242,6 @@ export function SessionChatView({
           return;
         }
         onSessionChangedRef.current();
-      }
-      if (!unmountedRef.current && activeSessionKeyRef.current === capturedKey) {
-        setDismissedErrorKey("");
       }
     } catch (e) {
       restoreOnFailure(e instanceof Error ? e.message : "Failed to dismiss error");

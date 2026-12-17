@@ -17,6 +17,7 @@ import {
   applyLiveUpdateEvent,
   applyOptimisticAbort,
   createInitialLiveProjectionState,
+  isAbnormalOutcome,
   isSegmentActivelyStreaming,
   reconcileSummaryStatus,
   selectDisplayTail,
@@ -428,7 +429,356 @@ describe("conversationProjection", () => {
       })
     );
     expect(aborted.status).toBe("cancelling");
+    expect(aborted.hasLiveStatus).toBe(true);
     expect(aborted.pendingInteractions).toHaveLength(0);
     expect(aborted.segments).toHaveLength(0);
+  });
+
+  it("clears error, outcome, truncated, and unpersistedPartialSegments on ClearSessionError dismiss broadcast and post-dismiss RPC", () => {
+    // Sibling tab has an error outcome with unpersisted partial segments.
+    let state = applyLiveUpdateEvent(
+      createInitialLiveProjectionState("running"),
+      makeLiveUpdate({
+        live_revision: 10,
+        status: "error",
+        turn_id: "turn-err",
+        reset_stream: true,
+        activity: { phase: "error", label: "Upstream 502", updated_at: 1700001000 },
+        outcome: {
+          turn_id: "turn-err",
+          state: "error",
+          error: "Upstream 502",
+          occurred_at: 1700001000,
+        },
+        unpersisted_partial_segments: [
+          {
+            segment_id: "seg-p1",
+            status: "sealed",
+            markdown: "Partial before crash",
+            truncated: true,
+            updated_at: 1700000999,
+          },
+        ],
+      })
+    );
+    expect(state.status).toBe("error");
+    expect(state.lastError?.message).toBe("Upstream 502");
+    expect(state.unpersistedPartialSegments).toHaveLength(1);
+    expect(state.truncated).toBe(true);
+
+    // Go ClearSessionError broadcasts status=idle, activity.phase=idle, reset_stream omitted (false),
+    // unpersisted_partial_segments omitted, and retained ms.lastOutcome.
+    state = applyLiveUpdateEvent(
+      state,
+      makeLiveUpdate({
+        live_revision: 11,
+        status: "idle",
+        activity: { phase: "idle", label: "", updated_at: 1700001010 },
+        outcome: {
+          turn_id: "turn-err",
+          state: "error",
+          error: "Upstream 502",
+          occurred_at: 1700001000,
+        },
+      })
+    );
+    expect(state.status).toBe("idle");
+    expect(state.lastError).toBeNull();
+    expect(state.lastOutcome).toBeNull();
+    expect(state.unpersistedPartialSegments).toHaveLength(0);
+    expect(state.truncated).toBe(false);
+
+    // Subsequent get_session_live_state after ClearSessionError returns status=idle, empty last_error,
+    // and retained error/interrupted last_outcome -> must stay cleared and not resurrect banner.
+    const postDismissErrorRPC = applyLiveStateRPC(
+      state,
+      makeLiveState({
+        live_revision: 11,
+        status: "idle",
+        last_error: "",
+        last_outcome: {
+          turn_id: "turn-err",
+          state: "error",
+          error: "Upstream 502",
+          occurred_at: 1700001000,
+        },
+      }),
+      1,
+      1
+    );
+    expect(postDismissErrorRPC.status).toBe("idle");
+    expect(postDismissErrorRPC.lastError).toBeNull();
+    expect(postDismissErrorRPC.lastOutcome).toBeNull();
+
+    const postDismissInterruptedRPC = applyLiveStateRPC(
+      state,
+      makeLiveState({
+        live_revision: 12,
+        status: "idle",
+        last_error: "",
+        last_outcome: {
+          turn_id: "turn-refusal",
+          state: "interrupted",
+          stop_reason: "refusal",
+          error: "Model refused",
+          occurred_at: 1700001020,
+        },
+      }),
+      1,
+      1
+    );
+    expect(postDismissInterruptedRPC.lastError).toBeNull();
+    expect(postDismissInterruptedRPC.lastOutcome).toBeNull();
+  });
+
+  it("keeps unpersistedPartialSegments visible on multi-turn sessions when turn_base_seq is omitted until the current turn persists", () => {
+    const multiTurnBeforeReply: ContentMessage[] = [
+      { seq: 1, role: "user", markdown: "Turn 1 prompt", timestamp: 100, origin: "remote" },
+      { seq: 2, role: "assistant", markdown: "Turn 1 reply", timestamp: 101, origin: "local" },
+      { seq: 3, role: "user", markdown: "Turn 2 prompt", timestamp: 102, origin: "remote" },
+    ];
+
+    // Cold load post-turn RPC where Go omitted turn_base_seq (activeTurn == nil).
+    const coldPostTurn = applyLiveStateRPC(
+      createInitialLiveProjectionState("idle"),
+      makeLiveState({
+        live_revision: 8,
+        status: "idle",
+        last_outcome: {
+          turn_id: "turn-2",
+          state: "truncated",
+          stop_reason: "max_tokens",
+          occurred_at: 1700000500,
+        },
+        unpersisted_partial_segments: [
+          {
+            segment_id: "seg-partial-2",
+            status: "sealed",
+            markdown: "Turn 2 partial output...",
+            updated_at: 1700000499,
+          },
+        ],
+      }),
+      0,
+      0
+    );
+    expect(coldPostTurn.turnBaseSeq).toBe(0);
+    // Prior turn's seq 2 assistant MUST NOT hide Turn 2's unpersisted partial segment.
+    const tail = selectDisplayTail(multiTurnBeforeReply, coldPostTurn);
+    expect(tail).toHaveLength(1);
+    expect(tail[0].markdown).toBe("Turn 2 partial output...");
+
+    // Once a persisted assistant message lands strictly after the latest non-pending user (seq 3),
+    // the unpersisted partial clears cleanly.
+    const multiTurnAfterReply: ContentMessage[] = [
+      ...multiTurnBeforeReply,
+      { seq: 4, role: "assistant", markdown: "Turn 2 partial output...", timestamp: 103, origin: "local" },
+    ];
+    expect(selectDisplayTail(multiTurnAfterReply, coldPostTurn)).toHaveLength(0);
+
+    // Matching turn_id also clears even without user message ordering.
+    const matchingTurnIdMessages: ContentMessage[] = [
+      {
+        seq: 4,
+        role: "assistant",
+        markdown: "Turn 2 partial output...",
+        timestamp: 103,
+        origin: "local",
+        turn_id: "turn-2",
+      },
+    ];
+    expect(selectDisplayTail(matchingTurnIdMessages, coldPostTurn)).toHaveLength(0);
+
+    // applyLiveStateRPC preserves existing turnBaseSeq when payload omits turn_base_seq for the same turn.
+    let activeState = applyLiveUpdateEvent(
+      createInitialLiveProjectionState("idle"),
+      makeLiveUpdate({
+        live_revision: 5,
+        status: "running",
+        turn_id: "turn-2",
+        turn_base_seq: 3,
+      })
+    );
+    expect(activeState.turnBaseSeq).toBe(3);
+
+    activeState = applyLiveStateRPC(
+      activeState,
+      makeLiveState({
+        live_revision: 6,
+        status: "idle",
+        last_outcome: {
+          turn_id: "turn-2",
+          state: "truncated",
+          stop_reason: "max_tokens",
+          occurred_at: 1700000500,
+        },
+        unpersisted_partial_segments: [
+          {
+            segment_id: "seg-partial-2",
+            status: "sealed",
+            markdown: "Turn 2 partial output...",
+            updated_at: 1700000499,
+          },
+        ],
+      }),
+      0,
+      0
+    );
+    expect(activeState.turnBaseSeq).toBe(3);
+  });
+
+  it("recovers when live_revision restarts at 1 after process exit/reap and resets on fresh runtime_active=false RPC", () => {
+    // Turn 1 ended in error at rev 20.
+    let state = applyLiveUpdateEvent(
+      createInitialLiveProjectionState("running"),
+      makeLiveUpdate({
+        live_revision: 20,
+        status: "error",
+        turn_id: "turn-1",
+        reset_stream: true,
+        activity: { phase: "error", label: "Process exited", updated_at: 1700000200 },
+        outcome: {
+          turn_id: "turn-1",
+          state: "error",
+          error: "Process exited",
+          occurred_at: 1700000200,
+        },
+      })
+    );
+    expect(state.liveRevision).toBe(20);
+
+    // Out-of-order stale rev 19 event for the same turn-1 is still dropped.
+    const afterStale = applyLiveUpdateEvent(
+      state,
+      makeLiveUpdate({
+        live_revision: 19,
+        status: "running",
+        turn_id: "turn-1",
+      })
+    );
+    expect(afterStale).toBe(state);
+
+    // After handleProcessExited / ReapIdle, a new managedSession starts Turn 2 at live_revision=1.
+    state = applyLiveUpdateEvent(
+      state,
+      makeLiveUpdate({
+        live_revision: 1,
+        status: "running",
+        turn_id: "turn-2",
+        reset_stream: true,
+      })
+    );
+    expect(state.liveRevision).toBe(1);
+    expect(state.status).toBe("running");
+    expect(state.turnId).toBe("turn-2");
+    expect(state.lastError).toBeNull();
+
+    // Subsequent streaming segment (rev 2) and interaction_requested (rev 3) are accepted!
+    state = applyLiveUpdateEvent(
+      state,
+      makeLiveUpdate({
+        live_revision: 2,
+        status: "running",
+        turn_id: "turn-2",
+        live_segments: [
+          {
+            segment_id: "seg-rec",
+            status: "streaming",
+            markdown: "Recovered stream",
+            updated_at: 1700000300,
+          },
+        ],
+      })
+    );
+    expect(state.liveRevision).toBe(2);
+    expect(state.segments).toHaveLength(1);
+
+    state = applyInteractionRequestedEvent(state, {
+      ...makeInteraction("int-rec"),
+      live_revision: 3,
+      status: "waiting_input",
+    } as InteractionRequestedEvent);
+    expect(state.liveRevision).toBe(3);
+    expect(state.status).toBe("waiting_input");
+    expect(state.pendingInteractions).toHaveLength(1);
+
+    // Mid-turn agent-server restart: fresh get_session_live_state with runtime_active=false and omitted
+    // live_revision resets liveRevision to 0 and clears running/waiting_input state.
+    const staleRestartRPC = applyLiveStateRPC(
+      state,
+      makeLiveState({
+        status: "idle",
+        config: { ...baseConfig, runtime_active: false },
+      }),
+      1,
+      2
+    );
+    expect(staleRestartRPC).toBe(state); // stale rpcEpoch !== currentEpoch still dropped
+
+    const freshRestartRPC = applyLiveStateRPC(
+      state,
+      makeLiveState({
+        status: "idle",
+        config: { ...baseConfig, runtime_active: false },
+      }),
+      2,
+      2
+    );
+    expect(freshRestartRPC.liveRevision).toBe(0);
+    expect(freshRestartRPC.status).toBe("idle");
+    expect(freshRestartRPC.pendingInteractions).toHaveLength(0);
+    expect(freshRestartRPC.segments).toHaveLength(0);
+  });
+
+  it("treats cancel_timeout as abnormal outcome while normal cancelled is not, and does not conflate max_tokens with stream_truncated", () => {
+    expect(
+      isAbnormalOutcome({
+        turn_id: "t-1",
+        state: "cancelled",
+        stop_reason: "cancel_timeout",
+        occurred_at: 1700000500,
+      })
+    ).toBe(true);
+    expect(
+      isAbnormalOutcome({
+        turn_id: "t-2",
+        state: "cancelled",
+        stop_reason: "cancelled",
+        occurred_at: 1700000500,
+      })
+    ).toBe(false);
+    expect(
+      isAbnormalOutcome({
+        turn_id: "t-3",
+        state: "cancelled",
+        occurred_at: 1700000500,
+      })
+    ).toBe(false);
+
+    // max_tokens outcome without stream_truncated or truncated segment must NOT set state.truncated = true.
+    const maxTokensNoCap = applyLiveUpdateEvent(
+      createInitialLiveProjectionState("running"),
+      makeLiveUpdate({
+        live_revision: 5,
+        status: "idle",
+        reset_stream: true,
+        outcome: {
+          turn_id: "t-4",
+          state: "truncated",
+          stop_reason: "max_tokens",
+          occurred_at: 1700000600,
+        },
+        unpersisted_partial_segments: [
+          {
+            segment_id: "seg-1",
+            status: "sealed",
+            markdown: "Short output cut off by max_tokens",
+            updated_at: 1700000599,
+          },
+        ],
+      })
+    );
+    expect(maxTokensNoCap.lastOutcome?.state).toBe("truncated");
+    expect(maxTokensNoCap.truncated).toBe(false);
   });
 });

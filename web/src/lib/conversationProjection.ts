@@ -66,7 +66,8 @@ export function isAbnormalOutcome(outcome: TurnOutcome | null | undefined): bool
   return (
     outcome.state === "error" ||
     outcome.state === "interrupted" ||
-    outcome.state === "truncated"
+    outcome.state === "truncated" ||
+    outcome.stop_reason === "cancel_timeout"
   );
 }
 
@@ -152,11 +153,16 @@ export function applyLiveStateRPC(
   rpcEpoch: number,
   currentEpoch: number
 ): LiveProjectionState {
+  const isFreshInactiveReset =
+    !hasRevision(payload.live_revision) &&
+    rpcEpoch === currentEpoch &&
+    payload.config?.runtime_active === false;
+
   if (hasRevision(payload.live_revision)) {
     if (payload.live_revision < state.liveRevision) {
       return state;
     }
-  } else {
+  } else if (!isFreshInactiveReset) {
     if (rpcEpoch !== currentEpoch || state.liveRevision > 0) {
       return state;
     }
@@ -164,7 +170,9 @@ export function applyLiveStateRPC(
 
   const nextRevision = hasRevision(payload.live_revision)
     ? Math.max(state.liveRevision, payload.live_revision)
-    : state.liveRevision;
+    : isFreshInactiveReset
+      ? 0
+      : state.liveRevision;
 
   const nextStatus: string =
     payload.status || activityPhaseToStatus(payload.activity?.phase) || state.status;
@@ -201,7 +209,13 @@ export function applyLiveStateRPC(
   const nextActivity =
     act && act.phase !== "idle" && act.phase !== "error" ? act : null;
 
-  const nextOutcome = payload.last_outcome ?? null;
+  const rawOutcome = payload.last_outcome ?? null;
+  const isDismissedErrorSnapshot =
+    payload.status === "idle" &&
+    !payload.last_error &&
+    act?.phase !== "error" &&
+    (rawOutcome?.state === "error" || rawOutcome?.state === "interrupted");
+  const nextOutcome = isDismissedErrorSnapshot ? null : rawOutcome;
   let nextError: LiveProjectionError | null = null;
   if (act?.phase === "error") {
     nextError = {
@@ -226,13 +240,20 @@ export function applyLiveStateRPC(
     nextUnpersisted.some((s) => Boolean(s.truncated));
   const nextDegraded = Boolean(payload.stream_degraded);
   const nextDegradedReason = nextDegraded ? (payload.stream_degraded_reason ?? "") : "";
+  const nextTurnId = payload.turn_id ?? nextOutcome?.turn_id ?? "";
+  const nextTurnBaseSeq =
+    typeof payload.turn_base_seq === "number" && payload.turn_base_seq > 0
+      ? payload.turn_base_seq
+      : !nextTurnId || nextTurnId === state.turnId
+        ? state.turnBaseSeq
+        : 0;
 
   return {
     liveRevision: nextRevision,
     hasLiveStatus: Boolean(payload.status || payload.activity?.phase),
     status: nextStatus,
-    turnId: payload.turn_id ?? nextOutcome?.turn_id ?? "",
-    turnBaseSeq: typeof payload.turn_base_seq === "number" ? payload.turn_base_seq : 0,
+    turnId: nextTurnId,
+    turnBaseSeq: nextTurnBaseSeq,
     segments: nextSegments,
     unpersistedPartialSegments: nextUnpersisted,
     activity: nextActivity,
@@ -255,24 +276,39 @@ export function applyLiveUpdateEvent(
   state: LiveProjectionState,
   ev: SessionLiveUpdateEvent
 ): LiveProjectionState {
-  if (hasRevision(ev.live_revision) && ev.live_revision < state.liveRevision) {
+  const isRestartedNewTurn =
+    isTerminalProjectionStatus(state.status) &&
+    ev.status === "running" &&
+    (Boolean(ev.reset_stream) || (Boolean(ev.turn_id) && ev.turn_id !== state.turnId));
+
+  if (
+    hasRevision(ev.live_revision) &&
+    ev.live_revision < state.liveRevision &&
+    !isRestartedNewTurn
+  ) {
     return state;
   }
 
   const nextRevision = hasRevision(ev.live_revision)
-    ? Math.max(state.liveRevision, ev.live_revision)
+    ? isRestartedNewTurn
+      ? ev.live_revision
+      : Math.max(state.liveRevision, ev.live_revision)
     : state.liveRevision;
+
+  const isDismissBroadcast =
+    ev.status === "idle" && ev.activity?.phase === "idle" && !ev.reset_stream;
 
   const inferredStatus = ev.status || activityPhaseToStatus(ev.activity?.phase);
   const nextStatus: string = inferredStatus || state.status;
   const isNewTurn =
+    isRestartedNewTurn ||
     Boolean(ev.turn_id && state.turnId && ev.turn_id !== state.turnId) ||
     (Boolean(ev.reset_stream) && nextStatus === "running");
 
   const nextTurnId =
     ev.turn_id !== undefined ? ev.turn_id : (ev.outcome?.turn_id ?? state.turnId);
   const nextTurnBaseSeq =
-    typeof ev.turn_base_seq === "number"
+    typeof ev.turn_base_seq === "number" && ev.turn_base_seq > 0
       ? ev.turn_base_seq
       : isNewTurn
         ? 0
@@ -311,7 +347,9 @@ export function applyLiveUpdateEvent(
   }
 
   let nextUnpersisted: LiveSegment[];
-  if (Array.isArray(ev.unpersisted_partial_segments)) {
+  if (isDismissBroadcast) {
+    nextUnpersisted = [];
+  } else if (Array.isArray(ev.unpersisted_partial_segments)) {
     nextUnpersisted = normalizeSegmentList(ev.unpersisted_partial_segments, true);
   } else if (
     nextStatus === "running" ||
@@ -344,15 +382,18 @@ export function applyLiveUpdateEvent(
       ? []
       : state.pendingInteractions;
 
-  const nextOutcome =
-    ev.outcome !== undefined
+  const nextOutcome = isDismissBroadcast
+    ? null
+    : ev.outcome !== undefined
       ? ev.outcome
       : nextStatus === "running" || nextStatus === "waiting_input" || isNewTurn
         ? null
         : state.lastOutcome;
 
   let nextError: LiveProjectionError | null;
-  if (ev.activity?.phase === "error") {
+  if (isDismissBroadcast) {
+    nextError = null;
+  } else if (ev.activity?.phase === "error") {
     nextError = {
       message: ev.outcome?.error || ev.activity.label || "Agent turn failed",
       at: ev.outcome?.occurred_at || ev.activity.updated_at || Math.floor(Date.now() / 1000),
@@ -373,14 +414,14 @@ export function applyLiveUpdateEvent(
   }
 
   let nextTruncated: boolean;
-  if (ev.stream_truncated !== undefined) {
-    nextTruncated = Boolean(ev.stream_truncated);
-  } else if (ev.reset_stream || isNewTurn) {
+  if (isDismissBroadcast) {
     nextTruncated = false;
-  } else if (nextStatus === "idle" || nextStatus === "error") {
-    nextTruncated =
-      nextUnpersisted.some((s) => Boolean(s.truncated)) ||
-      (nextOutcome?.state === "truncated");
+  } else if (ev.stream_truncated !== undefined) {
+    nextTruncated = Boolean(ev.stream_truncated);
+  } else if (isNewTurn) {
+    nextTruncated = nextSegments.some((s) => Boolean(s.truncated));
+  } else if (ev.reset_stream || nextStatus === "idle" || nextStatus === "error") {
+    nextTruncated = nextUnpersisted.some((s) => Boolean(s.truncated));
   } else {
     nextTruncated = state.truncated || nextSegments.some((s) => Boolean(s.truncated));
   }
@@ -533,6 +574,7 @@ export function applyOptimisticInteractionResolved(
 export function applyOptimisticAbort(state: LiveProjectionState): LiveProjectionState {
   return {
     ...state,
+    hasLiveStatus: true,
     status: "cancelling",
     segments: [],
     activity: null,
@@ -601,15 +643,47 @@ export function isSegmentActivelyStreaming(
 
 /**
  * Returns true if persisted `messages` already contains a non-pending assistant message
- * strictly after `turnBaseSeq`, meaning the transcript has taken over from live/unpersisted output.
+ * for the current turn, meaning the transcript has taken over from live/unpersisted output.
+ *
+ * When `turnBaseSeq > 0`, matches any non-pending assistant message with `seq > turnBaseSeq`.
+ * When `turnBaseSeq <= 0` (omitted by server on post-turn snapshots), matches only if a
+ * non-pending assistant message matches `turnId` (when both are non-empty) OR appears
+ * strictly after the last non-pending user message in `messages`.
  */
 export function hasPersistedTurnAssistantMessage(
   messages: readonly ContentMessage[],
-  turnBaseSeq: number
+  turnBaseSeq: number,
+  turnId?: string
 ): boolean {
+  if (turnBaseSeq > 0) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role === "assistant" && !m.pending && m.seq > turnBaseSeq) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  let lastUserIdx = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
-    if (m.role === "assistant" && !m.pending && m.seq > turnBaseSeq) {
+    if (m.role === "user" && !m.pending) {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m.role !== "assistant" || m.pending) continue;
+    if (turnId && m.turn_id) {
+      if (m.turn_id === turnId) {
+        return true;
+      }
+      continue;
+    }
+    if (i > lastUserIdx) {
       return true;
     }
   }
@@ -621,8 +695,7 @@ export function hasPersistedTurnAssistantMessage(
  * - During active turns (`running` | `waiting_input`): returns non-empty `state.segments`.
  * - On terminal abnormal turns (`max_tokens`, `refusal`, `error`, `interrupted`, etc.):
  *   returns `state.unpersistedPartialSegments` (always sealed) ONLY if `messages` has no
- *   persisted assistant message with `seq > state.turnBaseSeq` (preventing duplication once
- *   transcript catches up).
+ *   persisted assistant message for that turn (preventing duplication once transcript catches up).
  */
 export function selectDisplayTail(
   messages: readonly ContentMessage[],
@@ -634,7 +707,7 @@ export function selectDisplayTail(
   if (
     state.unpersistedPartialSegments.length > 0 &&
     (isAbnormalOutcome(state.lastOutcome) || state.status === "error") &&
-    !hasPersistedTurnAssistantMessage(messages, state.turnBaseSeq)
+    !hasPersistedTurnAssistantMessage(messages, state.turnBaseSeq, state.turnId)
   ) {
     return state.unpersistedPartialSegments
       .filter((seg) => seg.markdown.length > 0)

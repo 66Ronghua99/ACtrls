@@ -349,4 +349,156 @@ describe("SessionChatView live_revision & segmented streaming projection", () =>
     expect(bgHtml).toContain("Background task running...");
     expect(bgHtml).not.toContain('data-testid="session-error-banner"');
   });
+
+  it("renders cancel_timeout badge, hides normal cancelled banner, handles Dismiss broadcast without resurrection, preserves multi-turn partials, recovers after revision restart, and suppresses waiting_input bottom spinner", () => {
+    const multiTurnMessages: ContentMessage[] = [
+      { seq: 1, role: "user", markdown: "First turn", timestamp: 100, origin: "remote" },
+      { seq: 2, role: "assistant", markdown: "First reply", timestamp: 101, origin: "local" },
+      { seq: 3, role: "user", markdown: "Second turn", timestamp: 102, origin: "remote" },
+    ];
+
+    // 1. cancel_timeout renders SessionAlertBanners with cancel_timeout badge; normal cancelled does not.
+    const cancelTimeoutState = applyLiveUpdateEvent(createInitialLiveProjectionState("running"), {
+      machine_id: "m-1",
+      agent_type: "codex",
+      session_id: "sess-1",
+      live_revision: 5,
+      status: "idle",
+      reset_stream: true,
+      outcome: {
+        turn_id: "turn-ct",
+        state: "cancelled",
+        stop_reason: "cancel_timeout",
+        occurred_at: 1700002000,
+      },
+    });
+    const cancelTimeoutHtml = renderProjectedConversation(multiTurnMessages, cancelTimeoutState);
+    expect(cancelTimeoutHtml).toContain('data-testid="session-error-banner"');
+    expect(cancelTimeoutHtml).toContain('data-testid="session-outcome-badge"');
+    expect(cancelTimeoutHtml).toContain("cancel_timeout");
+
+    const normalCancelledState = applyLiveUpdateEvent(createInitialLiveProjectionState("running"), {
+      machine_id: "m-1",
+      agent_type: "codex",
+      session_id: "sess-1",
+      live_revision: 6,
+      status: "idle",
+      reset_stream: true,
+      outcome: {
+        turn_id: "turn-ok-cancel",
+        state: "cancelled",
+        stop_reason: "cancelled",
+        occurred_at: 1700002005,
+      },
+    });
+    const normalCancelledHtml = renderProjectedConversation(multiTurnMessages, normalCancelledState);
+    expect(normalCancelledHtml).not.toContain('data-testid="session-error-banner"');
+
+    // 2. Multi-turn unpersisted partial remains visible when turn_base_seq is omitted, and Dismiss broadcast clears both banner and partial.
+    let errWithPartial = applyLiveUpdateEvent(createInitialLiveProjectionState("running"), {
+      machine_id: "m-1",
+      agent_type: "codex",
+      session_id: "sess-1",
+      live_revision: 20,
+      status: "error",
+      reset_stream: true,
+      activity: { phase: "error", label: "Connection reset", updated_at: 1700002100 },
+      outcome: {
+        turn_id: "turn-2",
+        state: "error",
+        error: "Connection reset",
+        occurred_at: 1700002100,
+      },
+      unpersisted_partial_segments: [
+        {
+          segment_id: "seg-p2",
+          status: "sealed",
+          markdown: "Multi-turn partial output",
+          updated_at: 1700002099,
+        },
+      ],
+    });
+    const beforeDismissHtml = renderProjectedConversation(multiTurnMessages, errWithPartial);
+    expect(beforeDismissHtml).toContain("Multi-turn partial output");
+    expect(beforeDismissHtml).toContain('data-testid="session-error-banner"');
+
+    // ClearSessionError broadcast arrives (status=idle, activity.phase=idle, reset_stream omitted, outcome retained).
+    const afterDismissBroadcast = applyLiveUpdateEvent(errWithPartial, {
+      machine_id: "m-1",
+      agent_type: "codex",
+      session_id: "sess-1",
+      live_revision: 21,
+      status: "idle",
+      activity: { phase: "idle", label: "", updated_at: 1700002110 },
+      outcome: {
+        turn_id: "turn-2",
+        state: "error",
+        error: "Connection reset",
+        occurred_at: 1700002100,
+      },
+    });
+    const afterDismissHtml = renderProjectedConversation(multiTurnMessages, afterDismissBroadcast);
+    expect(afterDismissHtml).not.toContain('data-testid="session-error-banner"');
+    expect(afterDismissHtml).not.toContain("Multi-turn partial output");
+
+    // 3. Recovery turn restarting at live_revision=1 after rev 21 renders streaming segment and InteractionCard.
+    let recovered = applyLiveUpdateEvent(afterDismissBroadcast, {
+      machine_id: "m-1",
+      agent_type: "codex",
+      session_id: "sess-1",
+      live_revision: 1,
+      status: "running",
+      turn_id: "turn-3",
+      reset_stream: true,
+    });
+    recovered = applyLiveUpdateEvent(recovered, {
+      machine_id: "m-1",
+      agent_type: "codex",
+      session_id: "sess-1",
+      live_revision: 2,
+      status: "running",
+      turn_id: "turn-3",
+      live_segments: [
+        {
+          segment_id: "seg-rec",
+          status: "streaming",
+          markdown: "Back online after restart",
+          updated_at: 1700002200,
+        },
+      ],
+    });
+    recovered = applyInteractionRequestedEvent(recovered, {
+      interaction_id: "int-rec",
+      machine_id: "m-1",
+      agent_type: "codex",
+      session_id: "sess-1",
+      kind: "approval",
+      title: "Approve recovered command",
+      options: [{ id: "allow", label: "Allow", scope: "once", style: "primary" }],
+      created_at: 1700002201,
+      live_revision: 3,
+      status: "waiting_input",
+    } as InteractionRequestedEvent);
+    const recoveredHtml = renderProjectedConversation(multiTurnMessages, recovered);
+    expect(recoveredHtml).toContain("Back online after restart");
+    expect(recoveredHtml).toContain("Approve recovered command");
+    expect(recoveredHtml).not.toContain("Streaming...");
+
+    // 4. SessionAlertBanners must not render bottom spinning indicator for waiting_input even before InteractionCard arrives.
+    const waitingNoCardHtml = renderToStaticMarkup(
+      <SessionAlertBanners
+        showTerminalError={false}
+        errorMessage=""
+        onContinue={() => {}}
+        onDismissError={() => {}}
+        hasPendingInteractions={false}
+        liveActivity={{ phase: "waiting_input", label: "Waiting for your response", updated_at: 100 }}
+        stallState={{ level: "none", silentSec: 0 }}
+        abortBusy={false}
+        onAbort={() => {}}
+      />
+    );
+    expect(waitingNoCardHtml).not.toContain("animate-spin");
+    expect(waitingNoCardHtml).not.toContain("Waiting for your response");
+  });
 });

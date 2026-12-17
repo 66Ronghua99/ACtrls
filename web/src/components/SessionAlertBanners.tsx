@@ -299,6 +299,7 @@ export function SessionAlertBanners({
         liveActivity &&
         liveActivity.phase !== "idle" &&
         liveActivity.phase !== "error" &&
+        liveActivity.phase !== "waiting_input" &&
         !hasPendingInteractions && (
           <div className="flex items-center gap-1.5 px-1 text-[11.5px] text-fg-muted">
             <Loader2 className="h-3 w-3 animate-spin text-info shrink-0" />
