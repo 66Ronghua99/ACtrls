@@ -1104,7 +1104,7 @@ func TestWatcherGraceWindowLastContentSeqAlignment(t *testing.T) {
 		// text at seq 3 so rec.LatestAssistantSeq == 3 while st.LastContentSeq remains 2.
 		key := mgr.runs.Key("codex", "seq1")
 		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Repeated reply"}]}}`)
-		if _, _, err := st.SyncSessionBaselineOrUpdate("codex", "seq1", 2, "Repeated reply", 1, false); err != nil {
+		if _, _, err := st.SyncSessionBaselineOrUpdate("codex", "seq1", 2, "Repeated reply", 1, false, 0); err != nil {
 			t.Fatal(err)
 		}
 		mgr.mu.Lock()
@@ -1169,7 +1169,7 @@ func TestWatcherGraceWindowLastContentSeqAlignment(t *testing.T) {
 
 		key := mgr.runs.Key("codex", "seq2")
 		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Repeated reply"}]}}`)
-		if _, _, err := st.SyncSessionBaselineOrUpdate("codex", "seq2", 2, "Repeated reply", 1, false); err != nil {
+		if _, _, err := st.SyncSessionBaselineOrUpdate("codex", "seq2", 2, "Repeated reply", 1, false, 0); err != nil {
 			t.Fatal(err)
 		}
 		mgr.mu.Lock()

@@ -41,6 +41,7 @@ type SessionState struct {
 	SeededProjectPath      string
 	SeededTitle            string
 	DismissedErrorAt       int64
+	ParserVersion          int
 }
 
 // SessionCheckpoint persists a local Shadow Git workspace tree snapshot tied to a session turn.
@@ -152,6 +153,7 @@ CREATE TABLE IF NOT EXISTS session_state (
 	seeded_project_path TEXT NOT NULL DEFAULT '',
 	seeded_title TEXT NOT NULL DEFAULT '',
 	dismissed_error_at INTEGER NOT NULL DEFAULT 0,
+	parser_version INTEGER NOT NULL DEFAULT 0,
 	updated_at INTEGER NOT NULL,
 	PRIMARY KEY (agent_type, session_id)
 );
@@ -248,7 +250,7 @@ func migrateSessionStateColumns(db *sql.DB) error {
 			}
 		}
 	}
-	for _, col := range []string{"hidden", "pending_rewind_before_seq", "pending_context_seed", "dismissed_error_at"} {
+	for _, col := range []string{"hidden", "pending_rewind_before_seq", "pending_context_seed", "dismissed_error_at", "parser_version"} {
 		if !cols[col] {
 			if _, err := db.Exec(`ALTER TABLE session_state ADD COLUMN ` + col + ` INTEGER NOT NULL DEFAULT 0`); err != nil {
 				return err
@@ -276,7 +278,7 @@ func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, 
 		        permission_mode, model, effort, agent_mode, native_takeover_pane_id,
 		        hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt,
 		        history_prefix_json, pending_context_seed, seeded_project_path, seeded_title,
-		        dismissed_error_at
+		        dismissed_error_at, parser_version
 		 FROM session_state WHERE agent_type = ? AND session_id = ?`,
 		agentType, sessionID,
 	).Scan(
@@ -285,7 +287,7 @@ func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, 
 		&st.PermissionMode, &st.Model, &st.Effort, &st.AgentMode, &st.NativeTakeoverPaneID,
 		&hidden, &st.SupersededBy, &st.PendingRewindBeforeSeq, &st.PendingRewindPrompt,
 		&st.HistoryPrefixJSON, &pendingContextSeed, &st.SeededProjectPath, &st.SeededTitle,
-		&st.DismissedErrorAt,
+		&st.DismissedErrorAt, &st.ParserVersion,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -315,15 +317,21 @@ func (s *StateStore) SyncSessionBaselineOrUpdate(
 	latestAssistantMarkdown string,
 	latestUserSeq int64,
 	initialBaseline bool,
+	parserVersion int,
 ) (SessionState, bool, error) {
 	trimmed := strings.TrimSpace(latestAssistantMarkdown)
 	contentHash := ""
-	if trimmed != "" {
+	contentSeq := int64(0)
+	if trimmed != "" && latestAssistantSeq > 0 {
 		sum := sha256.Sum256([]byte(trimmed))
 		contentHash = hex.EncodeToString(sum[:])
+		contentSeq = latestAssistantSeq
 	}
 	if latestUserSeq < 0 {
 		latestUserSeq = 0
+	}
+	if parserVersion < 0 {
+		parserVersion = 0
 	}
 
 	tx, err := s.db.Begin()
@@ -339,12 +347,6 @@ func (s *StateStore) SyncSessionBaselineOrUpdate(
 	now := time.Now().Unix()
 
 	if cur == nil {
-		contentSeq := int64(0)
-		if trimmed != "" && latestAssistantSeq > 0 {
-			contentSeq = latestAssistantSeq
-		} else {
-			contentHash = ""
-		}
 		readSeq := int64(0)
 		if initialBaseline || latestUserSeq > contentSeq {
 			readSeq = contentSeq
@@ -357,11 +359,12 @@ func (s *StateStore) SyncSessionBaselineOrUpdate(
 			LastUserSeq:     latestUserSeq,
 			LastReadSeq:     readSeq,
 			LastOrigin:      "local",
+			ParserVersion:   parserVersion,
 		}
 		if _, err := tx.Exec(
-			`INSERT INTO session_state (agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq, watched, last_origin, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, 0, 'local', ?)`,
-			st.AgentType, st.SessionID, st.LastContentSeq, st.LastContentHash, st.LastUserSeq, st.LastReadSeq, now,
+			`INSERT INTO session_state (agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq, watched, last_origin, parser_version, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, 0, 'local', ?, ?)`,
+			st.AgentType, st.SessionID, st.LastContentSeq, st.LastContentHash, st.LastUserSeq, st.LastReadSeq, st.ParserVersion, now,
 		); err != nil {
 			return SessionState{}, false, err
 		}
@@ -372,7 +375,38 @@ func (s *StateStore) SyncSessionBaselineOrUpdate(
 		return st, hasNewAssistant, nil
 	}
 
+	hasSyncedCursors := cur.LastContentSeq > 0 || cur.LastUserSeq > 0 || cur.LastReadSeq > 0
+	rebaseline := (cur.ParserVersion < parserVersion && hasSyncedCursors) ||
+		(cur.ParserVersion == parserVersion && initialBaseline && contentSeq < cur.LastContentSeq && latestUserSeq <= cur.LastUserSeq)
+	if rebaseline {
+		wasCaughtUp := cur.LastReadSeq >= cur.LastContentSeq || cur.LastUserSeq > cur.LastContentSeq
+		cur.LastContentSeq = contentSeq
+		cur.LastContentHash = contentHash
+		cur.LastUserSeq = latestUserSeq
+		cur.ParserVersion = parserVersion
+		if wasCaughtUp || cur.LastUserSeq > cur.LastContentSeq || cur.LastContentSeq == 0 {
+			cur.LastReadSeq = cur.LastContentSeq
+		} else {
+			cur.LastReadSeq = cur.LastContentSeq - 1
+		}
+		if _, err := tx.Exec(
+			`UPDATE session_state SET last_content_seq = ?, last_content_hash = ?, last_user_seq = ?, last_read_seq = ?, parser_version = ?, updated_at = ?
+			 WHERE agent_type = ? AND session_id = ?`,
+			cur.LastContentSeq, cur.LastContentHash, cur.LastUserSeq, cur.LastReadSeq, cur.ParserVersion, now, agentType, sessionID,
+		); err != nil {
+			return SessionState{}, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return SessionState{}, false, err
+		}
+		return *cur, false, nil
+	}
+
 	dirty := false
+	if cur.ParserVersion < parserVersion {
+		cur.ParserVersion = parserVersion
+		dirty = true
+	}
 	prevUserSeq := cur.LastUserSeq
 	prevContentSeq := cur.LastContentSeq
 
@@ -389,12 +423,12 @@ func (s *StateStore) SyncSessionBaselineOrUpdate(
 	// Also detect in-place content growth at the same seq (e.g. kimi-code coalescing multiple
 	// content.part chunks under one stepUuid) so newly appended final paragraphs are never dropped.
 	hasNewAssistant := false
-	if trimmed != "" && latestAssistantSeq > cur.LastContentSeq && (contentHash != cur.LastContentHash || latestUserSeq > prevUserSeq || cur.LastUserSeq > prevContentSeq) {
-		cur.LastContentSeq = latestAssistantSeq
+	if contentSeq > cur.LastContentSeq && (contentHash != cur.LastContentHash || latestUserSeq > prevUserSeq || cur.LastUserSeq > prevContentSeq) {
+		cur.LastContentSeq = contentSeq
 		cur.LastContentHash = contentHash
 		hasNewAssistant = true
 		dirty = true
-	} else if trimmed != "" && latestAssistantSeq == cur.LastContentSeq && cur.LastContentSeq > 0 && contentHash != cur.LastContentHash {
+	} else if contentSeq == cur.LastContentSeq && cur.LastContentSeq > 0 && contentHash != cur.LastContentHash {
 		cur.LastContentHash = contentHash
 		if cur.LastReadSeq >= cur.LastContentSeq {
 			cur.LastReadSeq = cur.LastContentSeq - 1
@@ -416,9 +450,9 @@ func (s *StateStore) SyncSessionBaselineOrUpdate(
 
 	if dirty {
 		if _, err := tx.Exec(
-			`UPDATE session_state SET last_content_seq = ?, last_content_hash = ?, last_user_seq = ?, last_read_seq = ?, updated_at = ?
+			`UPDATE session_state SET last_content_seq = ?, last_content_hash = ?, last_user_seq = ?, last_read_seq = ?, parser_version = ?, updated_at = ?
 			 WHERE agent_type = ? AND session_id = ?`,
-			cur.LastContentSeq, cur.LastContentHash, cur.LastUserSeq, cur.LastReadSeq, now, agentType, sessionID,
+			cur.LastContentSeq, cur.LastContentHash, cur.LastUserSeq, cur.LastReadSeq, cur.ParserVersion, now, agentType, sessionID,
 		); err != nil {
 			return SessionState{}, false, err
 		}
@@ -697,8 +731,8 @@ func (s *StateStore) SaveReboundSession(st SessionState) error {
 			watched, pinned, ever_remote, created_remotely, last_origin,
 			permission_mode, model, effort, agent_mode, native_takeover_pane_id,
 			hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt,
-			history_prefix_json, pending_context_seed, seeded_project_path, seeded_title, dismissed_error_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			history_prefix_json, pending_context_seed, seeded_project_path, seeded_title, dismissed_error_at, parser_version, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(agent_type, session_id) DO UPDATE SET
 			last_content_seq = excluded.last_content_seq,
 			last_content_hash = excluded.last_content_hash,
@@ -722,12 +756,13 @@ func (s *StateStore) SaveReboundSession(st SessionState) error {
 			seeded_project_path = excluded.seeded_project_path,
 			seeded_title = excluded.seeded_title,
 			dismissed_error_at = MAX(session_state.dismissed_error_at, excluded.dismissed_error_at),
+			parser_version = MAX(session_state.parser_version, excluded.parser_version),
 			updated_at = excluded.updated_at`,
 		st.AgentType, st.SessionID, st.LastContentSeq, st.LastContentHash, st.LastUserSeq, st.LastReadSeq,
 		watched, pinned, everRemote, createdRemotely, origin,
 		st.PermissionMode, st.Model, st.Effort, st.AgentMode, st.NativeTakeoverPaneID,
 		hidden, st.SupersededBy, st.PendingRewindBeforeSeq, st.PendingRewindPrompt,
-		st.HistoryPrefixJSON, pendingSeed, st.SeededProjectPath, st.SeededTitle, st.DismissedErrorAt, time.Now().Unix(),
+		st.HistoryPrefixJSON, pendingSeed, st.SeededProjectPath, st.SeededTitle, st.DismissedErrorAt, st.ParserVersion, time.Now().Unix(),
 	)
 	return err
 }
@@ -749,7 +784,7 @@ func (s *StateStore) ListSeededSessions() ([]SessionState, error) {
 		        permission_mode, model, effort, agent_mode, native_takeover_pane_id,
 		        hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt,
 		        history_prefix_json, pending_context_seed, seeded_project_path, seeded_title,
-		        dismissed_error_at
+		        dismissed_error_at, parser_version
 		 FROM session_state WHERE hidden = 0 AND pending_context_seed = 1`,
 	)
 	if err != nil {
@@ -766,7 +801,7 @@ func (s *StateStore) ListSeededSessions() ([]SessionState, error) {
 			&st.PermissionMode, &st.Model, &st.Effort, &st.AgentMode, &st.NativeTakeoverPaneID,
 			&hidden, &st.SupersededBy, &st.PendingRewindBeforeSeq, &st.PendingRewindPrompt,
 			&st.HistoryPrefixJSON, &pendingSeed, &st.SeededProjectPath, &st.SeededTitle,
-			&st.DismissedErrorAt,
+			&st.DismissedErrorAt, &st.ParserVersion,
 		); err != nil {
 			return nil, err
 		}
@@ -834,6 +869,30 @@ func (s *StateStore) GetCheckpointByID(id string) (*SessionCheckpoint, error) {
 		return nil, err
 	}
 	return &cp, nil
+}
+
+// ListPreTurnCheckpoints returns all pre_turn checkpoints for (agentType, sessionID) ordered newest first.
+func (s *StateStore) ListPreTurnCheckpoints(agentType, sessionID string) ([]SessionCheckpoint, error) {
+	rows, err := s.db.Query(
+		`SELECT id, agent_type, session_id, user_msg_seq, turn_id, project_path, tree_sha, kind, created_at
+		 FROM session_checkpoints
+		 WHERE agent_type = ? AND session_id = ? AND kind = 'pre_turn'
+		 ORDER BY created_at DESC, rowid DESC`,
+		agentType, sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SessionCheckpoint
+	for rows.Next() {
+		var cp SessionCheckpoint
+		if err := rows.Scan(&cp.ID, &cp.AgentType, &cp.SessionID, &cp.UserMsgSeq, &cp.TurnID, &cp.ProjectPath, &cp.TreeSHA, &cp.Kind, &cp.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, cp)
+	}
+	return out, rows.Err()
 }
 
 // ListPreTurnCheckpointSeqs returns the set of user_msg_seq values that have a pre_turn checkpoint.
