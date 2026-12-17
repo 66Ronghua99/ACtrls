@@ -2856,37 +2856,182 @@ func (s *Store) ArchiveDoneTaskGroup(ctx context.Context, groupID string, olderT
 	return &existing, int(archivedTasks), true, nil
 }
 
-// ArchiveStandaloneTasks archives terminal standalone tasks (and any orphaned terminal tasks
-// belonging to already-archived or missing task groups) without touching subtasks of any
-// non-archived task group, then optionally purges dependency-unreferenced archived tasks.
+type taskDisjointSet struct {
+	parent map[string]string
+}
+
+func newTaskDisjointSet() *taskDisjointSet {
+	return &taskDisjointSet{parent: make(map[string]string)}
+}
+
+func (d *taskDisjointSet) find(x string) string {
+	root := x
+	for {
+		p, ok := d.parent[root]
+		if !ok {
+			d.parent[root] = root
+			break
+		}
+		if p == root {
+			break
+		}
+		root = p
+	}
+	curr := x
+	for curr != root {
+		next := d.parent[curr]
+		d.parent[curr] = root
+		curr = next
+	}
+	return root
+}
+
+func (d *taskDisjointSet) union(a, b string) {
+	if a == "" || b == "" {
+		return
+	}
+	ra, rb := d.find(a), d.find(b)
+	if ra != rb {
+		d.parent[rb] = ra
+	}
+}
+
+// ArchiveStandaloneTasks atomically archives fully terminal standalone workflow chains
+// (connected components via root_id, parent_id, and depends_on, plus any orphaned terminal
+// tasks belonging to already-archived or missing task groups). If any linked task in a
+// connected component is non-terminal or belongs to a non-archived task group, the entire
+// component is preserved unarchived. Optionally purges dependency-unreferenced archived tasks.
 func (s *Store) ArchiveStandaloneTasks(ctx context.Context, projectRoot string, olderThanHours int, purgeArchived bool) (int, int, error) {
 	cutoff, applyCutoff := archiveCutoff(olderThanHours)
-	args := []any{
-		TaskStatusCompleted,
-		TaskStatusFailed,
-		TaskStatusCancelled,
-		TaskGroupStatusArchived,
-	}
-	where := `archived = 0 AND status IN (?, ?, ?) AND (
-		task_group_id = ''
-		OR NOT EXISTS (
-			SELECT 1 FROM task_groups g
-			WHERE g.id = tasks.task_group_id AND g.status != ?
-		)
-	)`
-	if applyCutoff {
-		where += ` AND updated_at <= ?`
-		args = append(args, cutoff)
-	}
-	if projectRoot != "" {
-		where += ` AND project_root = ?`
-		args = append(args, projectRoot)
-	}
-	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET archived = 1 WHERE `+where, args...)
+
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, 0, err
 	}
-	archived, _ := res.RowsAffected()
+	defer func() { _ = tx.Rollback() }()
+
+	type scanRow struct {
+		id          string
+		rootID      string
+		parentID    string
+		projectRoot string
+		taskGroupID string
+		groupStatus string
+		status      string
+		dependsRaw  string
+		updatedAt   int64
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT
+			t.id, t.root_id, t.parent_id, t.project_root,
+			t.task_group_id, COALESCE(g.status, ''), t.status, t.depends_on_json, t.updated_at
+		FROM tasks t
+		LEFT JOIN task_groups g ON g.id = t.task_group_id
+		WHERE t.archived = 0`)
+	if err != nil {
+		return 0, 0, err
+	}
+	unarchived := make([]scanRow, 0)
+	for rows.Next() {
+		var r scanRow
+		if err := rows.Scan(
+			&r.id, &r.rootID, &r.parentID, &r.projectRoot,
+			&r.taskGroupID, &r.groupStatus, &r.status, &r.dependsRaw, &r.updatedAt,
+		); err != nil {
+			_ = rows.Close()
+			return 0, 0, err
+		}
+		unarchived = append(unarchived, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, 0, err
+	}
+	_ = rows.Close()
+
+	dsu := newTaskDisjointSet()
+	for _, r := range unarchived {
+		dsu.find(r.id)
+		if rid := strings.TrimSpace(r.rootID); rid != "" {
+			dsu.union(r.id, rid)
+		}
+		if pid := strings.TrimSpace(r.parentID); pid != "" {
+			dsu.union(r.id, pid)
+		}
+		if r.dependsRaw != "" && r.dependsRaw != "[]" {
+			var deps []string
+			if json.Unmarshal([]byte(r.dependsRaw), &deps) == nil {
+				for _, dep := range deps {
+					if dep = strings.TrimSpace(dep); dep != "" {
+						dsu.union(r.id, dep)
+					}
+				}
+			}
+		}
+	}
+
+	type compState struct {
+		blocked  bool
+		maxUpdAt int64
+		taskIDs  []string
+	}
+	comps := make(map[string]*compState)
+	for _, r := range unarchived {
+		rep := dsu.find(r.id)
+		st := comps[rep]
+		if st == nil {
+			st = &compState{}
+			comps[rep] = st
+		}
+		if r.updatedAt > st.maxUpdAt {
+			st.maxUpdAt = r.updatedAt
+		}
+		inActiveGroup := r.taskGroupID != "" && r.groupStatus != "" && r.groupStatus != TaskGroupStatusArchived
+		if inActiveGroup || !IsTerminalTaskStatus(r.status) {
+			st.blocked = true
+			continue
+		}
+		if projectRoot == "" || r.projectRoot == projectRoot {
+			st.taskIDs = append(st.taskIDs, r.id)
+		}
+	}
+
+	var toArchive []string
+	for _, st := range comps {
+		if st.blocked || len(st.taskIDs) == 0 {
+			continue
+		}
+		if applyCutoff && st.maxUpdAt > cutoff {
+			continue
+		}
+		toArchive = append(toArchive, st.taskIDs...)
+	}
+
+	var archived int64
+	const batchSize = 500
+	for start := 0; start < len(toArchive); start += batchSize {
+		end := start + batchSize
+		if end > len(toArchive) {
+			end = len(toArchive)
+		}
+		batch := toArchive[start:end]
+		placeholders := make([]string, len(batch))
+		uArgs := make([]any, len(batch))
+		for i, id := range batch {
+			placeholders[i] = "?"
+			uArgs[i] = id
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE tasks SET archived = 1 WHERE archived = 0 AND id IN (`+strings.Join(placeholders, ",")+`)`,
+			uArgs...,
+		)
+		if err != nil {
+			return 0, 0, err
+		}
+		n, _ := res.RowsAffected()
+		archived += n
+	}
 
 	var purged int64
 	if purgeArchived {
@@ -2894,41 +3039,51 @@ func (s *Store) ArchiveStandaloneTasks(ctx context.Context, projectRoot string, 
 		// so purging never blocks or corrupts downstream dependency checks.
 		depRefs := make(map[string]bool)
 		var chainRoots []string
-		depRows, err := s.db.QueryContext(ctx, `SELECT depends_on_json, depends_mode FROM tasks WHERE archived = 0 AND depends_on_json != '[]'`)
-		if err == nil {
-			for depRows.Next() {
-				var raw, mode string
-				if depRows.Scan(&raw, &mode) == nil {
-					var ids []string
-					if json.Unmarshal([]byte(raw), &ids) == nil {
-						for _, id := range ids {
-							depRefs[id] = true
-							if strings.EqualFold(strings.TrimSpace(mode), DependsModeChain) {
-								chainRoots = append(chainRoots, id)
-							}
+		depRows, err := tx.QueryContext(ctx, `SELECT depends_on_json, depends_mode FROM tasks WHERE archived = 0 AND depends_on_json != '[]'`)
+		if err != nil {
+			return 0, 0, err
+		}
+		for depRows.Next() {
+			var raw, mode string
+			if depRows.Scan(&raw, &mode) == nil {
+				var ids []string
+				if json.Unmarshal([]byte(raw), &ids) == nil {
+					for _, id := range ids {
+						depRefs[id] = true
+						if strings.EqualFold(strings.TrimSpace(mode), DependsModeChain) {
+							chainRoots = append(chainRoots, id)
 						}
 					}
 				}
 			}
-			_ = depRows.Close()
 		}
+		if err := depRows.Err(); err != nil {
+			_ = depRows.Close()
+			return 0, 0, err
+		}
+		_ = depRows.Close()
 		for _, rootDep := range chainRoots {
-			subRows, sErr := s.db.QueryContext(ctx, `
+			subRows, sErr := tx.QueryContext(ctx, `
 				WITH RECURSIVE subtree(id) AS (
 					SELECT id FROM tasks WHERE id = ?
 					UNION ALL
 					SELECT t.id FROM tasks t JOIN subtree s ON t.parent_id = s.id
 				)
 				SELECT id FROM subtree`, rootDep)
-			if sErr == nil {
-				for subRows.Next() {
-					var subID string
-					if subRows.Scan(&subID) == nil && subID != "" {
-						depRefs[subID] = true
-					}
-				}
-				_ = subRows.Close()
+			if sErr != nil {
+				return 0, 0, sErr
 			}
+			for subRows.Next() {
+				var subID string
+				if subRows.Scan(&subID) == nil && subID != "" {
+					depRefs[subID] = true
+				}
+			}
+			if err := subRows.Err(); err != nil {
+				_ = subRows.Close()
+				return 0, 0, err
+			}
+			_ = subRows.Close()
 		}
 
 		pArgs := []any{}
@@ -2937,9 +3092,9 @@ func (s *Store) ArchiveStandaloneTasks(ctx context.Context, projectRoot string, 
 			pWhere += ` AND project_root = ?`
 			pArgs = append(pArgs, projectRoot)
 		}
-		candRows, err := s.db.QueryContext(ctx, `SELECT id FROM tasks WHERE `+pWhere, pArgs...)
+		candRows, err := tx.QueryContext(ctx, `SELECT id FROM tasks WHERE `+pWhere, pArgs...)
 		if err != nil {
-			return int(archived), 0, err
+			return 0, 0, err
 		}
 		var purgeIDs []string
 		for candRows.Next() {
@@ -2948,13 +3103,21 @@ func (s *Store) ArchiveStandaloneTasks(ctx context.Context, projectRoot string, 
 				purgeIDs = append(purgeIDs, id)
 			}
 		}
+		if err := candRows.Err(); err != nil {
+			_ = candRows.Close()
+			return 0, 0, err
+		}
 		_ = candRows.Close()
 		for _, id := range purgeIDs {
-			if pRes, err := s.db.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, id); err == nil {
+			if pRes, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, id); err == nil {
 				n, _ := pRes.RowsAffected()
 				purged += n
 			}
 		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
 	}
 	return int(archived), int(purged), nil
 }
