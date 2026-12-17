@@ -1,11 +1,18 @@
-import { describe, expect, it } from "vitest";
-import type { MachineInfo, SessionSummary } from "@hydra/protocol";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  EventTaskAskOpened,
+  type MachineInfo,
+  type SessionSummary,
+  type WireFrame,
+} from "@hydra/protocol";
+import { executeSessionTeardown } from "../App.js";
 import {
   isFullSessionSummary,
   mergeMachineCapabilities,
   reduceMachineStatus,
   reduceSessionRebound,
   reduceSessionUpdated,
+  startFleetSyncSession,
 } from "./useFleetSync.js";
 
 function makeMachine(overrides: Partial<MachineInfo> = {}): MachineInfo {
@@ -218,5 +225,285 @@ describe("reduceSessionRebound", () => {
     const rebound = makeSession({ machine_id: "m-new", session_id: "real-2" });
     const next = reduceSessionRebound({}, "m-new:agy:temp-2", rebound);
     expect(next["m-new"]).toEqual([rebound]);
+  });
+});
+
+describe("startFleetSyncSession teardown lifecycle", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("disconnects WS, clears timers, removes document/window listeners, and ignores late events idempotently", async () => {
+    vi.useFakeTimers();
+
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+
+    vi.stubGlobal("document", {
+      visibilityState: "visible",
+      addEventListener: (event: string, fn: () => void) => {
+        if (!docListeners.has(event)) docListeners.set(event, new Set());
+        docListeners.get(event)!.add(fn);
+      },
+      removeEventListener: (event: string, fn: () => void) => {
+        docListeners.get(event)?.delete(fn);
+      },
+    });
+    vi.stubGlobal("window", {
+      addEventListener: (event: string, fn: () => void) => {
+        if (!winListeners.has(event)) winListeners.set(event, new Set());
+        winListeners.get(event)!.add(fn);
+      },
+      removeEventListener: (event: string, fn: () => void) => {
+        winListeners.get(event)?.delete(fn);
+      },
+    });
+
+    let resolveSnapshot:
+      | ((val: {
+          updated_at: number;
+          machines: MachineInfo[];
+          sessions_by_machine: Record<string, SessionSummary[]>;
+        } | null) => void)
+      | null = null;
+    const loadCachedSnapshot = vi.fn(
+      () =>
+        new Promise<{
+          updated_at: number;
+          machines: MachineInfo[];
+          sessions_by_machine: Record<string, SessionSummary[]>;
+        } | null>((resolve) => {
+          resolveSnapshot = resolve;
+        })
+    );
+
+    let wsOnEvent: ((frame: WireFrame) => void) | null = null;
+    let wsOnReconnect: (() => void) | null = null;
+    const disconnect = vi.fn();
+    const connectWS = vi.fn(
+      (onEvent: (frame: WireFrame) => void, onReconnect?: () => void) => {
+        wsOnEvent = onEvent;
+        wsOnReconnect = onReconnect ?? null;
+        return disconnect;
+      }
+    );
+
+    const applyCachedSnapshot = vi.fn();
+    const refreshAll = vi.fn(async () => {});
+    const scheduleRefresh = vi.fn();
+    const incrementSyncGeneration = vi.fn();
+    const applySessionUpdatedEvent = vi.fn(() => true);
+    const applyMachineStatusEvent = vi.fn(() => false);
+    const applySessionQueueUpdatedEvent = vi.fn();
+    const handleSessionRebound = vi.fn();
+    const onTaskNeedsYouEvent = vi.fn();
+    const onStopCleanup = vi.fn();
+
+    const stop = startFleetSyncSession({
+      client: { loadCachedSnapshot, connectWS },
+      getSessions: () => ({}),
+      applyCachedSnapshot,
+      refreshAll,
+      scheduleRefresh,
+      incrementSyncGeneration,
+      applySessionUpdatedEvent,
+      applyMachineStatusEvent,
+      applySessionQueueUpdatedEvent,
+      handleSessionRebound,
+      onTaskNeedsYouEvent,
+      onStopCleanup,
+    });
+
+    expect(connectWS).toHaveBeenCalledTimes(1);
+    expect(docListeners.get("visibilitychange")?.size).toBe(1);
+    expect(winListeners.get("online")?.size).toBe(1);
+
+    // Active frames are dispatched before stop().
+    wsOnEvent!({
+      type: "event",
+      action: EventTaskAskOpened,
+      machine_id: "m-1",
+      payload: { task_id: "tsk-1" },
+    });
+    expect(onTaskNeedsYouEvent).toHaveBeenCalledTimes(1);
+
+    // First stop() (e.g. inside reset() before await client.logout()).
+    stop();
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(onStopCleanup).toHaveBeenCalledTimes(1);
+    expect(docListeners.get("visibilitychange")?.size).toBe(0);
+    expect(winListeners.get("online")?.size).toBe(0);
+
+    // Second stop() (e.g. React useEffect cleanup after setAuthMeta(null)) is idempotent.
+    stop();
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(onStopCleanup).toHaveBeenCalledTimes(1);
+
+    // Late cached snapshot resolution must not repopulate state or trigger refreshAll.
+    resolveSnapshot!({
+      updated_at: Date.now(),
+      machines: [makeMachine()],
+      sessions_by_machine: { "m-1": [makeSession()] },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(applyCachedSnapshot).not.toHaveBeenCalled();
+    expect(refreshAll).not.toHaveBeenCalled();
+
+    // Late WS frames and reconnect callback must be ignored after stop().
+    wsOnEvent!({
+      type: "event",
+      action: "session.updated",
+      machine_id: "m-1",
+      payload: makeSession(),
+    });
+    wsOnEvent!({
+      type: "event",
+      action: "machine.status",
+      machine_id: "m-1",
+      payload: { online: true },
+    });
+    wsOnEvent!({
+      type: "event",
+      action: "session.rebound",
+      machine_id: "m-1",
+      payload: {
+        machine_id: "m-1",
+        agent_type: "agy",
+        old_session_id: "old",
+        summary: makeSession({ session_id: "new" }),
+      },
+    });
+    wsOnEvent!({
+      type: "event",
+      action: EventTaskAskOpened,
+      machine_id: "m-1",
+      payload: { task_id: "tsk-2" },
+    });
+    wsOnReconnect!();
+
+    expect(applySessionUpdatedEvent).not.toHaveBeenCalled();
+    expect(applyMachineStatusEvent).not.toHaveBeenCalled();
+    expect(handleSessionRebound).not.toHaveBeenCalled();
+    expect(onTaskNeedsYouEvent).toHaveBeenCalledTimes(1);
+    expect(scheduleRefresh).not.toHaveBeenCalled();
+    expect(incrementSyncGeneration).not.toHaveBeenCalled();
+
+    // Reconcile interval must no longer fire after stop().
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(refreshAll).not.toHaveBeenCalled();
+  });
+});
+
+describe("executeSessionTeardown", () => {
+  it("stops sync before async server logout and resets again before clearing local auth state", async () => {
+    const order: string[] = [];
+    let resolveLogout!: () => void;
+
+    const promise = executeSessionTeardown(
+      {
+        resetFleetSync: () => order.push("resetFleetSync"),
+        resetTaskNotifications: () => order.push("resetTaskNotifications"),
+        clearLocalSessionState: () => order.push("clearLocalSessionState"),
+        logout: () =>
+          new Promise<void>((resolve) => {
+            order.push("logout:start");
+            resolveLogout = () => {
+              order.push("logout:end");
+              resolve();
+            };
+          }),
+        clearCachedSnapshot: async () => {
+          order.push("clearCachedSnapshot");
+        },
+        lockVault: async (clearPersisted) => {
+          order.push(`lockVault:${clearPersisted}`);
+        },
+      },
+      { callServerLogout: true, clearPersistedVault: true }
+    );
+
+    // Before logout() settles, fleet sync and task notifications are already reset.
+    expect(order).toEqual(["resetFleetSync", "resetTaskNotifications", "logout:start"]);
+
+    resolveLogout();
+    await promise;
+
+    expect(order).toEqual([
+      "resetFleetSync",
+      "resetTaskNotifications",
+      "logout:start",
+      "logout:end",
+      "clearCachedSnapshot",
+      "lockVault:true",
+      "resetFleetSync",
+      "resetTaskNotifications",
+      "clearLocalSessionState",
+    ]);
+  });
+
+  it("still completes local lock and state cleanup when server logout rejects", async () => {
+    const order: string[] = [];
+
+    await executeSessionTeardown(
+      {
+        resetFleetSync: () => order.push("resetFleetSync"),
+        resetTaskNotifications: () => order.push("resetTaskNotifications"),
+        clearLocalSessionState: () => order.push("clearLocalSessionState"),
+        logout: async () => {
+          order.push("logout:reject");
+          throw new Error("network down");
+        },
+        clearCachedSnapshot: async () => {
+          order.push("clearCachedSnapshot");
+        },
+        lockVault: async (clearPersisted) => {
+          order.push(`lockVault:${clearPersisted}`);
+        },
+      },
+      { callServerLogout: true, clearPersistedVault: true }
+    );
+
+    expect(order).toEqual([
+      "resetFleetSync",
+      "resetTaskNotifications",
+      "logout:reject",
+      "clearCachedSnapshot",
+      "lockVault:true",
+      "resetFleetSync",
+      "resetTaskNotifications",
+      "clearLocalSessionState",
+    ]);
+  });
+
+  it("skips server logout and preserves persisted vault on unauthorized teardown", async () => {
+    const order: string[] = [];
+    const logout = vi.fn(async () => {});
+
+    await executeSessionTeardown(
+      {
+        resetFleetSync: () => order.push("resetFleetSync"),
+        resetTaskNotifications: () => order.push("resetTaskNotifications"),
+        clearLocalSessionState: () => order.push("clearLocalSessionState"),
+        logout,
+        clearCachedSnapshot: async () => {
+          order.push("clearCachedSnapshot");
+        },
+        lockVault: async (clearPersisted) => {
+          order.push(`lockVault:${clearPersisted}`);
+        },
+      },
+      { callServerLogout: false, clearPersistedVault: false }
+    );
+
+    expect(logout).not.toHaveBeenCalled();
+    expect(order).toEqual([
+      "resetFleetSync",
+      "resetTaskNotifications",
+      "clearCachedSnapshot",
+      "lockVault:false",
+      "clearLocalSessionState",
+    ]);
   });
 });

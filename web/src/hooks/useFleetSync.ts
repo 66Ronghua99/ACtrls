@@ -166,6 +166,165 @@ export function reduceSessionRebound(
   };
 }
 
+export interface FleetSyncSessionDeps {
+  client: Pick<HydraClient, "loadCachedSnapshot" | "connectWS">;
+  getSessions: () => Record<string, SessionSummary[]>;
+  applyCachedSnapshot: (cached: {
+    machines: MachineInfo[];
+    sessions_by_machine: Record<string, SessionSummary[]>;
+  }) => void;
+  refreshAll: () => Promise<void>;
+  scheduleRefresh: () => void;
+  incrementSyncGeneration: () => void;
+  applySessionUpdatedEvent: (frameMachineId: string | undefined, payload: unknown) => boolean;
+  applyMachineStatusEvent: (frameMachineId: string | undefined, payload: unknown) => boolean;
+  applySessionQueueUpdatedEvent: (frameMachineId: string | undefined, payload: unknown) => void;
+  handleSessionRebound: (oldSessionKey: string, nextSummary: SessionSummary) => void;
+  onTaskNeedsYouEvent?: (machineId: string, frame: WireFrame) => void;
+  onStopCleanup: () => void;
+  reconcileIntervalMs?: number;
+}
+
+/**
+ * Starts the active fleet WebSocket, cache hydration, visibility/online listeners,
+ * and periodic reconciliation timer, returning an idempotent teardown closure.
+ */
+export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
+  let cancelled = false;
+
+  void (async () => {
+    try {
+      const cached = await deps.client.loadCachedSnapshot();
+      if (!cancelled && cached) {
+        deps.applyCachedSnapshot(cached);
+      }
+    } catch {
+      // ignore cache read errors
+    }
+    if (!cancelled) {
+      void deps.refreshAll();
+    }
+  })();
+
+  const triggerFullResync = () => {
+    if (cancelled) return;
+    deps.incrementSyncGeneration();
+    void deps.refreshAll();
+  };
+
+  const disconnect = deps.client.connectWS(
+    (frame) => {
+      if (cancelled) return;
+      if (frame.type !== "event") return;
+      if (frame.action === "session.updated") {
+        if (deps.applySessionUpdatedEvent(frame.machine_id, frame.payload)) {
+          return;
+        }
+      } else if (frame.action === "session.rebound") {
+        const ev = frame.payload as Partial<SessionReboundEvent> | undefined;
+        if (
+          ev &&
+          typeof ev.machine_id === "string" &&
+          typeof ev.agent_type === "string" &&
+          typeof ev.old_session_id === "string" &&
+          ev.summary &&
+          typeof ev.summary.session_id === "string"
+        ) {
+          const oldKey = `${ev.machine_id}:${ev.agent_type}:${ev.old_session_id}`;
+          deps.handleSessionRebound(oldKey, ev.summary);
+          return;
+        }
+      } else if (frame.action === "machine.status") {
+        const cameOnline = deps.applyMachineStatusEvent(frame.machine_id, frame.payload);
+        if (!cameOnline) {
+          return;
+        }
+      } else if (frame.action === EventSessionQueueUpdated) {
+        deps.applySessionQueueUpdatedEvent(frame.machine_id, frame.payload);
+        return;
+      } else if (
+        frame.action === "session.live_update" ||
+        frame.action === "session.interaction_requested" ||
+        frame.action === "session.interaction_resolved" ||
+        frame.action === "system.fleet_update"
+      ) {
+        // Delivered directly to active view/modal subscribers via client.subscribeEvent;
+        // avoid redundant full refreshes on high-frequency progress frames.
+        return;
+      } else if (frame.action === "session.turn_completed") {
+        // session.updated already delivered the state transition; only fallback-refresh
+        // if the session is not yet present locally.
+        const p = frame.payload as { agent_type?: string; session_id?: string } | undefined;
+        const mid = frame.machine_id;
+        if (
+          mid &&
+          p?.agent_type &&
+          p?.session_id &&
+          (deps.getSessions()[mid] ?? []).some(
+            (s) => s.agent_type === p.agent_type && s.session_id === p.session_id
+          )
+        ) {
+          return;
+        }
+      } else {
+        const globalTaskEvent = classifyGlobalTaskEvent(frame.action);
+        if (globalTaskEvent === "ignore") {
+          return;
+        }
+        if (globalTaskEvent === "needs_you_refresh") {
+          const targetMachineId =
+            frame.machine_id ||
+            (frame.payload &&
+            typeof frame.payload === "object" &&
+            typeof (frame.payload as { machine_id?: unknown }).machine_id === "string"
+              ? (frame.payload as { machine_id: string }).machine_id
+              : "");
+          deps.onTaskNeedsYouEvent?.(targetMachineId, frame);
+          return;
+        }
+      }
+      deps.scheduleRefresh();
+    },
+    triggerFullResync
+  );
+
+  const onVisibilityChange = () => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") {
+      triggerFullResync();
+    }
+  };
+  const onOnline = () => {
+    triggerFullResync();
+  };
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("online", onOnline);
+  }
+
+  const reconcileTimer = setInterval(() => {
+    if (cancelled) return;
+    if (typeof document === "undefined" || document.visibilityState === "visible") {
+      void deps.refreshAll();
+    }
+  }, deps.reconcileIntervalMs ?? 30_000);
+
+  return () => {
+    if (cancelled) return;
+    cancelled = true;
+    disconnect();
+    clearInterval(reconcileTimer);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("online", onOnline);
+    }
+    deps.onStopCleanup();
+  };
+}
+
 export interface UseFleetSyncOptions {
   client: HydraClient;
   authenticated: boolean;
@@ -219,6 +378,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
   const refreshQueuedEpochRef = useRef<number | null>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const stopActiveSyncRef = useRef<(() => void) | null>(null);
 
   const refreshAll = useCallback(async () => {
     const epoch = refreshEpochRef.current;
@@ -367,6 +527,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
   }, []);
 
   const reset = useCallback(() => {
+    stopActiveSyncRef.current?.();
     refreshEpochRef.current += 1;
     refreshQueuedEpochRef.current = null;
     if (debounceTimerRef.current !== null) {
@@ -374,6 +535,8 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
       debounceTimerRef.current = null;
     }
     streamAbortRef.current?.abort();
+    machinesRef.current = [];
+    sessionsRef.current = {};
     setMachines([]);
     setSessionsByMachine({});
     setReboundEvent(null);
@@ -381,147 +544,48 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
 
   useEffect(() => {
     if (!authenticated) return;
-    let cancelled = false;
     refreshEpochRef.current += 1;
 
-    void (async () => {
-      try {
-        const cached = await client.loadCachedSnapshot();
-        if (!cancelled && cached) {
-          setMachines((prev) => (prev.length === 0 ? cached.machines : prev));
-          setSessionsByMachine((prev) =>
-            Object.keys(prev).length === 0 ? cached.sessions_by_machine : prev
-          );
-        }
-      } catch {
-        // ignore cache read errors
-      }
-      if (!cancelled) {
-        void refreshAll();
-      }
-    })();
-
-    const triggerFullResync = () => {
-      if (cancelled) return;
-      setSyncGeneration((n) => n + 1);
-      void refreshAll();
-    };
-
-    const disconnect = client.connectWS(
-      (frame) => {
-        if (frame.type !== "event") return;
-        if (frame.action === "session.updated") {
-          if (applySessionUpdatedEvent(frame.machine_id, frame.payload)) {
-            return;
-          }
-        } else if (frame.action === "session.rebound") {
-          const ev = frame.payload as Partial<SessionReboundEvent> | undefined;
-          if (
-            ev &&
-            typeof ev.machine_id === "string" &&
-            typeof ev.agent_type === "string" &&
-            typeof ev.old_session_id === "string" &&
-            ev.summary &&
-            typeof ev.summary.session_id === "string"
-          ) {
-            const oldKey = `${ev.machine_id}:${ev.agent_type}:${ev.old_session_id}`;
-            handleSessionRebound(oldKey, ev.summary);
-            return;
-          }
-        } else if (frame.action === "machine.status") {
-          const cameOnline = applyMachineStatusEvent(frame.machine_id, frame.payload);
-          if (!cameOnline) {
-            return;
-          }
-        } else if (frame.action === EventSessionQueueUpdated) {
-          applySessionQueueUpdatedEvent(frame.machine_id, frame.payload);
-          return;
-        } else if (
-          frame.action === "session.live_update" ||
-          frame.action === "session.interaction_requested" ||
-          frame.action === "session.interaction_resolved" ||
-          frame.action === "system.fleet_update"
-        ) {
-          // Delivered directly to active view/modal subscribers via client.subscribeEvent;
-          // avoid redundant full refreshes on high-frequency progress frames.
-          return;
-        } else if (frame.action === "session.turn_completed") {
-          // session.updated already delivered the state transition; only fallback-refresh
-          // if the session is not yet present locally.
-          const p = frame.payload as { agent_type?: string; session_id?: string } | undefined;
-          const mid = frame.machine_id;
-          if (
-            mid &&
-            p?.agent_type &&
-            p?.session_id &&
-            (sessionsRef.current[mid] ?? []).some(
-              (s) => s.agent_type === p.agent_type && s.session_id === p.session_id
-            )
-          ) {
-            return;
-          }
-        } else {
-          const globalTaskEvent = classifyGlobalTaskEvent(frame.action);
-          if (globalTaskEvent === "ignore") {
-            return;
-          }
-          if (globalTaskEvent === "needs_you_refresh") {
-            const targetMachineId =
-              frame.machine_id ||
-              (frame.payload &&
-              typeof frame.payload === "object" &&
-              typeof (frame.payload as { machine_id?: unknown }).machine_id === "string"
-                ? (frame.payload as { machine_id: string }).machine_id
-                : "");
-            callbacksRef.current.onTaskNeedsYouEvent?.(targetMachineId, frame);
-            return;
-          }
-        }
-        scheduleRefresh();
+    const stopSession = startFleetSyncSession({
+      client,
+      getSessions: () => sessionsRef.current,
+      applyCachedSnapshot: (cached) => {
+        setMachines((prev) => (prev.length === 0 ? cached.machines : prev));
+        setSessionsByMachine((prev) =>
+          Object.keys(prev).length === 0 ? cached.sessions_by_machine : prev
+        );
       },
-      triggerFullResync
-    );
+      refreshAll,
+      scheduleRefresh,
+      incrementSyncGeneration: () => setSyncGeneration((n) => n + 1),
+      applySessionUpdatedEvent,
+      applyMachineStatusEvent,
+      applySessionQueueUpdatedEvent,
+      handleSessionRebound,
+      onTaskNeedsYouEvent: (machineId, frame) => {
+        callbacksRef.current.onTaskNeedsYouEvent?.(machineId, frame);
+      },
+      onStopCleanup: () => {
+        refreshEpochRef.current += 1;
+        if (debounceTimerRef.current !== null) {
+          clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+        callbacksRef.current.onCleanupBeforeResync?.();
+        refreshQueuedEpochRef.current = null;
+        streamAbortRef.current?.abort();
+      },
+    });
 
-    const onVisibilityChange = () => {
-      if (typeof document !== "undefined" && document.visibilityState === "visible") {
-        triggerFullResync();
+    const stopActiveSync = () => {
+      if (stopActiveSyncRef.current === stopActiveSync) {
+        stopActiveSyncRef.current = null;
       }
+      stopSession();
     };
-    const onOnline = () => {
-      triggerFullResync();
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibilityChange);
-    }
-    if (typeof window !== "undefined") {
-      window.addEventListener("online", onOnline);
-    }
+    stopActiveSyncRef.current = stopActiveSync;
 
-    const reconcileTimer = setInterval(() => {
-      if (typeof document === "undefined" || document.visibilityState === "visible") {
-        void refreshAll();
-      }
-    }, 30_000);
-
-    return () => {
-      cancelled = true;
-      refreshEpochRef.current += 1;
-      disconnect();
-      clearInterval(reconcileTimer);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibilityChange);
-      }
-      if (typeof window !== "undefined") {
-        window.removeEventListener("online", onOnline);
-      }
-      if (debounceTimerRef.current !== null) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      callbacksRef.current.onCleanupBeforeResync?.();
-      refreshQueuedEpochRef.current = null;
-      streamAbortRef.current?.abort();
-    };
+    return stopActiveSync;
   }, [
     authenticated,
     client,

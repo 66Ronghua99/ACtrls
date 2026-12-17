@@ -49,6 +49,38 @@ interface NewSessionDefaults {
   agent?: string;
 }
 
+export interface SessionTeardownDeps {
+  resetFleetSync: () => void;
+  resetTaskNotifications: () => void;
+  clearLocalSessionState: () => void;
+  logout: () => Promise<void>;
+  clearCachedSnapshot: () => Promise<void>;
+  lockVault: (clearPersisted: boolean) => Promise<void>;
+}
+
+export async function executeSessionTeardown(
+  deps: SessionTeardownDeps,
+  opts: { callServerLogout: boolean; clearPersistedVault: boolean }
+): Promise<void> {
+  deps.resetFleetSync();
+  deps.resetTaskNotifications();
+  if (opts.callServerLogout) {
+    try {
+      await deps.logout();
+    } catch {
+      // proceed with local lock & logout
+    }
+    await deps.clearCachedSnapshot().catch(() => {});
+    await deps.lockVault(opts.clearPersistedVault).catch(() => {});
+    deps.resetFleetSync();
+    deps.resetTaskNotifications();
+  } else {
+    void deps.clearCachedSnapshot().catch(() => {});
+    void deps.lockVault(opts.clearPersistedVault).catch(() => {});
+  }
+  deps.clearLocalSessionState();
+}
+
 function useIsDesktop(): boolean {
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.matchMedia("(min-width: 1024px)").matches : false
@@ -226,21 +258,19 @@ export function App() {
 
   const teardownSession = useCallback(
     async (opts: { callServerLogout: boolean; clearPersistedVault: boolean }) => {
-      resetFleetSync();
-      taskNotificationsRef.current?.reset();
-      if (opts.callServerLogout) {
-        try {
-          await client.logout();
-        } catch {
-          // proceed with local lock & logout
-        }
-        await client.clearCachedSnapshot().catch(() => {});
-        await vault.lock(opts.clearPersistedVault).catch(() => {});
-      } else {
-        void client.clearCachedSnapshot().catch(() => {});
-        void vault.lock(opts.clearPersistedVault).catch(() => {});
-      }
-      clearLocalSessionState();
+      await executeSessionTeardown(
+        {
+          resetFleetSync,
+          resetTaskNotifications: () => {
+            taskNotificationsRef.current?.reset();
+          },
+          clearLocalSessionState,
+          logout: () => client.logout(),
+          clearCachedSnapshot: () => client.clearCachedSnapshot(),
+          lockVault: (clearPersisted) => vault.lock(clearPersisted),
+        },
+        opts
+      );
     },
     [client, vault, resetFleetSync, clearLocalSessionState]
   );

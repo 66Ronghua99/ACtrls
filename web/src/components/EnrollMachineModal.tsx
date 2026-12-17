@@ -15,8 +15,10 @@ export function EnrollMachineModal({ enroll, onClose }: EnrollMachineModalProps)
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
+  const copySeqRef = useRef(0);
 
   useEffect(() => {
+    copySeqRef.current += 1;
     setCopied(false);
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);
@@ -28,6 +30,7 @@ export function EnrollMachineModal({ enroll, onClose }: EnrollMachineModalProps)
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      copySeqRef.current += 1;
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -36,16 +39,20 @@ export function EnrollMachineModal({ enroll, onClose }: EnrollMachineModalProps)
   }, []);
 
   const handleCopy = () => {
-    void navigator.clipboard
+    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    if (!clipboard?.writeText) return;
+    const seq = ++copySeqRef.current;
+    void clipboard
       .writeText(enroll.command)
       .then(() => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || copySeqRef.current !== seq) return;
         setCopied(true);
         if (copyTimerRef.current !== null) {
           clearTimeout(copyTimerRef.current);
         }
         copyTimerRef.current = setTimeout(() => {
           copyTimerRef.current = null;
+          if (!mountedRef.current || copySeqRef.current !== seq) return;
           setCopied(false);
         }, 1500);
       })
