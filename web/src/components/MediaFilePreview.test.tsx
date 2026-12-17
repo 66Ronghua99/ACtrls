@@ -6,10 +6,13 @@ import {
   PREVIEWABLE_IMAGE_MIMES,
   PREVIEWABLE_PDF_MIME,
   SVG_MIME,
+  buildFileTargetKey,
   classifyFilePreview,
   decodeBase64ToBlob,
+  deriveFileViewerState,
   formatFileSize,
   getFileBasename,
+  resolveScopedFile,
 } from "../utils/mediaPreview.js";
 import {
   MediaFilePreview,
@@ -429,5 +432,135 @@ describe("MediaFilePreview rendering", () => {
     expect(imgErrHtml).toContain('role="alert"');
     expect(imgErrHtml).toContain("Failed to render image preview for corrupt.png");
     expect(imgErrHtml).toContain("Download");
+  });
+});
+
+describe("File viewer stale-file target-key scoping", () => {
+  const machineId = "machine-1";
+  const projectPath = "/workspace/hydra";
+
+  it("synchronously clears stale text/Markdown payloads when switching to an SVG file", () => {
+    const markdownFile = makeFile({
+      path: "README.md",
+      content: "# Project Overview\nNot an SVG",
+      encoding: "utf-8",
+      mime_type: "text/markdown",
+      size: 29,
+    });
+    const loadedFile = {
+      key: buildFileTargetKey(machineId, projectPath, "README.md"),
+      data: markdownFile,
+    };
+
+    const switched = deriveFileViewerState({
+      loadedFile,
+      machineId,
+      projectPath,
+      filePath: "icons/logo.svg",
+      previewMode: true,
+    });
+
+    expect(switched.activeFile).toBeNull();
+    expect(switched.previewKind).toBe("svg");
+    expect(switched.showMediaPreview).toBe(false);
+    expect(switched.isBinaryMedia).toBe(false);
+  });
+
+  it("synchronously clears stale binary image or PDF payloads when switching to another file", () => {
+    const pngFile = makeFile({
+      path: "assets/diagram.png",
+      content: SAMPLE_PNG_BASE64,
+      encoding: "base64",
+      mime_type: "image/png",
+      size: 1024 * 1024,
+    });
+    const loadedPng = {
+      key: buildFileTargetKey(machineId, projectPath, "assets/diagram.png"),
+      data: pngFile,
+    };
+
+    const switchedFromPng = deriveFileViewerState({
+      loadedFile: loadedPng,
+      machineId,
+      projectPath,
+      filePath: "src/main.ts",
+      previewMode: true,
+    });
+
+    expect(switchedFromPng.activeFile).toBeNull();
+    expect(switchedFromPng.previewKind).toBe("text");
+    expect(switchedFromPng.isBinaryMedia).toBe(false);
+    expect(switchedFromPng.isUnsupportedBinary).toBe(false);
+    expect(switchedFromPng.showMediaPreview).toBe(false);
+
+    const pdfFile = makeFile({
+      path: "docs/spec.pdf",
+      content: SAMPLE_PDF_BASE64,
+      encoding: "base64",
+      mime_type: PREVIEWABLE_PDF_MIME,
+      size: 2_000_000,
+    });
+    const loadedPdf = {
+      key: buildFileTargetKey(machineId, projectPath, "docs/spec.pdf"),
+      data: pdfFile,
+    };
+
+    const switchedFromPdf = deriveFileViewerState({
+      loadedFile: loadedPdf,
+      machineId,
+      projectPath,
+      filePath: "assets/other.png",
+      previewMode: true,
+    });
+
+    expect(switchedFromPdf.activeFile).toBeNull();
+    expect(switchedFromPdf.isBinaryMedia).toBe(false);
+    expect(switchedFromPdf.showMediaPreview).toBe(false);
+  });
+
+  it("invalidates scoped file state when machineId, projectPath, or selectedPath changes", () => {
+    const pngFile = makeFile({ path: "assets/logo.png" });
+    const loadedFile = {
+      key: buildFileTargetKey("machine-a", "/repo-a", "assets/logo.png"),
+      data: pngFile,
+    };
+
+    expect(resolveScopedFile(loadedFile, "machine-b", "/repo-a", "assets/logo.png")).toBeNull();
+    expect(resolveScopedFile(loadedFile, "machine-a", "/repo-b", "assets/logo.png")).toBeNull();
+    expect(resolveScopedFile(loadedFile, "machine-a", "/repo-a", "")).toBeNull();
+    expect(resolveScopedFile(loadedFile, "machine-a", "/repo-a", "assets/logo.png")).toBe(pngFile);
+  });
+
+  it("preserves activeFile during same-target manual Reload and suppresses modal controls while loading", () => {
+    const pngFile = makeFile({ path: "assets/diagram.png" });
+    const loadedFile = {
+      key: buildFileTargetKey(machineId, projectPath, "assets/diagram.png"),
+      data: pngFile,
+    };
+
+    // FileViewerContent manual reload keeps displaying the same target smoothly
+    const sameTargetReload = deriveFileViewerState({
+      loadedFile,
+      machineId,
+      projectPath,
+      filePath: "assets/diagram.png",
+      previewMode: true,
+    });
+    expect(sameTargetReload.activeFile).toBe(pngFile);
+    expect(sameTargetReload.isBinaryMedia).toBe(true);
+    expect(sameTargetReload.showMediaPreview).toBe(true);
+
+    // FileViewerModal suppresses header controls and preview whenever loadingFile is true
+    const modalLoading = deriveFileViewerState({
+      loadedFile,
+      machineId,
+      projectPath,
+      filePath: "assets/diagram.png",
+      previewMode: true,
+      suppressWhileLoading: true,
+    });
+    expect(modalLoading.activeFile).toBeNull();
+    expect(modalLoading.isBinaryMedia).toBe(false);
+    expect(modalLoading.showMediaPreview).toBe(false);
   });
 });

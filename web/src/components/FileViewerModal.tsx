@@ -7,7 +7,12 @@ import type {
 } from "@hydra/protocol";
 import { MarkdownContent } from "./MarkdownContent.js";
 import { MediaFilePreview } from "./MediaFilePreview.js";
-import { classifyFilePreview, formatFileSize } from "../utils/mediaPreview.js";
+import {
+  buildFileTargetKey,
+  deriveFileViewerState,
+  formatFileSize,
+  type ScopedFileContent,
+} from "../utils/mediaPreview.js";
 
 interface Props {
   client: HydraClient;
@@ -44,9 +49,9 @@ export function FileViewerModal({
     start: highlightStart,
     end: highlightEnd,
   });
-  const [file, setFile] = useState<FileContentResponse | null>(null);
+  const [loadedFile, setLoadedFile] = useState<ScopedFileContent | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
-  const [fileErr, setFileErr] = useState("");
+  const [loadedErr, setLoadedErr] = useState<{ key: string; message: string } | null>(null);
   const [previewMode, setPreviewMode] = useState(highlightStart === undefined);
   const lineRef = useRef<HTMLDivElement | null>(null);
   const fileReqSeqRef = useRef(0);
@@ -78,11 +83,12 @@ export function FileViewerModal({
   const openFile = useCallback(
     async (relPath: string, nextHighlight?: HighlightRange) => {
       const reqId = ++fileReqSeqRef.current;
+      const reqKey = buildFileTargetKey(machineId, projectPath, relPath);
       const range = nextHighlight ?? {};
       setSelectedPath(relPath);
       setActiveHighlight(range);
       setPreviewMode(range.start === undefined);
-      setFileErr("");
+      setLoadedErr(null);
       setLoadingFile(true);
       setDrawerOpen(false);
       try {
@@ -92,15 +98,18 @@ export function FileViewerModal({
         });
         if (reqId !== fileReqSeqRef.current) return;
         if (resp.error) {
-          setFile(null);
-          setFileErr(`${resp.error.code}: ${resp.error.message}`);
+          setLoadedFile(null);
+          setLoadedErr({ key: reqKey, message: `${resp.error.code}: ${resp.error.message}` });
         } else if (resp.payload) {
-          setFile(resp.payload);
+          setLoadedFile({ key: reqKey, data: resp.payload });
         }
       } catch (err) {
         if (reqId !== fileReqSeqRef.current) return;
-        setFile(null);
-        setFileErr(err instanceof Error ? err.message : "Failed to read file");
+        setLoadedFile(null);
+        setLoadedErr({
+          key: reqKey,
+          message: err instanceof Error ? err.message : "Failed to read file",
+        });
       } finally {
         if (reqId === fileReqSeqRef.current) {
           setLoadingFile(false);
@@ -119,16 +128,35 @@ export function FileViewerModal({
     } else {
       setSelectedPath("");
       setActiveHighlight({});
-      setFile(null);
+      setLoadedFile(null);
+      setLoadedErr(null);
       setDrawerOpen(true);
     }
   }, [machineId, projectPath, initialPath, highlightStart, highlightEnd, loadDir, openFile]);
+
+  const {
+    targetKey,
+    activeFile,
+    previewKind,
+    isBinaryMedia,
+    isUnsupportedBinary,
+    isPreviewableText,
+    showMediaPreview,
+  } = deriveFileViewerState({
+    loadedFile,
+    machineId,
+    projectPath,
+    filePath: selectedPath,
+    previewMode,
+    suppressWhileLoading: loadingFile,
+  });
+  const activeFileErr = loadedErr?.key === targetKey ? loadedErr.message : "";
 
   useEffect(() => {
     if (lineRef.current) {
       lineRef.current.scrollIntoView({ block: "center" });
     }
-  }, [file, activeHighlight.start, previewMode]);
+  }, [activeFile, activeHighlight.start, previewMode]);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -179,14 +207,8 @@ export function FileViewerModal({
     ));
   };
 
-  const previewKind = classifyFilePreview(file, selectedPath);
-  const isBinaryMedia = previewKind === "image" || previewKind === "pdf";
-  const isUnsupportedBinary = previewKind === "unsupported_binary";
-  const isPreviewableText = previewKind === "markdown" || previewKind === "svg";
-  const showMediaPreview =
-    !loadingFile && file !== null && (isBinaryMedia || (previewKind === "svg" && previewMode));
   const lines =
-    file && !isBinaryMedia && !isUnsupportedBinary ? file.content.split("\n") : [];
+    activeFile && !isBinaryMedia && !isUnsupportedBinary ? activeFile.content.split("\n") : [];
 
   return (
     <div
@@ -207,14 +229,14 @@ export function FileViewerModal({
           <span className="truncate font-mono text-xs text-fg" title={selectedPath || projectPath}>
             {selectedPath || projectPath}
           </span>
-          {file && (isBinaryMedia || isUnsupportedBinary) && (
+          {!loadingFile && activeFile && (isBinaryMedia || isUnsupportedBinary) && (
             <span className="hidden sm:inline text-[11px] text-fg-muted tabular-nums shrink-0">
-              {file.mime_type || "application/octet-stream"} · {formatFileSize(file.size)} · Read-only
+              {activeFile.mime_type || "application/octet-stream"} · {formatFileSize(activeFile.size)} · Read-only
             </span>
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          {isPreviewableText && file && (
+          {!loadingFile && isPreviewableText && activeFile && (
             <button
               type="button"
               onClick={() => setPreviewMode((p) => !p)}
@@ -281,25 +303,25 @@ export function FileViewerModal({
             showMediaPreview ? "flex flex-col overflow-hidden" : "overflow-auto p-3 md:p-5"
           }`}
         >
-          {fileErr && (
+          {activeFileErr && (
             <div
               role="alert"
               className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning"
             >
-              {fileErr}
+              {activeFileErr}
             </div>
           )}
           {loadingFile && (
             <p className="text-xs text-fg-muted">Loading {selectedPath}...</p>
           )}
-          {!loadingFile && !file && !fileErr && (
+          {!loadingFile && !activeFile && !activeFileErr && (
             <p className="text-xs text-fg-muted">
               Select a file from the project tree to inspect (read-only).
             </p>
           )}
-          {!loadingFile && file && (
+          {!loadingFile && activeFile && (
             <>
-              {file.truncated && (
+              {activeFile.truncated && (
                 <div
                   className={`${
                     showMediaPreview ? "mx-3 mt-3 shrink-0" : "mb-3"
@@ -313,14 +335,14 @@ export function FileViewerModal({
                   role="alert"
                   className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning"
                 >
-                  Unsupported binary file ({file.mime_type || "unknown MIME type"},{" "}
-                  {formatFileSize(file.size)}). Preview is disabled for safety.
+                  Unsupported binary file ({activeFile.mime_type || "unknown MIME type"},{" "}
+                  {formatFileSize(activeFile.size)}). Preview is disabled for safety.
                 </div>
               ) : showMediaPreview ? (
                 <div className="flex-1 min-h-0 flex flex-col">
                   <MediaFilePreview
-                    key={`${selectedPath}:${previewKind}`}
-                    file={file}
+                    key={`${targetKey}:${previewKind}`}
+                    file={activeFile}
                     filePath={selectedPath}
                     kind={previewKind === "svg" ? "svg" : previewKind === "pdf" ? "pdf" : "image"}
                   />
@@ -328,7 +350,7 @@ export function FileViewerModal({
               ) : previewKind === "markdown" && previewMode ? (
                 <div className="max-w-3xl">
                   <MarkdownContent
-                    markdown={file.content}
+                    markdown={activeFile.content}
                     projectPath={projectPath}
                     onOpenFileLink={handlePreviewFileLink}
                   />

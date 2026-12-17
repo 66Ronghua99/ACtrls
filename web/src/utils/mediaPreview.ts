@@ -23,6 +23,81 @@ export type FilePreviewKind =
 
 export type MediaPreviewKind = "image" | "svg" | "pdf";
 
+export interface ScopedFileContent {
+  key: string;
+  data: FileContentResponse;
+}
+
+export interface FileViewerState {
+  targetKey: string;
+  activeFile: FileContentResponse | null;
+  previewKind: FilePreviewKind;
+  isBinaryMedia: boolean;
+  isUnsupportedBinary: boolean;
+  isPreviewableText: boolean;
+  showMediaPreview: boolean;
+}
+
+export function buildFileTargetKey(
+  machineId: string,
+  projectPath: string,
+  filePath: string
+): string {
+  return `${machineId}\0${projectPath}\0${filePath}`;
+}
+
+export function resolveScopedFile(
+  loaded: ScopedFileContent | null,
+  machineId: string,
+  projectPath: string,
+  filePath: string
+): FileContentResponse | null {
+  if (!loaded || !filePath) {
+    return null;
+  }
+  return loaded.key === buildFileTargetKey(machineId, projectPath, filePath)
+    ? loaded.data
+    : null;
+}
+
+export function deriveFileViewerState(params: {
+  loadedFile: ScopedFileContent | null;
+  machineId: string;
+  projectPath: string;
+  filePath: string;
+  previewMode: boolean;
+  suppressWhileLoading?: boolean;
+}): FileViewerState {
+  const {
+    loadedFile,
+    machineId,
+    projectPath,
+    filePath,
+    previewMode,
+    suppressWhileLoading = false,
+  } = params;
+  const targetKey = buildFileTargetKey(machineId, projectPath, filePath);
+  const activeFile = suppressWhileLoading
+    ? null
+    : resolveScopedFile(loadedFile, machineId, projectPath, filePath);
+  const previewKind = classifyFilePreview(activeFile, filePath);
+  const isBinaryMedia = previewKind === "image" || previewKind === "pdf";
+  const isUnsupportedBinary = previewKind === "unsupported_binary";
+  const isPreviewableText = previewKind === "markdown" || previewKind === "svg";
+  const showMediaPreview =
+    activeFile !== null && (isBinaryMedia || (previewKind === "svg" && previewMode));
+
+  return {
+    targetKey,
+    activeFile,
+    previewKind,
+    isBinaryMedia,
+    isUnsupportedBinary,
+    isPreviewableText,
+    showMediaPreview,
+  };
+}
+
 export function classifyFilePreview(
   file: FileContentResponse | null,
   filePath: string
