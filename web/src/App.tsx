@@ -1,18 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut } from "lucide-react";
 import {
-  ActionListTaskGroups,
-  EventSessionQueueUpdated,
   HydraClient,
   VaultKeyManager,
-  type ListTaskGroupsResponse,
-  type ListTasksResponse,
-  type MachineInfo,
   type MachineSkillsStatusResponse,
-  type SessionQueueUpdatedEvent,
-  type SessionReboundEvent,
   type SessionSummary,
-  type WireFrame,
 } from "@hydra/protocol";
 import { LoginView } from "./components/LoginView.js";
 import { VaultUnlockModal } from "./components/VaultUnlockModal.js";
@@ -21,16 +13,13 @@ import { SettingsModal, type SettingsSection } from "./components/SettingsModal.
 import { DesktopWorkbench } from "./components/DesktopWorkbench.js";
 import { GlobalMachineSelector } from "./components/GlobalMachineSelector.js";
 import { TaskApprovalToast, type TaskApprovalToastItem } from "./components/TaskApprovalToast.js";
+import { EnrollMachineModal, type EnrollModalState } from "./components/EnrollMachineModal.js";
+import { useFleetSync } from "./hooks/useFleetSync.js";
 import {
-  APPROVAL_TOAST_TTL_MS,
-  classifyGlobalTaskEvent,
-  computeNeedsYouCount,
-  enqueueTaskApprovalToast,
-  extractTaskApprovalToast,
-  shouldSuppressTaskApprovalToast,
-} from "./components/tasks/tasksUtils.js";
+  useTaskNotifications,
+  type UseTaskNotificationsResult,
+} from "./hooks/useTaskNotifications.js";
 import { hasFleetUpdateAvailable } from "./utils/systemUpdates.js";
-import { patchSessionsQueueCount } from "./utils/promptQueue.js";
 import { InboxView } from "./views/InboxView.js";
 import { WorkspaceView } from "./views/WorkspaceView.js";
 import { ProjectDetailView } from "./views/ProjectDetailView.js";
@@ -54,16 +43,42 @@ import {
   type WorkspaceNavState,
 } from "./views/workspaceState.js";
 
-interface EnrollModalState {
-  command: string;
-  fingerprint: string;
-  expiresAt: number;
-}
-
 interface NewSessionDefaults {
   machineId?: string;
   projectPath?: string;
   agent?: string;
+}
+
+export interface SessionTeardownDeps {
+  resetFleetSync: () => void;
+  resetTaskNotifications: () => void;
+  clearLocalSessionState: () => void;
+  logout: () => Promise<void>;
+  clearCachedSnapshot: () => Promise<void>;
+  lockVault: (clearPersisted: boolean) => Promise<void>;
+}
+
+export async function executeSessionTeardown(
+  deps: SessionTeardownDeps,
+  opts: { callServerLogout: boolean; clearPersistedVault: boolean }
+): Promise<void> {
+  deps.resetFleetSync();
+  deps.resetTaskNotifications();
+  if (opts.callServerLogout) {
+    try {
+      await deps.logout();
+    } catch {
+      // proceed with local lock & logout
+    }
+    await deps.clearCachedSnapshot().catch(() => {});
+    await deps.lockVault(opts.clearPersistedVault).catch(() => {});
+    deps.resetFleetSync();
+    deps.resetTaskNotifications();
+  } else {
+    void deps.clearCachedSnapshot().catch(() => {});
+    void deps.lockVault(opts.clearPersistedVault).catch(() => {});
+  }
+  deps.clearLocalSessionState();
 }
 
 function useIsDesktop(): boolean {
@@ -83,20 +98,6 @@ function useIsDesktop(): boolean {
   return isDesktop;
 }
 
-function isFullSessionSummary(v: unknown): v is SessionSummary {
-  if (!v || typeof v !== "object") return false;
-  const o = v as Record<string, unknown>;
-  return (
-    typeof o.session_id === "string" &&
-    o.session_id.length > 0 &&
-    typeof o.agent_type === "string" &&
-    o.agent_type.length > 0 &&
-    typeof o.project_id === "string" &&
-    typeof o.status === "string" &&
-    typeof o.last_content_seq === "number"
-  );
-}
-
 export function App() {
   const client = useMemo(() => new HydraClient(), []);
   const vault = useMemo(() => new VaultKeyManager(), []);
@@ -114,35 +115,17 @@ export function App() {
     Record<string, boolean>
   >({});
   const [enrollModal, setEnrollModal] = useState<EnrollModalState | null>(null);
-  const [copiedEnroll, setCopiedEnroll] = useState(false);
   const [newSessionDefaults, setNewSessionDefaults] = useState<NewSessionDefaults | null>(null);
   const [createdSessionForDesktop, setCreatedSessionForDesktop] = useState<SessionSummary | null>(
     null
   );
-  const [reboundEvent, setReboundEvent] = useState<{
-    oldKey: string;
-    next: SessionSummary;
-    seq: number;
-  } | null>(null);
-  const reboundSeqRef = useRef(0);
 
   const [nav, setNav] = useState<WorkspaceNavState>(() =>
     typeof window !== "undefined" ? parseNavFromHash(window.location.hash) : initialNavState()
   );
-  const [machines, setMachines] = useState<MachineInfo[]>([]);
-  const [sessionsByMachine, setSessionsByMachine] = useState<Record<string, SessionSummary[]>>({});
   const [fallbackActiveSession, setFallbackActiveSession] = useState<SessionSummary | null>(null);
   const [bannerErr, setBannerErr] = useState("");
-  const [syncGeneration, setSyncGeneration] = useState(0);
-  const [tasksNeedsYouByMachine, setTasksNeedsYouByMachine] = useState<Record<string, number>>({});
-  const [approvalToasts, setApprovalToasts] = useState<TaskApprovalToastItem[]>([]);
   const [externalOpenTasksSeq, setExternalOpenTasksSeq] = useState(0);
-
-  const sessionsRef = useRef<Record<string, SessionSummary[]>>({});
-  sessionsRef.current = sessionsByMachine;
-
-  const machinesRef = useRef<MachineInfo[]>([]);
-  machinesRef.current = machines;
 
   const isDesktopRef = useRef(isDesktop);
   isDesktopRef.current = isDesktop;
@@ -152,15 +135,7 @@ export function App() {
 
   const activeMachineIdRef = useRef<string | null>(null);
   const syncedActiveSessionRef = useRef<SessionSummary | null>(null);
-  const desktopTasksVisibleRef = useRef(false);
-
-  const machinesWithStreamNeedsYouRef = useRef<Set<string>>(new Set());
-  const needsYouReqSeqRef = useRef<Record<string, number>>({});
-  const needsYouTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-
-  const toastQueueRef = useRef<TaskApprovalToastItem[]>([]);
-  const seenToastIdsRef = useRef<Set<string>>(new Set());
-  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const taskNotificationsRef = useRef<UseTaskNotificationsResult | null>(null);
 
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef<Record<string, number>>({});
@@ -168,172 +143,60 @@ export function App() {
   const fromHistoryEventRef = useRef<boolean>(false);
   const prevStructuralKeyRef = useRef<string>("");
 
-  const refreshEpochRef = useRef(0);
-  const refreshInFlightRef = useRef(false);
-  const refreshQueuedEpochRef = useRef<number | null>(null);
-  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const streamAbortRef = useRef<AbortController | null>(null);
-
-  const clearNeedsYouTimers = useCallback(() => {
-    for (const timer of needsYouTimersRef.current.values()) {
-      clearTimeout(timer);
-    }
-    needsYouTimersRef.current.clear();
-  }, []);
-
-  const clearToastTimers = useCallback(() => {
-    for (const timer of toastTimersRef.current.values()) {
-      clearTimeout(timer);
-    }
-    toastTimersRef.current.clear();
-  }, []);
-
-  const resetTaskNotificationsState = useCallback(() => {
-    clearNeedsYouTimers();
-    clearToastTimers();
-    machinesWithStreamNeedsYouRef.current.clear();
-    needsYouReqSeqRef.current = {};
-    seenToastIdsRef.current.clear();
-    toastQueueRef.current = [];
-    desktopTasksVisibleRef.current = false;
-    setTasksNeedsYouByMachine({});
-    setApprovalToasts([]);
-  }, [clearNeedsYouTimers, clearToastTimers]);
-
-  useEffect(() => {
-    return () => {
-      clearNeedsYouTimers();
-      clearToastTimers();
-    };
-  }, [clearNeedsYouTimers, clearToastTimers]);
-
-  const refreshMachineNeedsYou = useCallback(
-    async (machineId: string) => {
-      if (!machineId) return;
-      const epoch = refreshEpochRef.current;
-      const seq = (needsYouReqSeqRef.current[machineId] ?? 0) + 1;
-      needsYouReqSeqRef.current[machineId] = seq;
-      try {
-        const [tResp, tgResp] = await Promise.all([
-          client.rpc<ListTasksResponse>(machineId, "list_tasks", {
-            scope: "all",
-            status: "needs_you",
-            limit: 1,
-          }),
-          client.rpc<ListTaskGroupsResponse>(machineId, ActionListTaskGroups, {
-            scope: "all",
-            status: "pending_approval",
-          }),
-        ]);
-        if (epoch !== refreshEpochRef.current || seq !== needsYouReqSeqRef.current[machineId]) {
-          return;
-        }
-        if (tResp.error || !tResp.payload) return;
-        if (
-          tgResp.error &&
-          tgResp.error.code !== "ERR_BAD_REQUEST" &&
-          tgResp.error.code !== "ERR_NOT_FOUND"
-        ) {
-          return;
-        }
-        const count = computeNeedsYouCount(
-          tResp.payload.open_asks ?? [],
-          tgResp.payload?.groups ?? []
-        );
-        setTasksNeedsYouByMachine((prev) =>
-          prev[machineId] === count ? prev : { ...prev, [machineId]: count }
-        );
-      } catch {
-        // Fail silently on transient offline/RPC errors
-      }
+  const fleetSync = useFleetSync({
+    client,
+    authenticated: Boolean(authMeta),
+    onMachinesPruned: (validIds) => {
+      taskNotificationsRef.current?.pruneRemovedMachines(validIds);
     },
-    [client]
-  );
-
-  const scheduleMachineNeedsYouRefresh = useCallback(
-    (machineId: string) => {
-      if (!machineId) return;
-      const existing = needsYouTimersRef.current.get(machineId);
-      if (existing !== undefined) {
-        clearTimeout(existing);
-      }
-      const timer = setTimeout(() => {
-        needsYouTimersRef.current.delete(machineId);
-        void refreshMachineNeedsYou(machineId);
-      }, 250);
-      needsYouTimersRef.current.set(machineId, timer);
+    onStreamMachineCaps: (machineId, caps) => {
+      taskNotificationsRef.current?.syncStreamNeedsYou(machineId, caps?.tasks_needs_you);
     },
-    [refreshMachineNeedsYou]
-  );
-
-  const handleTasksNeedsYouCountChange = useCallback((machineId: string, count: number) => {
-    if (!machineId) return;
-    needsYouReqSeqRef.current[machineId] = (needsYouReqSeqRef.current[machineId] ?? 0) + 1;
-    setTasksNeedsYouByMachine((prev) =>
-      prev[machineId] === count ? prev : { ...prev, [machineId]: count }
-    );
-  }, []);
-
-  const dismissApprovalToast = useCallback((id: string) => {
-    const timer = toastTimersRef.current.get(id);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      toastTimersRef.current.delete(id);
-    }
-    const updated = toastQueueRef.current.filter((item) => item.id !== id);
-    toastQueueRef.current = updated;
-    setApprovalToasts(updated);
-  }, []);
-
-  const handleLiveTaskNotification = useCallback((frame: WireFrame) => {
-    const toast = extractTaskApprovalToast(
-      frame,
-      (mid) => machinesRef.current.find((m) => m.machine_id === mid)?.name
-    );
-    if (!toast) return;
-    if (
-      shouldSuppressTaskApprovalToast({
-        eventMachineId: toast.machineId,
-        activeMachineId: activeMachineIdRef.current,
-        isDesktop: isDesktopRef.current,
-        desktopTasksVisible: desktopTasksVisibleRef.current,
-        mobileNavSection: navSectionRef.current,
-        hasMobileActiveSession: Boolean(syncedActiveSessionRef.current),
-      })
-    ) {
-      return;
-    }
-
-    const { accepted, next, evictedIds } = enqueueTaskApprovalToast(
-      toastQueueRef.current,
-      seenToastIdsRef.current,
-      toast
-    );
-    if (!accepted) return;
-
-    for (const evictedId of evictedIds) {
-      const evictedTimer = toastTimersRef.current.get(evictedId);
-      if (evictedTimer !== undefined) {
-        clearTimeout(evictedTimer);
-        toastTimersRef.current.delete(evictedId);
+    onTaskNeedsYouEvent: (machineId, frame) => {
+      if (machineId) {
+        taskNotificationsRef.current?.scheduleMachineNeedsYouRefresh(machineId);
       }
-    }
+      taskNotificationsRef.current?.handleLiveTaskNotification(frame);
+    },
+    onQueueCountUpdated: ({ machineId, agentType, sessionId, queuedPromptCount }) => {
+      setFallbackActiveSession((prev) =>
+        prev &&
+        prev.machine_id === machineId &&
+        prev.agent_type === agentType &&
+        prev.session_id === sessionId &&
+        (prev.queued_prompt_count ?? 0) !== queuedPromptCount
+          ? { ...prev, queued_prompt_count: queuedPromptCount }
+          : prev
+      );
+    },
+    onSessionReboundApplied: (oldSessionKey, newSessionKey, nextSummary) => {
+      setFallbackActiveSession((prev) =>
+        prev && sessionCompositeKey(prev) === oldSessionKey ? nextSummary : prev
+      );
+      setNav((prev) =>
+        prev.activeSessionKey === oldSessionKey ? { ...prev, activeSessionKey: newSessionKey } : prev
+      );
+    },
+    onRefreshError: (message) => {
+      setBannerErr(message);
+    },
+    onCleanupBeforeResync: () => {
+      taskNotificationsRef.current?.clearNeedsYouTimers();
+    },
+  });
 
-    toastQueueRef.current = next;
-    setApprovalToasts(next);
-
-    const timer = setTimeout(() => {
-      toastTimersRef.current.delete(toast.id);
-      const remaining = toastQueueRef.current.filter((item) => item.id !== toast.id);
-      toastQueueRef.current = remaining;
-      setApprovalToasts(remaining);
-    }, APPROVAL_TOAST_TTL_MS);
-    toastTimersRef.current.set(toast.id, timer);
-  }, []);
-
-  const handleDesktopTasksVisibleChange = useCallback((visible: boolean) => {
-    desktopTasksVisibleRef.current = visible;
-  }, []);
+  const {
+    machines,
+    machinesRef,
+    sessionsByMachine,
+    setSessionsByMachine,
+    syncGeneration,
+    reboundEvent,
+    refreshAll,
+    handleSessionChanged,
+    handleSessionRebound,
+    reset: resetFleetSync,
+  } = fleetSync;
 
   // Sync mobile navigation state to URL hash using pushState for structural view transitions
   // (so Android hardware Back steps cleanly out of chat -> project -> workspace).
@@ -379,310 +242,7 @@ export function App() {
     };
   }, [isDesktop]);
 
-  const refreshAll = useCallback(async () => {
-    const epoch = refreshEpochRef.current;
-    if (refreshInFlightRef.current) {
-      refreshQueuedEpochRef.current = epoch;
-      return;
-    }
-    refreshInFlightRef.current = true;
-    const abortCtrl = new AbortController();
-    streamAbortRef.current = abortCtrl;
-
-    try {
-      const ms = await client.listMachines(abortCtrl.signal);
-      if (abortCtrl.signal.aborted || epoch !== refreshEpochRef.current) return;
-
-      // Preserve runtime capabilities (mode, tmux_available)
-      // from previous machine chunks while streaming fresh summaries so toggles never flicker off.
-      const prevByID = new Map(machinesRef.current.map((m) => [m.machine_id, m]));
-      let latestMachines = ms.map((m) => {
-        const prev = prevByID.get(m.machine_id);
-        if (!prev || !m.online) return m;
-        return {
-          ...m,
-          mode: m.mode ?? prev.mode,
-          tmux_available: m.tmux_available ?? prev.tmux_available,
-        };
-      });
-      const nextSessions: Record<string, SessionSummary[]> = { ...sessionsRef.current };
-      const validIds = new Set(ms.map((m) => m.machine_id));
-      for (const id of Object.keys(nextSessions)) {
-        if (!validIds.has(id)) {
-          delete nextSessions[id];
-        }
-      }
-      for (const id of Array.from(machinesWithStreamNeedsYouRef.current)) {
-        if (!validIds.has(id)) {
-          machinesWithStreamNeedsYouRef.current.delete(id);
-        }
-      }
-      for (const id of Object.keys(needsYouReqSeqRef.current)) {
-        if (!validIds.has(id)) {
-          delete needsYouReqSeqRef.current[id];
-        }
-      }
-      for (const [id, timer] of Array.from(needsYouTimersRef.current.entries())) {
-        if (!validIds.has(id)) {
-          clearTimeout(timer);
-          needsYouTimersRef.current.delete(id);
-        }
-      }
-      if (toastQueueRef.current.some((t) => !validIds.has(t.machineId))) {
-        const remainingToasts: TaskApprovalToastItem[] = [];
-        for (const t of toastQueueRef.current) {
-          if (validIds.has(t.machineId)) {
-            remainingToasts.push(t);
-          } else {
-            const timer = toastTimersRef.current.get(t.id);
-            if (timer !== undefined) {
-              clearTimeout(timer);
-              toastTimersRef.current.delete(t.id);
-            }
-          }
-        }
-        toastQueueRef.current = remainingToasts;
-        setApprovalToasts(remainingToasts);
-      }
-      setTasksNeedsYouByMachine((prev) => {
-        let changed = false;
-        const next: Record<string, number> = {};
-        for (const [id, count] of Object.entries(prev)) {
-          if (validIds.has(id)) {
-            next[id] = count;
-          } else {
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-
-      setMachines(latestMachines);
-      setSessionsByMachine(nextSessions);
-
-      await client.streamSessions((machineId, mode, list, caps) => {
-        if (abortCtrl.signal.aborted || epoch !== refreshEpochRef.current) return;
-        const normalizedMode = mode === "readonly" ? "readonly" : "control";
-        latestMachines = latestMachines.map((m) =>
-          m.machine_id === machineId
-            ? {
-                ...m,
-                mode: normalizedMode,
-                tmux_available: caps?.tmux_available,
-              }
-            : m
-        );
-        nextSessions[machineId] = list;
-        setMachines(latestMachines);
-        setSessionsByMachine({ ...nextSessions });
-        if (typeof caps?.tasks_needs_you === "number") {
-          const count = Math.max(0, Math.floor(caps.tasks_needs_you));
-          machinesWithStreamNeedsYouRef.current.add(machineId);
-          needsYouReqSeqRef.current[machineId] = (needsYouReqSeqRef.current[machineId] ?? 0) + 1;
-          setTasksNeedsYouByMachine((prev) =>
-            prev[machineId] === count ? prev : { ...prev, [machineId]: count }
-          );
-        } else {
-          machinesWithStreamNeedsYouRef.current.delete(machineId);
-        }
-      }, abortCtrl.signal);
-
-      if (!abortCtrl.signal.aborted && epoch === refreshEpochRef.current) {
-        await client
-          .saveCachedSnapshot({
-            updated_at: Date.now(),
-            machines: latestMachines,
-            sessions_by_machine: nextSessions,
-          })
-          .catch(() => {
-            // IndexedDB unavailable or blocked
-          });
-      }
-    } catch (e) {
-      if (!abortCtrl.signal.aborted && epoch === refreshEpochRef.current) {
-        setBannerErr(e instanceof Error ? e.message : "Failed to refresh machines");
-      }
-    } finally {
-      if (streamAbortRef.current === abortCtrl) {
-        streamAbortRef.current = null;
-      }
-      refreshInFlightRef.current = false;
-      const queuedEpoch = refreshQueuedEpochRef.current;
-      if (queuedEpoch !== null) {
-        refreshQueuedEpochRef.current = null;
-        if (queuedEpoch === refreshEpochRef.current) {
-          void refreshAll();
-        }
-      }
-    }
-  }, [client]);
-
-  const scheduleRefresh = useCallback(() => {
-    if (debounceTimerRef.current !== null) {
-      return;
-    }
-    debounceTimerRef.current = setTimeout(() => {
-      debounceTimerRef.current = null;
-      void refreshAll();
-    }, 250);
-  }, [refreshAll]);
-
-  const applySessionUpdatedEvent = useCallback(
-    (frameMachineId: string | undefined, payload: unknown): boolean => {
-      if (isFullSessionSummary(payload)) {
-        const targetMachineId = payload.machine_id || frameMachineId;
-        if (!targetMachineId) return false;
-        const normalized: SessionSummary = { ...payload, machine_id: targetMachineId };
-        setSessionsByMachine((prev) => {
-          const list = prev[targetMachineId] ?? [];
-          const idx = list.findIndex(
-            (item) =>
-              item.agent_type === normalized.agent_type &&
-              item.session_id === normalized.session_id
-          );
-          const nextList =
-            idx >= 0
-              ? list.map((item, i) => (i === idx ? normalized : item))
-              : [normalized, ...list];
-          return { ...prev, [targetMachineId]: nextList };
-        });
-        return true;
-      }
-      if (payload && typeof payload === "object" && frameMachineId) {
-        const patch = payload as {
-          agent_type?: unknown;
-          session_id?: unknown;
-          pinned?: unknown;
-        };
-        if (
-          typeof patch.agent_type === "string" &&
-          typeof patch.session_id === "string" &&
-          typeof patch.pinned === "boolean"
-        ) {
-          const currentList = sessionsRef.current[frameMachineId];
-          const exists = Boolean(
-            currentList?.some(
-              (item) =>
-                item.agent_type === patch.agent_type &&
-                item.session_id === patch.session_id
-            )
-          );
-          if (!exists) return false;
-          setSessionsByMachine((prev) => {
-            const list = prev[frameMachineId];
-            if (!list) return prev;
-            return {
-              ...prev,
-              [frameMachineId]: list.map((item) =>
-                item.agent_type === patch.agent_type &&
-                item.session_id === patch.session_id
-                  ? { ...item, pinned: patch.pinned as boolean }
-                  : item
-              ),
-            };
-          });
-          return true;
-        }
-      }
-      return false;
-    },
-    []
-  );
-
-  const applyMachineStatusEvent = useCallback(
-    (frameMachineId: string | undefined, payload: unknown): boolean => {
-      if (!payload || typeof payload !== "object") return false;
-      const p = payload as { machine_id?: unknown; online?: unknown; mode?: unknown };
-      const targetId =
-        typeof p.machine_id === "string" && p.machine_id ? p.machine_id : frameMachineId;
-      if (!targetId) return false;
-      const hasOnline = typeof p.online === "boolean";
-      const hasMode = p.mode === "control" || p.mode === "readonly";
-      if (!hasOnline && !hasMode) return false;
-      setMachines((prev) =>
-        prev.map((m) =>
-          m.machine_id === targetId
-            ? {
-                ...m,
-                ...(hasOnline ? { online: p.online as boolean } : {}),
-                ...(hasMode ? { mode: p.mode as "control" | "readonly" } : {}),
-              }
-            : m
-        )
-      );
-      return hasOnline && p.online === true;
-    },
-    []
-  );
-
-  const applySessionQueueUpdatedEvent = useCallback(
-    (frameMachineId: string | undefined, payload: unknown) => {
-      if (!payload || typeof payload !== "object") return;
-      const ev = payload as Partial<SessionQueueUpdatedEvent>;
-      const targetMachineId =
-        typeof ev.machine_id === "string" && ev.machine_id ? ev.machine_id : frameMachineId;
-      if (
-        !targetMachineId ||
-        typeof ev.agent_type !== "string" ||
-        !ev.agent_type ||
-        typeof ev.session_id !== "string" ||
-        !ev.session_id
-      ) {
-        return;
-      }
-      const nextCount = Array.isArray(ev.queued_prompts) ? ev.queued_prompts.length : 0;
-      setSessionsByMachine((prev) => patchSessionsQueueCount(prev, frameMachineId, payload));
-      setFallbackActiveSession((prev) =>
-        prev &&
-        prev.machine_id === targetMachineId &&
-        prev.agent_type === ev.agent_type &&
-        prev.session_id === ev.session_id &&
-        (prev.queued_prompt_count ?? 0) !== nextCount
-          ? { ...prev, queued_prompt_count: nextCount }
-          : prev
-      );
-    },
-    []
-  );
-
-  const handleSessionChanged = useCallback(() => {
-    void refreshAll();
-  }, [refreshAll]);
-
-  const handleSessionRebound = useCallback((oldSessionKey: string, nextSummary: SessionSummary) => {
-    const newKey = sessionCompositeKey(nextSummary);
-    const machineId = nextSummary.machine_id;
-    setSessionsByMachine((prev) => {
-      const existing = prev[machineId] ?? [];
-      const filtered = existing.filter(
-        (s) => sessionCompositeKey(s) !== oldSessionKey && sessionCompositeKey(s) !== newKey
-      );
-      return {
-        ...prev,
-        [machineId]: [nextSummary, ...filtered],
-      };
-    });
-    setFallbackActiveSession((prev) =>
-      prev && sessionCompositeKey(prev) === oldSessionKey ? nextSummary : prev
-    );
-    setNav((prev) =>
-      prev.activeSessionKey === oldSessionKey ? { ...prev, activeSessionKey: newKey } : prev
-    );
-    reboundSeqRef.current += 1;
-    setReboundEvent({ oldKey: oldSessionKey, next: nextSummary, seq: reboundSeqRef.current });
-  }, []);
-
-  const handleUnauthorized = useCallback(() => {
-    refreshEpochRef.current += 1;
-    refreshQueuedEpochRef.current = null;
-    if (debounceTimerRef.current !== null) {
-      clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
-    }
-    streamAbortRef.current?.abort();
-    resetTaskNotificationsState();
-    void client.clearCachedSnapshot().catch(() => {});
-    void vault.lock(false).catch(() => {});
+  const clearLocalSessionState = useCallback(() => {
     setUnlocked(false);
     setShowUnlock(false);
     setSettingsModalSection(null);
@@ -692,11 +252,32 @@ export function App() {
     setFallbackActiveSession(null);
     setCreatedSessionForDesktop(null);
     setNav(initialNavState());
-    setMachines([]);
-    setSessionsByMachine({});
     setBannerErr("");
     setAuthMeta(null);
-  }, [client, vault, resetTaskNotificationsState]);
+  }, []);
+
+  const teardownSession = useCallback(
+    async (opts: { callServerLogout: boolean; clearPersistedVault: boolean }) => {
+      await executeSessionTeardown(
+        {
+          resetFleetSync,
+          resetTaskNotifications: () => {
+            taskNotificationsRef.current?.reset();
+          },
+          clearLocalSessionState,
+          logout: () => client.logout(),
+          clearCachedSnapshot: () => client.clearCachedSnapshot(),
+          lockVault: (clearPersisted) => vault.lock(clearPersisted),
+        },
+        opts
+      );
+    },
+    [client, vault, resetFleetSync, clearLocalSessionState]
+  );
+
+  const handleUnauthorized = useCallback(() => {
+    void teardownSession({ callServerLogout: false, clearPersistedVault: false });
+  }, [teardownSession]);
 
   useEffect(() => {
     client.setOnUnauthorized(handleUnauthorized);
@@ -727,166 +308,6 @@ export function App() {
     };
   }, [client, vault]);
 
-  useEffect(() => {
-    if (!authMeta) return;
-    let cancelled = false;
-    refreshEpochRef.current += 1;
-
-    void (async () => {
-      try {
-        const cached = await client.loadCachedSnapshot();
-        if (!cancelled && cached) {
-          setMachines((prev) => (prev.length === 0 ? cached.machines : prev));
-          setSessionsByMachine((prev) =>
-            Object.keys(prev).length === 0 ? cached.sessions_by_machine : prev
-          );
-        }
-      } catch {
-        // ignore cache read errors
-      }
-      if (!cancelled) {
-        void refreshAll();
-      }
-    })();
-
-    const triggerFullResync = () => {
-      if (cancelled) return;
-      setSyncGeneration((n) => n + 1);
-      void refreshAll();
-    };
-
-    const disconnect = client.connectWS(
-      (frame) => {
-        if (frame.type !== "event") return;
-        if (frame.action === "session.updated") {
-          if (applySessionUpdatedEvent(frame.machine_id, frame.payload)) {
-            return;
-          }
-        } else if (frame.action === "session.rebound") {
-          const ev = frame.payload as Partial<SessionReboundEvent> | undefined;
-          if (
-            ev &&
-            typeof ev.machine_id === "string" &&
-            typeof ev.agent_type === "string" &&
-            typeof ev.old_session_id === "string" &&
-            ev.summary &&
-            typeof ev.summary.session_id === "string"
-          ) {
-            const oldKey = `${ev.machine_id}:${ev.agent_type}:${ev.old_session_id}`;
-            handleSessionRebound(oldKey, ev.summary);
-            return;
-          }
-        } else if (frame.action === "machine.status") {
-          const cameOnline = applyMachineStatusEvent(frame.machine_id, frame.payload);
-          if (!cameOnline) {
-            return;
-          }
-        } else if (frame.action === EventSessionQueueUpdated) {
-          applySessionQueueUpdatedEvent(frame.machine_id, frame.payload);
-          return;
-        } else if (
-          frame.action === "session.live_update" ||
-          frame.action === "session.interaction_requested" ||
-          frame.action === "session.interaction_resolved" ||
-          frame.action === "system.fleet_update"
-        ) {
-          // Delivered directly to active view/modal subscribers via client.subscribeEvent;
-          // avoid redundant full refreshes on high-frequency progress frames.
-          return;
-        } else if (frame.action === "session.turn_completed") {
-          // session.updated already delivered the state transition; only fallback-refresh
-          // if the session is not yet present locally.
-          const p = frame.payload as { agent_type?: string; session_id?: string } | undefined;
-          const mid = frame.machine_id;
-          if (
-            mid &&
-            p?.agent_type &&
-            p?.session_id &&
-            (sessionsRef.current[mid] ?? []).some(
-              (s) => s.agent_type === p.agent_type && s.session_id === p.session_id
-            )
-          ) {
-            return;
-          }
-        } else {
-          const globalTaskEvent = classifyGlobalTaskEvent(frame.action);
-          if (globalTaskEvent === "ignore") {
-            return;
-          }
-          if (globalTaskEvent === "needs_you_refresh") {
-            const targetMachineId =
-              frame.machine_id ||
-              (frame.payload &&
-              typeof frame.payload === "object" &&
-              typeof (frame.payload as { machine_id?: unknown }).machine_id === "string"
-                ? (frame.payload as { machine_id: string }).machine_id
-                : "");
-            if (targetMachineId) {
-              scheduleMachineNeedsYouRefresh(targetMachineId);
-            }
-            handleLiveTaskNotification(frame);
-            return;
-          }
-        }
-        scheduleRefresh();
-      },
-      triggerFullResync
-    );
-
-    const onVisibilityChange = () => {
-      if (typeof document !== "undefined" && document.visibilityState === "visible") {
-        triggerFullResync();
-      }
-    };
-    const onOnline = () => {
-      triggerFullResync();
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibilityChange);
-    }
-    if (typeof window !== "undefined") {
-      window.addEventListener("online", onOnline);
-    }
-
-    const reconcileTimer = setInterval(() => {
-      if (typeof document === "undefined" || document.visibilityState === "visible") {
-        void refreshAll();
-      }
-    }, 30_000);
-
-    return () => {
-      cancelled = true;
-      refreshEpochRef.current += 1;
-      disconnect();
-      clearInterval(reconcileTimer);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibilityChange);
-      }
-      if (typeof window !== "undefined") {
-        window.removeEventListener("online", onOnline);
-      }
-      if (debounceTimerRef.current !== null) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      clearNeedsYouTimers();
-      refreshQueuedEpochRef.current = null;
-      streamAbortRef.current?.abort();
-    };
-  }, [
-    authMeta,
-    client,
-    refreshAll,
-    scheduleRefresh,
-    applySessionUpdatedEvent,
-    applySessionQueueUpdatedEvent,
-    applyMachineStatusEvent,
-    handleSessionRebound,
-    scheduleMachineNeedsYouRefresh,
-    handleLiveTaskNotification,
-    clearNeedsYouTimers,
-  ]);
-
   const allSessions = useMemo(
     () => Object.values(sessionsByMachine).flat(),
     [sessionsByMachine]
@@ -903,6 +324,30 @@ export function App() {
 
   const activeMachineId = activeMachine?.machine_id ?? null;
   activeMachineIdRef.current = activeMachineId;
+
+  const taskNotifications = useTaskNotifications({
+    client,
+    authenticated: Boolean(authMeta),
+    activeMachineId,
+    activeMachineOnline: Boolean(activeMachine?.online),
+    syncGeneration,
+    getMachineName: (mid) => machinesRef.current.find((m) => m.machine_id === mid)?.name,
+    getToastContext: () => ({
+      activeMachineId: activeMachineIdRef.current,
+      isDesktop: isDesktopRef.current,
+      mobileNavSection: navSectionRef.current,
+      hasMobileActiveSession: Boolean(syncedActiveSessionRef.current),
+    }),
+  });
+  taskNotificationsRef.current = taskNotifications;
+
+  const {
+    tasksNeedsYouByMachine,
+    approvalToasts,
+    handleTasksNeedsYouCountChange,
+    dismissApprovalToast,
+    setDesktopTasksVisible: handleDesktopTasksVisibleChange,
+  } = taskNotifications;
 
   const activeTasksNeedsYouCount = activeMachineId
     ? (tasksNeedsYouByMachine[activeMachineId] ?? 0)
@@ -936,14 +381,6 @@ export function App() {
     () => filterPinnedSessions(machineSessions),
     [machineSessions]
   );
-
-  // Backward-compatible fallback for older agent-server binaries that omit tasks_needs_you
-  // from list_sessions_summary.
-  useEffect(() => {
-    if (!authMeta || !activeMachineId || !activeMachine?.online) return;
-    if (machinesWithStreamNeedsYouRef.current.has(activeMachineId)) return;
-    void refreshMachineNeedsYou(activeMachineId);
-  }, [authMeta, activeMachineId, activeMachine?.online, syncGeneration, refreshMachineNeedsYou]);
 
   const handleActiveTasksNeedsYouCountChange = useCallback(
     (count: number) => {
@@ -1122,36 +559,9 @@ export function App() {
     setUnlocked(loaded);
   };
 
-  const handleLogout = async () => {
-    refreshEpochRef.current += 1;
-    streamAbortRef.current?.abort();
-    if (debounceTimerRef.current !== null) {
-      clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
-    }
-    refreshQueuedEpochRef.current = null;
-    resetTaskNotificationsState();
-    try {
-      await client.logout();
-    } catch {
-      // proceed with local lock & logout
-    }
-    await client.clearCachedSnapshot().catch(() => {});
-    await vault.lock(true).catch(() => {});
-    setUnlocked(false);
-    setShowUnlock(false);
-    setSettingsModalSection(null);
-    setReleaseUpdateAvailable(false);
-    setEnrollModal(null);
-    setNewSessionDefaults(null);
-    setFallbackActiveSession(null);
-    setCreatedSessionForDesktop(null);
-    setNav(initialNavState());
-    setMachines([]);
-    setSessionsByMachine({});
-    setBannerErr("");
-    setAuthMeta(null);
-  };
+  const handleLogout = useCallback(async () => {
+    await teardownSession({ callServerLogout: true, clearPersistedVault: true });
+  }, [teardownSession]);
 
   const toggleMachineMode = async (machineId: string, nextMode: "control" | "readonly") => {
     if (!vault.isUnlocked()) {
@@ -1295,7 +705,6 @@ export function App() {
     setBannerErr("");
     try {
       const res = await client.createPairingToken();
-      setCopiedEnroll(false);
       setEnrollModal({
         command: res.enroll_command,
         fingerprint: res.owner_fingerprint,
@@ -1704,48 +1113,7 @@ export function App() {
       )}
 
       {enrollModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Enroll New Machine"
-        >
-          <div className="w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl border border-line bg-surface p-5 space-y-3 shadow-2xl safe-pb">
-            <h3 className="text-sm font-semibold tracking-tight text-fg">
-              Enroll New Machine (10-min one-time token)
-            </h3>
-            <p className="text-[11px] text-fg-muted font-mono break-all">
-              Owner key fingerprint: {enrollModal.fingerprint}
-            </p>
-            <pre className="rounded-lg border border-line-subtle bg-code p-3 text-xs font-mono text-code-fg overflow-x-auto whitespace-pre-wrap break-all">
-              {enrollModal.command}
-            </pre>
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard
-                    .writeText(enrollModal.command)
-                    .then(() => {
-                      setCopiedEnroll(true);
-                      setTimeout(() => setCopiedEnroll(false), 1500);
-                    })
-                    .catch(() => {});
-                }}
-                className="rounded-lg bg-accent hover:bg-accent-hover px-3.5 py-2 text-xs font-semibold text-accent-fg transition"
-              >
-                {copiedEnroll ? "Copied!" : "Copy Command"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setEnrollModal(null)}
-                className="rounded-lg border border-line hover:bg-hover px-3.5 py-2 text-xs text-fg-secondary hover:text-fg transition"
-              >
-                Close
-              </button>
-            </div>
-          </div>
-        </div>
+        <EnrollMachineModal enroll={enrollModal} onClose={() => setEnrollModal(null)} />
       )}
     </>
   );
