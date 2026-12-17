@@ -17,8 +17,10 @@ import {
   applyInteractionResolvedEvent,
   applyLiveStateRPC,
   applyLiveUpdateEvent,
+  applyOptimisticAbort,
   createInitialLiveProjectionState,
   isAbnormalOutcome,
+  isLiveStateRPCFresh,
   selectDisplayTail,
 } from "../lib/conversationProjection.js";
 
@@ -500,5 +502,125 @@ describe("SessionChatView live_revision & segmented streaming projection", () =>
     );
     expect(waitingNoCardHtml).not.toContain("animate-spin");
     expect(waitingNoCardHtml).not.toContain("Waiting for your response");
+  });
+
+  it("recovers UI from mid-turn restart with runtime_active=true, lower-revision new turn_id, and fast-cancel optimistic abort race", () => {
+    const baseMessages: ContentMessage[] = [
+      { seq: 1, role: "user", markdown: "Run diagnostics", timestamp: 100, origin: "remote" },
+    ];
+
+    // 1. Mid-turn waiting_input state with stale bubble + InteractionCard at liveRevision=12.
+    let midTurn = applyLiveUpdateEvent(createInitialLiveProjectionState("idle"), {
+      machine_id: "m-1",
+      agent_type: "codex",
+      session_id: "sess-1",
+      live_revision: 11,
+      status: "running",
+      turn_id: "turn-1",
+      live_segments: [
+        {
+          segment_id: "seg-mid",
+          status: "streaming",
+          markdown: "Stale pre-restart prose",
+          updated_at: 1700003000,
+        },
+      ],
+    });
+    midTurn = applyInteractionRequestedEvent(midTurn, {
+      interaction_id: "int-mid",
+      machine_id: "m-1",
+      agent_type: "codex",
+      session_id: "sess-1",
+      kind: "approval",
+      title: "Stale pre-restart approval",
+      options: [{ id: "allow", label: "Allow", scope: "once", style: "primary" }],
+      created_at: 1700003001,
+      live_revision: 12,
+      status: "waiting_input",
+    } as InteractionRequestedEvent);
+
+    const beforeRestartHtml = renderProjectedConversation(baseMessages, midTurn);
+    expect(beforeRestartHtml).toContain("Stale pre-restart prose");
+    expect(beforeRestartHtml).toContain("Stale pre-restart approval");
+
+    // Reconnect RPC returns fresh zero-revision snapshot with runtime_active=true (ensureOpenSession).
+    const idleAfterRestart: SessionLiveState = {
+      agent_type: "codex",
+      session_id: "sess-1",
+      status: "idle",
+      config: { ...mockConfig, runtime_active: true },
+      pending_interactions: [],
+    };
+    expect(isLiveStateRPCFresh(midTurn, idleAfterRestart, 5, 5)).toBe(true);
+    const recoveredIdle = applyLiveStateRPC(midTurn, idleAfterRestart, 5, 5);
+    expect(recoveredIdle.liveRevision).toBe(0);
+    const recoveredIdleHtml = renderProjectedConversation(baseMessages, recoveredIdle);
+    expect(recoveredIdleHtml).not.toContain("Stale pre-restart prose");
+    expect(recoveredIdleHtml).not.toContain("Stale pre-restart approval");
+
+    // Reconnect RPC with disk-preserved error (runtime_active=true, omitted live_revision) renders error banner.
+    const errorAfterRestart: SessionLiveState = {
+      agent_type: "codex",
+      session_id: "sess-1",
+      status: "error",
+      config: { ...mockConfig, runtime_active: true },
+      pending_interactions: [],
+      last_error: "Agent crashed on restart",
+      last_error_at: 1700003050,
+    };
+    const recoveredErr = applyLiveStateRPC(midTurn, errorAfterRestart, 5, 5);
+    expect(recoveredErr.liveRevision).toBe(0);
+    const recoveredErrHtml = renderProjectedConversation(baseMessages, recoveredErr);
+    expect(recoveredErrHtml).toContain('data-testid="session-error-banner"');
+    expect(recoveredErrHtml).toContain("Agent crashed on restart");
+    expect(recoveredErrHtml).not.toContain("Stale pre-restart approval");
+
+    // 2. Reconnect RPC with lower live_revision (2 < 12) and new turn_id="turn-2" renders new turn live bubble.
+    const restartedNewTurnRPC: SessionLiveState = {
+      agent_type: "codex",
+      session_id: "sess-1",
+      live_revision: 2,
+      status: "running",
+      turn_id: "turn-2",
+      config: { ...mockConfig, runtime_active: true },
+      pending_interactions: [],
+      live_segments: [
+        {
+          segment_id: "seg-t2",
+          status: "streaming",
+          markdown: "Fresh turn-2 output after restart",
+          updated_at: 1700003100,
+        },
+      ],
+      activity: { phase: "streaming", label: "Responding...", updated_at: 1700003100 },
+    };
+    expect(isLiveStateRPCFresh(midTurn, restartedNewTurnRPC, 5, 5)).toBe(true);
+    const recoveredTurn2 = applyLiveStateRPC(midTurn, restartedNewTurnRPC, 5, 5);
+    expect(recoveredTurn2.liveRevision).toBe(2);
+    const recoveredTurn2Html = renderProjectedConversation(baseMessages, recoveredTurn2);
+    expect(recoveredTurn2Html).toContain("Fresh turn-2 output after restart");
+    expect(recoveredTurn2Html).not.toContain("Stale pre-restart prose");
+
+    // 3. Fast-cancel optimistic abort race: WS idle completion arrives before abort_session RPC resolves.
+    const fastCancelled = applyLiveUpdateEvent(recoveredTurn2, {
+      machine_id: "m-1",
+      agent_type: "codex",
+      session_id: "sess-1",
+      live_revision: 4,
+      status: "idle",
+      reset_stream: true,
+      outcome: {
+        turn_id: "turn-2",
+        state: "cancelled",
+        stop_reason: "cancelled",
+        occurred_at: 1700003120,
+      },
+    });
+    const afterLateAbortRPC = applyOptimisticAbort(fastCancelled);
+    expect(afterLateAbortRPC).toBe(fastCancelled);
+    expect(afterLateAbortRPC.status).toBe("idle");
+    const afterLateAbortHtml = renderProjectedConversation(baseMessages, afterLateAbortRPC);
+    expect(afterLateAbortHtml).not.toContain("Fresh turn-2 output after restart");
+    expect(afterLateAbortHtml).not.toContain('data-testid="session-error-banner"');
   });
 });

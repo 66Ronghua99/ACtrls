@@ -125,6 +125,7 @@ import {
   applyOptimisticInteractionResolved,
   createInitialLiveProjectionState,
   isAbnormalOutcome,
+  isLiveStateRPCFresh,
   isSegmentActivelyStreaming,
   isTerminalProjectionStatus,
   reconcileSummaryStatus,
@@ -808,12 +809,12 @@ export function SessionChatView({
           setPromptQueue(applyQueueFromLiveState(payload));
         }
         if (!aborting || isTerminalPayload) {
-          const isFresh =
-            typeof payload.live_revision === "number"
-              ? payload.live_revision >= projectionRef.current.liveRevision
-              : rpcEpoch === liveWsEpochRef.current &&
-                (projectionRef.current.liveRevision === 0 ||
-                  payload.config?.runtime_active === false);
+          const isFresh = isLiveStateRPCFresh(
+            projectionRef.current,
+            payload,
+            rpcEpoch,
+            liveWsEpochRef.current
+          );
           updateProjection((prev) =>
             applyLiveStateRPC(prev, payload, rpcEpoch, liveWsEpochRef.current)
           );

@@ -140,12 +140,44 @@ function hasRevision(rev: number | undefined): rev is number {
 }
 
 /**
- * Applies a `get_session_live_state` RPC response to the live projection state.
+ * Returns true when a `get_session_live_state` RPC response is fresh enough to apply
+ * to `state` (and update `lastSignalAtSec` in `SessionChatView`).
  *
- * Monotonicity rules:
- * - When `payload.live_revision` is present, drop the snapshot if `payload.live_revision < state.liveRevision`.
- * - For legacy `agent-server` responses omitting `live_revision`, drop the snapshot if `rpcEpoch !== currentEpoch`
- *   (any incoming WS live/interaction event bumps `currentEpoch`).
+ * Freshness rules:
+ * - When `payload.live_revision` is present:
+ *   - Accept if `payload.live_revision >= state.liveRevision`.
+ *   - Also accept a lower revision when `rpcEpoch === currentEpoch` and a non-empty
+ *     payload `turn_id` (`payload.turn_id || payload.last_outcome?.turn_id`) differs
+ *     from a non-empty `state.turnId` (post-restart/reap new turn).
+ * - When `payload.live_revision` is omitted (0 with Go `omitempty` or legacy daemon):
+ *   - Accept whenever `rpcEpoch === currentEpoch` (resets `liveRevision` to 0 for
+ *     both `runtime_active=false` and `runtime_active=true` post-restart snapshots;
+ *     in-flight RPCs racing with WS events fail `rpcEpoch === currentEpoch`).
+ */
+export function isLiveStateRPCFresh(
+  state: Pick<LiveProjectionState, "liveRevision" | "turnId">,
+  payload: Pick<SessionLiveState, "live_revision" | "turn_id" | "last_outcome">,
+  rpcEpoch: number,
+  currentEpoch: number
+): boolean {
+  if (hasRevision(payload.live_revision)) {
+    if (payload.live_revision >= state.liveRevision) {
+      return true;
+    }
+    const payloadTurnId = payload.turn_id || payload.last_outcome?.turn_id || "";
+    return (
+      rpcEpoch === currentEpoch &&
+      Boolean(payloadTurnId) &&
+      Boolean(state.turnId) &&
+      payloadTurnId !== state.turnId
+    );
+  }
+  return rpcEpoch === currentEpoch;
+}
+
+/**
+ * Applies a `get_session_live_state` RPC response to the live projection state.
+ * Uses `isLiveStateRPCFresh` so freshness rules stay in sync with `SessionChatView`.
  */
 export function applyLiveStateRPC(
   state: LiveProjectionState,
@@ -153,26 +185,11 @@ export function applyLiveStateRPC(
   rpcEpoch: number,
   currentEpoch: number
 ): LiveProjectionState {
-  const isFreshInactiveReset =
-    !hasRevision(payload.live_revision) &&
-    rpcEpoch === currentEpoch &&
-    payload.config?.runtime_active === false;
-
-  if (hasRevision(payload.live_revision)) {
-    if (payload.live_revision < state.liveRevision) {
-      return state;
-    }
-  } else if (!isFreshInactiveReset) {
-    if (rpcEpoch !== currentEpoch || state.liveRevision > 0) {
-      return state;
-    }
+  if (!isLiveStateRPCFresh(state, payload, rpcEpoch, currentEpoch)) {
+    return state;
   }
 
-  const nextRevision = hasRevision(payload.live_revision)
-    ? Math.max(state.liveRevision, payload.live_revision)
-    : isFreshInactiveReset
-      ? 0
-      : state.liveRevision;
+  const nextRevision = hasRevision(payload.live_revision) ? payload.live_revision : 0;
 
   const nextStatus: string =
     payload.status || activityPhaseToStatus(payload.activity?.phase) || state.status;
@@ -570,8 +587,13 @@ export function applyOptimisticInteractionResolved(
 
 /**
  * Optimistically clears active live stream/interactions right after `abort_session` succeeds.
+ * Never regresses an already-terminal projection status (`idle`, `error`, `background_running`)
+ * back to `cancelling` if a fast-cancel WS completion arrived before the RPC resolved.
  */
 export function applyOptimisticAbort(state: LiveProjectionState): LiveProjectionState {
+  if (isTerminalProjectionStatus(state.status)) {
+    return state;
+  }
   return {
     ...state,
     hasLiveStatus: true,

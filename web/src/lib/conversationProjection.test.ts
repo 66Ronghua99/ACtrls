@@ -18,6 +18,7 @@ import {
   applyOptimisticAbort,
   createInitialLiveProjectionState,
   isAbnormalOutcome,
+  isLiveStateRPCFresh,
   isSegmentActivelyStreaming,
   reconcileSummaryStatus,
   selectDisplayTail,
@@ -780,5 +781,214 @@ describe("conversationProjection", () => {
     );
     expect(maxTokensNoCap.lastOutcome?.state).toBe("truncated");
     expect(maxTokensNoCap.truncated).toBe(false);
+  });
+
+  it("resets liveRevision=0 on fresh zero-revision RPC even when runtime_active=true (idle and disk-preserved error)", () => {
+    // Mid-turn waiting_input state at liveRevision=8 with active segment and pending interaction.
+    let state = applyLiveUpdateEvent(
+      createInitialLiveProjectionState("idle"),
+      makeLiveUpdate({
+        live_revision: 7,
+        status: "running",
+        turn_id: "turn-1",
+        live_segments: [
+          {
+            segment_id: "seg-1",
+            status: "streaming",
+            markdown: "In-flight prose before restart",
+            updated_at: 1700000100,
+          },
+        ],
+      })
+    );
+    state = applyInteractionRequestedEvent(state, {
+      ...makeInteraction("int-mid-turn"),
+      live_revision: 8,
+      status: "waiting_input",
+    } as InteractionRequestedEvent);
+    expect(state.liveRevision).toBe(8);
+    expect(state.status).toBe("waiting_input");
+    expect(state.pendingInteractions).toHaveLength(1);
+    expect(state.segments).toHaveLength(1);
+
+    // Stale RPC (rpcEpoch !== currentEpoch) with omitted live_revision and runtime_active=true is still dropped.
+    const idleRestartPayload = makeLiveState({
+      status: "idle",
+      config: { ...baseConfig, runtime_active: true },
+      pending_interactions: [],
+    });
+    expect(isLiveStateRPCFresh(state, idleRestartPayload, 1, 2)).toBe(false);
+    expect(applyLiveStateRPC(state, idleRestartPayload, 1, 2)).toBe(state);
+
+    // Fresh RPC (rpcEpoch === currentEpoch) with omitted live_revision and runtime_active=true resets liveRevision=0.
+    expect(isLiveStateRPCFresh(state, idleRestartPayload, 2, 2)).toBe(true);
+    const recoveredIdle = applyLiveStateRPC(state, idleRestartPayload, 2, 2);
+    expect(recoveredIdle.liveRevision).toBe(0);
+    expect(recoveredIdle.status).toBe("idle");
+    expect(recoveredIdle.segments).toHaveLength(0);
+    expect(recoveredIdle.pendingInteractions).toHaveLength(0);
+    expect(recoveredIdle.activity).toBeNull();
+
+    // Fresh zero-revision RPC with runtime_active=true and disk-preserved error also resets liveRevision=0.
+    const errorRestartPayload = makeLiveState({
+      status: "error",
+      config: { ...baseConfig, runtime_active: true },
+      pending_interactions: [],
+      last_error: "Process terminated unexpectedly",
+      last_error_at: 1700000250,
+    });
+    expect(isLiveStateRPCFresh(state, errorRestartPayload, 2, 2)).toBe(true);
+    const recoveredErr = applyLiveStateRPC(state, errorRestartPayload, 2, 2);
+    expect(recoveredErr.liveRevision).toBe(0);
+    expect(recoveredErr.status).toBe("error");
+    expect(recoveredErr.segments).toHaveLength(0);
+    expect(recoveredErr.pendingInteractions).toHaveLength(0);
+    expect(recoveredErr.lastError?.message).toBe("Process terminated unexpectedly");
+    expect(recoveredErr.lastError?.at).toBe(1700000250);
+  });
+
+  it("accepts fresh lower-revision get_session_live_state RPC when turn_id or last_outcome.turn_id changed after restart", () => {
+    const midTurn = applyLiveUpdateEvent(
+      createInitialLiveProjectionState("idle"),
+      makeLiveUpdate({
+        live_revision: 20,
+        status: "running",
+        turn_id: "turn-1",
+        turn_base_seq: 4,
+        live_segments: [
+          {
+            segment_id: "seg-old",
+            status: "streaming",
+            markdown: "Old turn stream",
+            updated_at: 1700000100,
+          },
+        ],
+      })
+    );
+    expect(midTurn.liveRevision).toBe(20);
+    expect(midTurn.turnId).toBe("turn-1");
+
+    // Lower revision for the SAME turn_id is still dropped even when rpcEpoch === currentEpoch.
+    const sameTurnStale = makeLiveState({
+      live_revision: 2,
+      status: "running",
+      turn_id: "turn-1",
+    });
+    expect(isLiveStateRPCFresh(midTurn, sameTurnStale, 3, 3)).toBe(false);
+    expect(applyLiveStateRPC(midTurn, sameTurnStale, 3, 3)).toBe(midTurn);
+
+    // Lower revision for a NEW turn_id is dropped if rpcEpoch !== currentEpoch (raced with newer WS event).
+    const newTurnPayload = makeLiveState({
+      live_revision: 2,
+      status: "running",
+      turn_id: "turn-2",
+      live_segments: [
+        {
+          segment_id: "seg-new",
+          status: "streaming",
+          markdown: "New turn after restart",
+          updated_at: 1700000500,
+        },
+      ],
+      activity: { phase: "streaming", label: "Responding...", updated_at: 1700000500 },
+    });
+    expect(isLiveStateRPCFresh(midTurn, newTurnPayload, 2, 3)).toBe(false);
+    expect(applyLiveStateRPC(midTurn, newTurnPayload, 2, 3)).toBe(midTurn);
+
+    // Fresh (rpcEpoch === currentEpoch) lower-revision snapshot with new payload.turn_id recovers and resets liveRevision.
+    expect(isLiveStateRPCFresh(midTurn, newTurnPayload, 3, 3)).toBe(true);
+    const recoveredNewTurn = applyLiveStateRPC(midTurn, newTurnPayload, 3, 3);
+    expect(recoveredNewTurn.liveRevision).toBe(2);
+    expect(recoveredNewTurn.status).toBe("running");
+    expect(recoveredNewTurn.turnId).toBe("turn-2");
+    expect(recoveredNewTurn.turnBaseSeq).toBe(0);
+    expect(recoveredNewTurn.segments).toHaveLength(1);
+    expect(recoveredNewTurn.segments[0].markdown).toBe("New turn after restart");
+
+    // Also recovers when turn_id is carried only in last_outcome.turn_id (e.g. post-restart completed turn).
+    const newOutcomeTurnPayload = makeLiveState({
+      live_revision: 3,
+      status: "idle",
+      last_outcome: {
+        turn_id: "turn-3",
+        state: "completed",
+        occurred_at: 1700000600,
+      },
+    });
+    expect(isLiveStateRPCFresh(midTurn, newOutcomeTurnPayload, 3, 3)).toBe(true);
+    const recoveredOutcome = applyLiveStateRPC(midTurn, newOutcomeTurnPayload, 3, 3);
+    expect(recoveredOutcome.liveRevision).toBe(3);
+    expect(recoveredOutcome.status).toBe("idle");
+    expect(recoveredOutcome.turnId).toBe("turn-3");
+  });
+
+  it("applyOptimisticAbort enters cancelling from running/waiting_input but never regresses terminal states", () => {
+    const running = applyLiveUpdateEvent(
+      createInitialLiveProjectionState("idle"),
+      makeLiveUpdate({
+        live_revision: 5,
+        status: "running",
+        turn_id: "turn-1",
+        live_segments: [
+          {
+            segment_id: "seg-1",
+            status: "streaming",
+            markdown: "Working...",
+            updated_at: 1700000100,
+          },
+        ],
+      })
+    );
+    const cancellingFromRunning = applyOptimisticAbort(running);
+    expect(cancellingFromRunning.status).toBe("cancelling");
+    expect(cancellingFromRunning.hasLiveStatus).toBe(true);
+    expect(cancellingFromRunning.segments).toHaveLength(0);
+    expect(cancellingFromRunning.activity).toBeNull();
+
+    const waiting = applyInteractionRequestedEvent(running, {
+      ...makeInteraction("int-wait"),
+      live_revision: 6,
+      status: "waiting_input",
+    } as InteractionRequestedEvent);
+    const cancellingFromWaiting = applyOptimisticAbort(waiting);
+    expect(cancellingFromWaiting.status).toBe("cancelling");
+    expect(cancellingFromWaiting.hasLiveStatus).toBe(true);
+    expect(cancellingFromWaiting.pendingInteractions).toHaveLength(0);
+
+    // Fast-cancel race: WS idle completion arrived (live_revision=7) before abort_session RPC resolved.
+    const completedIdle = applyLiveUpdateEvent(
+      running,
+      makeLiveUpdate({
+        live_revision: 7,
+        status: "idle",
+        reset_stream: true,
+        outcome: { turn_id: "turn-1", state: "cancelled", occurred_at: 1700000120 },
+      })
+    );
+    expect(completedIdle.status).toBe("idle");
+    expect(applyOptimisticAbort(completedIdle)).toBe(completedIdle);
+
+    // Terminal error and background_running states must also never regress to cancelling.
+    const terminalError = applyLiveUpdateEvent(
+      running,
+      makeLiveUpdate({
+        live_revision: 8,
+        status: "error",
+        reset_stream: true,
+        activity: { phase: "error", label: "Failed", updated_at: 1700000130 },
+        outcome: { turn_id: "turn-1", state: "error", error: "Failed", occurred_at: 1700000130 },
+      })
+    );
+    expect(applyOptimisticAbort(terminalError)).toBe(terminalError);
+
+    const terminalBg = applyLiveUpdateEvent(
+      running,
+      makeLiveUpdate({
+        live_revision: 9,
+        status: "background_running",
+        reset_stream: true,
+      })
+    );
+    expect(applyOptimisticAbort(terminalBg)).toBe(terminalBg);
   });
 });
