@@ -1547,3 +1547,164 @@ func TestFailOrphanedNeedsYouTaskCancelsStagedChildrenAndNotifiesDependents(t *t
 		t.Fatalf("expected dependent task to receive blocked lifecycle event, got events=%+v", depDetail.Events)
 	}
 }
+
+func TestBackgroundWaiterYieldsOnTurnFinishedSeqAndCapReachedWhileBusy(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("InterleavingA_PostUnlockCallbackWindow", func(t *testing.T) {
+		var adapterRunning atomic.Bool
+		adapterRunning.Store(true)
+
+		mgr, rt, projDir := setupRuntimeInteractionManager(t, 60, func(o *ManagerOptions) {
+			o.CheckAdapterStillRunning = func(_, _ string) bool {
+				return adapterRunning.Load()
+			}
+			o.BackgroundPollInterval = 10 * time.Millisecond
+			o.BackgroundWaitCap = 5 * time.Second
+		})
+
+		var reminderCalls atomic.Int32
+		rt.onSendPrompt = func(agentType, sid, _, _ string, _ runtime.ConfigPatch) *protocol.RPCError {
+			if rt.IsSessionBusy(agentType, sid) {
+				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
+			}
+			reminderCalls.Add(1)
+			return nil
+		}
+
+		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "dev.code",
+			Title:       "Background waiter post-unlock callback window test",
+			ProjectRoot: projDir,
+		}, "owner")
+		if err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+		cli, sid := waitForActiveSession(t, mgr, task.ID)
+
+		// Foreground turn 1 ends while background work is active -> arms bgWaiter with initialTurnSeq=1.
+		rt.emitTurnFinished(cli, sid, nil)
+		time.Sleep(35 * time.Millisecond)
+
+		// Background output promotes a reactive wakeup-* turn, then settles on disk.
+		rt.setSessionBusy(cli, sid, true)
+		adapterRunning.Store(false)
+
+		// Simulate runtime.Manager.handleTurnFinished unlocking m.mu (IsSessionBusy=false,
+		// turnFinishedSeq incremented to 2) BEFORE turnFinishedListeners (onRuntimeTurnFinished) runs.
+		rt.setSessionBusy(cli, sid, false)
+		rt.bumpTurnFinishedSeq(cli, sid)
+
+		// Exercise both ticker.C (> BackgroundPollInterval) and wakeCh during the pre-listener window.
+		mgr.OnAdapterBackgroundIdle(cli, sid)
+		time.Sleep(60 * time.Millisecond)
+
+		if got := reminderCalls.Load(); got != 0 {
+			t.Fatalf("expected bgWaiter to yield when TurnFinishedSeq advanced, got %d reminder calls", got)
+		}
+
+		// Now handleTurnFinished reaches turnFinishedListeners -> onRuntimeTurnFinished runs for wakeup-*.
+		rt.notifyTurnFinishedListeners(cli, sid, nil)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if reminderCalls.Load() == 1 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+
+		if got := reminderCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 reminder delivered by onRuntimeTurnFinished, got %d", got)
+		}
+		det, err := mgr.GetTaskDetail(ctx, task.ID)
+		if err != nil {
+			t.Fatalf("GetTaskDetail: %v", err)
+		}
+		if det.Task.Status != TaskStatusRunning {
+			t.Fatalf("expected task to remain running (not prematurely failed), got %q", det.Task.Status)
+		}
+	})
+
+	t.Run("InterleavingB_CapReachedWhileRuntimeBusy", func(t *testing.T) {
+		var adapterRunning atomic.Bool
+		adapterRunning.Store(true)
+
+		mgr, rt, projDir := setupRuntimeInteractionManager(t, 60, func(o *ManagerOptions) {
+			o.CheckAdapterStillRunning = func(_, _ string) bool {
+				return adapterRunning.Load()
+			}
+			o.BackgroundPollInterval = 10 * time.Millisecond
+			o.BackgroundWaitCap = 40 * time.Millisecond
+		})
+
+		var reminderCalls atomic.Int32
+		rt.onSendPrompt = func(agentType, sid, _, _ string, _ runtime.ConfigPatch) *protocol.RPCError {
+			if rt.IsSessionBusy(agentType, sid) {
+				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
+			}
+			reminderCalls.Add(1)
+			return nil
+		}
+
+		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "dev.code",
+			Title:       "Background waiter capReached while runtime busy test",
+			ProjectRoot: projDir,
+		}, "owner")
+		if err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+		cli, sid := waitForActiveSession(t, mgr, task.ID)
+		key := runtime.SessionKey{AgentType: cli, SessionID: sid}
+
+		// Foreground turn 1 ends while background work is active -> arms bgWaiter with 40ms cap.
+		rt.emitTurnFinished(cli, sid, nil)
+		// Reactive wakeup-* turn becomes active in runtime before capTimer fires.
+		rt.setSessionBusy(cli, sid, true)
+
+		// Wait past BackgroundWaitCap while rtBusy == true.
+		time.Sleep(100 * time.Millisecond)
+
+		if got := reminderCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 reminder calls when capReached fired while rtBusy=true, got %d", got)
+		}
+		mgr.mu.Lock()
+		rc := mgr.runsBySession[key]
+		reminderSent := rc != nil && rc.ReminderSent
+		bgWaiting := rc != nil && rc.BackgroundWaiting
+		mgr.mu.Unlock()
+		if reminderSent {
+			t.Fatalf("expected ReminderSent=false when bgWaiter yielded on capReached while rtBusy=true")
+		}
+		if bgWaiting {
+			t.Fatalf("expected BackgroundWaiting=false after bgWaiter exited on capReached while rtBusy=true")
+		}
+
+		// Active runtime turn completes -> onRuntimeTurnFinished delivers the single reminder cleanly.
+		adapterRunning.Store(false)
+		rt.setSessionBusy(cli, sid, false)
+		rt.emitTurnFinished(cli, sid, nil)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if reminderCalls.Load() == 1 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+
+		if got := reminderCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 reminder after active runtime turn finished, got %d", got)
+		}
+		det, err := mgr.GetTaskDetail(ctx, task.ID)
+		if err != nil {
+			t.Fatalf("GetTaskDetail: %v", err)
+		}
+		if det.Task.Status != TaskStatusRunning {
+			t.Fatalf("expected task to remain running after reminder, got %q", det.Task.Status)
+		}
+	})
+}

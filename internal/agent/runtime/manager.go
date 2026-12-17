@@ -74,6 +74,7 @@ type managedSession struct {
 	lastError                  string
 	lastErrorAt                int64
 	liveRevision               uint64
+	turnFinishedSeq            uint64
 	activeTurn                 *activeTurnState
 	lastOutcome                *protocol.TurnOutcome
 	unpersistedPartialSegments []protocol.LiveSegment
@@ -3262,6 +3263,22 @@ func (m *Manager) IsSessionBusy(agentType, sessionID string) bool {
 	return ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0
 }
 
+// TurnFinishedSeq returns a monotonic counter incremented under m.mu each time a
+// session transitions out of busy in handleTurnFinished before listeners run.
+func (m *Manager) TurnFinishedSeq(agentType, sessionID string) uint64 {
+	if m == nil {
+		return 0
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms, ok := m.sessions[key]
+	if !ok {
+		return 0
+	}
+	return ms.turnFinishedSeq
+}
+
 // RunningProjectPaths returns the project paths of all sessions currently running
 // or awaiting input in the native runtime.
 func (m *Manager) RunningProjectPaths() []string {
@@ -4095,6 +4112,7 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 	ms.streamDirty = false
 	ms.activeTurn = nil
 	ms.hasExecutedTurn = true
+	ms.turnFinishedSeq++
 	ms.cancelling = false
 	ocCopy := outcome
 	ms.lastOutcome = &ocCopy

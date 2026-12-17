@@ -636,6 +636,7 @@ func (m *Manager) InsertQueuedPrompt(ctx context.Context, agentType, sessionID, 
 		target.State = "dispatching"
 		q.items = q.items[1:]
 		q.interruptTargetID = ""
+		q.waitingBackgroundIdle = false
 		q.draining = true
 		q.turnFinishedWhileDraining = false
 		q.turnErrWhileDraining = nil
@@ -784,6 +785,7 @@ func (m *Manager) clearPromptQueueByKey(ctx context.Context, key, agentType, ses
 		q.paused = false
 		q.pauseReason = ""
 		q.interruptTargetID = ""
+		q.waitingBackgroundIdle = false
 		q.turnFinishedWhileDraining = false
 		q.turnErrWhileDraining = nil
 		q.generation++
@@ -885,6 +887,7 @@ func (m *Manager) OnNativeTurnFinished(ctx context.Context, agentType, sessionID
 			q.items = append(q.items[:idx], q.items[idx+1:]...)
 			q.paused = false
 			q.pauseReason = ""
+			q.waitingBackgroundIdle = false
 			for _, item := range q.items {
 				item.State = "queued"
 			}

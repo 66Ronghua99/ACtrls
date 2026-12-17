@@ -122,10 +122,16 @@ func TestACPDriverReactiveWakeupPromotionAndFinish(t *testing.T) {
 		t.Fatalf("expected reactive-wakeup chunk streamed live, got segs=%+v", live.LiveSegments)
 	}
 
-	// 4. FinishBackgroundWakeup must seal the wakeup-* turn and fire OnTurnFinished.
+	// 4. FinishBackgroundWakeup must seal the wakeup-* turn, bump TurnFinishedSeq, and fire OnTurnFinished.
+	if seqBefore := rtMgr.TurnFinishedSeq("agy", sid); seqBefore != 0 {
+		t.Fatalf("expected TurnFinishedSeq=0 before FinishBackgroundWakeup, got %d", seqBefore)
+	}
 	bgRunning.Store(false)
 	rtMgr.FinishBackgroundWakeup("agy", sid)
 
+	if seqAfter := rtMgr.TurnFinishedSeq("agy", sid); seqAfter != 1 {
+		t.Fatalf("expected TurnFinishedSeq=1 after FinishBackgroundWakeup, got %d", seqAfter)
+	}
 	if liveAfter := getLive(); liveAfter.Status != "idle" {
 		t.Fatalf("expected session returned to idle after FinishBackgroundWakeup, got live=%+v", liveAfter)
 	}

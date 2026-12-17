@@ -5024,10 +5024,29 @@ func (m *Manager) deferPrematureIdleReminderForBackground(
 	attempt int,
 	cli, sessID, workDir, tokenFile string,
 ) {
+	var initialTurnSeq uint64
+	var turnSeqProvider interface {
+		TurnFinishedSeq(agentType, sessionID string) uint64
+	}
+	if m.rt != nil {
+		if tp, ok := m.rt.(interface {
+			TurnFinishedSeq(agentType, sessionID string) uint64
+		}); ok {
+			turnSeqProvider = tp
+			initialTurnSeq = tp.TurnFinishedSeq(key.AgentType, key.SessionID)
+		}
+	}
+
 	m.mu.Lock()
-	if m.shuttingDown || m.runsBySession[key] != rc || rc.State != runStateActive || rc.BackgroundWaiting {
+	if m.shuttingDown || m.runsBySession[key] != rc || rc.State != runStateActive {
 		m.mu.Unlock()
 		return
+	}
+	if prevCh := m.bgIdleWaiters[key]; prevCh != nil {
+		select {
+		case prevCh <- struct{}{}:
+		default:
+		}
 	}
 	rc.BackgroundWaiting = true
 	rc.BackgroundWaitGen++
@@ -5077,10 +5096,11 @@ func (m *Manager) deferPrematureIdleReminderForBackground(
 			if !stillActive {
 				return
 			}
-			// If background work is still running or the runtime session is still busy
-			// (e.g. an active agy reactive-wakeup turn that FinishBackgroundWakeup has not
-			// yet settled), keep waiting so FinishBackgroundWakeup -> onRuntimeTurnFinished
-			// owns the idle transition cleanly.
+			// If the runtime session is still busy (e.g. an active agy reactive-wakeup
+			// turn that FinishBackgroundWakeup has not yet settled), never invoke
+			// handleNormalTurnEndedWithoutFinalize: keep waiting while !capReached, or
+			// yield on capReached so the active turn's onRuntimeTurnFinished (bounded by
+			// the run's execution timeout watchdog) owns the idle transition cleanly.
 			rtBusy := false
 			if m.rt != nil {
 				if bl, ok := m.rt.(interface {
@@ -5089,7 +5109,20 @@ func (m *Manager) deferPrematureIdleReminderForBackground(
 					rtBusy = bl.IsSessionBusy(key.AgentType, key.SessionID)
 				}
 			}
-			if !capReached && ((m.opts.CheckAdapterStillRunning != nil && m.opts.CheckAdapterStillRunning(key.AgentType, key.SessionID)) || rtBusy) {
+			// Check TurnFinishedSeq AFTER IsSessionBusy so that if runtime.Manager's
+			// handleTurnFinished transitioned IsSessionBusy -> false right before our
+			// check, we are guaranteed to observe the incremented turnFinishedSeq and
+			// yield to that turn's onRuntimeTurnFinished callback.
+			if turnSeqProvider != nil && turnSeqProvider.TurnFinishedSeq(key.AgentType, key.SessionID) > initialTurnSeq {
+				return
+			}
+			if rtBusy {
+				if capReached {
+					return
+				}
+				continue
+			}
+			if !capReached && m.opts.CheckAdapterStillRunning != nil && m.opts.CheckAdapterStillRunning(key.AgentType, key.SessionID) {
 				continue
 			}
 

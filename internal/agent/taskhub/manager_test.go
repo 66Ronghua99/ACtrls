@@ -34,6 +34,7 @@ type fakeRuntime struct {
 	permissionDecisionListeners []func(runtime.SessionKey, runtime.PermissionDecision)
 	pendingInteractions         map[runtime.SessionKey]map[string]protocol.PendingInteraction
 	busySessions                map[runtime.SessionKey]bool
+	turnFinishedSeqs            map[runtime.SessionKey]uint64
 	lastOutcomes                map[runtime.SessionKey]protocol.TurnOutcome
 	onCreate                    func(sessionID, agentType, projectPath, prompt string, patch runtime.ConfigPatch)
 	onCreateErr                 func(agentType, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
@@ -220,6 +221,26 @@ func (f *fakeRuntime) IsSessionBusy(agentType, sid string) bool {
 	return f.busySessions[runtime.SessionKey{AgentType: agentType, SessionID: sid}]
 }
 
+func (f *fakeRuntime) TurnFinishedSeq(agentType, sid string) uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.turnFinishedSeqs == nil {
+		return 0
+	}
+	return f.turnFinishedSeqs[runtime.SessionKey{AgentType: agentType, SessionID: sid}]
+}
+
+func (f *fakeRuntime) bumpTurnFinishedSeq(agentType, sid string) uint64 {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sid}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.turnFinishedSeqs == nil {
+		f.turnFinishedSeqs = make(map[runtime.SessionKey]uint64)
+	}
+	f.turnFinishedSeqs[key]++
+	return f.turnFinishedSeqs[key]
+}
+
 func (f *fakeRuntime) emitInteractionRequested(agentType, sid string, item protocol.PendingInteraction) {
 	key := runtime.SessionKey{AgentType: agentType, SessionID: sid}
 	f.mu.Lock()
@@ -238,11 +259,26 @@ func (f *fakeRuntime) emitInteractionRequested(agentType, sid string, item proto
 }
 
 func (f *fakeRuntime) emitTurnFinished(agentType, sid string, err error) {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sid}
+	f.mu.Lock()
+	if f.turnFinishedSeqs == nil {
+		f.turnFinishedSeqs = make(map[runtime.SessionKey]uint64)
+	}
+	f.turnFinishedSeqs[key]++
+	ls := append([]func(runtime.SessionKey, error){}, f.turnListeners...)
+	f.mu.Unlock()
+	for _, fn := range ls {
+		fn(key, err)
+	}
+}
+
+func (f *fakeRuntime) notifyTurnFinishedListeners(agentType, sid string, err error) {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sid}
 	f.mu.Lock()
 	ls := append([]func(runtime.SessionKey, error){}, f.turnListeners...)
 	f.mu.Unlock()
 	for _, fn := range ls {
-		fn(runtime.SessionKey{AgentType: agentType, SessionID: sid}, err)
+		fn(key, err)
 	}
 }
 
