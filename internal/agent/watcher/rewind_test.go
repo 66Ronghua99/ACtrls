@@ -800,3 +800,20 @@ func TestCodexRewindAndForkOrdinalWithMidTurnRequestUserInput(t *testing.T) {
 		t.Fatalf("expected Codex revert userTurnIdx=1, got %d", gotRevertIdx)
 	}
 }
+
+func TestStripRebindContextEnvelopeUsesLastClosingTag(t *testing.T) {
+	// Prior conversation inside the rebind envelope quotes the closing tag literally.
+	quotedHistory := "User:\nExplain the tag `" + rebindContextEndTag + "` in rewind.go\n\nAssistant:\nIt marks the end of the context block."
+	wrapped := rebindContextStartTag + "\n" + quotedHistory + "\n" + rebindContextEndTag + "\n\nPlease fix the parser."
+
+	got := stripRebindContextEnvelope(wrapped)
+	if got != "Please fix the parser." {
+		t.Fatalf("expected actual user message after last closing tag, got %q", got)
+	}
+
+	// Missing closing tag must leave input untouched.
+	unclosed := rebindContextStartTag + "\nsome content without end tag"
+	if got := stripRebindContextEnvelope(unclosed); got != unclosed {
+		t.Fatalf("expected unclosed envelope unchanged, got %q", got)
+	}
+}
