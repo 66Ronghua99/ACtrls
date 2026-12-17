@@ -1,6 +1,6 @@
 import React from "react";
-import { AlertTriangle, Loader2, RefreshCw, Square } from "lucide-react";
-import type { LiveActivity } from "@hydra/protocol";
+import { AlertTriangle, Info, Loader2, RefreshCw, Square } from "lucide-react";
+import type { LiveActivity, TurnOutcome } from "@hydra/protocol";
 import { formatRelativeTime } from "../views/sorting.js";
 import { formatSilenceDuration, type StallState } from "../utils/stallDetection.js";
 
@@ -8,6 +8,11 @@ export interface SessionAlertBannersProps {
   showTerminalError: boolean;
   errorMessage: string;
   errorAt?: number;
+  lastOutcome?: TurnOutcome | null;
+  status?: string;
+  streamTruncated?: boolean;
+  streamDegraded?: boolean;
+  streamDegradedReason?: string;
   onContinue: () => void;
   onDismissError: () => void;
   dismissBusy?: boolean;
@@ -18,10 +23,77 @@ export interface SessionAlertBannersProps {
   onAbort: () => void;
 }
 
+interface OutcomePresentation {
+  title: string;
+  badge?: string;
+  message: string;
+  tone: "danger" | "warning";
+}
+
+function describeTurnOutcome(
+  lastOutcome: TurnOutcome | null | undefined,
+  errorMessage: string
+): OutcomePresentation {
+  const stopReason = lastOutcome?.stop_reason?.trim() || "";
+  const state = lastOutcome?.state;
+  const trimmedErr = errorMessage.trim() || lastOutcome?.error?.trim() || "";
+
+  if (state === "truncated" || stopReason === "max_tokens" || stopReason === "incomplete") {
+    return {
+      title: "Response truncated",
+      badge: stopReason || "max_tokens",
+      message:
+        trimmedErr ||
+        "The model reached its output limit before completing the turn. Click Continue to resume.",
+      tone: "warning",
+    };
+  }
+
+  if (stopReason === "refusal") {
+    return {
+      title: "Response refused",
+      badge: "refusal",
+      message: trimmedErr || "The model declined to complete this request.",
+      tone: "danger",
+    };
+  }
+
+  if (stopReason === "cancel_timeout") {
+    return {
+      title: "Agent interrupted",
+      badge: "cancel_timeout",
+      message: trimmedErr || "Cancel timed out before the agent stopped cleanly.",
+      tone: "danger",
+    };
+  }
+
+  if (state === "interrupted") {
+    return {
+      title: "Agent interrupted",
+      badge: stopReason || undefined,
+      message: trimmedErr || "The agent turn was interrupted before completion.",
+      tone: "danger",
+    };
+  }
+
+  return {
+    title: "Agent interrupted",
+    badge: stopReason && stopReason !== "error" ? stopReason : undefined,
+    message:
+      trimmedErr || "The agent stopped unexpectedly due to a network or runtime error.",
+    tone: "danger",
+  };
+}
+
 export function SessionAlertBanners({
   showTerminalError,
   errorMessage,
   errorAt,
+  lastOutcome = null,
+  status,
+  streamTruncated = false,
+  streamDegraded = false,
+  streamDegradedReason = "",
   onContinue,
   onDismissError,
   dismissBusy = false,
@@ -31,29 +103,67 @@ export function SessionAlertBanners({
   abortBusy,
   onAbort,
 }: SessionAlertBannersProps) {
+  const outcomeView = showTerminalError ? describeTurnOutcome(lastOutcome, errorMessage) : null;
+  const isWarningTone = outcomeView?.tone === "warning";
+  const bannerTime = errorAt && errorAt > 0 ? errorAt : lastOutcome?.occurred_at;
+
   return (
     <>
-      {/* Prominent terminal error card with recovery actions */}
-      {showTerminalError && (
+      {/* Prominent terminal error / abnormal TurnOutcome card with recovery actions */}
+      {showTerminalError && outcomeView && (
         <div
           role="alert"
           data-testid="session-error-banner"
-          className="rounded-xl border border-danger-line bg-danger-subtle px-3.5 py-2.5 space-y-2"
+          className={`rounded-xl border px-3.5 py-2.5 space-y-2 ${
+            isWarningTone
+              ? "border-warning-line bg-warning-subtle"
+              : "border-danger-line bg-danger-subtle"
+          }`}
         >
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-start gap-2 min-w-0">
-              <AlertTriangle className="h-4 w-4 text-danger shrink-0 mt-0.5" />
+              <AlertTriangle
+                className={`h-4 w-4 shrink-0 mt-0.5 ${
+                  isWarningTone ? "text-warning" : "text-danger"
+                }`}
+              />
               <div className="min-w-0 space-y-0.5">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-semibold text-danger">Agent interrupted</span>
-                  {errorAt && errorAt > 0 && (
-                    <span className="text-[11px] tabular-nums text-danger/75">
-                      {formatRelativeTime(errorAt)}
+                  <span
+                    className={`text-xs font-semibold ${
+                      isWarningTone ? "text-warning" : "text-danger"
+                    }`}
+                  >
+                    {outcomeView.title}
+                  </span>
+                  {outcomeView.badge && (
+                    <span
+                      data-testid="session-outcome-badge"
+                      className={`rounded border px-1.5 py-0.5 font-mono text-[10px] leading-none ${
+                        isWarningTone
+                          ? "border-warning-line bg-surface/70 text-warning"
+                          : "border-danger-line bg-surface/70 text-danger"
+                      }`}
+                    >
+                      {outcomeView.badge}
+                    </span>
+                  )}
+                  {bannerTime && bannerTime > 0 && (
+                    <span
+                      className={`text-[11px] tabular-nums ${
+                        isWarningTone ? "text-warning/75" : "text-danger/75"
+                      }`}
+                    >
+                      {formatRelativeTime(bannerTime)}
                     </span>
                   )}
                 </div>
-                <p className="text-[11.5px] font-mono text-danger break-words leading-relaxed">
-                  {errorMessage}
+                <p
+                  className={`text-[11.5px] font-mono break-words leading-relaxed ${
+                    isWarningTone ? "text-warning" : "text-danger"
+                  }`}
+                >
+                  {outcomeView.message}
                 </p>
               </div>
             </div>
@@ -62,7 +172,11 @@ export function SessionAlertBanners({
             <button
               type="button"
               onClick={onContinue}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-danger-line bg-surface hover:bg-hover px-2.5 py-1 text-[11.5px] font-medium text-danger transition"
+              className={`inline-flex items-center gap-1.5 rounded-lg border bg-surface hover:bg-hover px-2.5 py-1 text-[11.5px] font-medium transition ${
+                isWarningTone
+                  ? "border-warning-line text-warning"
+                  : "border-danger-line text-danger"
+              }`}
             >
               <RefreshCw className="h-3 w-3" />
               <span>Continue</span>
@@ -72,11 +186,51 @@ export function SessionAlertBanners({
               disabled={dismissBusy}
               onClick={onDismissError}
               data-testid="session-dismiss-error-button"
-              className="rounded-lg px-2 py-1 text-[11.5px] text-danger/80 hover:text-danger disabled:opacity-50 transition"
+              className={`rounded-lg px-2 py-1 text-[11.5px] disabled:opacity-50 transition ${
+                isWarningTone
+                  ? "text-warning/80 hover:text-warning"
+                  : "text-danger/80 hover:text-danger"
+              }`}
             >
               {dismissBusy ? "Dismissing..." : "Dismiss"}
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Subtle inline notices for live stream truncation or degraded replay */}
+      {streamTruncated && (
+        <div
+          role="status"
+          data-testid="session-stream-truncated-notice"
+          className="flex items-center gap-1.5 rounded-lg border border-warning-line bg-warning-subtle px-2.5 py-1.5 text-[11px] text-warning"
+        >
+          <Info className="h-3.5 w-3.5 shrink-0" />
+          <span>Live preview reached 512 KiB cap; full response will load on completion</span>
+        </div>
+      )}
+
+      {streamDegraded && (
+        <div
+          role="status"
+          data-testid="session-stream-degraded-notice"
+          title={streamDegradedReason || undefined}
+          className="flex items-center gap-1.5 rounded-lg border border-info-line bg-info-subtle px-2.5 py-1.5 text-[11px] text-info"
+        >
+          <Info className="h-3.5 w-3.5 shrink-0" />
+          <span>Live stream re-synced from transcript after reconnect</span>
+        </div>
+      )}
+
+      {/* Non-blocking background task indicator (e.g. agy background work after main turn) */}
+      {status === "background_running" && !hasPendingInteractions && (
+        <div
+          role="status"
+          data-testid="session-background-running-pill"
+          className="inline-flex items-center gap-1.5 rounded-full border border-info-line bg-info-subtle px-2.5 py-1 text-[11px] font-medium text-info"
+        >
+          <span className="h-1.5 w-1.5 rounded-full bg-info-solid animate-pulse shrink-0" />
+          <span>Background task running...</span>
         </div>
       )}
 
