@@ -115,8 +115,9 @@ type acpSessionMeta struct {
 	forkUnowned        bool
 	forkedAt           time.Time
 	lastRetryEmit      time.Time
-	lastRetryLabel     string
-	activeTurnSnapshot *ActiveTurnSnapshot
+	lastRetryLabel      string
+	activeTurnSnapshot  *ActiveTurnSnapshot
+	lastSnapshotLiveRev uint64
 }
 
 const (
@@ -378,8 +379,27 @@ func (d *ACPDriver) SyncActiveTurnSnapshot(sessionID string, snap *ActiveTurnSna
 	d.mu.Lock()
 	if !d.detached {
 		if meta, ok := d.sessions[sessionID]; ok && meta != nil && meta.activeTurn && meta.conn != nil && meta.conn.IsBrokerBacked() && !meta.conn.IsDetached() {
-			if meta.activeTurnSnapshot != nil {
-				if snap.LiveRevision < meta.activeTurnSnapshot.LiveRevision {
+			if meta.cancelledTurnID != "" && meta.cancelledTurnID == meta.turnID {
+				d.mu.Unlock()
+				return
+			}
+			if snap.TurnID != "" {
+				if meta.cancelledTurnID != "" && snap.TurnID == meta.cancelledTurnID {
+					d.mu.Unlock()
+					return
+				}
+				if meta.turnID != "" && snap.TurnID != meta.turnID {
+					d.mu.Unlock()
+					return
+				}
+			}
+			if meta.activeTurnSnapshot == nil {
+				if meta.lastSnapshotLiveRev > 0 && snap.LiveRevision <= meta.lastSnapshotLiveRev {
+					d.mu.Unlock()
+					return
+				}
+			} else {
+				if snap.LiveRevision < meta.lastSnapshotLiveRev || snap.LiveRevision < meta.activeTurnSnapshot.LiveRevision {
 					d.mu.Unlock()
 					return
 				}
@@ -391,6 +411,9 @@ func (d *ACPDriver) SyncActiveTurnSnapshot(sessionID string, snap *ActiveTurnSna
 			cloned := cloneActiveTurnSnapshot(snap)
 			cloned.SnapshotDroppedFrames = meta.conn.LastDroppedFrames()
 			meta.activeTurnSnapshot = cloned
+			if cloned.LiveRevision > meta.lastSnapshotLiveRev {
+				meta.lastSnapshotLiveRev = cloned.LiveRevision
+			}
 			bClient, bProcID, bSID, bMeta = d.snapshotPersistedSessionLocked(meta)
 		}
 	}
@@ -1263,9 +1286,8 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 		d.catalog = catalogFromSessionConfig(d.opts.AgentType, cfg)
 		d.catalogFetchedAt = time.Now()
 	}
-	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(meta)
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
+	d.syncLatestSessionMeta(sid)
 
 	if !req.Patch.IsEmpty() {
 		updated, err := d.UpdateConfig(ctx, sid, req.Patch, req.Policy)
@@ -1359,9 +1381,8 @@ func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ s
 		forkedAt:       time.Now(),
 	}
 	d.sessions[newID] = forkMeta
-	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(forkMeta)
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
+	d.syncLatestSessionMeta(newID)
 	return newID, nil
 }
 
@@ -1485,9 +1506,8 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		meta.config.CurrentAgentMode = desiredAgentMode
 	}
 	outCfg := meta.config
-	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(meta)
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
+	d.syncLatestSessionMeta(sessionID)
 	return &outCfg, nil
 }
 
@@ -1515,10 +1535,9 @@ func (d *ACPDriver) applyConfigOptionsUpdate(sessionID string, opts []acpConfigO
 	meta.config = cfg
 	meta.configIDs = ids
 	meta.hasConfigOpts = has
-	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(meta)
 	cb := d.cb
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
+	d.syncLatestSessionMeta(sessionID)
 
 	if cb.OnConfigChanged != nil {
 		cb.OnConfigChanged(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, cfg)
@@ -1767,12 +1786,8 @@ func (d *ACPDriver) CancelTurn(ctx context.Context, sessionID string) error {
 		}
 	}
 	hasActiveTurn := meta != nil && meta.activeTurn
-	var bClient *broker.Client
-	var bProcID, bSID string
-	var bMeta json.RawMessage
 	if hasActiveTurn {
 		meta.cancelledTurnID = meta.turnID
-		bClient, bProcID, bSID, bMeta = d.snapshotPersistedSessionLocked(meta)
 	}
 	for id, pr := range d.pending {
 		if pr.sessionID == sessionID {
@@ -1782,7 +1797,9 @@ func (d *ACPDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	}
 	cb := d.cb
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
+	if hasActiveTurn {
+		d.syncLatestSessionMeta(sessionID)
+	}
 	if conn == nil || !hasActiveTurn {
 		if cb.OnTurnFinished != nil {
 			cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, protocol.TurnOutcome{
@@ -2032,30 +2049,33 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 				forkedAt = time.Unix(ps.ForkedAt, 0)
 			}
 			var restoredTurnSnap *ActiveTurnSnapshot
+			var restoredLiveRev uint64
 			if ps.ActiveTurn && ps.ActiveTurnSnapshot != nil {
 				restoredTurnSnap = cloneActiveTurnSnapshot(ps.ActiveTurnSnapshot)
+				restoredLiveRev = restoredTurnSnap.LiveRevision
 			}
 			meta := &acpSessionMeta{
-				sessionID:          ps.SessionID,
-				projectPath:        ps.ProjectPath,
-				appDataDir:         dirKey,
-				botBroker:          botBroker,
-				conn:               conn,
-				permissionMode:     ps.PermissionMode,
-				allowFull:          ps.AllowFull,
-				autoApproveTools:   ps.AutoApproveTools,
-				toolApprovalMode:   ps.ToolApprovalMode,
-				config:             cfg,
-				configIDs:          cfgIDs,
-				hasConfigOpts:      ps.HasConfigOpts,
-				commands:           cmds,
-				activeTurn:         ps.ActiveTurn,
-				turnID:             ps.TurnID,
-				promptRPCID:        ps.PromptRPCID,
-				cancelledTurnID:    ps.CancelledTurnID,
-				forkUnowned:        ps.ForkUnowned,
-				forkedAt:           forkedAt,
-				activeTurnSnapshot: restoredTurnSnap,
+				sessionID:           ps.SessionID,
+				projectPath:         ps.ProjectPath,
+				appDataDir:          dirKey,
+				botBroker:           botBroker,
+				conn:                conn,
+				permissionMode:      ps.PermissionMode,
+				allowFull:           ps.AllowFull,
+				autoApproveTools:    ps.AutoApproveTools,
+				toolApprovalMode:    ps.ToolApprovalMode,
+				config:              cfg,
+				configIDs:           cfgIDs,
+				hasConfigOpts:       ps.HasConfigOpts,
+				commands:            cmds,
+				activeTurn:          ps.ActiveTurn,
+				turnID:              ps.TurnID,
+				promptRPCID:         ps.PromptRPCID,
+				cancelledTurnID:     ps.CancelledTurnID,
+				forkUnowned:         ps.ForkUnowned,
+				forkedAt:            forkedAt,
+				activeTurnSnapshot:  restoredTurnSnap,
+				lastSnapshotLiveRev: restoredLiveRev,
 			}
 			d.sessions[meta.sessionID] = meta
 			if len(cmds) > 0 {
@@ -2749,9 +2769,8 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 			if m, exists := d.sessions[payload.SessionID]; exists {
 				m.config.CurrentAgentMode = payload.Update.CurrentModeID
 				cfgCopy := m.config
-				bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(m)
 				d.mu.Unlock()
-				syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
+				d.syncLatestSessionMeta(payload.SessionID)
 				if cb.OnConfigChanged != nil {
 					cb.OnConfigChanged(key, cfgCopy)
 				}
@@ -2771,17 +2790,15 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 		}
 		d.sessionCommands[payload.SessionID] = cloneSlashCommands(cmds)
 		shouldEmit := false
-		var bClient *broker.Client
-		var bProcID, bSID string
-		var bMeta json.RawMessage
 		if m, exists := d.sessions[payload.SessionID]; exists {
 			m.commands = cloneSlashCommands(cmds)
 			d.setProjectCommandsLocked(m.projectPath, cmds)
 			shouldEmit = true
-			bClient, bProcID, bSID, bMeta = d.snapshotPersistedSessionLocked(m)
 		}
 		d.mu.Unlock()
-		syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
+		if shouldEmit {
+			d.syncLatestSessionMeta(payload.SessionID)
+		}
 		if shouldEmit && cb.OnCommandsChanged != nil {
 			cb.OnCommandsChanged(key, cloneSlashCommands(cmds))
 		}

@@ -78,8 +78,9 @@ type codexThreadMeta struct {
 	pendingCancel      bool
 	cancelledTurnID    string
 	lastRetryEmit      time.Time
-	lastRetryLabel     string
-	activeTurnSnapshot *ActiveTurnSnapshot
+	lastRetryLabel      string
+	activeTurnSnapshot  *ActiveTurnSnapshot
+	lastSnapshotLiveRev uint64
 }
 
 type codexSkillEntry struct {
@@ -345,8 +346,27 @@ func (d *CodexDriver) SyncActiveTurnSnapshot(sessionID string, snap *ActiveTurnS
 	d.mu.Lock()
 	if !d.detached {
 		if meta, ok := d.threads[sessionID]; ok && meta != nil && (meta.turnActive || meta.activeTurnID != "") {
-			if meta.activeTurnSnapshot != nil {
-				if snap.LiveRevision < meta.activeTurnSnapshot.LiveRevision {
+			if meta.pendingCancel || (meta.cancelledTurnID != "" && meta.activeTurnID != "" && meta.cancelledTurnID == meta.activeTurnID) {
+				d.mu.Unlock()
+				return
+			}
+			if snap.TurnID != "" {
+				if meta.cancelledTurnID != "" && snap.TurnID == meta.cancelledTurnID {
+					d.mu.Unlock()
+					return
+				}
+				if meta.activeTurnID != "" && snap.TurnID != meta.activeTurnID {
+					d.mu.Unlock()
+					return
+				}
+			}
+			if meta.activeTurnSnapshot == nil {
+				if meta.lastSnapshotLiveRev > 0 && snap.LiveRevision <= meta.lastSnapshotLiveRev {
+					d.mu.Unlock()
+					return
+				}
+			} else {
+				if snap.LiveRevision < meta.lastSnapshotLiveRev || snap.LiveRevision < meta.activeTurnSnapshot.LiveRevision {
 					d.mu.Unlock()
 					return
 				}
@@ -360,6 +380,9 @@ func (d *CodexDriver) SyncActiveTurnSnapshot(sessionID string, snap *ActiveTurnS
 				cloned := cloneActiveTurnSnapshot(snap)
 				cloned.SnapshotDroppedFrames = conn.LastDroppedFrames()
 				meta.activeTurnSnapshot = cloned
+				if cloned.LiveRevision > meta.lastSnapshotLiveRev {
+					meta.lastSnapshotLiveRev = cloned.LiveRevision
+				}
 				bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(meta)
 			}
 		}
@@ -1187,9 +1210,8 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 		config:           cfg,
 	}
 	d.threads[tid] = meta
-	bClient, bProcID, bTID, bMeta := d.snapshotPersistedThreadLocked(meta)
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	d.syncLatestThreadMeta(tid)
 
 	if req.Patch.Effort != nil && strings.TrimSpace(*req.Patch.Effort) != "" {
 		_, _ = d.UpdateConfig(ctx, tid, ConfigPatch{Effort: req.Patch.Effort}, req.Policy)
@@ -1198,15 +1220,15 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 	_, skillCmds, _ := d.getProjectSkills(ctx, conn, req.ProjectPath)
 	cmds := combineCodexCommands(skillCmds)
 	d.mu.Lock()
-	var cmdClient *broker.Client
-	var cmdProcID, cmdTID string
-	var cmdMeta json.RawMessage
+	updatedCmds := false
 	if cur, exists := d.threads[tid]; exists && cur == meta {
 		cur.commands = cloneSlashCommands(cmds)
-		cmdClient, cmdProcID, cmdTID, cmdMeta = d.snapshotPersistedThreadLocked(cur)
+		updatedCmds = true
 	}
 	d.mu.Unlock()
-	syncBrokerUpsert(cmdClient, cmdProcID, cmdTID, cmdMeta)
+	if updatedCmds {
+		d.syncLatestThreadMeta(tid)
+	}
 
 	return &ActiveSessionSnapshot{
 		SessionID: tid,
@@ -1418,9 +1440,8 @@ func (d *CodexDriver) UpdateConfig(ctx context.Context, sessionID string, patch 
 	meta.config.CurrentEffort = nextEffort
 	meta.config.AvailableEfforts = effortsForCodexModel(models, nextModel)
 	out := meta.config
-	bClient, bProcID, bTID, bMeta := d.snapshotPersistedThreadLocked(meta)
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	d.syncLatestThreadMeta(sessionID)
 	return &out, nil
 }
 
@@ -1721,19 +1742,17 @@ func (d *CodexDriver) sendTurnInterrupt(conn *jsonrpcConn, threadID, turnID stri
 		"threadId": threadID,
 		"turnId":   turnID,
 	}, nil); err != nil {
-		var bClient *broker.Client
-		var bProcID, bTID string
-		var bMeta json.RawMessage
 		d.mu.Lock()
 		cb := d.cb
 		stillCancelled := false
 		if cur, ok := d.threads[threadID]; ok && cur.cancelledTurnID == turnID && !cur.turnActive {
 			cur.cancelledTurnID = ""
 			stillCancelled = true
-			bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
 		}
 		d.mu.Unlock()
-		syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+		if stillCancelled {
+			d.syncLatestThreadMeta(threadID)
+		}
 		if stillCancelled && cb.OnTurnFinished != nil {
 			cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, protocol.TurnOutcome{
 				TurnID:     turnID,
@@ -1939,11 +1958,10 @@ func (d *CodexDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	var conn *jsonrpcConn
 	turnID := ""
 	pendingStartCancel := false
-	var bClient *broker.Client
-	var bProcID, bTID string
-	var bMeta json.RawMessage
+	hasThread := false
 	var turnStartCancelFn context.CancelFunc
 	if meta, ok := d.threads[sessionID]; ok {
+		hasThread = true
 		conn = d.connForMetaLocked(meta)
 		turnID = meta.activeTurnID
 		if turnID == "" && meta.turnActive && conn != nil {
@@ -1960,7 +1978,6 @@ func (d *CodexDriver) CancelTurn(ctx context.Context, sessionID string) error {
 		if turnID != "" {
 			meta.cancelledTurnID = turnID
 		}
-		bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(meta)
 	} else {
 		conn = d.conn
 	}
@@ -1975,7 +1992,9 @@ func (d *CodexDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	if turnStartCancelFn != nil {
 		turnStartCancelFn()
 	}
-	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	if hasThread {
+		d.syncLatestThreadMeta(sessionID)
+	}
 	if conn == nil || (turnID == "" && !pendingStartCancel) {
 		if cb.OnTurnFinished != nil {
 			cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: sessionID}, protocol.TurnOutcome{
@@ -2209,26 +2228,29 @@ func (d *CodexDriver) attachFromBroker(client *broker.Client, procs []broker.Pro
 			}
 			turnActive := pt.TurnActive || pt.ActiveTurn || pt.ActiveTurnID != ""
 			var restoredTurnSnap *ActiveTurnSnapshot
+			var restoredLiveRev uint64
 			if turnActive && pt.ActiveTurnSnapshot != nil {
 				restoredTurnSnap = cloneActiveTurnSnapshot(pt.ActiveTurnSnapshot)
+				restoredLiveRev = restoredTurnSnap.LiveRevision
 			}
 			meta := &codexThreadMeta{
-				threadID:           pt.ThreadID,
-				projectPath:        pt.ProjectPath,
-				botBroker:          botBroker,
-				conn:               conn,
-				permissionMode:     pt.PermissionMode,
-				allowFull:          pt.AllowFull,
-				autoApproveTools:   pt.AutoApproveTools,
-				toolApprovalMode:   pt.ToolApprovalMode,
-				config:             cfg,
-				commands:           cmds,
-				activeTurnID:       pt.ActiveTurnID,
-				turnActive:         turnActive,
-				turnStartRPCID:     pt.TurnStartRPCID,
-				pendingCancel:      pt.PendingCancel,
-				cancelledTurnID:    pt.CancelledTurnID,
-				activeTurnSnapshot: restoredTurnSnap,
+				threadID:            pt.ThreadID,
+				projectPath:         pt.ProjectPath,
+				botBroker:           botBroker,
+				conn:                conn,
+				permissionMode:      pt.PermissionMode,
+				allowFull:           pt.AllowFull,
+				autoApproveTools:    pt.AutoApproveTools,
+				toolApprovalMode:    pt.ToolApprovalMode,
+				config:              cfg,
+				commands:            cmds,
+				activeTurnID:        pt.ActiveTurnID,
+				turnActive:          turnActive,
+				turnStartRPCID:      pt.TurnStartRPCID,
+				pendingCancel:       pt.PendingCancel,
+				cancelledTurnID:     pt.CancelledTurnID,
+				activeTurnSnapshot:  restoredTurnSnap,
+				lastSnapshotLiveRev: restoredLiveRev,
 			}
 			d.threads[meta.threadID] = meta
 			if len(cfg.AvailableModels) > 0 && d.catalog == nil {
