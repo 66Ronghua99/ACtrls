@@ -21,12 +21,13 @@ import (
 )
 
 const (
-	defaultStreamThrottle     = 100 * time.Millisecond
-	defaultIdleCheckPeriod    = 60 * time.Second
-	defaultCatalogCacheTTL    = 5 * time.Minute
-	defaultCancelGraceTimeout = 10 * time.Second
-	isolatedAppDataMaxIdleTTL = 3 * time.Minute
-	maxStreamingBytes         = 512 * 1024
+	defaultStreamThrottle       = 100 * time.Millisecond
+	defaultSnapshotSyncInterval = 2 * time.Second
+	defaultIdleCheckPeriod      = 60 * time.Second
+	defaultCatalogCacheTTL      = 5 * time.Minute
+	defaultCancelGraceTimeout   = 10 * time.Second
+	isolatedAppDataMaxIdleTTL   = 3 * time.Minute
+	maxStreamingBytes           = 512 * 1024
 )
 
 // ManagerCallbacks bridges runtime events into watcher.Manager and TunnelClient.
@@ -62,6 +63,7 @@ type managedSession struct {
 	key                        SessionKey
 	projectPath                string
 	appDataDir                 string
+	useBotBroker               bool
 	config                     protocol.SessionConfigState
 	commands                   []protocol.SlashCommand
 	status                     string // "idle" | "running" | "waiting_input" | "error"
@@ -79,6 +81,7 @@ type managedSession struct {
 	resolving                  map[string]bool
 	lastActiveAt               time.Time
 	lastStreamEmit             time.Time
+	lastSnapshotSync           time.Time
 	streamTimer                *time.Timer
 	streamDirty                bool
 	cancelTimer                *time.Timer
@@ -196,12 +199,12 @@ type Manager struct {
 	brokerClient          *broker.Client
 	brokerAttachingClient *broker.Client
 	brokerGen             atomic.Uint64
-	brokerClientGen    uint64
-	brokerConns        map[string]*jsonrpcConn
-	brokerDialHolding  bool
-	brokerHoldingProcs map[string]struct{}
-	brokerQueuedByProc map[string][]queuedBrokerEvent
-	botBroker          botBrokerState
+	brokerClientGen       uint64
+	brokerConns           map[string]*jsonrpcConn
+	brokerDialHolding     bool
+	brokerHoldingProcs    map[string]struct{}
+	brokerQueuedByProc    map[string][]queuedBrokerEvent
+	botBroker             botBrokerState
 
 	listenersMu                  sync.RWMutex
 	activityListeners            []func(key SessionKey, act protocol.LiveActivity)
@@ -226,24 +229,24 @@ func NewManager(
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	m := &Manager{
-		cfg:             cfg,
-		state:           st,
-		drivers:         make(map[string]Driver),
-		callbacks:       cb,
+		cfg:                cfg,
+		state:              st,
+		drivers:            make(map[string]Driver),
+		callbacks:          cb,
 		nowFunc:            time.Now,
 		streamThrottle:     defaultStreamThrottle,
 		idleCheckPeriod:    defaultIdleCheckPeriod,
 		catalogCacheTTL:    defaultCatalogCacheTTL,
 		cancelGraceTimeout: defaultCancelGraceTimeout,
-		sessions:        make(map[SessionKey]*managedSession),
-		opening:         make(map[SessionKey]chan struct{}),
-		catalogCache:    make(map[catalogCacheKey]catalogCacheEntry),
-		brokerConns:     make(map[string]*jsonrpcConn),
+		sessions:           make(map[SessionKey]*managedSession),
+		opening:            make(map[SessionKey]chan struct{}),
+		catalogCache:       make(map[catalogCacheKey]catalogCacheEntry),
+		brokerConns:        make(map[string]*jsonrpcConn),
 		botBroker: botBrokerState{
 			conns: make(map[string]*jsonrpcConn),
 		},
-		baseCtx:         baseCtx,
-		baseCancel:      baseCancel,
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
 	}
 	for _, d := range driverList {
 		if d == nil {
@@ -1051,7 +1054,18 @@ func (m *Manager) attachExistingHuman(ctx context.Context) error {
 				}
 			}
 			var activeTurn *activeTurnState
-			if rs.Running || rs.TurnID != "" {
+			var liveRev uint64
+			if rs.ActiveTurn != nil {
+				activeTurn = restoreActiveTurnState(rs.ActiveTurn)
+				liveRev = rs.ActiveTurn.LiveRevision
+				if activeTurn.turnID == "" && rs.TurnID != "" {
+					activeTurn.turnID = rs.TurnID
+				}
+				if activeTurn.turnBaseSeq == 0 {
+					baseSeq, _ := m.lookupSessionSeqWatermark(key)
+					activeTurn.turnBaseSeq = baseSeq
+				}
+			} else if rs.Running || rs.TurnID != "" {
 				baseSeq, _ := m.lookupSessionSeqWatermark(key)
 				activeTurn = &activeTurnState{
 					turnID:      rs.TurnID,
@@ -1062,11 +1076,13 @@ func (m *Manager) attachExistingHuman(ctx context.Context) error {
 				key:             key,
 				projectPath:     rs.ProjectPath,
 				appDataDir:      rs.AppDataDir,
+				useBotBroker:    rs.UseBotBroker,
 				config:          cfg,
 				commands:        cloneSlashCommands(rs.Commands),
 				status:          status,
 				hasExecutedTurn: rs.Running,
 				activity:        act,
+				liveRevision:    liveRev,
 				activeTurn:      activeTurn,
 				pending:         make(map[string]protocol.PendingInteraction),
 				resolving:       make(map[string]bool),
@@ -1255,7 +1271,18 @@ func (m *Manager) attachExistingBot(ctx context.Context) error {
 				}
 			}
 			var activeTurn *activeTurnState
-			if rs.Running || rs.TurnID != "" {
+			var liveRev uint64
+			if rs.ActiveTurn != nil {
+				activeTurn = restoreActiveTurnState(rs.ActiveTurn)
+				liveRev = rs.ActiveTurn.LiveRevision
+				if activeTurn.turnID == "" && rs.TurnID != "" {
+					activeTurn.turnID = rs.TurnID
+				}
+				if activeTurn.turnBaseSeq == 0 {
+					baseSeq, _ := m.lookupSessionSeqWatermark(key)
+					activeTurn.turnBaseSeq = baseSeq
+				}
+			} else if rs.Running || rs.TurnID != "" {
 				baseSeq, _ := m.lookupSessionSeqWatermark(key)
 				activeTurn = &activeTurnState{
 					turnID:      rs.TurnID,
@@ -1266,11 +1293,13 @@ func (m *Manager) attachExistingBot(ctx context.Context) error {
 				key:             key,
 				projectPath:     rs.ProjectPath,
 				appDataDir:      rs.AppDataDir,
+				useBotBroker:    rs.UseBotBroker,
 				config:          cfg,
 				commands:        cloneSlashCommands(rs.Commands),
 				status:          status,
 				hasExecutedTurn: rs.Running,
 				activity:        act,
+				liveRevision:    liveRev,
 				activeTurn:      activeTurn,
 				pending:         make(map[string]protocol.PendingInteraction),
 				resolving:       make(map[string]bool),
@@ -1480,7 +1509,7 @@ func (m *Manager) dispatchQueuedBrokerEvent(ev queuedBrokerEvent, botBroker bool
 	}
 	switch ev.kind {
 	case brokerEvStdout:
-		if !m.isStopping() && conn.InjectIncomingLineWithSeq(ev.seq, ev.line) {
+		if !m.isStopping() && conn.InjectIncomingLineWithSeqWaitReady(ev.seq, ev.line) {
 			if !m.isStopping() {
 				if bc := conn.BrokerClient(); bc != nil {
 					bc.RecordAck(ev.procID, ev.seq)
@@ -1513,6 +1542,139 @@ func (m *Manager) HasLiveSession(agentType, sessionID string) bool {
 	return ok
 }
 
+func buildActiveTurnSnapshotLocked(ms *managedSession) *ActiveTurnSnapshot {
+	if ms == nil || ms.activeTurn == nil {
+		return nil
+	}
+	snap := ms.activeTurn.snapshot()
+	if snap == nil {
+		return nil
+	}
+	snap.LiveRevision = ms.liveRevision
+	return snap
+}
+
+func (m *Manager) currentBrokerSeq(key SessionKey) uint64 {
+	m.mu.Lock()
+	d := m.drivers[key.AgentType]
+	m.mu.Unlock()
+	if syncer, ok := d.(ActiveTurnSnapshotSyncer); ok {
+		return syncer.CurrentBrokerSeq(key.SessionID)
+	}
+	return 0
+}
+
+func (m *Manager) syncSessionActiveTurnSnapshot(key SessionKey, snap *ActiveTurnSnapshot) {
+	if snap == nil {
+		return
+	}
+	m.mu.Lock()
+	d := m.drivers[key.AgentType]
+	m.mu.Unlock()
+	if syncer, ok := d.(ActiveTurnSnapshotSyncer); ok {
+		syncer.SyncActiveTurnSnapshot(key.SessionID, snap)
+	}
+}
+
+func (m *Manager) syncActiveTurnSnapshotsForDetach() {
+	m.brokerMu.Lock()
+	humanClient := m.brokerClient
+	botClient := m.botBroker.client
+	humanConns := make(map[string]*jsonrpcConn, len(m.brokerConns))
+	for k, c := range m.brokerConns {
+		humanConns[k] = c
+	}
+	botConns := make(map[string]*jsonrpcConn, len(m.botBroker.conns))
+	for k, c := range m.botBroker.conns {
+		botConns[k] = c
+	}
+	m.brokerMu.Unlock()
+
+	if humanClient == nil && botClient == nil {
+		return
+	}
+
+	refreshDropped := func(client *broker.Client, conns map[string]*jsonrpcConn) {
+		if client == nil || len(conns) == 0 {
+			return
+		}
+		statusCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		st, err := client.Status(statusCtx)
+		cancel()
+		if err != nil || st == nil {
+			return
+		}
+		for _, p := range st.Procs {
+			if c := conns[p.ProcID]; c != nil {
+				c.SetLastDroppedFrames(p.DroppedFrames)
+			}
+		}
+	}
+	refreshDropped(humanClient, humanConns)
+	refreshDropped(botClient, botConns)
+
+	type pendingSync struct {
+		key          SessionKey
+		snap         *ActiveTurnSnapshot
+		useBotBroker bool
+	}
+	m.mu.Lock()
+	var items []pendingSync
+	for key, ms := range m.sessions {
+		if ms == nil || ms.activeTurn == nil {
+			continue
+		}
+		if snap := buildActiveTurnSnapshotLocked(ms); snap != nil {
+			items = append(items, pendingSync{
+				key:          key,
+				snap:         snap,
+				useBotBroker: ms.useBotBroker,
+			})
+		}
+	}
+	drivers := make(map[string]Driver, len(m.drivers))
+	for k, d := range m.drivers {
+		drivers[k] = d
+	}
+	m.mu.Unlock()
+
+	if len(items) == 0 {
+		return
+	}
+
+	syncedHuman := false
+	syncedBot := false
+	for _, it := range items {
+		if syncer, ok := drivers[it.key.AgentType].(ActiveTurnSnapshotSyncer); ok {
+			it.snap.LastAckedBrokerSeq = syncer.CurrentBrokerSeq(it.key.SessionID)
+			syncer.SyncActiveTurnSnapshot(it.key.SessionID, it.snap)
+			if it.useBotBroker {
+				syncedBot = true
+			} else {
+				syncedHuman = true
+			}
+		}
+	}
+
+	// Barrier: issue a lightweight synchronous broker.Status round-trip after one-way
+	// UpsertSession writes so the broker has strictly applied all active-turn snapshots
+	// before client.Close() and before any subsequent AttachExisting dials the broker.
+	barrier := func(client *broker.Client) {
+		if client == nil {
+			return
+		}
+		bCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_, _ = client.Status(bCtx)
+		cancel()
+	}
+	if syncedHuman {
+		barrier(humanClient)
+	}
+	if syncedBot {
+		barrier(botClient)
+	}
+}
+
 // Detach stops background loops and stream timers, detaches all BrokerAttachableDrivers,
 // and closes the broker UDS client connection WITHOUT killing broker-hosted CLI processes.
 func (m *Manager) Detach() {
@@ -1533,6 +1695,8 @@ func (m *Manager) Detach() {
 
 	m.baseCancel()
 	m.bgWG.Wait()
+
+	m.syncActiveTurnSnapshotsForDetach()
 
 	for _, d := range drivers {
 		if bad, ok := d.(BrokerAttachableDriver); ok {
@@ -2017,6 +2181,7 @@ func (m *Manager) ensureOpenSession(ctx context.Context, agentType, sessionID, p
 			key:          key,
 			projectPath:  projectPath,
 			appDataDir:   appDataDir,
+			useBotBroker: merged.UseBotBroker,
 			config:       cfg,
 			commands:     cloneSlashCommands(snap.Commands),
 			status:       status,
@@ -2249,6 +2414,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath stri
 	ms := &managedSession{
 		key:             key,
 		projectPath:     projectPath,
+		useBotBroker:    patch.UseBotBroker,
 		config:          cfg,
 		commands:        cloneSlashCommands(snap.Commands),
 		status:          "running",
@@ -2380,6 +2546,7 @@ func (m *Manager) OpenNewEmptySession(ctx context.Context, agentType, projectPat
 	m.sessions[key] = &managedSession{
 		key:          key,
 		projectPath:  projectPath,
+		useBotBroker: patch.UseBotBroker,
 		config:       cfg,
 		commands:     cloneSlashCommands(snap.Commands),
 		status:       "idle",
@@ -3226,6 +3393,7 @@ func (m *Manager) handleTurnStarted(key SessionKey, turnID string) {
 	baseSeq, _ := m.lookupSessionSeqWatermark(key)
 	var emit bool
 	var ev protocol.SessionLiveUpdateEvent
+	var snap *ActiveTurnSnapshot
 
 	m.mu.Lock()
 	ms, ok := m.sessions[key]
@@ -3243,13 +3411,19 @@ func (m *Manager) handleTurnStarted(key SessionKey, turnID string) {
 	if ms.status != "waiting_input" {
 		ms.status = "running"
 	}
+	now := m.now()
 	ms.hasExecutedTurn = true
-	ms.lastActiveAt = m.now()
+	ms.lastActiveAt = now
 	ms.bumpRevision()
 	ev = m.buildLiveUpdateEventLocked(ms, false, nil)
+	snap = buildActiveTurnSnapshotLocked(ms)
+	ms.lastSnapshotSync = now
 	emit = true
 	m.mu.Unlock()
 
+	if snap != nil {
+		m.syncSessionActiveTurnSnapshot(key, snap)
+	}
 	if emit && m.callbacks.OnLiveUpdate != nil {
 		m.callbacks.OnLiveUpdate(m.baseCtx, ev)
 	}
@@ -3261,6 +3435,7 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 	}
 	var emitNow bool
 	var ev protocol.SessionLiveUpdateEvent
+	var snap *ActiveTurnSnapshot
 
 	// Look up watermark lazily only if activeTurn needs to be initialized.
 	m.mu.Lock()
@@ -3327,8 +3502,15 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 			})
 		}
 	}
+	if !ms.useBotBroker && !m.stopping && now.Sub(ms.lastSnapshotSync) >= defaultSnapshotSyncInterval {
+		snap = buildActiveTurnSnapshotLocked(ms)
+		ms.lastSnapshotSync = now
+	}
 	m.mu.Unlock()
 
+	if snap != nil {
+		m.syncSessionActiveTurnSnapshot(key, snap)
+	}
 	if emitNow && m.callbacks.OnLiveUpdate != nil {
 		m.callbacks.OnLiveUpdate(m.baseCtx, ev)
 	}
@@ -3337,6 +3519,7 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 func (m *Manager) handleSegmentBoundary(key SessionKey, turnID, segmentID, _ string) {
 	var emitNow bool
 	var ev protocol.SessionLiveUpdateEvent
+	var snap *ActiveTurnSnapshot
 
 	m.mu.Lock()
 	ms, ok := m.sessions[key]
@@ -3362,8 +3545,15 @@ func (m *Manager) handleSegmentBoundary(key SessionKey, turnID, segmentID, _ str
 		ev = m.buildLiveUpdateEventLocked(ms, false, nil)
 		emitNow = true
 	}
+	if sealed && !m.stopping {
+		snap = buildActiveTurnSnapshotLocked(ms)
+		ms.lastSnapshotSync = now
+	}
 	m.mu.Unlock()
 
+	if snap != nil {
+		m.syncSessionActiveTurnSnapshot(key, snap)
+	}
 	if emitNow && m.callbacks.OnLiveUpdate != nil {
 		m.callbacks.OnLiveUpdate(m.baseCtx, ev)
 	}
@@ -3393,10 +3583,16 @@ func (m *Manager) handleReplayDegraded(key SessionKey, droppedFrames uint64, rea
 		ev = m.buildLiveUpdateEventLocked(ms, false, nil)
 		emitNow = true
 	}
+	scanSessionNow := m.callbacks.ScanSessionNow
 	m.mu.Unlock()
 
 	if emitNow && m.callbacks.OnLiveUpdate != nil {
 		m.callbacks.OnLiveUpdate(m.baseCtx, ev)
+	}
+	if emitNow && scanSessionNow != nil {
+		scanCtx, cancel := context.WithTimeout(m.baseCtx, time.Second)
+		scanSessionNow(scanCtx, key.AgentType, key.SessionID)
+		cancel()
 	}
 }
 
@@ -3437,6 +3633,7 @@ func (m *Manager) handleInteractionRequested(key SessionKey, item protocol.Pendi
 
 	var liveEv protocol.SessionLiveUpdateEvent
 	var rev uint64
+	var snap *ActiveTurnSnapshot
 
 	m.mu.Lock()
 	ms, ok := m.sessions[key]
@@ -3467,8 +3664,17 @@ func (m *Manager) handleInteractionRequested(key SessionKey, item protocol.Pendi
 	}
 	rev = ms.bumpRevision()
 	liveEv = m.buildLiveUpdateEventLocked(ms, false, nil)
+	if !m.stopping {
+		snap = buildActiveTurnSnapshotLocked(ms)
+		if snap != nil {
+			ms.lastSnapshotSync = now
+		}
+	}
 	m.mu.Unlock()
 
+	if snap != nil {
+		m.syncSessionActiveTurnSnapshot(key, snap)
+	}
 	if m.callbacks.OnLiveUpdate != nil {
 		m.callbacks.OnLiveUpdate(m.baseCtx, liveEv)
 	}
@@ -3506,11 +3712,17 @@ func (m *Manager) handleInteractionResolved(key SessionKey, interactionID string
 }
 
 func (m *Manager) markInteractionResolved(ctx context.Context, key SessionKey, interactionID string) {
+	// Capture the completed-dispatch broker sequence BEFORE snapshotting m.sessions[key]
+	// so a concurrent read-loop frame arriving after m.mu.Unlock() cannot advance the
+	// snapshot cursor past what was actually projected.
+	seqBefore := m.currentBrokerSeq(key)
+
 	var existed bool
 	var emitLive bool
 	var liveEv protocol.SessionLiveUpdateEvent
 	var rev uint64
 	var nextStatus string
+	var snap *ActiveTurnSnapshot
 	m.mu.Lock()
 	if ms, ok := m.sessions[key]; ok {
 		if _, found := ms.pending[interactionID]; found {
@@ -3535,17 +3747,28 @@ func (m *Manager) markInteractionResolved(ctx context.Context, key SessionKey, i
 			ms.activity = &act
 			emitLive = true
 		}
-		ms.lastActiveAt = m.now()
+		now := m.now()
+		ms.lastActiveAt = now
 		if existed {
 			rev = ms.bumpRevision()
 			nextStatus = ms.liveEventStatusLocked()
 			if emitLive {
 				liveEv = m.buildLiveUpdateEventLocked(ms, false, nil)
 			}
+			if !m.stopping {
+				snap = buildActiveTurnSnapshotLocked(ms)
+				if snap != nil {
+					snap.LastAckedBrokerSeq = seqBefore
+					ms.lastSnapshotSync = now
+				}
+			}
 		}
 	}
 	m.mu.Unlock()
 
+	if snap != nil {
+		m.syncSessionActiveTurnSnapshot(key, snap)
+	}
 	if existed {
 		if m.callbacks.OnInteractionResolved != nil {
 			m.callbacks.OnInteractionResolved(ctx, protocol.InteractionResolvedEvent{

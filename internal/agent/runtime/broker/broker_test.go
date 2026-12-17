@@ -354,10 +354,14 @@ func TestTieredBufferOverflowCriticalAndPendingRequests(t *testing.T) {
 		t.Fatalf("expected seq=2, got %d", srvReqFrame.Seq)
 	}
 
-	// 3. Turn-lifecycle critical notification (seq 3).
+	// 3. Turn-lifecycle critical notifications (seq 3, 4).
+	turnStartedFrame := buf.AppendStdout([]byte(`{"jsonrpc":"2.0","method":"turn/started","params":{"turn":{"id":"t1"}}}`))
+	if !turnStartedFrame.Critical || turnStartedFrame.Seq != 3 {
+		t.Fatalf("expected critical turn/started seq=3, got %+v", turnStartedFrame)
+	}
 	turnFrame := buf.AppendStdout([]byte(`{"jsonrpc":"2.0","method":"turn/completed","params":{"turn_id":"t1"}}`))
-	if !turnFrame.Critical || turnFrame.Seq != 3 {
-		t.Fatalf("expected critical turn/completed seq=3, got %+v", turnFrame)
+	if !turnFrame.Critical || turnFrame.Seq != 4 {
+		t.Fatalf("expected critical turn/completed seq=4, got %+v", turnFrame)
 	}
 
 	// 4. Oversized (>128 KiB) non-critical notification -> must NOT enter ring, increments droppedFrames.
@@ -391,6 +395,9 @@ func TestTieredBufferOverflowCriticalAndPendingRequests(t *testing.T) {
 	if replay.DroppedFrames != st.droppedFrames {
 		t.Fatalf("replay droppedFrames=%d != stats %d", replay.DroppedFrames, st.droppedFrames)
 	}
+	if replay.BufferStartSeq != st.startSeq {
+		t.Fatalf("replay BufferStartSeq=%d != stats %d", replay.BufferStartSeq, st.startSeq)
+	}
 	if len(replay.PendingServerRequests) != 1 || replay.PendingServerRequests[0].Method != "approval/request" {
 		t.Fatalf("expected 1 preserved pending server request, got %+v", replay.PendingServerRequests)
 	}
@@ -404,7 +411,7 @@ func TestTieredBufferOverflowCriticalAndPendingRequests(t *testing.T) {
 		prevSeq = f.Seq
 		foundSeqs[f.Seq] = true
 	}
-	for _, wantSeq := range []uint64{respFrame.Seq, turnFrame.Seq, bigRespFrame.Seq} {
+	for _, wantSeq := range []uint64{respFrame.Seq, turnStartedFrame.Seq, turnFrame.Seq, bigRespFrame.Seq} {
 		if !foundSeqs[wantSeq] {
 			t.Fatalf("critical frame seq=%d was lost during ring overflow", wantSeq)
 		}

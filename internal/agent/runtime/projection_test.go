@@ -285,8 +285,11 @@ func TestSessionLiveProjectionDegradedAndUnpersistedPartialSegments(t *testing.T
 	}
 	drv.cb.OnContentDelta(key, "t1", "", "Partial answer before crash")
 
-	// Degraded replay releases mid-turn suppression immediately.
+	// Degraded replay releases mid-turn suppression immediately and triggers a targeted rescan.
 	drv.cb.OnReplayDegraded(key, 3, "ring buffer overflow")
+	if scanCalls.Load() != 1 {
+		t.Fatalf("expected ScanSessionNow called once on replay degradation, got %d", scanCalls.Load())
+	}
 	active, _, suppress := mgr.ActiveTurnOwnership("kimi-code", "s-deg")
 	if !active || suppress {
 		t.Fatalf("expected degraded turn to stop suppressing mid-turn echoes, got active=%v suppress=%v", active, suppress)
@@ -302,8 +305,8 @@ func TestSessionLiveProjectionDegradedAndUnpersistedPartialSegments(t *testing.T
 		State:  "error",
 		Error:  "upstream timeout",
 	})
-	if scanCalls.Load() != 1 {
-		t.Fatalf("expected ScanSessionNow called once on turn finish, got %d", scanCalls.Load())
+	if scanCalls.Load() != 2 {
+		t.Fatalf("expected ScanSessionNow called twice (degrade + turn finish), got %d", scanCalls.Load())
 	}
 	liveErr, _ := mgr.GetSessionLiveState(ctx, "kimi-code", "s-deg", "/proj", false)
 	if liveErr.Status != "error" || len(liveErr.UnpersistedPartialSegments) != 1 ||

@@ -179,6 +179,7 @@ type ReplayResult struct {
 	Frames                []BufferedFrame        `json:"frames"`
 	PendingServerRequests []PendingServerRequest `json:"pending_server_requests,omitempty"`
 	DroppedFrames         uint64                 `json:"dropped_frames"`
+	BufferStartSeq        uint64                 `json:"buffer_start_seq,omitempty"`
 }
 
 // BrokerStatus summarizes the running broker and all managed child processes.

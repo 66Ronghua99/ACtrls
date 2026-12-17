@@ -60,23 +60,24 @@ type acpConnEntry struct {
 }
 
 type acpPersistedSession struct {
-	SessionID        string                      `json:"session_id"`
-	ProjectPath      string                      `json:"project_path"`
-	AppDataDir       string                      `json:"app_data_dir,omitempty"`
-	PermissionMode   string                      `json:"permission_mode,omitempty"`
-	AllowFull        bool                        `json:"allow_full,omitempty"`
-	AutoApproveTools bool                        `json:"auto_approve_tools,omitempty"`
-	ToolApprovalMode string                      `json:"tool_approval_mode,omitempty"`
-	Config           protocol.SessionConfigState `json:"config"`
-	ConfigIDs        map[string]string           `json:"config_ids,omitempty"`
-	HasConfigOpts    bool                        `json:"has_config_opts,omitempty"`
-	Commands         []protocol.SlashCommand     `json:"commands,omitempty"`
-	ActiveTurn       bool                        `json:"active_turn"`
-	TurnID           string                      `json:"turn_id,omitempty"`
-	PromptRPCID      int64                       `json:"prompt_rpc_id,omitempty"`
-	CancelledTurnID  string                      `json:"cancelled_turn_id,omitempty"`
-	ForkUnowned      bool                        `json:"fork_unowned,omitempty"`
-	ForkedAt         int64                       `json:"forked_at,omitempty"`
+	SessionID          string                      `json:"session_id"`
+	ProjectPath        string                      `json:"project_path"`
+	AppDataDir         string                      `json:"app_data_dir,omitempty"`
+	PermissionMode     string                      `json:"permission_mode,omitempty"`
+	AllowFull          bool                        `json:"allow_full,omitempty"`
+	AutoApproveTools   bool                        `json:"auto_approve_tools,omitempty"`
+	ToolApprovalMode   string                      `json:"tool_approval_mode,omitempty"`
+	Config             protocol.SessionConfigState `json:"config"`
+	ConfigIDs          map[string]string           `json:"config_ids,omitempty"`
+	HasConfigOpts      bool                        `json:"has_config_opts,omitempty"`
+	Commands           []protocol.SlashCommand     `json:"commands,omitempty"`
+	ActiveTurn         bool                        `json:"active_turn"`
+	TurnID             string                      `json:"turn_id,omitempty"`
+	PromptRPCID        int64                       `json:"prompt_rpc_id,omitempty"`
+	CancelledTurnID    string                      `json:"cancelled_turn_id,omitempty"`
+	ForkUnowned        bool                        `json:"fork_unowned,omitempty"`
+	ForkedAt           int64                       `json:"forked_at,omitempty"`
+	ActiveTurnSnapshot *ActiveTurnSnapshot         `json:"active_turn_snapshot,omitempty"`
 }
 
 type acpConnKey struct {
@@ -87,33 +88,35 @@ type acpConnKey struct {
 type acpAttachedState struct {
 	procs      []broker.ProcSnapshot
 	tombstones []broker.ExitedTombstone
+	cursors    map[string]procReplayCursor
 	botBroker  bool
 }
 
 type acpSessionMeta struct {
-	sessionID        string
-	projectPath      string
-	appDataDir       string
-	botBroker        bool
-	conn             *jsonrpcConn
-	permissionMode   string
-	allowFull        bool
-	autoApproveTools bool
-	toolApprovalMode string
-	config           protocol.SessionConfigState
-	configIDs        map[string]string // category -> configOption ID
-	hasConfigOpts    bool
-	commands         []protocol.SlashCommand
-	activeTurn       bool
-	turnID           string
-	promptRPCID      int64
-	turnCancel       context.CancelFunc
-	cancelledTurnID  string
-	lastToolCallID   string
-	forkUnowned      bool
-	forkedAt         time.Time
-	lastRetryEmit    time.Time
-	lastRetryLabel   string
+	sessionID          string
+	projectPath        string
+	appDataDir         string
+	botBroker          bool
+	conn               *jsonrpcConn
+	permissionMode     string
+	allowFull          bool
+	autoApproveTools   bool
+	toolApprovalMode   string
+	config             protocol.SessionConfigState
+	configIDs          map[string]string // category -> configOption ID
+	hasConfigOpts      bool
+	commands           []protocol.SlashCommand
+	activeTurn         bool
+	turnID             string
+	promptRPCID        int64
+	turnCancel         context.CancelFunc
+	cancelledTurnID    string
+	lastToolCallID     string
+	forkUnowned        bool
+	forkedAt           time.Time
+	lastRetryEmit      time.Time
+	lastRetryLabel     string
+	activeTurnSnapshot *ActiveTurnSnapshot
 }
 
 const (
@@ -131,30 +134,30 @@ func (m *acpSessionMeta) turnUpdateSuppressed() bool {
 type ACPDriver struct {
 	opts ACPDriverOptions
 
-	connStartMu        sync.Mutex
-	detachMu           sync.RWMutex
-	mu                 sync.Mutex
-	cb                 DriverCallbacks
-	conns              map[acpConnKey]*acpConnEntry // keyed by (clean app-data-dir, botBroker)
-	connBin            string
-	sessions           map[string]*acpSessionMeta
-	sessionCommands    map[string][]protocol.SlashCommand
-	projectCommands    map[string][]protocol.SlashCommand
-	pending            map[string]*acpPendingReq
-	catalog            *protocol.CLICatalog
-	catalogFetchedAt   time.Time
-	promptCaps         *protocol.PromptCapabilities
-	supportsFork       bool
+	connStartMu           sync.Mutex
+	detachMu              sync.RWMutex
+	mu                    sync.Mutex
+	cb                    DriverCallbacks
+	conns                 map[acpConnKey]*acpConnEntry // keyed by (clean app-data-dir, botBroker)
+	connBin               string
+	sessions              map[string]*acpSessionMeta
+	sessionCommands       map[string][]protocol.SlashCommand
+	projectCommands       map[string][]protocol.SlashCommand
+	pending               map[string]*acpPendingReq
+	catalog               *protocol.CLICatalog
+	catalogFetchedAt      time.Time
+	promptCaps            *protocol.PromptCapabilities
+	supportsFork          bool
 	brokerEnsureFn        func(ctx context.Context) (*broker.Client, error)
 	brokerBotEnsureFn     func(ctx context.Context) (*broker.Client, error)
 	brokerRegisterFn      func(procID string, conn *jsonrpcConn)
 	brokerUnregisterFn    func(procID string, conn *jsonrpcConn)
 	brokerBotRegisterFn   func(procID string, conn *jsonrpcConn)
 	brokerBotUnregisterFn func(procID string, conn *jsonrpcConn)
-	attachedByClient   map[*broker.Client]acpAttachedState
-	detached           bool
-	baseCtx            context.Context
-	cancel             context.CancelFunc
+	attachedByClient      map[*broker.Client]acpAttachedState
+	detached              bool
+	baseCtx               context.Context
+	cancel                context.CancelFunc
 }
 
 func NewACPDriver(opts ACPDriverOptions) *ACPDriver {
@@ -277,30 +280,80 @@ func (d *ACPDriver) snapshotPersistedSessionLocked(meta *acpSessionMeta) (*broke
 	if !meta.forkedAt.IsZero() {
 		forkedAtUnix = meta.forkedAt.Unix()
 	}
+	var turnSnap *ActiveTurnSnapshot
+	if meta.activeTurn && meta.activeTurnSnapshot != nil {
+		turnSnap = cloneActiveTurnSnapshot(meta.activeTurnSnapshot)
+	}
 	persisted := acpPersistedSession{
-		SessionID:        meta.sessionID,
-		ProjectPath:      meta.projectPath,
-		AppDataDir:       meta.appDataDir,
-		PermissionMode:   meta.permissionMode,
-		AllowFull:        meta.allowFull,
-		AutoApproveTools: meta.autoApproveTools,
-		ToolApprovalMode: meta.toolApprovalMode,
-		Config:           meta.config,
-		ConfigIDs:        cfgIDs,
-		HasConfigOpts:    meta.hasConfigOpts,
-		Commands:         cloneSlashCommands(meta.commands),
-		ActiveTurn:       meta.activeTurn,
-		TurnID:           meta.turnID,
-		PromptRPCID:      meta.promptRPCID,
-		CancelledTurnID:  meta.cancelledTurnID,
-		ForkUnowned:      meta.forkUnowned,
-		ForkedAt:         forkedAtUnix,
+		SessionID:          meta.sessionID,
+		ProjectPath:        meta.projectPath,
+		AppDataDir:         meta.appDataDir,
+		PermissionMode:     meta.permissionMode,
+		AllowFull:          meta.allowFull,
+		AutoApproveTools:   meta.autoApproveTools,
+		ToolApprovalMode:   meta.toolApprovalMode,
+		Config:             meta.config,
+		ConfigIDs:          cfgIDs,
+		HasConfigOpts:      meta.hasConfigOpts,
+		Commands:           cloneSlashCommands(meta.commands),
+		ActiveTurn:         meta.activeTurn,
+		TurnID:             meta.turnID,
+		PromptRPCID:        meta.promptRPCID,
+		CancelledTurnID:    meta.cancelledTurnID,
+		ForkUnowned:        meta.forkUnowned,
+		ForkedAt:           forkedAtUnix,
+		ActiveTurnSnapshot: turnSnap,
 	}
 	raw, err := json.Marshal(persisted)
 	if err != nil {
 		return nil, "", "", nil
 	}
 	return client, procID, meta.sessionID, raw
+}
+
+// CurrentBrokerSeq returns the completed-dispatch broker sequence number for sessionID.
+func (d *ACPDriver) CurrentBrokerSeq(sessionID string) uint64 {
+	if strings.TrimSpace(sessionID) == "" {
+		return 0
+	}
+	d.mu.Lock()
+	var seq uint64
+	if !d.detached {
+		if meta, ok := d.sessions[sessionID]; ok && meta != nil && meta.conn != nil && meta.conn.IsBrokerBacked() {
+			seq = meta.conn.AckedSeq()
+		}
+	}
+	d.mu.Unlock()
+	return seq
+}
+
+// SyncActiveTurnSnapshot persists an active turn's live projection and broker replay cursor
+// into the broker's in-memory session metadata for hot-reload recovery.
+func (d *ACPDriver) SyncActiveTurnSnapshot(sessionID string, snap *ActiveTurnSnapshot) {
+	if strings.TrimSpace(sessionID) == "" || snap == nil {
+		return
+	}
+	var bClient *broker.Client
+	var bProcID, bSID string
+	var bMeta json.RawMessage
+	d.mu.Lock()
+	if !d.detached {
+		if meta, ok := d.sessions[sessionID]; ok && meta != nil && meta.activeTurn && meta.conn != nil && meta.conn.IsBrokerBacked() && !meta.conn.IsDetached() {
+			if meta.activeTurnSnapshot != nil && snap.LiveRevision < meta.activeTurnSnapshot.LiveRevision {
+				d.mu.Unlock()
+				return
+			}
+			cloned := cloneActiveTurnSnapshot(snap)
+			if cloned.LastAckedBrokerSeq == 0 {
+				cloned.LastAckedBrokerSeq = meta.conn.LastSeq()
+			}
+			cloned.SnapshotDroppedFrames = meta.conn.LastDroppedFrames()
+			meta.activeTurnSnapshot = cloned
+			bClient, bProcID, bSID, bMeta = d.snapshotPersistedSessionLocked(meta)
+		}
+	}
+	d.mu.Unlock()
+	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
 }
 
 func syncBrokerUpsert(client *broker.Client, procID, sessionID string, raw json.RawMessage) {
@@ -1491,6 +1544,7 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 	meta.cancelledTurnID = ""
 	meta.lastToolCallID = ""
 	meta.lastRetryLabel = ""
+	meta.activeTurnSnapshot = nil
 	cb := d.cb
 	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(meta)
 	d.mu.Unlock()
@@ -1515,6 +1569,7 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 			cur.activeTurn = false
 			cur.promptRPCID = 0
 			cur.turnCancel = nil
+			cur.activeTurnSnapshot = nil
 			rbClient, rbProcID, rbSID, rbMeta = d.snapshotPersistedSessionLocked(cur)
 		}
 		d.mu.Unlock()
@@ -1548,6 +1603,7 @@ func (d *ACPDriver) finishACPTurn(sessionID, turnID string, promptRes json.RawMe
 		cur.activeTurn = false
 		cur.promptRPCID = 0
 		cur.lastToolCallID = ""
+		cur.activeTurnSnapshot = nil
 		if cur.turnCancel != nil {
 			cur.turnCancel()
 			cur.turnCancel = nil
@@ -1871,12 +1927,7 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 			delete(d.attachedByClient, c)
 		}
 	}
-	d.attachedByClient[client] = acpAttachedState{
-		procs:      append([]broker.ProcSnapshot(nil), matchedProcs...),
-		tombstones: append([]broker.ExitedTombstone(nil), matchedTombstones...),
-		botBroker:  botBroker,
-	}
-
+	cursors := make(map[string]procReplayCursor, len(matchedProcs))
 	now := time.Now()
 	for _, snap := range matchedProcs {
 		dirKey := strings.TrimSpace(snap.AppDataDir)
@@ -1893,6 +1944,7 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 			OnExit:         d.handleConnExit,
 		})
 		conn.brokerBot = botBroker
+		conn.SetLastDroppedFrames(snap.DroppedFrames)
 		if prev := d.conns[connKey]; prev != nil && prev.conn != nil {
 			oldConns = append(oldConns, prev.conn)
 		}
@@ -1916,6 +1968,8 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 			}
 		}
 
+		var procActiveSessionIDs []string
+		var procActiveSnapshots []*ActiveTurnSnapshot
 		for sid, rawMeta := range snap.Sessions {
 			var ps acpPersistedSession
 			if len(rawMeta) > 0 && json.Unmarshal(rawMeta, &ps) != nil {
@@ -1942,26 +1996,31 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 			if ps.ForkedAt > 0 {
 				forkedAt = time.Unix(ps.ForkedAt, 0)
 			}
+			var restoredTurnSnap *ActiveTurnSnapshot
+			if ps.ActiveTurn && ps.ActiveTurnSnapshot != nil {
+				restoredTurnSnap = cloneActiveTurnSnapshot(ps.ActiveTurnSnapshot)
+			}
 			meta := &acpSessionMeta{
-				sessionID:        ps.SessionID,
-				projectPath:      ps.ProjectPath,
-				appDataDir:       dirKey,
-				botBroker:        botBroker,
-				conn:             conn,
-				permissionMode:   ps.PermissionMode,
-				allowFull:        ps.AllowFull,
-				autoApproveTools: ps.AutoApproveTools,
-				toolApprovalMode: ps.ToolApprovalMode,
-				config:           cfg,
-				configIDs:        cfgIDs,
-				hasConfigOpts:    ps.HasConfigOpts,
-				commands:         cmds,
-				activeTurn:       ps.ActiveTurn,
-				turnID:           ps.TurnID,
-				promptRPCID:      ps.PromptRPCID,
-				cancelledTurnID:  ps.CancelledTurnID,
-				forkUnowned:      ps.ForkUnowned,
-				forkedAt:         forkedAt,
+				sessionID:          ps.SessionID,
+				projectPath:        ps.ProjectPath,
+				appDataDir:         dirKey,
+				botBroker:          botBroker,
+				conn:               conn,
+				permissionMode:     ps.PermissionMode,
+				allowFull:          ps.AllowFull,
+				autoApproveTools:   ps.AutoApproveTools,
+				toolApprovalMode:   ps.ToolApprovalMode,
+				config:             cfg,
+				configIDs:          cfgIDs,
+				hasConfigOpts:      ps.HasConfigOpts,
+				commands:           cmds,
+				activeTurn:         ps.ActiveTurn,
+				turnID:             ps.TurnID,
+				promptRPCID:        ps.PromptRPCID,
+				cancelledTurnID:    ps.CancelledTurnID,
+				forkUnowned:        ps.ForkUnowned,
+				forkedAt:           forkedAt,
+				activeTurnSnapshot: restoredTurnSnap,
 			}
 			d.sessions[meta.sessionID] = meta
 			if len(cmds) > 0 {
@@ -1971,6 +2030,10 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 			if len(cfg.AvailableModels) > 0 {
 				d.catalog = catalogFromSessionConfig(d.opts.AgentType, cfg)
 				d.catalogFetchedAt = time.Now()
+			}
+			if meta.activeTurn {
+				procActiveSessionIDs = append(procActiveSessionIDs, meta.sessionID)
+				procActiveSnapshots = append(procActiveSnapshots, restoredTurnSnap)
 			}
 			if meta.activeTurn && meta.promptRPCID > 0 {
 				turnCtx, turnCancel := context.WithCancel(d.baseCtx)
@@ -1996,9 +2059,22 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 					Commands:     cloneSlashCommands(meta.commands),
 					Running:      meta.activeTurn,
 					TurnID:       meta.turnID,
+					ActiveTurn:   cloneActiveTurnSnapshot(restoredTurnSnap),
 				})
 			}
 		}
+		cursor := buildProcReplayCursor(procActiveSessionIDs, procActiveSnapshots)
+		if cursor.afterSeq > 0 {
+			conn.noteSeq(cursor.afterSeq)
+			conn.noteAckedSeq(cursor.afterSeq)
+		}
+		cursors[snap.ProcID] = cursor
+	}
+	d.attachedByClient[client] = acpAttachedState{
+		procs:      append([]broker.ProcSnapshot(nil), matchedProcs...),
+		tombstones: append([]broker.ExitedTombstone(nil), matchedTombstones...),
+		cursors:    cursors,
+		botBroker:  botBroker,
 	}
 	d.mu.Unlock()
 
@@ -2057,7 +2133,8 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 			continue
 		}
 
-		res, err := client.Replay(ctx, snap.ProcID, 0)
+		cursor := state.cursors[snap.ProcID]
+		res, err := client.Replay(ctx, snap.ProcID, cursor.afterSeq)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -2066,6 +2143,16 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 		}
 		if conn.IsDetached() || d.isDetached() || conn.isDone() {
 			break
+		}
+		conn.SetLastDroppedFrames(res.DroppedFrames)
+
+		if deltaDropped, reason := detectReplayDegradation(cursor, res); deltaDropped > 0 && cb.OnReplayDegraded != nil {
+			for _, sid := range cursor.activeSessionIDs {
+				if conn.IsDetached() || d.isDetached() || conn.isDone() {
+					break
+				}
+				cb.OnReplayDegraded(SessionKey{AgentType: d.opts.AgentType, SessionID: sid}, deltaDropped, reason)
+			}
 		}
 
 		pendingReqIDs := make(map[string]struct{}, len(res.PendingServerRequests))
@@ -2084,6 +2171,7 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 			if key := serverRequestIDKeyFromLine(f.Line); key != "" {
 				if _, stillPending := pendingReqIDs[key]; !stillPending {
 					if !conn.IsDetached() && !d.isDetached() && !conn.isDone() && conn.noteSeq(f.Seq) {
+						conn.noteAckedSeq(f.Seq)
 						if f.Seq > ackedSeq {
 							ackedSeq = f.Seq
 						}
@@ -2092,7 +2180,7 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 				}
 				seenReqIDs[key] = struct{}{}
 			}
-			if conn.InjectIncomingLineWithSeq(f.Seq, f.Line) && !conn.IsDetached() && !d.isDetached() && !conn.isDone() {
+			if conn.InjectIncomingLineWithSeqWaitReady(f.Seq, f.Line) && !conn.IsDetached() && !d.isDetached() && !conn.isDone() {
 				if f.Seq > ackedSeq {
 					ackedSeq = f.Seq
 				}
@@ -2110,7 +2198,7 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 			}
 			rawLine := pendingServerRequestRawLine(req)
 			if len(rawLine) > 0 {
-				conn.InjectIncomingLine(rawLine)
+				conn.InjectIncomingLineWaitReady(rawLine)
 			}
 		}
 		if ackedSeq > 0 && !conn.IsDetached() && !d.isDetached() && !conn.isDone() {
@@ -2852,6 +2940,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 	if cb.OnInteractionRequested != nil {
 		cb.OnInteractionRequested(sessionKey, pendingItem)
 	}
+	signalServerRequestReady(ctx)
 
 	validOpts := make(map[string]bool, len(req.Options))
 	for _, o := range req.Options {
@@ -3299,6 +3388,7 @@ func (d *ACPDriver) handleElicitationRequest(ctx context.Context, params json.Ra
 	if cb.OnInteractionRequested != nil {
 		cb.OnInteractionRequested(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, pendingItem)
 	}
+	signalServerRequestReady(ctx)
 
 	select {
 	case resp, ok := <-ch:

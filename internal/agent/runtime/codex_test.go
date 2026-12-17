@@ -784,7 +784,7 @@ func TestCodexDriverSuppressesTrailingUpdatesAfterCancelOrIdle(t *testing.T) {
 
 	// Cancelling while turn/start is in flight (turnActive=true, activeTurnID="") records pendingCancel
 	// so late turn/started does NOT reactivate the turn and trailing deltas remain suppressed.
-	drv.markTurnStarting("thr-cancel")
+	drv.markTurnStarting("thr-cancel", 0)
 	drv.mu.Lock()
 	drv.threads["thr-cancel"].pendingCancel = true
 	drv.threads["thr-cancel"].turnActive = false

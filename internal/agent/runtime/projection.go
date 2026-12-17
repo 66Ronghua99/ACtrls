@@ -2,9 +2,11 @@ package runtime
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -32,6 +34,42 @@ func (at *activeTurnState) snapshot() *ActiveTurnSnapshot {
 		Truncated:      at.truncated,
 		Degraded:       at.degraded,
 		DegradedReason: at.degradedReason,
+	}
+}
+
+func cloneActiveTurnSnapshot(snap *ActiveTurnSnapshot) *ActiveTurnSnapshot {
+	if snap == nil {
+		return nil
+	}
+	cp := *snap
+	cp.Segments = cloneLiveSegments(snap.Segments)
+	return &cp
+}
+
+func restoreActiveTurnState(snap *ActiveTurnSnapshot) *activeTurnState {
+	if snap == nil {
+		return nil
+	}
+	segs := cloneLiveSegments(snap.Segments)
+	totalBytes := 0
+	segSeq := len(segs)
+	for _, seg := range segs {
+		totalBytes += len(seg.Markdown)
+		if strings.HasPrefix(seg.SegmentID, "seg-") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(seg.SegmentID, "seg-")); err == nil && n > segSeq {
+				segSeq = n
+			}
+		}
+	}
+	return &activeTurnState{
+		turnID:         snap.TurnID,
+		turnBaseSeq:    snap.TurnBaseSeq,
+		segments:       segs,
+		segSeq:         segSeq,
+		totalBytes:     totalBytes,
+		truncated:      snap.Truncated,
+		degraded:       snap.Degraded,
+		degradedReason: snap.DegradedReason,
 	}
 }
 
@@ -184,4 +222,75 @@ func isAbnormalOutcomeState(state string) bool {
 	default:
 		return false
 	}
+}
+
+// procReplayCursor captures the replay starting sequence and dropped-frame baseline
+// derived from restored active-turn snapshots for a broker-managed process.
+type procReplayCursor struct {
+	afterSeq         uint64
+	baselineDropped  uint64
+	activeSessionIDs []string
+}
+
+// buildProcReplayCursor computes the conservative replay cursor across all active sessions
+// on a single broker-managed process. If any active session lacks a snapshot or has
+// LastAckedBrokerSeq == 0, afterSeq falls back to 0 so all buffered frames are replayed.
+func buildProcReplayCursor(activeSessionIDs []string, snapshots []*ActiveTurnSnapshot) procReplayCursor {
+	cur := procReplayCursor{
+		activeSessionIDs: activeSessionIDs,
+	}
+	if len(activeSessionIDs) == 0 {
+		return cur
+	}
+	allHaveAfterSeq := len(snapshots) == len(activeSessionIDs)
+	var minAfterSeq uint64
+	hasBaselineDropped := false
+	var minBaselineDropped uint64
+	for _, snap := range snapshots {
+		if snap == nil {
+			allHaveAfterSeq = false
+			continue
+		}
+		if !hasBaselineDropped || snap.SnapshotDroppedFrames < minBaselineDropped {
+			minBaselineDropped = snap.SnapshotDroppedFrames
+			hasBaselineDropped = true
+		}
+		if snap.LastAckedBrokerSeq == 0 {
+			allHaveAfterSeq = false
+			continue
+		}
+		if minAfterSeq == 0 || snap.LastAckedBrokerSeq < minAfterSeq {
+			minAfterSeq = snap.LastAckedBrokerSeq
+		}
+	}
+	if allHaveAfterSeq && minAfterSeq > 0 {
+		cur.afterSeq = minAfterSeq
+	}
+	if hasBaselineDropped {
+		cur.baselineDropped = minBaselineDropped
+	}
+	return cur
+}
+
+// detectReplayDegradation reports whether a broker replay lost frames via ring overflow
+// or sequence gap relative to the restored snapshot cursor.
+func detectReplayDegradation(cursor procReplayCursor, res *broker.ReplayResult) (uint64, string) {
+	if res == nil {
+		return 0, ""
+	}
+	if res.DroppedFrames > cursor.baselineDropped {
+		delta := res.DroppedFrames - cursor.baselineDropped
+		return delta, fmt.Sprintf("broker ring overflow (%d dropped frames)", delta)
+	}
+	if cursor.afterSeq > 0 {
+		if len(res.Frames) > 0 && res.Frames[0].Seq > cursor.afterSeq+1 {
+			gap := res.Frames[0].Seq - (cursor.afterSeq + 1)
+			return gap, fmt.Sprintf("broker replay sequence gap (%d missing frames)", gap)
+		}
+		if res.BufferStartSeq > cursor.afterSeq+1 {
+			gap := res.BufferStartSeq - (cursor.afterSeq + 1)
+			return gap, fmt.Sprintf("broker replay sequence gap (%d missing frames)", gap)
+		}
+	}
+	return 0, ""
 }
