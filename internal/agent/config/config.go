@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 	"gopkg.in/yaml.v3"
@@ -411,14 +413,21 @@ func resolvePathWithDeepestAncestor(cleanAbs string, depth int) (string, bool) {
 }
 
 func DefaultSecretDenyGlobs() []string {
-	return []string{
-		".env*", "*.pem", "*.key", "*.p12", "*.pfx",
-		"id_rsa*", "id_ed25519*",
-		".npmrc", ".netrc", "credentials", "credentials.json",
-		"credentials.toml", "*credentials*.json",
-		".git-credentials", ".pypirc", ".vault-token", ".claude.json",
-		".zsh_history", ".bash_history", ".sh_history",
+	return fspolicy.DefaultSecretDenyGlobs()
+}
+
+// HasUnrestrictedRoot reports whether any configured allowed_roots entry resolves
+// to the OS filesystem root ("/" or drive root).
+func (c *Config) HasUnrestrictedRoot() bool {
+	if c == nil {
+		return false
 	}
+	for _, r := range c.AllowedRoots {
+		if fspolicy.IsFilesystemRoot(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func getenvFallback(primary, legacy string) string {
@@ -457,8 +466,11 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return nil, err
 	}
-	if err := validateAndApplyDefaults(&cfg); err != nil {
+	if err := validateAndApplyDefaults(&cfg, false, path); err != nil {
 		return nil, err
+	}
+	if cfg.HasUnrestrictedRoot() {
+		log.Printf("WARNING: %s configures an unrestricted filesystem root in allowed_roots (%v); restrict allowed_roots to explicit workspace directories", path, cfg.AllowedRoots)
 	}
 	return &cfg, nil
 }
@@ -467,7 +479,7 @@ func Save(path string, cfg *Config) error {
 	if cfg == nil {
 		return fmt.Errorf("config must not be nil")
 	}
-	if err := validateAndApplyDefaults(cfg); err != nil {
+	if err := validateAndApplyDefaults(cfg, true, path); err != nil {
 		return err
 	}
 	out, err := yaml.Marshal(cfg)
@@ -477,7 +489,7 @@ func Save(path string, cfg *Config) error {
 	return writeFileAtomic(path, out, 0o600)
 }
 
-func validateAndApplyDefaults(cfg *Config) error {
+func validateAndApplyDefaults(cfg *Config, strictGlobs bool, sourcePath string) error {
 	if cfg.HubURL != "" {
 		normalized, err := validateHubURL(cfg.HubURL)
 		if err != nil {
@@ -499,12 +511,16 @@ func validateAndApplyDefaults(cfg *Config) error {
 	if cfg.RuntimeIdleEvictSec <= 0 {
 		cfg.RuntimeIdleEvictSec = DefaultRuntimeIdleEvictSec
 	}
-	if len(cfg.AllowedRoots) == 0 {
-		cfg.AllowedRoots = DefaultAllowedRoots()
+	if strictGlobs {
+		if err := fspolicy.ValidateSecretDenyGlobs(cfg.SecretDenyGlobs); err != nil {
+			return err
+		}
 	}
-	if len(cfg.SecretDenyGlobs) == 0 {
-		cfg.SecretDenyGlobs = DefaultSecretDenyGlobs()
+	mergedGlobs, droppedGlobs := fspolicy.MergeSecretDenyGlobs(cfg.SecretDenyGlobs)
+	if len(droppedGlobs) > 0 {
+		log.Printf("WARNING: dropping malformed secret_deny_globs %v from %s", droppedGlobs, sourcePath)
 	}
+	cfg.SecretDenyGlobs = mergedGlobs
 	if cfg.CLIPolicies == nil {
 		cfg.CLIPolicies = map[string]CLIPolicy{
 			"codex":     {DefaultPermission: "workspace-write", AllowFullAccess: true},
@@ -651,9 +667,28 @@ type EnrollOptions struct {
 	ExpectedOwnerFingerprint string
 	MachineName              string
 	AllowedRoots             []string
+	SecretDenyGlobs          []string
 	EnabledCLIs              []string
 	ConfigDir                string
 	HTTPClient               *http.Client
+}
+
+// defaultEnrollAllowedRoots selects a safe explicit workspace root when --allowed-roots
+// is omitted during enrollment, never silently populating filesystem root "/".
+func defaultEnrollAllowedRoots() []string {
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		codesDir := filepath.Join(home, "codes")
+		if info, statErr := os.Stat(codesDir); statErr == nil && info.IsDir() && !fspolicy.IsFilesystemRoot(codesDir) {
+			return []string{filepath.Clean(codesDir)}
+		}
+	}
+	if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(cwd) != "" && !fspolicy.IsFilesystemRoot(cwd) {
+		return []string{filepath.Clean(cwd)}
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" && !fspolicy.IsFilesystemRoot(home) {
+		return []string{filepath.Clean(home)}
+	}
+	return nil
 }
 
 func Enroll(ctx context.Context, opts EnrollOptions) (*Config, error) {
@@ -663,6 +698,9 @@ func Enroll(ctx context.Context, opts EnrollOptions) (*Config, error) {
 	}
 	if strings.TrimSpace(opts.Token) == "" || strings.TrimSpace(opts.ExpectedOwnerFingerprint) == "" {
 		return nil, fmt.Errorf("hub_url, token, and expected_owner_fingerprint are required")
+	}
+	if err := fspolicy.ValidateSecretDenyGlobs(opts.SecretDenyGlobs); err != nil {
+		return nil, err
 	}
 	if opts.ConfigDir == "" {
 		opts.ConfigDir = DefaultConfigDir()
@@ -739,9 +777,14 @@ func Enroll(ctx context.Context, opts EnrollOptions) (*Config, error) {
 		return nil, fmt.Errorf("owner public key fingerprint mismatch: got %s want %s (possible MITM)", actualFP, opts.ExpectedOwnerFingerprint)
 	}
 
-	roots := opts.AllowedRoots
+	var roots []string
+	for _, r := range opts.AllowedRoots {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			roots = append(roots, trimmed)
+		}
+	}
 	if len(roots) == 0 {
-		roots = DefaultAllowedRoots()
+		roots = defaultEnrollAllowedRoots()
 	}
 	clis := opts.EnabledCLIs
 	if len(clis) == 0 {
@@ -749,13 +792,14 @@ func Enroll(ctx context.Context, opts EnrollOptions) (*Config, error) {
 	}
 
 	cfg := &Config{
-		HubURL:       hubURL,
-		MachineID:    out.MachineID,
-		MachineName:  opts.MachineName,
-		OwnerPubKey:  out.OwnerPubKey,
-		Mode:         ModeControl,
-		AllowedRoots: roots,
-		EnabledCLIs:  clis,
+		HubURL:          hubURL,
+		MachineID:       out.MachineID,
+		MachineName:     opts.MachineName,
+		OwnerPubKey:     out.OwnerPubKey,
+		Mode:            ModeControl,
+		AllowedRoots:    roots,
+		SecretDenyGlobs: opts.SecretDenyGlobs,
+		EnabledCLIs:     clis,
 	}
 	if err := Save(filepath.Join(opts.ConfigDir, "config.yaml"), cfg); err != nil {
 		return nil, err
