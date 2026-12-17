@@ -6,6 +6,8 @@ import type {
   ParsedFileLink,
 } from "@hydra/protocol";
 import { MarkdownContent } from "./MarkdownContent.js";
+import { MediaFilePreview } from "./MediaFilePreview.js";
+import { classifyFilePreview, formatFileSize } from "../utils/mediaPreview.js";
 
 interface Props {
   client: HydraClient;
@@ -45,7 +47,7 @@ export function FileViewerModal({
   const [file, setFile] = useState<FileContentResponse | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [fileErr, setFileErr] = useState("");
-  const [mdPreview, setMdPreview] = useState(highlightStart === undefined);
+  const [previewMode, setPreviewMode] = useState(highlightStart === undefined);
   const lineRef = useRef<HTMLDivElement | null>(null);
   const fileReqSeqRef = useRef(0);
 
@@ -79,7 +81,7 @@ export function FileViewerModal({
       const range = nextHighlight ?? {};
       setSelectedPath(relPath);
       setActiveHighlight(range);
-      setMdPreview(range.start === undefined);
+      setPreviewMode(range.start === undefined);
       setFileErr("");
       setLoadingFile(true);
       setDrawerOpen(false);
@@ -126,7 +128,7 @@ export function FileViewerModal({
     if (lineRef.current) {
       lineRef.current.scrollIntoView({ block: "center" });
     }
-  }, [file, activeHighlight.start, mdPreview]);
+  }, [file, activeHighlight.start, previewMode]);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -177,8 +179,14 @@ export function FileViewerModal({
     ));
   };
 
-  const isMarkdown = selectedPath.toLowerCase().endsWith(".md");
-  const lines = file ? file.content.split("\n") : [];
+  const previewKind = classifyFilePreview(file, selectedPath);
+  const isBinaryMedia = previewKind === "image" || previewKind === "pdf";
+  const isUnsupportedBinary = previewKind === "unsupported_binary";
+  const isPreviewableText = previewKind === "markdown" || previewKind === "svg";
+  const showMediaPreview =
+    !loadingFile && file !== null && (isBinaryMedia || (previewKind === "svg" && previewMode));
+  const lines =
+    file && !isBinaryMedia && !isUnsupportedBinary ? file.content.split("\n") : [];
 
   return (
     <div
@@ -199,15 +207,20 @@ export function FileViewerModal({
           <span className="truncate font-mono text-xs text-fg" title={selectedPath || projectPath}>
             {selectedPath || projectPath}
           </span>
+          {file && (isBinaryMedia || isUnsupportedBinary) && (
+            <span className="hidden sm:inline text-[11px] text-fg-muted tabular-nums shrink-0">
+              {file.mime_type || "application/octet-stream"} · {formatFileSize(file.size)} · Read-only
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          {isMarkdown && file && (
+          {isPreviewableText && file && (
             <button
               type="button"
-              onClick={() => setMdPreview((p) => !p)}
+              onClick={() => setPreviewMode((p) => !p)}
               className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs text-fg-secondary hover:bg-hover hover:text-fg transition"
             >
-              {mdPreview ? "Raw" : "Preview"}
+              {previewMode ? "Raw" : "Preview"}
             </button>
           )}
           <button
@@ -263,7 +276,11 @@ export function FileViewerModal({
         </aside>
 
         {/* Read-only file content pane */}
-        <main className="flex-1 overflow-auto p-3 md:p-5 bg-canvas">
+        <main
+          className={`flex-1 min-h-0 bg-canvas ${
+            showMediaPreview ? "flex flex-col overflow-hidden" : "overflow-auto p-3 md:p-5"
+          }`}
+        >
           {fileErr && (
             <div
               role="alert"
@@ -283,11 +300,32 @@ export function FileViewerModal({
           {!loadingFile && file && (
             <>
               {file.truncated && (
-                <div className="mb-3 rounded border border-warning-line bg-warning-subtle px-3 py-1.5 text-xs text-warning">
+                <div
+                  className={`${
+                    showMediaPreview ? "mx-3 mt-3 shrink-0" : "mb-3"
+                  } rounded border border-warning-line bg-warning-subtle px-3 py-1.5 text-xs text-warning`}
+                >
                   File exceeds 1 MiB limit; showing first 1 MiB.
                 </div>
               )}
-              {isMarkdown && mdPreview ? (
+              {isUnsupportedBinary ? (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning"
+                >
+                  Unsupported binary file ({file.mime_type || "unknown MIME type"},{" "}
+                  {formatFileSize(file.size)}). Preview is disabled for safety.
+                </div>
+              ) : showMediaPreview ? (
+                <div className="flex-1 min-h-0 flex flex-col">
+                  <MediaFilePreview
+                    key={`${selectedPath}:${previewKind}`}
+                    file={file}
+                    filePath={selectedPath}
+                    kind={previewKind === "svg" ? "svg" : previewKind === "pdf" ? "pdf" : "image"}
+                  />
+                </div>
+              ) : previewKind === "markdown" && previewMode ? (
                 <div className="max-w-3xl">
                   <MarkdownContent
                     markdown={file.content}
