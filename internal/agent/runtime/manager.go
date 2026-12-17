@@ -2290,7 +2290,10 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath stri
 
 	if err := d.SendPrompt(ctx, sessionID, input, &patch, policy); err != nil {
 		m.mu.Lock()
-		delete(m.sessions, key)
+		if cur, ok := m.sessions[key]; ok {
+			cur.stopTimersLocked()
+			delete(m.sessions, key)
+		}
 		m.mu.Unlock()
 		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = d.CloseSession(closeCtx, sessionID)
@@ -2842,8 +2845,8 @@ func (m *Manager) ClearSessionError(ctx context.Context, agentType, sessionID st
 				ms.unpersistedPartialSegments = nil
 				if hadErrActivity {
 					ms.activity = nil
-					emitLive = true
 				}
+				emitLive = hadErrActivity || hadPartial
 				ms.bumpRevision()
 				if emitLive {
 					liveEv = m.buildLiveUpdateEventLocked(ms, false, ms.lastOutcome)
@@ -3561,8 +3564,9 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 		outcome.OccurredAt = nowUnix
 	}
 
-	var existed, stopping bool
+	var existed, stopping, ignored bool
 	var wasCancelling bool
+	var cancelGen uint64
 	var turnRef *activeTurnState
 	var turnBaseSeq int64
 	var clonedSegs []protocol.LiveSegment
@@ -3573,35 +3577,45 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 	m.mu.Lock()
 	stopping = m.stopping
 	scanSessionNow = m.callbacks.ScanSessionNow
-	if ms, ok := m.sessions[key]; ok {
+	if ms, ok := m.sessions[key]; ok && !stopping {
 		existed = true
-		ms.stopTimersLocked()
-		wasCancelling = ms.cancelling
-		turnRef = ms.activeTurn
-		if ms.activeTurn != nil {
-			ms.activeTurn.sealAllSegments(nowUnix)
-			turnBaseSeq = ms.activeTurn.turnBaseSeq
-			clonedSegs = cloneLiveSegments(ms.activeTurn.segments)
-			if outcome.TurnID == "" {
-				outcome.TurnID = ms.activeTurn.turnID
+		if outcome.TurnID != "" && ms.activeTurn != nil && ms.activeTurn.turnID != "" && ms.activeTurn.turnID != outcome.TurnID {
+			ignored = true
+		} else if !ms.cancelling && ms.activeTurn == nil && ms.status == "idle" {
+			ignored = true
+		} else {
+			ms.stopTimersLocked()
+			wasCancelling = ms.cancelling
+			cancelGen = ms.cancelGen
+			turnRef = ms.activeTurn
+			if ms.activeTurn != nil {
+				ms.activeTurn.sealAllSegments(nowUnix)
+				turnBaseSeq = ms.activeTurn.turnBaseSeq
+				clonedSegs = cloneLiveSegments(ms.activeTurn.segments)
+				if outcome.TurnID == "" {
+					outcome.TurnID = ms.activeTurn.turnID
+				}
+				if outcome.State == "" && outcome.Error == "" && ms.activeTurn.truncated {
+					outcome.State = "truncated"
+				} else if outcome.State == "completed" && ms.activeTurn.truncated {
+					outcome.State = "truncated"
+				}
 			}
-			if outcome.State == "" && outcome.Error == "" && ms.activeTurn.truncated {
-				outcome.State = "truncated"
-			} else if outcome.State == "completed" && ms.activeTurn.truncated {
-				outcome.State = "truncated"
+			if ms.streamDirty && !wasCancelling && len(clonedSegs) > 0 {
+				ms.bumpRevision()
+				flushEv = m.buildLiveUpdateEventLocked(ms, false, nil)
+				hasFlushEv = true
 			}
+			ms.streamDirty = false
 		}
-		if ms.streamDirty && !wasCancelling && len(clonedSegs) > 0 {
-			ms.bumpRevision()
-			flushEv = m.buildLiveUpdateEventLocked(ms, false, nil)
-			hasFlushEv = true
-		}
-		ms.streamDirty = false
 	}
 	m.mu.Unlock()
 
-	if !existed || stopping {
+	if !existed || stopping || ignored {
 		return
+	}
+	if hasFlushEv && m.callbacks.OnLiveUpdate != nil {
+		m.callbacks.OnLiveUpdate(m.baseCtx, flushEv)
 	}
 
 	if wasCancelling {
@@ -3652,8 +3666,16 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 		m.mu.Unlock()
 		return
 	}
-	// If a brand-new turn started while ScanSessionNow was running, do not clobber it.
-	if turnRef != nil && ms.activeTurn != turnRef {
+	// If a brand-new turn started or another finish/cancel raced while ScanSessionNow was running, do not clobber it.
+	if ms.activeTurn != turnRef {
+		m.mu.Unlock()
+		return
+	}
+	if wasCancelling && (!ms.cancelling || ms.cancelGen != cancelGen) {
+		m.mu.Unlock()
+		return
+	}
+	if !wasCancelling && turnRef == nil && ms.status == "idle" {
 		m.mu.Unlock()
 		return
 	}
@@ -3714,9 +3736,6 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 			})
 		}
 		m.notifyInteractionResolvedListeners(key, id)
-	}
-	if hasFlushEv && m.callbacks.OnLiveUpdate != nil {
-		m.callbacks.OnLiveUpdate(m.baseCtx, flushEv)
 	}
 	if m.callbacks.OnLiveUpdate != nil {
 		m.callbacks.OnLiveUpdate(m.baseCtx, resetEv)

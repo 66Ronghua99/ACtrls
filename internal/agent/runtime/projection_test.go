@@ -401,3 +401,231 @@ func TestSessionLiveProjectionCancelWatchdog(t *testing.T) {
 		t.Fatalf("expected CancelTurn to emit OnLiveUpdate(ResetStream: true, Status: cancelling)")
 	}
 }
+
+func TestHandleTurnFinishedCancelWatchdogAndDriverRaceNoDuplicateOrClobber(t *testing.T) {
+	drv := newFakeDriver("agy")
+	var mu sync.Mutex
+	var liveEvents []protocol.SessionLiveUpdateEvent
+	var turnFinishedCount atomic.Int32
+	var listenerCount atomic.Int32
+	turnFinishedCh := make(chan struct{}, 4)
+
+	var scanCallNum atomic.Int32
+	scan1Entered := make(chan struct{})
+	releaseScan1 := make(chan struct{})
+	scan2Entered := make(chan struct{})
+	releaseScan2 := make(chan struct{})
+
+	mgr := NewManager(&config.Config{MachineID: "m-race"}, nil, []Driver{drv}, ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			mu.Lock()
+			liveEvents = append(liveEvents, ev)
+			mu.Unlock()
+		},
+		OnTurnFinished: func(_ context.Context, _, _ string, _ error) {
+			turnFinishedCount.Add(1)
+			turnFinishedCh <- struct{}{}
+		},
+		ScanSessionNow: func(_ context.Context, _, _ string) {
+			switch scanCallNum.Add(1) {
+			case 1:
+				close(scan1Entered)
+				<-releaseScan1
+			case 2:
+				close(scan2Entered)
+				<-releaseScan2
+			}
+		},
+	})
+	mgr.cancelGraceTimeout = 25 * time.Millisecond
+	defer mgr.Shutdown(context.Background())
+
+	mgr.AddTurnFinishedListener(func(_ SessionKey, _ error) {
+		listenerCount.Add(1)
+	})
+
+	ctx := context.Background()
+	key := SessionKey{AgentType: "agy", SessionID: "s-race"}
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-race", "/proj", PromptInput{Text: "turn 1"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt turn 1: %+v", rpcErr)
+	}
+	drv.cb.OnTurnStarted(key, "turn-1")
+	drv.cb.OnContentDelta(key, "turn-1", "", "Turn 1 partial")
+
+	if rpcErr := mgr.CancelTurn(ctx, "agy", "s-race"); rpcErr != nil {
+		t.Fatalf("CancelTurn: %+v", rpcErr)
+	}
+
+	// Wait for watchdog to enter ScanSessionNow.
+	select {
+	case <-scan1Entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for watchdog to enter ScanSessionNow")
+	}
+
+	// Concurrently invoke driver OnTurnFinished while cancelling & watchdog is in ScanSessionNow.
+	driverDone := make(chan struct{})
+	go func() {
+		defer close(driverDone)
+		drv.cb.OnTurnFinished(key, protocol.TurnOutcome{
+			TurnID:     "turn-1",
+			State:      "cancelled",
+			StopReason: "cancelled",
+		})
+	}()
+
+	select {
+	case <-scan2Entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for driver OnTurnFinished to enter ScanSessionNow")
+	}
+
+	// Let watchdog finish first -> transitions session to idle and emits OnTurnFinished once.
+	close(releaseScan1)
+	select {
+	case <-turnFinishedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for watchdog OnTurnFinished")
+	}
+
+	// Start Turn 2 immediately while the concurrent driver OnTurnFinished is still paused in ScanSessionNow.
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-race", "/proj", PromptInput{Text: "turn 2"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt turn 2: %+v", rpcErr)
+	}
+	drv.cb.OnTurnStarted(key, "turn-2")
+	drv.cb.OnContentDelta(key, "turn-2", "", "Turn 2 active output")
+
+	// Resume concurrent driver OnTurnFinished: it MUST NOT emit a duplicate OnTurnFinished or clobber Turn 2.
+	close(releaseScan2)
+	select {
+	case <-driverDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for concurrent driver OnTurnFinished to return")
+	}
+
+	if got := turnFinishedCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 OnTurnFinished callback, got %d", got)
+	}
+	if got := listenerCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 turnFinishedListener call, got %d", got)
+	}
+
+	live, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "s-race", "/proj", false)
+	if rpcErr != nil {
+		t.Fatalf("GetSessionLiveState: %+v", rpcErr)
+	}
+	if live.Status != "running" || live.TurnID != "turn-2" || len(live.LiveSegments) != 1 || live.LiveSegments[0].Markdown != "Turn 2 active output" {
+		t.Fatalf("expected Turn 2 to remain intact after concurrent cancel finish, got %+v", live)
+	}
+
+	// Finish Turn 2 cleanly and verify monotonic live_revision across all emitted live updates.
+	drv.cb.OnTurnFinished(key, protocol.TurnOutcome{TurnID: "turn-2", State: "completed"})
+	if got := turnFinishedCount.Load(); got != 2 {
+		t.Fatalf("expected 2 total OnTurnFinished callbacks after Turn 2 completes, got %d", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var prevRev uint64
+	for i, ev := range liveEvents {
+		if ev.LiveRevision == 0 || ev.LiveRevision <= prevRev {
+			t.Fatalf("liveEvents[%d] live_revision=%d not strictly > prev=%d", i, ev.LiveRevision, prevRev)
+		}
+		prevRev = ev.LiveRevision
+	}
+}
+
+func TestHandleTurnFinishedIgnoresStaleTurnIDAndClearPartialEmitsLiveUpdate(t *testing.T) {
+	drv := newFakeDriver("agy")
+	var mu sync.Mutex
+	var liveEvents []protocol.SessionLiveUpdateEvent
+	var turnFinishedCount atomic.Int32
+	turnFinishedCh := make(chan struct{}, 4)
+
+	mgr := NewManager(&config.Config{MachineID: "m-stale"}, nil, []Driver{drv}, ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			mu.Lock()
+			liveEvents = append(liveEvents, ev)
+			mu.Unlock()
+		},
+		OnTurnFinished: func(_ context.Context, _, _ string, _ error) {
+			turnFinishedCount.Add(1)
+			turnFinishedCh <- struct{}{}
+		},
+		LookupSessionSeqWatermark: func(_, _ string) (int64, int64) {
+			return 2, 2
+		},
+	})
+	mgr.cancelGraceTimeout = 25 * time.Millisecond
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+	key := SessionKey{AgentType: "agy", SessionID: "s-stale"}
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-stale", "/proj", PromptInput{Text: "turn 1"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt turn 1: %+v", rpcErr)
+	}
+	drv.cb.OnTurnStarted(key, "turn-1")
+
+	// Cancel Turn 1 and wait for watchdog to reset session to idle.
+	if rpcErr := mgr.CancelTurn(ctx, "agy", "s-stale"); rpcErr != nil {
+		t.Fatalf("CancelTurn: %+v", rpcErr)
+	}
+	select {
+	case <-turnFinishedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for watchdog finish")
+	}
+
+	// Start Turn 2.
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-stale", "/proj", PromptInput{Text: "turn 2"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt turn 2: %+v", rpcErr)
+	}
+	drv.cb.OnTurnStarted(key, "turn-2")
+	drv.cb.OnContentDelta(key, "turn-2", "", "Turn 2 streaming")
+
+	// Late driver OnTurnFinished carrying Turn 1's TurnID must be ignored and must NOT terminate Turn 2.
+	drv.cb.OnTurnFinished(key, protocol.TurnOutcome{
+		TurnID:     "turn-1",
+		State:      "cancelled",
+		StopReason: "cancelled",
+	})
+	if got := turnFinishedCount.Load(); got != 1 {
+		t.Fatalf("expected stale turn-1 finish to be ignored (count=1), got %d", got)
+	}
+	liveMid, _ := mgr.GetSessionLiveState(ctx, "agy", "s-stale", "/proj", false)
+	if liveMid.Status != "running" || liveMid.TurnID != "turn-2" || len(liveMid.LiveSegments) != 1 {
+		t.Fatalf("expected Turn 2 still running after stale turn-1 finish, got %+v", liveMid)
+	}
+
+	// Finish Turn 2 as truncated (status becomes idle, hadErrActivity == false, unpersistedPartialSegments non-empty).
+	drv.cb.OnTurnFinished(key, protocol.TurnOutcome{
+		TurnID: "turn-2",
+		State:  "truncated",
+	})
+	liveTrunc, _ := mgr.GetSessionLiveState(ctx, "agy", "s-stale", "/proj", false)
+	if liveTrunc.Status != "idle" || len(liveTrunc.UnpersistedPartialSegments) != 1 {
+		t.Fatalf("expected idle status with 1 unpersisted partial segment, got %+v", liveTrunc)
+	}
+
+	// ClearSessionError must emit OnLiveUpdate even when hadErrActivity is false.
+	mu.Lock()
+	beforeClear := len(liveEvents)
+	mu.Unlock()
+
+	if _, cleared := mgr.ClearSessionError(ctx, "agy", "s-stale"); !cleared {
+		t.Fatalf("expected ClearSessionError to clear unpersisted partial segments")
+	}
+	mu.Lock()
+	afterClear := len(liveEvents)
+	var lastEv protocol.SessionLiveUpdateEvent
+	if afterClear > 0 {
+		lastEv = liveEvents[afterClear-1]
+	}
+	mu.Unlock()
+	if afterClear != beforeClear+1 {
+		t.Fatalf("expected ClearSessionError to emit OnLiveUpdate when clearing partial segments, before=%d after=%d", beforeClear, afterClear)
+	}
+	if len(lastEv.UnpersistedPartialSegments) != 0 {
+		t.Fatalf("expected cleared unpersisted partial segments in live update, got %+v", lastEv.UnpersistedPartialSegments)
+	}
+}

@@ -485,14 +485,22 @@ func (m *Manager) LookupSessionSeqWatermark(agentType, sessionID string) (assist
 		}
 	}
 
+	addPrefix := false
 	if ok {
 		assistantSeq = cs.rec.LatestAssistantSeq
 		userSeq = cs.rec.LatestUserSeq
+		// Synthetic cached sessions (FilePath == "") already store watermarks in
+		// display-seq space from HistoryPrefixJSON; only disk-backed records hold
+		// raw disk seqs that require adding prefixLen.
+		if strings.TrimSpace(cs.rec.FilePath) != "" {
+			addPrefix = true
+		}
 	} else if st != nil {
 		assistantSeq = st.LastContentSeq
 		userSeq = st.LastUserSeq
+		addPrefix = true
 	}
-	if prefixLen > 0 {
+	if addPrefix && prefixLen > 0 {
 		if assistantSeq > 0 {
 			assistantSeq += prefixLen
 		} else {
@@ -580,14 +588,20 @@ func (m *Manager) ScanSessionNow(ctx context.Context, agentType, sessionID strin
 		}
 		m.mu.Lock()
 		if cur, exists := m.sessions[key]; exists {
+			wasSynthetic := strings.TrimSpace(cur.rec.FilePath) == ""
 			if rec.FilePath != "" {
 				cur.rec.FilePath = rec.FilePath
 			}
-			if rec.LatestAssistantSeq > cur.rec.LatestAssistantSeq {
+			if wasSynthetic && strings.TrimSpace(rec.FilePath) != "" {
 				cur.rec.LatestAssistantSeq = rec.LatestAssistantSeq
-			}
-			if rec.LatestUserSeq > cur.rec.LatestUserSeq {
 				cur.rec.LatestUserSeq = rec.LatestUserSeq
+			} else {
+				if rec.LatestAssistantSeq > cur.rec.LatestAssistantSeq {
+					cur.rec.LatestAssistantSeq = rec.LatestAssistantSeq
+				}
+				if rec.LatestUserSeq > cur.rec.LatestUserSeq {
+					cur.rec.LatestUserSeq = rec.LatestUserSeq
+				}
 			}
 			if rec.LatestAssistantMarkdown != "" {
 				cur.rec.LatestAssistantMarkdown = rec.LatestAssistantMarkdown
