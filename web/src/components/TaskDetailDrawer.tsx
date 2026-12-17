@@ -217,9 +217,16 @@ export function extractPermissionDecision(ev: TaskEventItem): PermissionDecision
   return parsed;
 }
 
-function permissionVerdictTone(verdict?: string): "allow" | "deny" | "other" {
+export function permissionVerdictTone(verdict?: string): "allow" | "deny" | "other" {
   const v = (verdict ?? "").trim().toLowerCase();
-  if (v === "allow" || v === "allowed" || v === "approve" || v === "approved") {
+  if (
+    v === "allow" ||
+    v === "allowed" ||
+    v === "approve" ||
+    v === "approved" ||
+    v === "auto_approved" ||
+    v === "auto-approved"
+  ) {
     return "allow";
   }
   if (

@@ -11,6 +11,7 @@ import {
   TaskDetailDrawer,
   classifyGateEvent,
   extractPermissionDecision,
+  permissionVerdictTone,
 } from "./TaskDetailDrawer.js";
 
 const hookState = vi.hoisted(() => ({
@@ -120,47 +121,81 @@ describe("TaskDetailDrawer structured gate & permission.decision rendering", () 
     expect(html).toContain("border-info-line bg-info-subtle text-info");
   });
 
-  it("renders permission.decision timeline events with tool_title, tool_kind, verdict, option_id, and reason", () => {
-    const allowEv: TaskEventItem = {
+  it("maps permission.decision verdicts to tones including Go wire verdicts", () => {
+    expect(permissionVerdictTone("auto_approved")).toBe("allow");
+    expect(permissionVerdictTone("auto-approved")).toBe("allow");
+    expect(permissionVerdictTone("allow")).toBe("allow");
+    expect(permissionVerdictTone("allowed")).toBe("allow");
+    expect(permissionVerdictTone("approve")).toBe("allow");
+    expect(permissionVerdictTone("approved")).toBe("allow");
+
+    expect(permissionVerdictTone("escalated")).toBe("other");
+    expect(permissionVerdictTone("pending")).toBe("other");
+
+    expect(permissionVerdictTone("cancelled")).toBe("deny");
+    expect(permissionVerdictTone("cancel")).toBe("deny");
+    expect(permissionVerdictTone("deny")).toBe("deny");
+    expect(permissionVerdictTone("denied")).toBe("deny");
+    expect(permissionVerdictTone("reject")).toBe("deny");
+    expect(permissionVerdictTone("rejected")).toBe("deny");
+  });
+
+  it("renders permission.decision timeline events for auto_approved, escalated, and cancelled verdicts with matching badge tones", () => {
+    const autoApprovedEv: TaskEventItem = {
       id: 10,
       task_id: "tsk-1",
       seq: 10,
       kind: "permission.decision",
-      summary: "Permission allow: write_file (workspace-write policy)",
+      summary: "Permission auto_approved: write_file src/index.ts (workspace-write policy)",
       detail: {
         tool_title: "write_file src/index.ts",
         tool_kind: "edit",
-        verdict: "allow",
+        verdict: "auto_approved",
         option_id: "allow-once",
         reason: "workspace-write policy",
       },
       created_at: 1797414010,
     };
-    const denyEv: TaskEventItem = {
+    const escalatedEv: TaskEventItem = {
       id: 11,
       task_id: "tsk-1",
       seq: 11,
       kind: "permission.decision",
-      summary: "Permission deny: rm -rf / (outside workspace)",
+      summary: "Permission escalated: curl https://example.com (requires owner approval)",
       detail: {
-        tool_title: "rm -rf /",
+        tool_title: "curl https://example.com",
         tool_kind: "execute",
-        verdict: "deny",
-        option_id: "reject-once",
-        reason: "outside workspace",
+        verdict: "escalated",
+        option_id: "ask-owner",
+        reason: "requires owner approval",
       },
       created_at: 1797414011,
     };
+    const cancelledEv: TaskEventItem = {
+      id: 12,
+      task_id: "tsk-1",
+      seq: 12,
+      kind: "permission.decision",
+      summary: "Permission cancelled: rm -rf / (outside workspace)",
+      detail: {
+        tool_title: "rm -rf /",
+        tool_kind: "execute",
+        verdict: "cancelled",
+        option_id: "reject-once",
+        reason: "outside workspace",
+      },
+      created_at: 1797414012,
+    };
 
-    expect(extractPermissionDecision(allowEv)).toEqual({
+    expect(extractPermissionDecision(autoApprovedEv)).toEqual({
       toolTitle: "write_file src/index.ts",
       toolKind: "edit",
-      verdict: "allow",
+      verdict: "auto_approved",
       optionId: "allow-once",
       reason: "workspace-write policy",
     });
 
-    hookState.detail = makeDetail([allowEv, denyEv]);
+    hookState.detail = makeDetail([autoApprovedEv, escalatedEv, cancelledEv]);
     const html = renderToStaticMarkup(
       <TaskDetailDrawer
         client={{} as HydraClient}
@@ -175,16 +210,37 @@ describe("TaskDetailDrawer structured gate & permission.decision rendering", () 
       />
     );
 
-    expect(html).toContain('data-testid="permission-decision-10"');
-    expect(html).toContain("write_file src/index.ts");
-    expect(html).toContain("edit");
-    expect(html).toContain("option: allow-once");
-    expect(html).toContain("workspace-write policy");
+    const extractDecisionBlock = (id: number): string => {
+      const marker = `data-testid="permission-decision-${id}"`;
+      const start = html.indexOf(marker);
+      expect(start).toBeGreaterThan(-1);
+      const end = html.indexOf("</div>", start);
+      expect(end).toBeGreaterThan(start);
+      return html.slice(start, end);
+    };
 
-    expect(html).toContain('data-testid="permission-decision-11"');
-    expect(html).toContain("rm -rf /");
-    expect(html).toContain("execute");
-    expect(html).toContain("option: reject-once");
-    expect(html).toContain("outside workspace");
+    const autoApprovedBlock = extractDecisionBlock(10);
+    expect(autoApprovedBlock).toContain("border-success-line bg-success-subtle text-success");
+    expect(autoApprovedBlock).toContain(">auto_approved<");
+    expect(autoApprovedBlock).toContain("write_file src/index.ts");
+    expect(autoApprovedBlock).toContain("edit");
+    expect(autoApprovedBlock).toContain("option: allow-once");
+    expect(autoApprovedBlock).toContain("workspace-write policy");
+
+    const escalatedBlock = extractDecisionBlock(11);
+    expect(escalatedBlock).toContain("border-warning-line bg-warning-subtle text-warning");
+    expect(escalatedBlock).toContain(">escalated<");
+    expect(escalatedBlock).toContain("curl https://example.com");
+    expect(escalatedBlock).toContain("execute");
+    expect(escalatedBlock).toContain("option: ask-owner");
+    expect(escalatedBlock).toContain("requires owner approval");
+
+    const cancelledBlock = extractDecisionBlock(12);
+    expect(cancelledBlock).toContain("border-danger-line bg-danger-subtle text-danger");
+    expect(cancelledBlock).toContain(">cancelled<");
+    expect(cancelledBlock).toContain("rm -rf /");
+    expect(cancelledBlock).toContain("execute");
+    expect(cancelledBlock).toContain("option: reject-once");
+    expect(cancelledBlock).toContain("outside workspace");
   });
 });
