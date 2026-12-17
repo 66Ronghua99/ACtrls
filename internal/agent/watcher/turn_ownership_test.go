@@ -245,3 +245,146 @@ func TestReadMessagesForkedSessionHistoryPrefixWatermarkAndScan(t *testing.T) {
 		t.Fatalf("expected final watermark (6, 5), got (%d, %d)", aSeq, uSeq)
 	}
 }
+
+func TestUserEndedHistoryPrefixWatermarkPreservesUnpersistedPartialOnError(t *testing.T) {
+	cases := []struct {
+		name              string
+		sessionID         string
+		prefixMsgs        []protocol.ContentMessage
+		wantInitAssistSeq int64
+		wantInitUserSeq   int64
+		wantDiskAssistSeq int64
+		wantDiskUserSeq   int64
+	}{
+		{
+			name:      "user_assistant_user_prefix",
+			sessionID: "fork-uau",
+			prefixMsgs: []protocol.ContentMessage{
+				{Seq: 1, Role: "user", Markdown: "prefix q1", Timestamp: 1_700_000_001},
+				{Seq: 2, Role: "assistant", Markdown: "prefix a1", Timestamp: 1_700_000_002},
+				{Seq: 3, Role: "user", Markdown: "prefix q2", Timestamp: 1_700_000_003},
+			},
+			wantInitAssistSeq: 2,
+			wantInitUserSeq:   3,
+			wantDiskAssistSeq: 2,
+			wantDiskUserSeq:   4,
+		},
+		{
+			name:      "single_user_prefix",
+			sessionID: "fork-u",
+			prefixMsgs: []protocol.ContentMessage{
+				{Seq: 1, Role: "user", Markdown: "prefix q1", Timestamp: 1_700_000_001},
+			},
+			wantInitAssistSeq: 0,
+			wantInitUserSeq:   1,
+			wantDiskAssistSeq: 0,
+			wantDiskUserSeq:   2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			projDir := filepath.Join(tmp, "proj")
+			codexDir := filepath.Join(tmp, "codex-sessions")
+			if err := os.MkdirAll(projDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(codexDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			st, err := store.Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			prefixJSON, err := json.Marshal(tc.prefixMsgs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			forkState := store.SessionState{
+				AgentType:         "codex",
+				SessionID:         tc.sessionID,
+				SeededProjectPath: projDir,
+				SeededTitle:       "User-ended fork",
+				HistoryPrefixJSON: string(prefixJSON),
+			}
+			if err := st.SaveReboundSession(forkState); err != nil {
+				t.Fatalf("SaveReboundSession: %v", err)
+			}
+
+			cfg := &config.Config{
+				MachineID:    "m-uend",
+				AllowedRoots: []string{projDir},
+				EnabledCLIs:  []string{"codex"},
+			}
+			rec := &eventRecorder{}
+			mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(codexDir, "codex")}, rec.emit)
+			drv := newPendingTestDriver("codex")
+			rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{
+				OnSessionUpdated: func(ctx context.Context, agentType, sessionID string) {
+					mgr.NotifySessionStateChanged(ctx, agentType, sessionID)
+				},
+			})
+			defer rtMgr.Shutdown(context.Background())
+			mgr.SetRuntime(rtMgr)
+
+			forkCS := mgr.syntheticCachedSession(forkState)
+			mgr.mu.Lock()
+			mgr.sessions[mgr.runs.Key("codex", tc.sessionID)] = forkCS
+			mgr.mu.Unlock()
+
+			if aSeq, uSeq := mgr.LookupSessionSeqWatermark("codex", tc.sessionID); aSeq != tc.wantInitAssistSeq || uSeq != tc.wantInitUserSeq {
+				t.Fatalf("expected initial synthetic watermark (%d, %d), got (%d, %d)", tc.wantInitAssistSeq, tc.wantInitUserSeq, aSeq, uSeq)
+			}
+
+			ctx := context.Background()
+			if _, rpcErr := mgr.SendPrompt(ctx, "codex", tc.sessionID, "new user turn", nil, runtime.ConfigPatch{}); rpcErr != nil {
+				t.Fatalf("SendPrompt: %+v", rpcErr)
+			}
+			active, baseSeq, _ := rtMgr.ActiveTurnOwnership("codex", tc.sessionID)
+			if !active || baseSeq != tc.wantInitAssistSeq {
+				t.Fatalf("expected turnBaseSeq=%d, got active=%v baseSeq=%d", tc.wantInitAssistSeq, active, baseSeq)
+			}
+
+			key := runtime.SessionKey{AgentType: "codex", SessionID: tc.sessionID}
+			drv.cb.OnTurnStarted(key, "t-err")
+			drv.cb.OnContentDelta(key, "t-err", "seg-1", "Partial assistant output before error")
+
+			// Disk transcript writes ONLY the new user message (LatestUserSeq=1, LatestAssistantSeq=0).
+			sessionFile := filepath.Join(codexDir, "rollout-2026-"+tc.sessionID+".jsonl")
+			userOnlyJSONL := strings.Join([]string{
+				`{"timestamp":"2026-03-01T10:10:00Z","type":"session_meta","payload":{"session_id":"` + tc.sessionID + `","cwd":"` + projDir + `"}}`,
+				`{"timestamp":"2026-03-01T10:10:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"new user turn"}]}}`,
+			}, "\n") + "\n"
+			if err := os.WriteFile(sessionFile, []byte(userOnlyJSONL), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// Turn fails before persisting any assistant message.
+			drv.cb.OnTurnFinished(key, protocol.TurnOutcome{
+				TurnID: "t-err",
+				State:  "error",
+				Error:  "stream disconnected",
+			})
+
+			// LookupSessionSeqWatermark must NOT inflate assistantSeq to prefixLen.
+			if aSeq, uSeq := mgr.LookupSessionSeqWatermark("codex", tc.sessionID); aSeq != tc.wantDiskAssistSeq || uSeq != tc.wantDiskUserSeq {
+				t.Fatalf("expected disk-backed watermark (%d, %d), got (%d, %d)", tc.wantDiskAssistSeq, tc.wantDiskUserSeq, aSeq, uSeq)
+			}
+
+			live, rpcErr := rtMgr.GetSessionLiveState(ctx, "codex", tc.sessionID, projDir, false)
+			if rpcErr != nil {
+				t.Fatalf("GetSessionLiveState: %+v", rpcErr)
+			}
+			if live.Status != "error" || live.LastError != "stream disconnected" {
+				t.Fatalf("expected error state, got %+v", live)
+			}
+			if len(live.UnpersistedPartialSegments) != 1 || live.UnpersistedPartialSegments[0].Markdown != "Partial assistant output before error" {
+				t.Fatalf("expected unpersisted partial segment retained when only user message landed on disk, got %+v", live.UnpersistedPartialSegments)
+			}
+		})
+	}
+}

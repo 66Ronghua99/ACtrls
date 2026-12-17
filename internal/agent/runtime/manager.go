@@ -2594,7 +2594,17 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectP
 		m.callbacks.OnSessionUpdated(ctx, agentType, sessionID)
 	}
 	if m.callbacks.OnLiveUpdate != nil {
-		m.callbacks.OnLiveUpdate(ctx, startEv)
+		emitStart := false
+		m.mu.Lock()
+		if !m.stopping {
+			if cur, ok := m.sessions[key]; ok && cur == ms && cur.liveRevision == startEv.LiveRevision {
+				emitStart = true
+			}
+		}
+		m.mu.Unlock()
+		if emitStart {
+			m.callbacks.OnLiveUpdate(ctx, startEv)
+		}
 	}
 	return nil
 }
@@ -3581,7 +3591,7 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 		existed = true
 		if outcome.TurnID != "" && ms.activeTurn != nil && ms.activeTurn.turnID != "" && ms.activeTurn.turnID != outcome.TurnID {
 			ignored = true
-		} else if !ms.cancelling && ms.activeTurn == nil && ms.status == "idle" {
+		} else if !ms.cancelling && ms.activeTurn == nil && ms.status != "running" && ms.status != "waiting_input" {
 			ignored = true
 		} else {
 			ms.stopTimersLocked()
@@ -3675,7 +3685,7 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 		m.mu.Unlock()
 		return
 	}
-	if !wasCancelling && turnRef == nil && ms.status == "idle" {
+	if !wasCancelling && turnRef == nil && ms.status != "running" && ms.status != "waiting_input" {
 		m.mu.Unlock()
 		return
 	}

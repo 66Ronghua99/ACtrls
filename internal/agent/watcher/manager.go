@@ -474,13 +474,30 @@ func (m *Manager) LookupSessionSeqWatermark(agentType, sessionID string) (assist
 	cs, ok := m.sessions[key]
 	m.mu.RUnlock()
 
-	var prefixLen int64
+	var prefixLen, prefixAssistantSeq, prefixUserSeq int64
 	var st *store.SessionState
 	if m.state != nil {
 		if s, err := m.state.Get(agentType, sessionID); err == nil && s != nil {
 			st = s
 			if s.HistoryPrefixJSON != "" {
-				prefixLen = int64(len(parseHistoryPrefix(s.HistoryPrefixJSON)))
+				prefix := parseHistoryPrefix(s.HistoryPrefixJSON)
+				prefixLen = int64(len(prefix))
+				for i, msg := range prefix {
+					seq := msg.Seq
+					if seq <= 0 {
+						seq = int64(i + 1)
+					}
+					switch msg.Role {
+					case "assistant":
+						if seq > prefixAssistantSeq {
+							prefixAssistantSeq = seq
+						}
+					case "user":
+						if seq > prefixUserSeq {
+							prefixUserSeq = seq
+						}
+					}
+				}
 			}
 		}
 	}
@@ -504,12 +521,12 @@ func (m *Manager) LookupSessionSeqWatermark(agentType, sessionID string) (assist
 		if assistantSeq > 0 {
 			assistantSeq += prefixLen
 		} else {
-			assistantSeq = prefixLen
+			assistantSeq = prefixAssistantSeq
 		}
 		if userSeq > 0 {
 			userSeq += prefixLen
 		} else {
-			userSeq = prefixLen
+			userSeq = prefixUserSeq
 		}
 	}
 	return assistantSeq, userSeq

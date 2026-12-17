@@ -629,3 +629,209 @@ func TestHandleTurnFinishedIgnoresStaleTurnIDAndClearPartialEmitsLiveUpdate(t *t
 		t.Fatalf("expected cleared unpersisted partial segments in live update, got %+v", lastEv.UnpersistedPartialSegments)
 	}
 }
+
+type syncSendDriver struct {
+	*fakeDriver
+	onSend func(ctx context.Context, sessionID string, input PromptInput) error
+}
+
+func (d *syncSendDriver) SendPrompt(ctx context.Context, sessionID string, input PromptInput, patch *ConfigPatch, policy config.CLIPolicy) error {
+	if err := d.fakeDriver.SendPrompt(ctx, sessionID, input, patch, policy); err != nil {
+		return err
+	}
+	if d.onSend != nil {
+		return d.onSend(ctx, sessionID, input)
+	}
+	return nil
+}
+
+func TestSendPromptSkipsStaleStartEventWhenDriverEmitsSynchronously(t *testing.T) {
+	t.Run("streaming_during_send_prompt", func(t *testing.T) {
+		base := newFakeDriver("agy")
+		key := SessionKey{AgentType: "agy", SessionID: "s-sync-stream"}
+		drv := &syncSendDriver{
+			fakeDriver: base,
+			onSend: func(_ context.Context, _ string, _ PromptInput) error {
+				base.cb.OnTurnStarted(key, "turn-sync-1")
+				base.cb.OnContentDelta(key, "turn-sync-1", "seg-1", "Already streamed")
+				return nil
+			},
+		}
+
+		var mu sync.Mutex
+		var liveEvents []protocol.SessionLiveUpdateEvent
+		mgr := NewManager(&config.Config{MachineID: "m-sync"}, nil, []Driver{drv}, ManagerCallbacks{
+			OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+				mu.Lock()
+				liveEvents = append(liveEvents, ev)
+				mu.Unlock()
+			},
+		})
+		defer mgr.Shutdown(context.Background())
+
+		ctx := context.Background()
+		if rpcErr := mgr.SendPrompt(ctx, "agy", "s-sync-stream", "/proj", PromptInput{Text: "hello"}, ConfigPatch{}); rpcErr != nil {
+			t.Fatalf("SendPrompt: %+v", rpcErr)
+		}
+
+		mu.Lock()
+		evs := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents...)
+		mu.Unlock()
+
+		if len(evs) < 2 {
+			t.Fatalf("expected at least 2 live events (turn started + delta), got %d: %+v", len(evs), evs)
+		}
+		var prevRev uint64
+		for i, ev := range evs {
+			if ev.LiveRevision == 0 || ev.LiveRevision <= prevRev {
+				t.Fatalf("liveEvents[%d] live_revision=%d not strictly > prev=%d (events=%+v)", i, ev.LiveRevision, prevRev, evs)
+			}
+			prevRev = ev.LiveRevision
+			if ev.ResetStream {
+				t.Fatalf("unexpected stale ResetStream=true event at index %d: %+v", i, ev)
+			}
+		}
+		last := evs[len(evs)-1]
+		if last.Status != "running" || len(last.LiveSegments) != 1 || last.LiveSegments[0].Markdown != "Already streamed" {
+			t.Fatalf("expected last live event to preserve streamed content without Thinking clobber, got %+v", last)
+		}
+	})
+
+	t.Run("turn_finished_during_send_prompt", func(t *testing.T) {
+		base := newFakeDriver("agy")
+		key := SessionKey{AgentType: "agy", SessionID: "s-sync-done"}
+		drv := &syncSendDriver{
+			fakeDriver: base,
+			onSend: func(_ context.Context, _ string, _ PromptInput) error {
+				base.cb.OnTurnStarted(key, "turn-sync-done")
+				base.cb.OnContentDelta(key, "turn-sync-done", "seg-1", "Fast slash reply")
+				base.cb.OnTurnFinished(key, protocol.TurnOutcome{TurnID: "turn-sync-done", State: "completed"})
+				return nil
+			},
+		}
+
+		var mu sync.Mutex
+		var liveEvents []protocol.SessionLiveUpdateEvent
+		mgr := NewManager(&config.Config{MachineID: "m-sync-done"}, nil, []Driver{drv}, ManagerCallbacks{
+			OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+				mu.Lock()
+				liveEvents = append(liveEvents, ev)
+				mu.Unlock()
+			},
+		})
+		defer mgr.Shutdown(context.Background())
+
+		ctx := context.Background()
+		if rpcErr := mgr.SendPrompt(ctx, "agy", "s-sync-done", "/proj", PromptInput{Text: "/status"}, ConfigPatch{}); rpcErr != nil {
+			t.Fatalf("SendPrompt: %+v", rpcErr)
+		}
+
+		mu.Lock()
+		evs := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents...)
+		mu.Unlock()
+
+		if len(evs) < 3 {
+			t.Fatalf("expected at least 3 live events (start, delta, finish), got %d: %+v", len(evs), evs)
+		}
+		var prevRev uint64
+		for i, ev := range evs {
+			if ev.LiveRevision == 0 || ev.LiveRevision <= prevRev {
+				t.Fatalf("liveEvents[%d] live_revision=%d not strictly > prev=%d (events=%+v)", i, ev.LiveRevision, prevRev, evs)
+			}
+			prevRev = ev.LiveRevision
+		}
+		last := evs[len(evs)-1]
+		if last.Status != "idle" || last.Outcome == nil || last.Outcome.State != "completed" {
+			t.Fatalf("expected final event to be idle/completed without stale startEv clobber, got %+v", last)
+		}
+		if last.Activity != nil && last.Activity.Phase == "thinking" {
+			t.Fatalf("expected final event not to clobber activity back to thinking, got %+v", last.Activity)
+		}
+
+		live, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "s-sync-done", "/proj", false)
+		if rpcErr != nil {
+			t.Fatalf("GetSessionLiveState: %+v", rpcErr)
+		}
+		if live.Status != "idle" {
+			t.Fatalf("expected session to remain idle, got %+v", live)
+		}
+	})
+}
+
+func TestHandleTurnFinishedIgnoresLateCallbackInTerminalErrorState(t *testing.T) {
+	drv := newFakeDriver("agy")
+	var mu sync.Mutex
+	var liveEvents []protocol.SessionLiveUpdateEvent
+	var turnFinishedCount atomic.Int32
+
+	mgr := NewManager(&config.Config{MachineID: "m-err-guard"}, nil, []Driver{drv}, ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			mu.Lock()
+			liveEvents = append(liveEvents, ev)
+			mu.Unlock()
+		},
+		OnTurnFinished: func(_ context.Context, _, _ string, _ error) {
+			turnFinishedCount.Add(1)
+		},
+		LookupSessionSeqWatermark: func(_, _ string) (int64, int64) {
+			return 2, 2
+		},
+	})
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+	key := SessionKey{AgentType: "agy", SessionID: "s-err-guard"}
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-err-guard", "/proj", PromptInput{Text: "do work"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt: %+v", rpcErr)
+	}
+	drv.cb.OnTurnStarted(key, "turn-err")
+	drv.cb.OnContentDelta(key, "turn-err", "seg-1", "Partial before boom")
+	drv.cb.OnTurnFinished(key, protocol.TurnOutcome{
+		TurnID: "turn-err",
+		State:  "error",
+		Error:  "upstream timeout",
+	})
+
+	if got := turnFinishedCount.Load(); got != 1 {
+		t.Fatalf("expected 1 OnTurnFinished callback after error, got %d", got)
+	}
+	liveBefore, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "s-err-guard", "/proj", false)
+	if rpcErr != nil {
+		t.Fatalf("GetSessionLiveState before late callback: %+v", rpcErr)
+	}
+	if liveBefore.Status != "error" || liveBefore.LastError != "upstream timeout" || liveBefore.LastOutcome == nil || liveBefore.LastOutcome.State != "error" {
+		t.Fatalf("expected terminal error state, got %+v", liveBefore)
+	}
+	if len(liveBefore.UnpersistedPartialSegments) != 1 || liveBefore.UnpersistedPartialSegments[0].Markdown != "Partial before boom" {
+		t.Fatalf("expected unpersisted partial segment retained on error, got %+v", liveBefore.UnpersistedPartialSegments)
+	}
+
+	mu.Lock()
+	eventsBefore := len(liveEvents)
+	mu.Unlock()
+
+	// Late/duplicate OnTurnFinished callbacks while in terminal error state must be ignored.
+	drv.cb.OnTurnFinished(key, protocol.TurnOutcome{TurnID: "turn-err", State: "completed"})
+	drv.cb.OnTurnFinished(key, protocol.TurnOutcome{State: "completed"})
+
+	if got := turnFinishedCount.Load(); got != 1 {
+		t.Fatalf("expected late OnTurnFinished callbacks to be ignored (count=1), got %d", got)
+	}
+	mu.Lock()
+	eventsAfter := len(liveEvents)
+	mu.Unlock()
+	if eventsAfter != eventsBefore {
+		t.Fatalf("expected no additional OnLiveUpdate events for ignored late finishes, before=%d after=%d", eventsBefore, eventsAfter)
+	}
+
+	liveAfter, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "s-err-guard", "/proj", false)
+	if rpcErr != nil {
+		t.Fatalf("GetSessionLiveState after late callback: %+v", rpcErr)
+	}
+	if liveAfter.Status != "error" || liveAfter.LastError != "upstream timeout" || liveAfter.LastOutcome == nil || liveAfter.LastOutcome.State != "error" {
+		t.Fatalf("expected terminal error state preserved after late OnTurnFinished, got %+v", liveAfter)
+	}
+	if len(liveAfter.UnpersistedPartialSegments) != 1 || liveAfter.UnpersistedPartialSegments[0].Markdown != "Partial before boom" {
+		t.Fatalf("expected unpersisted partial segment preserved after late OnTurnFinished, got %+v", liveAfter.UnpersistedPartialSegments)
+	}
+}
