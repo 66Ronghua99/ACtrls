@@ -212,12 +212,21 @@ func DialOrSpawn(ctx context.Context, spawnOpts SpawnOptions, handlers ClientHan
 	}
 	sockPath := strings.TrimSpace(spawnOpts.SocketPath)
 	if sockPath == "" {
-		sockPath = DefaultSocketPath(cfgDir)
+		if spawnOpts.BotMode {
+			sockPath = DefaultBotSocketPath(cfgDir)
+		} else {
+			sockPath = DefaultSocketPath(cfgDir)
+		}
 	}
 	lockPath := strings.TrimSpace(spawnOpts.LockPath)
 	if lockPath == "" {
-		lockPath = DefaultLockPath(cfgDir)
+		if spawnOpts.BotMode {
+			lockPath = DefaultBotLockPath(cfgDir)
+		} else {
+			lockPath = DefaultLockPath(cfgDir)
+		}
 	}
+	botMode := spawnOpts.BotMode || filepath.Clean(sockPath) == filepath.Clean(DefaultBotSocketPath(cfgDir))
 
 	// Fast path: broker is already running.
 	if client, welcome, err := Dial(ctx, sockPath, handlers); err == nil {
@@ -267,9 +276,13 @@ func DialOrSpawn(ctx context.Context, spawnOpts SpawnOptions, handlers ClientHan
 		_ = probe.Close()
 	}
 
-	logPath := filepath.Join(cfgDir, "logs", "runtime-broker.log")
+	logName := "runtime-broker.log"
+	if botMode {
+		logName = "runtime-broker-bot.log"
+	}
+	logPath := filepath.Join(cfgDir, "logs", logName)
 	if !brokerAlreadyStarting {
-		if err := spawnDetachedBroker(exe, cfgDir, logPath); err != nil {
+		if err := spawnDetachedBroker(exe, cfgDir, sockPath, lockPath, logPath, botMode); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -322,7 +335,7 @@ func acquireExclusiveLockCtx(ctx context.Context, path string) (*os.File, error)
 	}
 }
 
-func spawnDetachedBroker(exe, cfgDir, logPath string) error {
+func spawnDetachedBroker(exe, cfgDir, sockPath, lockPath, logPath string, botMode bool) error {
 	if err := ensureDir0700(filepath.Dir(logPath)); err != nil {
 		return fmt.Errorf("prepare broker log dir: %w", err)
 	}
@@ -332,6 +345,34 @@ func spawnDetachedBroker(exe, cfgDir, logPath string) error {
 	}
 
 	cmd := exec.Command(exe, "runtime-broker", "--config-dir", cfgDir)
+	var envOverrides []string
+	if botMode {
+		runSock := DefaultRunSocketPath(cfgDir)
+		envOverrides = append(envOverrides,
+			envBrokerRole+"=bot",
+			"HYDRA_SOCK="+runSock,
+			"ACTRL_SOCK="+runSock,
+		)
+	} else {
+		envOverrides = append(envOverrides, envBrokerRole+"=human")
+	}
+	defaultSock := DefaultSocketPath(cfgDir)
+	defaultLock := DefaultLockPath(cfgDir)
+	if botMode {
+		defaultSock = DefaultBotSocketPath(cfgDir)
+		defaultLock = DefaultBotLockPath(cfgDir)
+	}
+	if filepath.Clean(sockPath) != filepath.Clean(defaultSock) {
+		envOverrides = append(envOverrides, envBrokerSocket+"="+sockPath)
+	} else {
+		envOverrides = append(envOverrides, envBrokerSocket+"=")
+	}
+	if filepath.Clean(lockPath) != filepath.Clean(defaultLock) {
+		envOverrides = append(envOverrides, envBrokerLock+"="+lockPath)
+	} else {
+		envOverrides = append(envOverrides, envBrokerLock+"=")
+	}
+	cmd.Env = mergeEnv(os.Environ(), envOverrides)
 	cmd.Stdin = nil
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 const (
@@ -61,12 +62,30 @@ func NewServer(opts Options) (*Server, error) {
 		opts.ConfigDir = config.DefaultConfigDir()
 	}
 	opts.SocketPath = strings.TrimSpace(opts.SocketPath)
-	if opts.SocketPath == "" {
-		opts.SocketPath = DefaultSocketPath(opts.ConfigDir)
-	}
 	opts.LockPath = strings.TrimSpace(opts.LockPath)
+	if !opts.BotMode && strings.EqualFold(strings.TrimSpace(os.Getenv(envBrokerRole)), "bot") {
+		opts.BotMode = true
+	}
+	if opts.SocketPath == "" {
+		if envSock := strings.TrimSpace(os.Getenv(envBrokerSocket)); envSock != "" {
+			opts.SocketPath = envSock
+		} else if opts.BotMode {
+			opts.SocketPath = DefaultBotSocketPath(opts.ConfigDir)
+		} else {
+			opts.SocketPath = DefaultSocketPath(opts.ConfigDir)
+		}
+	}
+	if !opts.BotMode && filepath.Clean(opts.SocketPath) == filepath.Clean(DefaultBotSocketPath(opts.ConfigDir)) {
+		opts.BotMode = true
+	}
 	if opts.LockPath == "" {
-		opts.LockPath = DefaultLockPath(opts.ConfigDir)
+		if envLock := strings.TrimSpace(os.Getenv(envBrokerLock)); envLock != "" {
+			opts.LockPath = envLock
+		} else if opts.BotMode {
+			opts.LockPath = DefaultBotLockPath(opts.ConfigDir)
+		} else {
+			opts.LockPath = DefaultLockPath(opts.ConfigDir)
+		}
 	}
 	if opts.IdleExitTTL <= 0 {
 		opts.IdleExitTTL = DefaultIdleExitTTL
@@ -615,10 +634,13 @@ func (s *Server) handleConn(raw net.Conn) {
 	s.disconnectedAt = time.Time{}
 	tombstones = s.tombstones
 	s.tombstones = nil
+	ver := version.Current()
 	welcome := WelcomePayload{
 		ProtocolVersion:  ProtocolVersion,
 		BrokerPID:        os.Getpid(),
 		StartedAt:        s.startedAt,
+		BinaryVersion:    ver.Version,
+		BinaryCommit:     ver.Commit,
 		Procs:            s.snapshotProcsLocked(),
 		ExitedTombstones: tombstones,
 	}
@@ -842,6 +864,13 @@ func (s *Server) handleEnsureProc(req EnsureProcRequest) (*ProcSnapshot, error) 
 	resolved, err := resolveSpawnSpec(s.opts.ConfigDir, s.opts.GeminiDir, req)
 	if err != nil {
 		return nil, err
+	}
+	if s.opts.BotMode {
+		runSock := DefaultRunSocketPath(s.opts.ConfigDir)
+		resolved.EnvOverrides = mergeEnv(resolved.EnvOverrides, []string{
+			"HYDRA_SOCK=" + runSock,
+			"ACTRL_SOCK=" + runSock,
+		})
 	}
 
 	s.mu.Lock()

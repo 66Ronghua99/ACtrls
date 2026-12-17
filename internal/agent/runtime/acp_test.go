@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/updater"
@@ -823,9 +824,10 @@ func TestACPDriverIsolatedAppDataDirRoutingAndLifecycle(t *testing.T) {
 	}
 	root := t.TempDir()
 	geminiDir := filepath.Join(root, ".gemini")
-	orcaHashDir := filepath.Join(root, "Library", "Application Support", "orca", "agy-sessions", "hash-abc")
+	orcaHashDir := filepath.Join(geminiDir, "orca", "agy-sessions", "hash-abc")
+	outsideDir := filepath.Join(root, "Library", "Application Support", "orca", "agy-sessions", "hash-abc")
 	projDir := filepath.Join(root, "codes", "CoResidentAgents")
-	for _, d := range []string{geminiDir, orcaHashDir, projDir} {
+	for _, d := range []string{geminiDir, orcaHashDir, outsideDir, projDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -881,7 +883,7 @@ func TestACPDriverIsolatedAppDataDirRoutingAndLifecycle(t *testing.T) {
 		t.Fatalf("expected 2 spawns (default '', orca %q), got %q", expectedRel, lines)
 	}
 
-	// 3. Reject relative or symlinked app_data_dir.
+	// 3. Reject relative, parent-traversal, or symlinked app_data_dir.
 	if _, err := drv.OpenSession(ctx, OpenSessionRequest{
 		AgentType:   "agy",
 		SessionID:   "bad-rel",
@@ -890,6 +892,24 @@ func TestACPDriverIsolatedAppDataDirRoutingAndLifecycle(t *testing.T) {
 		Policy:      policy,
 	}); err == nil {
 		t.Fatalf("expected relative app_data_dir rejected")
+	}
+	if _, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "agy",
+		SessionID:   "bad-outside",
+		ProjectPath: projDir,
+		AppDataDir:  outsideDir,
+		Policy:      policy,
+	}); err == nil {
+		t.Fatalf("expected parent-traversal app_data_dir outside geminiDir rejected")
+	}
+	if _, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "agy",
+		SessionID:   "bad-parent",
+		ProjectPath: projDir,
+		AppDataDir:  root,
+		Policy:      policy,
+	}); err == nil {
+		t.Fatalf("expected parent app_data_dir (rel == '..') rejected")
 	}
 	symDir := filepath.Join(root, "sym-orca")
 	if err := os.Symlink(orcaHashDir, symDir); err != nil {
@@ -910,8 +930,8 @@ func TestACPDriverIsolatedAppDataDirRoutingAndLifecycle(t *testing.T) {
 		t.Fatalf("CloseSession orca: %v", err)
 	}
 	drv.mu.Lock()
-	_, hasDefault := drv.conns[""]
-	_, hasOrca := drv.conns[orcaHashDir]
+	_, hasDefault := drv.conns[acpConnKey{}]
+	_, hasOrca := drv.conns[acpConnKey{dirKey: orcaHashDir}]
 	drv.mu.Unlock()
 	if !hasDefault || hasOrca {
 		t.Fatalf("expected default conn alive and orca conn closed, hasDefault=%v hasOrca=%v", hasDefault, hasOrca)
@@ -1265,9 +1285,9 @@ func TestIsACPQuestionRequestClassification(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := isACPQuestionRequest(tc.title, tc.kind, json.RawMessage(tc.rawInput))
+			got := clidesc.IsInteractiveQuestion("agy", tc.title, tc.kind, json.RawMessage(tc.rawInput))
 			if got != tc.want {
-				t.Fatalf("isACPQuestionRequest(%q, %q, %s) = %v, want %v", tc.title, tc.kind, tc.rawInput, got, tc.want)
+				t.Fatalf("IsInteractiveQuestion(agy, %q, %q, %s) = %v, want %v", tc.title, tc.kind, tc.rawInput, got, tc.want)
 			}
 		})
 	}

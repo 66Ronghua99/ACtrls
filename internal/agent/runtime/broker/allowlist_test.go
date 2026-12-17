@@ -1,0 +1,175 @@
+package broker
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/version"
+)
+
+func TestAllowlistEnforcesEnabledCLIsFailClosed(t *testing.T) {
+	root := makeShortTempDir(t)
+	cfgDir := filepath.Join(root, "cfg")
+	geminiDir := filepath.Join(root, ".gemini")
+	for _, d := range []string{cfgDir, geminiDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	fakeBin := writeFakeCLIWrapper(t, root, "fake-cli.sh")
+
+	// Empty EnabledCLIs must fail closed for every CLI.
+	writeTestBrokerConfig(t, cfgDir, fakeBin, func(cfg *config.Config) {
+		cfg.EnabledCLIs = nil
+	})
+	for _, cli := range []string{"agy", "codex", "omp", "kimi-code"} {
+		if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{AgentType: cli}); err == nil {
+			t.Fatalf("expected empty enabled_clis to fail closed for %q", cli)
+		}
+	}
+
+	// Only explicitly enabled CLIs may spawn; disabled ones must be rejected.
+	writeTestBrokerConfig(t, cfgDir, fakeBin, func(cfg *config.Config) {
+		cfg.EnabledCLIs = []string{"agy"}
+	})
+	if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{AgentType: "agy"}); err != nil {
+		t.Fatalf("expected enabled agy to succeed: %v", err)
+	}
+	for _, cli := range []string{"codex", "omp", "kimi-code"} {
+		if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{AgentType: cli}); err == nil {
+			t.Fatalf("expected disabled CLI %q to be rejected", cli)
+		}
+	}
+}
+
+func TestResolveAndValidateArgsRejectsParentTraversal(t *testing.T) {
+	root := makeShortTempDir(t)
+	geminiDir := filepath.Join(root, ".gemini")
+	insideDir := filepath.Join(geminiDir, "sessions", "s1")
+	siblingDir := filepath.Join(root, "other", "sessions")
+	for _, d := range []string{insideDir, siblingDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	// Subdirectory inside geminiDir succeeds.
+	clean, args, err := resolveAndValidateArgs("agy", []string{"acp"}, insideDir, geminiDir)
+	if err != nil {
+		t.Fatalf("valid insideDir failed: %v", err)
+	}
+	if clean != insideDir || len(args) != 3 || args[1] != "--app-data-dir" || args[2] != filepath.Join("sessions", "s1") {
+		t.Fatalf("unexpected args for insideDir: clean=%q args=%v", clean, args)
+	}
+
+	// Exact parent directory (rel == "..") must be rejected.
+	if _, _, err := resolveAndValidateArgs("agy", []string{"acp"}, root, geminiDir); err == nil {
+		t.Fatalf("expected parent dir (rel == '..') to be rejected")
+	}
+
+	// Sibling directory (rel == "../other/sessions") must be rejected.
+	if _, _, err := resolveAndValidateArgs("agy", []string{"acp"}, siblingDir, geminiDir); err == nil {
+		t.Fatalf("expected sibling dir (rel starting with '../') to be rejected")
+	}
+
+	// Same directory (rel == ".") must be rejected.
+	if _, _, err := resolveAndValidateArgs("agy", []string{"acp"}, geminiDir, geminiDir); err == nil {
+		t.Fatalf("expected geminiDir itself (rel == '.') to be rejected")
+	}
+}
+
+func TestBotBrokerPathsWelcomeAndRunSockIsolation(t *testing.T) {
+	root := makeShortTempDir(t)
+	cfgDir := filepath.Join(root, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir cfg: %v", err)
+	}
+
+	if got, want := DefaultBotSocketPath(cfgDir), filepath.Join(cfgDir, "run", "runtime-broker-bot-v1.sock"); got != want {
+		t.Fatalf("DefaultBotSocketPath = %q, want %q", got, want)
+	}
+	if got, want := DefaultBotLockPath(cfgDir), filepath.Join(cfgDir, "run", "runtime-broker-bot-v1.lock"); got != want {
+		t.Fatalf("DefaultBotLockPath = %q, want %q", got, want)
+	}
+	if got, want := DefaultRunSocketPath(cfgDir), filepath.Join(cfgDir, "run", "run.sock"); got != want {
+		t.Fatalf("DefaultRunSocketPath = %q, want %q", got, want)
+	}
+
+	fakeBin := writeFakeCLIWrapper(t, root, "fake-cli.sh")
+	writeTestBrokerConfig(t, cfgDir, fakeBin, nil)
+
+	botSrv, botSock, _, stopBot := startTestServer(t, Options{
+		ConfigDir:  cfgDir,
+		SocketPath: DefaultBotSocketPath(cfgDir),
+		LockPath:   DefaultBotLockPath(cfgDir),
+		BotMode:    true,
+	})
+	defer func() { _ = stopBot() }()
+	_ = botSrv
+
+	stdoutCh := make(chan []byte, 8)
+	client, welcome, err := Dial(context.Background(), botSock, ClientHandlers{
+		OnStdout: func(_ string, _ uint64, line []byte, _ bool) {
+			stdoutCh <- append([]byte(nil), line...)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Dial bot broker: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if welcome.ProtocolVersion != ProtocolVersion {
+		t.Fatalf("ProtocolVersion = %d, want %d", welcome.ProtocolVersion, ProtocolVersion)
+	}
+	if wantVer := version.Current().Version; welcome.BinaryVersion != wantVer {
+		t.Fatalf("BinaryVersion = %q, want %q", welcome.BinaryVersion, wantVer)
+	}
+	if wantCommit := version.Current().Commit; welcome.BinaryCommit != wantCommit {
+		t.Fatalf("BinaryCommit = %q, want %q", welcome.BinaryCommit, wantCommit)
+	}
+
+	// Even if a caller passes control.sock in EnvOverrides, the Bot Broker must enforce run.sock!
+	snap, err := client.EnsureProc(context.Background(), EnsureProcRequest{
+		AgentType:    "agy",
+		EnvOverrides: []string{"HYDRA_SOCK=/tmp/control.sock", "ACTRL_SOCK=/tmp/control.sock"},
+	})
+	if err != nil {
+		t.Fatalf("EnsureProc on bot broker: %v", err)
+	}
+	if snap.ProcID != "agy:" {
+		t.Fatalf("ProcID = %q, want unchanged format %q", snap.ProcID, "agy:")
+	}
+
+	if err := client.SendStdin(snap.ProcID, []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`)); err != nil {
+		t.Fatalf("SendStdin: %v", err)
+	}
+
+	select {
+	case line := <-stdoutCh:
+		var env struct {
+			Result struct {
+				HydraSock string `json:"hydra_sock"`
+				ActrlSock string `json:"actrl_sock"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(line, &env); err != nil {
+			t.Fatalf("unmarshal stdout %q: %v", string(line), err)
+		}
+		wantRunSock := DefaultRunSocketPath(cfgDir)
+		if env.Result.HydraSock != wantRunSock || env.Result.ActrlSock != wantRunSock {
+			t.Fatalf("bot broker child env = (HYDRA_SOCK=%q, ACTRL_SOCK=%q), want %q",
+				env.Result.HydraSock, env.Result.ActrlSock, wantRunSock)
+		}
+		if !strings.HasSuffix(env.Result.HydraSock, "run.sock") {
+			t.Fatalf("expected HYDRA_SOCK to end with run.sock, got %q", env.Result.HydraSock)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for fake CLI initialize response")
+	}
+}

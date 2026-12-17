@@ -121,7 +121,11 @@ func TestHelperBrokerACP(t *testing.T) {
 
 		case "session/new":
 			sessionCounter++
-			sid := fmt.Sprintf("acp-broker-sess-%d", sessionCounter)
+			prefix := "acp-broker-sess-"
+			if strings.HasSuffix(os.Getenv("HYDRA_SOCK"), "run.sock") {
+				prefix = "bot-acp-broker-sess-"
+			}
+			sid := fmt.Sprintf("%s%d", prefix, sessionCounter)
 			writeJSON(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      json.RawMessage(env.ID),
@@ -215,6 +219,15 @@ func TestHelperBrokerACP(t *testing.T) {
 					if donePath != "" {
 						_ = os.WriteFile(donePath, []byte("done"), 0o600)
 					}
+
+				case strings.HasPrefix(text, "env:"):
+					outPath := strings.TrimPrefix(text, "env:")
+					_ = os.WriteFile(outPath, []byte(fmt.Sprintf("pid=%d\nhydra_sock=%s\nactrl_sock=%s\n", os.Getpid(), os.Getenv("HYDRA_SOCK"), os.Getenv("ACTRL_SOCK"))), 0o600)
+					writeJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
 
 				case strings.HasPrefix(text, "perm:"):
 					// Format: perm:<optionalWaitBeforePermFile>|<decisionLogFile>[|<permSentMarkerFile>]
@@ -547,7 +560,11 @@ func TestHelperBrokerCodex(t *testing.T) {
 			})
 		case "thread/start":
 			threadCounter++
-			tid := fmt.Sprintf("codex-broker-thread-%d", threadCounter)
+			prefix := "codex-broker-thread-"
+			if strings.HasSuffix(os.Getenv("HYDRA_SOCK"), "run.sock") {
+				prefix = "bot-codex-broker-thread-"
+			}
+			tid := fmt.Sprintf("%s%d", prefix, threadCounter)
 			writeJSON(map[string]any{
 				"id": json.RawMessage(env.ID),
 				"result": map[string]any{
@@ -778,6 +795,7 @@ func startBrokerTestEnv(t *testing.T) *brokerTestEnv {
 		MachineID:   "m-broker-test",
 		MachineName: "broker-test-host",
 		Mode:        config.ModeControl,
+		EnabledCLIs: []string{"agy", "codex"},
 		CLIPolicies: map[string]config.CLIPolicy{
 			"agy":   {DefaultPermission: "default", AllowFullAccess: true, BinaryPath: acpBin},
 			"codex": {DefaultPermission: "default", AllowFullAccess: true, BinaryPath: codexBin},
@@ -2986,7 +3004,7 @@ func TestBrokerLifecycleAndPolishRegressions(t *testing.T) {
 		acpDrv.mu.Lock()
 		acpDrv.detached = true
 		acpDrv.mu.Unlock()
-		if _, _, err := acpDrv.acquireConnForDir(context.Background(), config.CLIPolicy{}, ""); err == nil || !strings.Contains(err.Error(), "detached") {
+		if _, _, err := acpDrv.acquireConnForDir(context.Background(), config.CLIPolicy{}, "", false); err == nil || !strings.Contains(err.Error(), "detached") {
 			t.Fatalf("expected ACP acquireConnForDir detached error, got %v", err)
 		}
 
@@ -3004,7 +3022,7 @@ func TestBrokerLifecycleAndPolishRegressions(t *testing.T) {
 		conn1 := newBrokerJSONRPCConn(context.Background(), &broker.Client{}, "agy:", "", 0, rpcHandlers{})
 		turnCtx1, turnCancel1 := context.WithCancel(context.Background())
 		acpDrv.mu.Lock()
-		acpDrv.conns[""] = &acpConnEntry{conn: conn1}
+		acpDrv.conns[acpConnKey{}] = &acpConnEntry{conn: conn1}
 		acpDrv.sessions["s1"] = &acpSessionMeta{sessionID: "s1", conn: conn1, turnCancel: turnCancel1}
 		acpDrv.mu.Unlock()
 
@@ -3019,7 +3037,7 @@ func TestBrokerLifecycleAndPolishRegressions(t *testing.T) {
 		conn2.Detach()
 		turnCtx2, turnCancel2 := context.WithCancel(context.Background())
 		acpDrv.mu.Lock()
-		acpDrv.conns[""] = &acpConnEntry{conn: conn2}
+		acpDrv.conns[acpConnKey{}] = &acpConnEntry{conn: conn2}
 		acpDrv.sessions["s2"] = &acpSessionMeta{sessionID: "s2", conn: conn2, turnCancel: turnCancel2}
 		acpDrv.mu.Unlock()
 
@@ -3182,5 +3200,543 @@ func waitStdoutContains(t *testing.T, ch <-chan string, substr string, timeout t
 		case <-deadline:
 			t.Fatalf("timed out waiting for stdout containing %q", substr)
 		}
+	}
+}
+
+func TestDedicatedBotBrokerIsolationAndDualReattach(t *testing.T) {
+	env := startBrokerTestEnv(t)
+
+	// Start dedicated Bot Broker alongside the human broker.
+	botSock := broker.DefaultBotSocketPath(env.cfgDir)
+	botLock := broker.DefaultBotLockPath(env.cfgDir)
+	botSrv, err := broker.NewServer(broker.Options{
+		ConfigDir:      env.cfgDir,
+		SocketPath:     botSock,
+		LockPath:       botLock,
+		BotMode:        true,
+		IdleExitTTL:    30 * time.Second,
+		OrphanEvictTTL: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("broker.NewServer(bot): %v", err)
+	}
+	botCtx, botCancel := context.WithCancel(context.Background())
+	botDone := make(chan struct{})
+	go func() {
+		_ = botSrv.Serve(botCtx)
+		close(botDone)
+	}()
+	t.Cleanup(func() {
+		botCancel()
+		select {
+		case <-botDone:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	waitCondition(t, 5*time.Second, func() bool {
+		_, err := os.Stat(botSock)
+		return err == nil
+	}, "bot broker socket creation")
+
+	controlSock := filepath.Join(env.cfgDir, "run", "control.sock")
+	wantRunSock := broker.DefaultRunSocketPath(env.cfgDir)
+
+	newDualManager := func(cb ManagerCallbacks) *Manager {
+		extraEnv := []string{"HYDRA_SOCK=" + controlSock, "ACTRL_SOCK=" + controlSock}
+		acpDrv := NewACPDriver(ACPDriverOptions{
+			AgentType:      "agy",
+			DefaultBinary:  env.acpBin,
+			ExtraEnv:       extraEnv,
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+		codexDrv := NewCodexDriver(CodexDriverOptions{
+			DefaultBinary:  env.codexBin,
+			ExtraEnv:       extraEnv,
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+		mgr := NewManager(env.cfg, nil, []Driver{acpDrv, codexDrv}, cb)
+		mgr.streamThrottle = 5 * time.Millisecond
+		mgr.SetBrokerConfig(broker.SpawnOptions{
+			ConfigDir:  env.cfgDir,
+			SocketPath: env.sockPath,
+			LockPath:   env.lockPath,
+		})
+		return mgr
+	}
+
+	ctx := context.Background()
+	var turnDoneMu sync.Mutex
+	turnDone1 := make(map[string]bool)
+	mgr1 := newDualManager(ManagerCallbacks{
+		OnTurnFinished: func(_ context.Context, agentType, sessionID string, err error) {
+			if err == nil {
+				turnDoneMu.Lock()
+				turnDone1[agentType+":"+sessionID] = true
+				turnDoneMu.Unlock()
+			}
+		},
+	})
+
+	// 1. Open human agy session (routes to runtime-broker-v1.sock with control.sock).
+	humanEnvFile := filepath.Join(env.projDir, "human-env.txt")
+	humanSID, _, rpcErr := mgr1.CreateSession(ctx, "agy", env.projDir, PromptInput{Text: "env:" + humanEnvFile}, ConfigPatch{})
+	if rpcErr != nil {
+		t.Fatalf("CreateSession(human agy): %v", rpcErr)
+	}
+	waitCondition(t, 5*time.Second, func() bool {
+		turnDoneMu.Lock()
+		defer turnDoneMu.Unlock()
+		return turnDone1["agy:"+humanSID]
+	}, "human agy env turn finish")
+
+	// 2. Open bot agy session (routes to runtime-broker-bot-v1.sock with HYDRA_SOCK=run.sock).
+	botEnvFile := filepath.Join(env.projDir, "bot-env.txt")
+	botSID, _, rpcErr := mgr1.CreateSession(ctx, "agy", env.projDir, PromptInput{Text: "env:" + botEnvFile}, ConfigPatch{UseBotBroker: true})
+	if rpcErr != nil {
+		t.Fatalf("CreateSession(bot agy): %v", rpcErr)
+	}
+	waitCondition(t, 5*time.Second, func() bool {
+		turnDoneMu.Lock()
+		defer turnDoneMu.Unlock()
+		return turnDone1["agy:"+botSID]
+	}, "bot agy env turn finish")
+
+	humanEnvRaw, err := os.ReadFile(humanEnvFile)
+	if err != nil {
+		t.Fatalf("read human env file: %v", err)
+	}
+	botEnvRaw, err := os.ReadFile(botEnvFile)
+	if err != nil {
+		t.Fatalf("read bot env file: %v", err)
+	}
+	if !strings.Contains(string(humanEnvRaw), "hydra_sock="+controlSock) {
+		t.Fatalf("expected human session to receive control.sock, got:\n%s", string(humanEnvRaw))
+	}
+	if !strings.Contains(string(botEnvRaw), "hydra_sock="+wantRunSock) {
+		t.Fatalf("expected bot session to receive run.sock (%s), got:\n%s", wantRunSock, string(botEnvRaw))
+	}
+	if string(humanEnvRaw) == string(botEnvRaw) {
+		t.Fatalf("expected isolated human and bot child processes, got identical output:\n%s", string(humanEnvRaw))
+	}
+
+	// Verify human broker and bot broker each host their own isolated proc with unchanged ProcID format ("agy:").
+	humanStatus, err := broker.QueryStatus(ctx, env.sockPath)
+	if err != nil {
+		t.Fatalf("QueryStatus(human): %v", err)
+	}
+	botStatus, err := broker.QueryStatus(ctx, botSock)
+	if err != nil {
+		t.Fatalf("QueryStatus(bot): %v", err)
+	}
+	if len(humanStatus.Procs) != 1 || humanStatus.Procs[0].ProcID != "agy:" {
+		t.Fatalf("unexpected human broker procs: %+v", humanStatus.Procs)
+	}
+	if len(botStatus.Procs) != 1 || botStatus.Procs[0].ProcID != "agy:" {
+		t.Fatalf("unexpected bot broker procs: %+v", botStatus.Procs)
+	}
+	if humanStatus.Procs[0].PID == botStatus.Procs[0].PID {
+		t.Fatalf("expected distinct child PIDs across human (%d) and bot (%d) brokers", humanStatus.Procs[0].PID, botStatus.Procs[0].PID)
+	}
+
+	// 3. Also open human + bot Codex sessions simultaneously to verify Codex dual-broker isolation.
+	humanCodexTID, _, rpcErr := mgr1.OpenNewEmptySession(ctx, "codex", env.projDir, ConfigPatch{})
+	if rpcErr != nil {
+		t.Fatalf("OpenNewEmptySession(human codex): %v", rpcErr)
+	}
+	botCodexTID, _, rpcErr := mgr1.OpenNewEmptySession(ctx, "codex", env.projDir, ConfigPatch{UseBotBroker: true})
+	if rpcErr != nil {
+		t.Fatalf("OpenNewEmptySession(bot codex): %v", rpcErr)
+	}
+
+	// 4. Start concurrent in-flight turns on BOTH human (simulating pre-upgrade surviving run) and bot agy sessions.
+	humanRelease := filepath.Join(env.projDir, "human-release")
+	botRelease := filepath.Join(env.projDir, "bot-release")
+	if rpcErr := mgr1.SendPrompt(ctx, "agy", humanSID, env.projDir, PromptInput{Text: "wait:" + humanRelease}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt(human wait): %v", rpcErr)
+	}
+	if rpcErr := mgr1.SendPrompt(ctx, "agy", botSID, env.projDir, PromptInput{Text: "wait:" + botRelease}, ConfigPatch{UseBotBroker: true}); rpcErr != nil {
+		t.Fatalf("SendPrompt(bot wait): %v", rpcErr)
+	}
+
+	// 5. Simulate agent-server restart: detach mgr1 without killing either broker's children.
+	mgr1.Detach()
+	if !processAlive(humanStatus.Procs[0].PID) || !processAlive(botStatus.Procs[0].PID) {
+		t.Fatalf("expected both human (%d) and bot (%d) child processes to survive Detach",
+			humanStatus.Procs[0].PID, botStatus.Procs[0].PID)
+	}
+
+	// 6. Start mgr2, re-attach BOTH brokers, and verify all 4 sessions survive and finish cleanly.
+	turnDone2 := make(map[string]bool)
+	mgr2 := newDualManager(ManagerCallbacks{
+		OnTurnFinished: func(_ context.Context, agentType, sessionID string, err error) {
+			if err == nil {
+				turnDoneMu.Lock()
+				turnDone2[agentType+":"+sessionID] = true
+				turnDoneMu.Unlock()
+			}
+		},
+	})
+	defer mgr2.Detach()
+
+	if err := mgr2.AttachExisting(ctx); err != nil {
+		t.Fatalf("mgr2.AttachExisting: %v", err)
+	}
+	mgr2.ReplayBuffered(ctx)
+
+	for _, check := range []struct {
+		agent string
+		sid   string
+		label string
+	}{
+		{"agy", humanSID, "human/pre-upgrade agy"},
+		{"agy", botSID, "bot agy"},
+		{"codex", humanCodexTID, "human codex"},
+		{"codex", botCodexTID, "bot codex"},
+	} {
+		if !mgr2.HasLiveSession(check.agent, check.sid) {
+			t.Fatalf("expected mgr2 to re-attach %s session (%s:%s)", check.label, check.agent, check.sid)
+		}
+	}
+
+	// Release both in-flight turns and verify both complete on mgr2!
+	_ = os.WriteFile(humanRelease, []byte("go"), 0o600)
+	_ = os.WriteFile(botRelease, []byte("go"), 0o600)
+	waitCondition(t, 5*time.Second, func() bool {
+		turnDoneMu.Lock()
+		defer turnDoneMu.Unlock()
+		return turnDone2["agy:"+humanSID] && turnDone2["agy:"+botSID]
+	}, "both human and bot reattached turns to finish")
+}
+
+type hookBotAttachDriver struct {
+	Driver
+	BrokerAttachableDriver
+	BotBrokerAwareDriver
+	beforeBotAttach func()
+}
+
+func (h *hookBotAttachDriver) AttachFromBotBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession {
+	if h.beforeBotAttach != nil {
+		h.beforeBotAttach()
+	}
+	return h.BotBrokerAwareDriver.AttachFromBotBroker(client, procs, tombstones)
+}
+
+func TestBotBrokerDisconnectBeforeRegisterPreservesLiveHumanSession(t *testing.T) {
+	for _, target := range []string{"acp", "codex"} {
+		t.Run(target, func(t *testing.T) {
+			env := startBrokerTestEnv(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			// Start dedicated Bot Broker alongside the human broker.
+			botSock := broker.DefaultBotSocketPath(env.cfgDir)
+			botLock := broker.DefaultBotLockPath(env.cfgDir)
+			botSrv, err := broker.NewServer(broker.Options{
+				ConfigDir:      env.cfgDir,
+				SocketPath:     botSock,
+				LockPath:       botLock,
+				BotMode:        true,
+				IdleExitTTL:    30 * time.Second,
+				OrphanEvictTTL: 30 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("broker.NewServer(bot): %v", err)
+			}
+			botCtx, botCancel := context.WithCancel(context.Background())
+			botDone := make(chan struct{})
+			go func() {
+				_ = botSrv.Serve(botCtx)
+				close(botDone)
+			}()
+			t.Cleanup(func() {
+				botCancel()
+				select {
+				case <-botDone:
+				case <-time.After(5 * time.Second):
+				}
+			})
+			waitCondition(t, 5*time.Second, func() bool {
+				_, err := os.Stat(botSock)
+				return err == nil
+			}, "bot broker socket creation")
+
+			mgr1 := env.newManager(ManagerCallbacks{})
+			var agentType, humanSID, botSID string
+			if target == "acp" {
+				agentType = "agy"
+			} else {
+				agentType = "codex"
+			}
+			var rpcErr *protocol.RPCError
+			humanSID, _, rpcErr = mgr1.OpenNewEmptySession(ctx, agentType, env.projDir, ConfigPatch{})
+			if rpcErr != nil {
+				t.Fatalf("OpenNewEmptySession(human %s): %v", agentType, rpcErr)
+			}
+			botSID, _, rpcErr = mgr1.OpenNewEmptySession(ctx, agentType, env.projDir, ConfigPatch{UseBotBroker: true})
+			if rpcErr != nil {
+				t.Fatalf("OpenNewEmptySession(bot %s): %v", agentType, rpcErr)
+			}
+			mgr1.Detach()
+
+			var acpDrv *ACPDriver
+			var codexDrv *CodexDriver
+			var baseDrv Driver
+			var badDrv BrokerAttachableDriver
+			var bbaDrv BotBrokerAwareDriver
+			if target == "acp" {
+				acpDrv = NewACPDriver(ACPDriverOptions{
+					AgentType:      "agy",
+					DefaultBinary:  env.acpBin,
+					InitTimeout:    5 * time.Second,
+					RequestTimeout: 5 * time.Second,
+				})
+				baseDrv, badDrv, bbaDrv = acpDrv, acpDrv, acpDrv
+			} else {
+				codexDrv = NewCodexDriver(CodexDriverOptions{
+					DefaultBinary:  env.codexBin,
+					InitTimeout:    5 * time.Second,
+					RequestTimeout: 5 * time.Second,
+				})
+				baseDrv, badDrv, bbaDrv = codexDrv, codexDrv, codexDrv
+			}
+
+			var mgr2 *Manager
+			var humanConnBefore *jsonrpcConn
+			procID := broker.ProcID(agentType, "")
+			hook := &hookBotAttachDriver{
+				Driver:                 baseDrv,
+				BrokerAttachableDriver: badDrv,
+				BotBrokerAwareDriver:   bbaDrv,
+				beforeBotAttach: func() {
+					mgr2.brokerMu.Lock()
+					humanConnBefore = mgr2.brokerConns[procID]
+					genBefore := mgr2.botBroker.clientGen
+					mgr2.brokerMu.Unlock()
+
+					// Shut down Bot Broker BEFORE AttachFromBotBroker registers botConn so
+					// botBrokerClientHandlers.OnDisconnected clears client/attachingClient first.
+					botCancel()
+					select {
+					case <-botDone:
+					case <-time.After(5 * time.Second):
+						t.Errorf("bot broker server did not shut down")
+						return
+					}
+					waitCondition(t, 5*time.Second, func() bool {
+						mgr2.brokerMu.Lock()
+						changed := mgr2.botBroker.clientGen != genBefore
+						mgr2.brokerMu.Unlock()
+						return changed
+					}, "bot OnDisconnected to run before registerBotBrokerConn")
+				},
+			}
+
+			turnDoneCh := make(chan error, 2)
+			mgr2 = NewManager(env.cfg, nil, []Driver{hook}, ManagerCallbacks{
+				OnTurnFinished: func(_ context.Context, at, sid string, err error) {
+					if at == agentType && sid == humanSID {
+						turnDoneCh <- err
+					}
+				},
+			})
+			mgr2.SetBrokerConfig(broker.SpawnOptions{
+				ConfigDir:  env.cfgDir,
+				SocketPath: env.sockPath,
+				LockPath:   env.lockPath,
+			})
+			defer mgr2.Shutdown(context.Background())
+
+			if err := mgr2.AttachExisting(ctx); err == nil {
+				t.Fatalf("expected AttachExisting to return error when bot broker disconnected before registerFn")
+			}
+
+			// 1. Live human session and its m.brokerConns[procID] must be completely undisturbed.
+			if humanConnBefore == nil {
+				t.Fatalf("expected live human conn in m.brokerConns[%q] before bot attach", procID)
+			}
+			mgr2.brokerMu.Lock()
+			humanConnAfter := mgr2.brokerConns[procID]
+			botConnsLen := len(mgr2.botBroker.conns)
+			botClientAfter := mgr2.botBroker.client
+			mgr2.brokerMu.Unlock()
+			if humanConnAfter != humanConnBefore {
+				t.Fatalf("human m.brokerConns[%q] was clobbered by disconnected bot conn (before=%p after=%p)",
+					procID, humanConnBefore, humanConnAfter)
+			}
+			if botConnsLen != 0 || botClientAfter != nil {
+				t.Fatalf("expected empty bot broker state after disconnect, got conns=%d client=%v", botConnsLen, botClientAfter != nil)
+			}
+			if !mgr2.HasLiveSession(agentType, humanSID) {
+				t.Fatalf("expected human session %s:%s to remain live", agentType, humanSID)
+			}
+			if mgr2.HasLiveSession(agentType, botSID) {
+				t.Fatalf("expected zero zombie bot session %s:%s after orphan TriggerRemoteExit", agentType, botSID)
+			}
+
+			// 2. Driver state must have ONLY the live human conn/session and zero orphan bot conns/sessions.
+			if acpDrv != nil {
+				acpDrv.mu.Lock()
+				hasHumanConn := acpDrv.conns[acpConnKey{dirKey: "", botBroker: false}] != nil
+				hasBotConn := acpDrv.conns[acpConnKey{dirKey: "", botBroker: true}] != nil
+				_, hasHumanMeta := acpDrv.sessions[humanSID]
+				_, hasBotMeta := acpDrv.sessions[botSID]
+				acpDrv.mu.Unlock()
+				if !hasHumanConn || hasBotConn || !hasHumanMeta || hasBotMeta {
+					t.Fatalf("unexpected ACPDriver state: hasHumanConn=%v hasBotConn=%v hasHumanMeta=%v hasBotMeta=%v",
+						hasHumanConn, hasBotConn, hasHumanMeta, hasBotMeta)
+				}
+			} else {
+				codexDrv.mu.Lock()
+				hasHumanConn := codexDrv.conn != nil
+				hasBotConn := codexDrv.botConn != nil
+				_, hasHumanMeta := codexDrv.threads[humanSID]
+				_, hasBotMeta := codexDrv.threads[botSID]
+				codexDrv.mu.Unlock()
+				if !hasHumanConn || hasBotConn || !hasHumanMeta || hasBotMeta {
+					t.Fatalf("unexpected CodexDriver state: hasHumanConn=%v hasBotConn=%v hasHumanMeta=%v hasBotMeta=%v",
+						hasHumanConn, hasBotConn, hasHumanMeta, hasBotMeta)
+				}
+			}
+
+			// 3. Prove the live human session still delivers inbound stdout/turn completion cleanly.
+			mgr2.ReplayBuffered(ctx)
+			if rpcErr := mgr2.SendPrompt(ctx, agentType, humanSID, env.projDir, PromptInput{Text: "after-bot-disconnect"}, ConfigPatch{}); rpcErr != nil {
+				t.Fatalf("SendPrompt on live human session failed after bot broker disconnect: %v", rpcErr)
+			}
+			select {
+			case err := <-turnDoneCh:
+				if err != nil {
+					t.Fatalf("live human turn failed after bot broker disconnect: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for live human turn completion after bot broker disconnect")
+			}
+		})
+	}
+}
+
+func TestUseBotBrokerFailClosed(t *testing.T) {
+	t.Run("manager_ensure_bot_broker_disabled", func(t *testing.T) {
+		cfg := &config.Config{MachineID: "m-failclosed", Mode: config.ModeControl}
+		mgr := NewManager(cfg, nil, nil, ManagerCallbacks{})
+		mgr.brokerMu.Lock()
+		mgr.brokerEnabled = true
+		mgr.botBroker.enabled = false
+		mgr.brokerMu.Unlock()
+
+		client, err := mgr.ensureBotBrokerClient(context.Background())
+		if err == nil || client != nil {
+			t.Fatalf("expected ensureBotBrokerClient to fail closed when botBroker.enabled=false, got client=%v err=%v", client, err)
+		}
+		if !strings.Contains(err.Error(), "bot runtime broker is not configured") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("acp_driver_missing_bot_provider", func(t *testing.T) {
+		humanCalled := false
+		drv := NewACPDriver(ACPDriverOptions{AgentType: "agy", DefaultBinary: "/nonexistent"})
+		defer drv.Shutdown(context.Background())
+		drv.SetBrokerProvider(func(context.Context) (*broker.Client, error) {
+			humanCalled = true
+			return nil, fmt.Errorf("human broker should never be called for UseBotBroker=true")
+		}, nil, nil)
+
+		_, _, err := drv.acquireConnForDir(context.Background(), config.CLIPolicy{}, "", true)
+		if err == nil {
+			t.Fatalf("expected ACPDriver.acquireConnForDir(useBotBroker=true) to fail closed when brokerBotEnsureFn is nil")
+		}
+		if humanCalled {
+			t.Fatalf("ACPDriver fell back to human brokerEnsureFn when UseBotBroker=true")
+		}
+	})
+
+	t.Run("codex_driver_missing_bot_provider", func(t *testing.T) {
+		humanCalled := false
+		drv := NewCodexDriver(CodexDriverOptions{DefaultBinary: "/nonexistent"})
+		defer drv.Shutdown(context.Background())
+		drv.SetBrokerProvider(func(context.Context) (*broker.Client, error) {
+			humanCalled = true
+			return nil, fmt.Errorf("human broker should never be called for UseBotBroker=true")
+		}, nil, nil)
+
+		_, err := drv.ensureConnFor(context.Background(), config.CLIPolicy{}, true)
+		if err == nil {
+			t.Fatalf("expected CodexDriver.ensureConnFor(useBotBroker=true) to fail closed when brokerBotEnsureFn is nil")
+		}
+		if humanCalled {
+			t.Fatalf("CodexDriver fell back to human brokerEnsureFn when UseBotBroker=true")
+		}
+	})
+}
+
+func TestACPDriverForkSessionPreservesBotBrokerAndAppDataDir(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	root := t.TempDir()
+	geminiDir := filepath.Join(root, ".gemini")
+	isolatedDir := filepath.Join(geminiDir, "sessions", "iso-fork")
+	projDir := filepath.Join(root, "proj")
+	for _, d := range []string{geminiDir, isolatedDir, projDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	drv := NewACPDriver(ACPDriverOptions{
+		AgentType:      "agy",
+		DefaultBinary:  exe,
+		ACPArgs:        []string{"-test.run=TestHelperACPServer", "--"},
+		ExtraEnv:       []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy"},
+		GeminiDir:      geminiDir,
+		InitTimeout:    5 * time.Second,
+		RequestTimeout: 5 * time.Second,
+	})
+	defer drv.Shutdown(context.Background())
+
+	policy := config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true}
+	ctx := context.Background()
+
+	// Open a bot-broker session with isolated AppDataDir (in direct mode both ensureFns are nil).
+	snap, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:    "agy",
+		SessionID:    "bot-iso-src",
+		ProjectPath:  projDir,
+		AppDataDir:   isolatedDir,
+		UseBotBroker: true,
+		Policy:       policy,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+
+	forkID, err := drv.ForkSession(ctx, snap.SessionID, projDir, "", -1, policy)
+	if err != nil {
+		t.Fatalf("ForkSession: %v", err)
+	}
+
+	drv.mu.Lock()
+	forkMeta := drv.sessions[forkID]
+	_, hasHumanDefaultConn := drv.conns[acpConnKey{dirKey: "", botBroker: false}]
+	botIsoEntry := drv.conns[acpConnKey{dirKey: isolatedDir, botBroker: true}]
+	drv.mu.Unlock()
+
+	if forkMeta == nil {
+		t.Fatalf("expected forkMeta for %q", forkID)
+	}
+	if !forkMeta.botBroker || forkMeta.appDataDir != isolatedDir {
+		t.Fatalf("forkMeta lost routing attributes: botBroker=%v appDataDir=%q (want true, %q)",
+			forkMeta.botBroker, forkMeta.appDataDir, isolatedDir)
+	}
+	if hasHumanDefaultConn {
+		t.Fatalf("ForkSession unexpectedly spawned a human default connection instead of reusing (isolatedDir, botBroker=true)")
+	}
+	if botIsoEntry == nil || forkMeta.conn != botIsoEntry.conn {
+		t.Fatalf("expected forkMeta to share the (isolatedDir, botBroker=true) connection")
 	}
 }
