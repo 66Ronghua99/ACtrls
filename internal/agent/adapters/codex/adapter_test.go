@@ -710,3 +710,94 @@ func TestCodexRequestUserInputSurfacesRepliesWithTurnIDAndStripsOtherTools(t *te
 		t.Fatalf("unexpected seqs: user=%d assistant=%d", rec.LatestUserSeq, rec.LatestAssistantSeq)
 	}
 }
+
+func TestCodexAdapterClearsTurnIDAtTurnEndAndHandlesTurnStarted(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "rollout-turn-boundary.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-16T10:00:00Z","payload":{"session_id":"codex-turn-clear","cwd":"/tmp/proj"}}`,
+		`{"type":"event_msg","timestamp":"2026-12-16T10:00:01Z","payload":{"type":"turn_started","turn_id":"turn-1"}}`,
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"First question"}]}}`,
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:02Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First answer"}]}}`,
+		`{"type":"event_msg","timestamp":"2026-12-16T10:00:03Z","payload":{"type":"task_complete"}}`,
+		// Turn 2 user message written BEFORE turn_context must NOT inherit turn-1.
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:04Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Second question before turn_context"}]}}`,
+		`{"type":"turn_context","timestamp":"2026-12-16T10:00:05Z","payload":{"turn_id":"turn-2"}}`,
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:06Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Second answer"}]}}`,
+		`{"type":"event_msg","timestamp":"2026-12-16T10:00:07Z","payload":{"type":"turn_aborted"}}`,
+		// Turn 3 user message after turn_aborted must NOT inherit turn-2.
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:08Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Third question after abort"}]}}`,
+		`{"type":"event_msg","timestamp":"2026-12-16T10:00:09Z","payload":{"type":"turn_started","turn_id":"turn-3"}}`,
+		`{"type":"event_msg","timestamp":"2026-12-16T10:00:10Z","payload":{"type":"turn_failed","message":"boom"}}`,
+		// Turn 4 user message after turn_failed must NOT inherit turn-3.
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:11Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fourth question after failure"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(fpath, []byte(fixture), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	a := New(dir, "codex")
+	rec, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	want := []struct {
+		role   string
+		md     string
+		turnID string
+	}{
+		{"user", "First question", "turn-1"},
+		{"assistant", "First answer", "turn-1"},
+		{"user", "Second question before turn_context", ""},
+		{"assistant", "Second answer", "turn-2"},
+		{"user", "Third question after abort", ""},
+		{"user", "Fourth question after failure", ""},
+	}
+	if len(rec.Messages) != len(want) {
+		t.Fatalf("expected %d messages, got %d: %+v", len(want), len(rec.Messages), rec.Messages)
+	}
+	for i, w := range want {
+		got := rec.Messages[i]
+		if got.Role != w.role || got.Markdown != w.md || got.TurnID != w.turnID {
+			t.Fatalf("msg[%d] got=(role=%q md=%q turn=%q) want=(role=%q md=%q turn=%q)", i, got.Role, got.Markdown, got.TurnID, w.role, w.md, w.turnID)
+		}
+	}
+}
+
+func TestCodexAdapterFiltersInjectedSkillAndAttributedXMLBlocks(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "rollout-injected.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-16T10:00:00Z","payload":{"session_id":"codex-filter","cwd":"/tmp/proj"}}`,
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:01Z","payload":{"type":"message","role":"user","content":[` +
+			`{"type":"input_text","text":"<skill>\nname: brainstorming\n</skill>"},` +
+			`{"type":"input_text","text":"<skill name=\"hydra\">body</skill>"},` +
+			`{"type":"input_text","text":"<subagent_notification id=\"sub-1\">done</subagent_notification>"},` +
+			`{"type":"input_text","text":"<user_instructions>be concise</user_instructions>"},` +
+			`{"type":"input_text","text":"<developer_instructions>internal</developer_instructions>"},` +
+			`{"type":"input_text","text":"<ide_context version=\"2\">open files</ide_context>"},` +
+			`{"type":"input_text","text":"<active_file path=\"main.go\"/>"},` +
+			`{"type":"input_text","text":"<instructions>lowercase</instructions>"},` +
+			`{"type":"input_text","text":"<apps_instructions>apps</apps_instructions>"},` +
+			`{"type":"input_text","text":"<mcp_instructions>mcp</mcp_instructions>"},` +
+			`{"type":"input_text","text":"Please explain how <skill> tags work"},` +
+			`{"type":"input_text","text":"<skillset> list my skills"}` +
+			`]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(fpath, []byte(fixture), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	a := New(dir, "codex")
+	rec, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if len(rec.Messages) != 1 {
+		t.Fatalf("expected 1 filtered user message, got %d: %+v", len(rec.Messages), rec.Messages)
+	}
+	want := "Please explain how <skill> tags work\n\n<skillset> list my skills"
+	if rec.Messages[0].Markdown != want {
+		t.Fatalf("unexpected filtered markdown:\ngot:  %q\nwant: %q", rec.Messages[0].Markdown, want)
+	}
+}

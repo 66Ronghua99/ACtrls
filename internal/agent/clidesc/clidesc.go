@@ -104,7 +104,7 @@ var (
 			WritesMidTurnTranscript: true,
 			HasBackgroundRunState:   false,
 			HasNativeSegmentID:      true,
-			ParserVersion:           0,
+			ParserVersion:           1,
 		},
 		"omp": {
 			AgentType:               "omp",

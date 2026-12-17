@@ -269,7 +269,7 @@ func TestStreamingAndTranscriptTraits(t *testing.T) {
 		{"agy", true, true, false, 0},
 		{"kimi-code", true, false, false, 0},
 		{"kimi", true, false, false, 0},
-		{"codex", true, false, true, 0},
+		{"codex", true, false, true, 1},
 		{"omp", false, false, false, 0},
 		{"unknown-cli", false, false, false, 0},
 	}
