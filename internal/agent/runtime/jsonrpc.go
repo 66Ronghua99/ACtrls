@@ -740,7 +740,10 @@ func serverRequestIDFromContext(ctx context.Context) json.RawMessage {
 		return nil
 	}
 	raw, _ := ctx.Value(serverRequestIDContextKey{}).(json.RawMessage)
-	return raw
+	if len(raw) == 0 {
+		return nil
+	}
+	return append(json.RawMessage(nil), raw...)
 }
 
 func (c *jsonrpcConn) handleServerRequest(rawID json.RawMessage, method string, params json.RawMessage) {
