@@ -19,6 +19,7 @@ type GateResult struct {
 	Name       string `json:"name"`
 	Cmd        string `json:"cmd"`
 	Passed     bool   `json:"passed"`
+	Skipped    bool   `json:"skipped,omitempty"`
 	ExitCode   int    `json:"exit_code"`
 	DurationMs int64  `json:"duration_ms"`
 	OutputTail string `json:"output_tail,omitempty"`

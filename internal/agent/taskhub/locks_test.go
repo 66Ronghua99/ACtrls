@@ -232,7 +232,7 @@ func TestConfigHashBackwardCompatibilityAndValidateRegistry(t *testing.T) {
 		},
 		Permissions: BotPermissionsSpec{
 			CLIPermission: CLIPermWorkspaceWrite,
-			Actions:       BotActionsSpec{EmitTasks: true, Network: true, NotifyOwner: true},
+			Actions:       BotActionsSpec{EmitTasks: true, NotifyOwner: true},
 		},
 		Budget: BotBudgetSpec{
 			MaxConcurrency: 2,

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
@@ -177,7 +178,7 @@ func (g *Guard) ValidateModel(agentType, model string) *protocol.RPCError {
 }
 
 // ValidateAgentMode verifies that agentMode (when non-empty) is well-formed and does not
-// bypass allow_full_access=false by selecting an auto-approval CLI mode (e.g. "auto", "yolo").
+// bypass allow_full_access=false by selecting a privileged/auto-approval CLI mode.
 func (g *Guard) ValidateAgentMode(agentType, mode string) *protocol.RPCError {
 	mode = strings.TrimSpace(mode)
 	if mode == "" {
@@ -186,21 +187,10 @@ func (g *Guard) ValidateAgentMode(agentType, mode string) *protocol.RPCError {
 	if strings.ContainsAny(mode, "\x00\r\n") || len(mode) > 128 {
 		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid agent_mode identifier"}
 	}
-	if IsFullAccessAgentMode(mode) && !g.AllowFullAccess(agentType) {
+	if clidesc.IsPrivilegedAgentMode(agentType, mode) && !g.AllowFullAccess(agentType) {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "auto-approval agent_mode is disabled by local machine policy"}
 	}
 	return nil
-}
-
-// IsFullAccessAgentMode reports whether an agent workflow mode bypasses confirmation prompts.
-func IsFullAccessAgentMode(mode string) bool {
-	norm := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(mode)))
-	switch norm {
-	case "auto", "yolo", "bypass", "bypasspermissions", "fullaccess", "neverask":
-		return true
-	default:
-		return false
-	}
 }
 
 func (g *Guard) VerifyWrite(env protocol.SignedWriteEnvelope, now time.Time) *protocol.RPCError {

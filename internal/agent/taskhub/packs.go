@@ -115,7 +115,6 @@ permissions:
   cli_permission: "default"
   actions:
     emit_tasks: true
-    network: true
     notify_owner: true
   approval:
     on_start: false
@@ -195,7 +194,6 @@ permissions:
   cli_permission: "workspace-write"
   actions:
     emit_tasks: true
-    network: true
     notify_owner: true
   approval:
     on_start: false
@@ -229,10 +227,9 @@ workspace:
   mode: "inherit_worktree"
   retain_hours: 12
 permissions:
-  cli_permission: "readonly-auto"
+  cli_permission: "workspace-write"
   actions:
     emit_tasks: true
-    network: true
     notify_owner: true
   approval:
     on_start: false
@@ -267,7 +264,6 @@ permissions:
   cli_permission: "workspace-write"
   actions:
     emit_tasks: true
-    network: true
     notify_owner: true
   approval:
     on_start: false
@@ -358,7 +354,6 @@ permissions:
   cli_permission: "workspace-write"
   actions:
     emit_tasks: true
-    network: true
     notify_owner: true
   approval:
     on_start: false
@@ -392,10 +387,9 @@ workspace:
   mode: "inherit_worktree"
   retain_hours: 12
 permissions:
-  cli_permission: "readonly-auto"
+  cli_permission: "workspace-write"
   actions:
     emit_tasks: true
-    network: true
     notify_owner: true
   approval:
     on_start: false
@@ -433,7 +427,6 @@ permissions:
   cli_permission: "workspace-write"
   actions:
     emit_tasks: true
-    network: true
     notify_owner: true
   approval:
     on_start: false
@@ -470,7 +463,6 @@ permissions:
   cli_permission: "workspace-write"
   actions:
     emit_tasks: true
-    network: true
     notify_owner: true
   approval:
     on_start: false
@@ -523,7 +515,6 @@ permissions:
   cli_permission: "default"
   actions:
     emit_tasks: true
-    network: true
     notify_owner: true
   approval:
     on_start: false
@@ -611,7 +602,6 @@ permissions:
   cli_permission: "default"
   actions:
     emit_tasks: true
-    network: true
     notify_owner: true
   approval:
     on_start: false

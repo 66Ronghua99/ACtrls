@@ -229,6 +229,8 @@ type hotReloadEnv struct {
 	guard               *guard.Guard
 	brokerSock          string
 	brokerLock          string
+	botBrokerSock       string
+	botBrokerLock       string
 	runSock             string
 	controlSock         string
 	tokenDir            string
@@ -322,6 +324,8 @@ func setupHotReloadEnv(t *testing.T) *hotReloadEnv {
 		guard:               g,
 		brokerSock:          broker.DefaultSocketPath(cfgDir),
 		brokerLock:          broker.DefaultLockPath(cfgDir),
+		botBrokerSock:       broker.DefaultBotSocketPath(cfgDir),
+		botBrokerLock:       broker.DefaultBotLockPath(cfgDir),
 		runSock:             filepath.Join(cfgDir, "run", "run.sock"),
 		controlSock:         filepath.Join(cfgDir, "run", "control.sock"),
 		tokenDir:            filepath.Join(cfgDir, "run", "tokens"),
@@ -381,7 +385,6 @@ permissions:
   cli_permission: workspace-write
   actions:
     emit_tasks: true
-    network: false
     notify_owner: true
   approval:
     on_start: false
@@ -419,22 +422,41 @@ func (e *hotReloadEnv) startBroker(t *testing.T) (context.CancelFunc, <-chan err
 		OrphanEvictTTL: time.Minute,
 	})
 	if err != nil {
-		t.Fatalf("broker.NewServer: %v", err)
+		t.Fatalf("broker.NewServer (human): %v", err)
+	}
+	botSrv, err := broker.NewServer(broker.Options{
+		ConfigDir:      e.cfgDir,
+		SocketPath:     e.botBrokerSock,
+		LockPath:       e.botBrokerLock,
+		IdleExitTTL:    time.Minute,
+		OrphanEvictTTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("broker.NewServer (bot): %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	doneCh := make(chan error, 1)
+	botDoneCh := make(chan error, 1)
 	go func() {
 		doneCh <- srv.Serve(ctx)
 	}()
+	go func() {
+		botDoneCh <- botSrv.Serve(ctx)
+	}()
 
-	waitCondition(t, 5*time.Second, "broker socket ready", func() bool {
-		_, err := os.Stat(e.brokerSock)
-		return err == nil
+	waitCondition(t, 5*time.Second, "human and bot broker sockets ready", func() bool {
+		_, err1 := os.Stat(e.brokerSock)
+		_, err2 := os.Stat(e.botBrokerSock)
+		return err1 == nil && err2 == nil
 	})
 	t.Cleanup(func() {
 		cancel()
 		select {
 		case <-doneCh:
+		case <-time.After(5 * time.Second):
+		}
+		select {
+		case <-botDoneCh:
 		case <-time.After(5 * time.Second):
 		}
 	})
@@ -703,7 +725,7 @@ func TestHotReloadRestartSurvivalE2E(t *testing.T) {
 		if dialRetries.Load() < 1 {
 			return false
 		}
-		st, err := broker.QueryStatus(context.Background(), env.brokerSock)
+		st, err := broker.QueryStatus(context.Background(), env.botBrokerSock)
 		if err != nil || len(st.Procs) != 1 {
 			return false
 		}
@@ -783,13 +805,16 @@ func TestHotReloadRestartSurvivalE2E(t *testing.T) {
 		return strings.Contains(got, "detached-delta-1-") && strings.Contains(got, "detached-delta-2")
 	})
 
-	// Verify fake ACP PID never changed across the restart.
-	stBroker, err := broker.QueryStatus(ctx2, env.brokerSock)
+	// Verify fake ACP PID never changed across the restart (and ran on dedicated Bot Broker, not human broker).
+	stBroker, err := broker.QueryStatus(ctx2, env.botBrokerSock)
 	if err != nil {
-		t.Fatalf("broker.QueryStatus after Instance #2 attach: %v", err)
+		t.Fatalf("broker.QueryStatus(bot) after Instance #2 attach: %v", err)
 	}
 	if len(stBroker.Procs) != 1 || stBroker.Procs[0].PID != pidBefore {
-		t.Fatalf("expected unchanged fake ACP PID %d in broker status, got %+v", pidBefore, stBroker.Procs)
+		t.Fatalf("expected unchanged fake ACP PID %d in bot broker status, got %+v", pidBefore, stBroker.Procs)
+	}
+	if humanSt, hErr := broker.QueryStatus(ctx2, env.brokerSock); hErr == nil && len(humanSt.Procs) != 0 {
+		t.Fatalf("expected 0 procs on human broker for Bot run, got %+v", humanSt.Procs)
 	}
 	if pidNow := readPIDFile(t, env.pidFile); pidNow != pidBefore {
 		t.Fatalf("fake ACP PID file changed: before=%d now=%d", pidBefore, pidNow)
@@ -1016,7 +1041,7 @@ func TestModeReadOnlyShutdownKillsManagedProcs(t *testing.T) {
 	waitCondition(t, 5*time.Second, "fake ACP child terminated on ModeReadOnly shutdown", func() bool {
 		return !processAlive(childPID)
 	})
-	brokerSt, err := broker.QueryStatus(context.Background(), env.brokerSock)
+	brokerSt, err := broker.QueryStatus(context.Background(), env.botBrokerSock)
 	if err != nil {
 		t.Fatalf("QueryStatus after ModeReadOnly shutdown: %v", err)
 	}

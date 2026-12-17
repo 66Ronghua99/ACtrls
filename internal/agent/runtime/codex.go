@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -810,9 +811,6 @@ func codexPolicyArgsForMode(permMode string, allowFull bool, toolApprovalMode st
 	}
 	if toolApprovalMode == ToolApprovalAll {
 		return "never", "workspace-write", map[string]any{"type": "workspaceWrite"}
-	}
-	if toolApprovalMode == ToolApprovalReadOnly {
-		return "untrusted", "read-only", map[string]any{"type": "readOnly"}
 	}
 	return "on-request", "workspace-write", map[string]any{"type": "workspaceWrite"}
 }
@@ -2326,6 +2324,21 @@ func (d *CodexDriver) waitInteraction(ctx context.Context, threadID, method stri
 	}
 }
 
+func (d *CodexDriver) emitPermissionDecision(threadID, toolTitle, toolKind, verdict, optionID, reason string) {
+	d.mu.Lock()
+	cb := d.cb
+	d.mu.Unlock()
+	if cb.OnPermissionDecision != nil {
+		cb.OnPermissionDecision(SessionKey{AgentType: "codex", SessionID: threadID}, PermissionDecision{
+			ToolTitle: toolTitle,
+			ToolKind:  toolKind,
+			Verdict:   verdict,
+			OptionID:  optionID,
+			Reason:    reason,
+		})
+	}
+}
+
 func (d *CodexDriver) handleCommandApproval(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		ThreadID string `json:"threadId"`
@@ -2336,36 +2349,22 @@ func (d *CodexDriver) handleCommandApproval(ctx context.Context, params json.Raw
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
-	d.mu.Lock()
-	meta := d.threads[p.ThreadID]
-	mode := ""
-	if meta != nil {
-		mode = meta.toolApprovalMode
-	}
-	cb := d.cb
-	d.mu.Unlock()
-	if mode == ToolApprovalReadOnly {
-		if IsReadOnlyAutoApprovedCommand(p.Command) {
-			if cb.OnAutoApproved != nil {
-				cb.OnAutoApproved(SessionKey{AgentType: "codex", SessionID: p.ThreadID}, strings.TrimSpace(p.Command), "accept")
-			}
-			return map[string]any{"decision": "accept"}, nil
-		}
-		return map[string]any{"decision": "decline"}, nil
-	}
+	cmdSummary := strings.TrimSpace(p.Command)
 	item := protocol.PendingInteraction{
 		Kind:    "approval",
 		Title:   "Approve command execution",
-		Summary: strings.TrimSpace(p.Command),
+		Summary: cmdSummary,
 		Detail:  strings.TrimSpace(firstNonEmpty(p.Reason, p.CWD)),
 		Options: []protocol.InteractionOption{
-			{ID: "accept", Label: "Allow once", Style: "primary"},
-			{ID: "acceptForSession", Label: "Allow for session", Style: "secondary"},
-			{ID: "decline", Label: "Decline", Style: "danger"},
+			{ID: "accept", Label: "Allow once", Style: "primary", Scope: clidesc.ClassifyOptionScope("codex", "accept", "")},
+			{ID: "acceptForSession", Label: "Allow for session", Style: "secondary", Scope: clidesc.ClassifyOptionScope("codex", "acceptForSession", "")},
+			{ID: "decline", Label: "Decline", Style: "danger", Scope: clidesc.ClassifyOptionScope("codex", "decline", "")},
 		},
 	}
+	d.emitPermissionDecision(p.ThreadID, firstNonEmpty(cmdSummary, item.Title), "command", "escalated", "", "user_approval_required")
 	resp, ok := d.waitInteraction(ctx, p.ThreadID, "item/commandExecution/requestApproval", nil, item)
 	if !ok {
+		d.emitPermissionDecision(p.ThreadID, firstNonEmpty(cmdSummary, item.Title), "command", "cancelled", "", "interaction_cancelled")
 		return map[string]any{"decision": "cancel"}, nil
 	}
 	decision := strings.TrimSpace(resp.Decision)
@@ -2384,26 +2383,22 @@ func (d *CodexDriver) handleFileChangeApproval(ctx context.Context, params json.
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
-	d.mu.Lock()
-	meta := d.threads[p.ThreadID]
-	isReadOnly := meta != nil && meta.toolApprovalMode == ToolApprovalReadOnly
-	d.mu.Unlock()
-	if isReadOnly {
-		return map[string]any{"decision": "decline"}, nil
-	}
+	summary := strings.TrimSpace(firstNonEmpty(p.GrantRoot, p.Reason, "Apply proposed workspace file edits"))
 	item := protocol.PendingInteraction{
 		Kind:    "approval",
 		Title:   "Approve file changes",
-		Summary: strings.TrimSpace(firstNonEmpty(p.GrantRoot, p.Reason, "Apply proposed workspace file edits")),
+		Summary: summary,
 		Detail:  strings.TrimSpace(p.Reason),
 		Options: []protocol.InteractionOption{
-			{ID: "accept", Label: "Allow once", Style: "primary"},
-			{ID: "acceptForSession", Label: "Allow for session", Style: "secondary"},
-			{ID: "decline", Label: "Decline", Style: "danger"},
+			{ID: "accept", Label: "Allow once", Style: "primary", Scope: clidesc.ClassifyOptionScope("codex", "accept", "")},
+			{ID: "acceptForSession", Label: "Allow for session", Style: "secondary", Scope: clidesc.ClassifyOptionScope("codex", "acceptForSession", "")},
+			{ID: "decline", Label: "Decline", Style: "danger", Scope: clidesc.ClassifyOptionScope("codex", "decline", "")},
 		},
 	}
+	d.emitPermissionDecision(p.ThreadID, summary, "file_change", "escalated", "", "user_approval_required")
 	resp, ok := d.waitInteraction(ctx, p.ThreadID, "item/fileChange/requestApproval", nil, item)
 	if !ok {
+		d.emitPermissionDecision(p.ThreadID, summary, "file_change", "cancelled", "", "interaction_cancelled")
 		return map[string]any{"decision": "cancel"}, nil
 	}
 	decision := strings.TrimSpace(resp.Decision)
@@ -2422,13 +2417,6 @@ func (d *CodexDriver) handlePermissionsApproval(ctx context.Context, params json
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
-	d.mu.Lock()
-	meta := d.threads[p.ThreadID]
-	isReadOnly := meta != nil && meta.toolApprovalMode == ToolApprovalReadOnly
-	d.mu.Unlock()
-	if isReadOnly {
-		return map[string]any{"permissions": map[string]any{}, "scope": "turn"}, nil
-	}
 	summary := strings.TrimSpace(p.Reason)
 	if summary == "" {
 		summary = strings.TrimSpace(string(p.Permissions))
@@ -2438,13 +2426,17 @@ func (d *CodexDriver) handlePermissionsApproval(ctx context.Context, params json
 		Title:   "Approve additional permissions",
 		Summary: summary,
 		Options: []protocol.InteractionOption{
-			{ID: "turn", Label: "Allow for turn", Style: "primary"},
-			{ID: "session", Label: "Allow for session", Style: "secondary"},
-			{ID: "decline", Label: "Decline", Style: "danger"},
+			{ID: "turn", Label: "Allow for turn", Style: "primary", Scope: clidesc.ClassifyOptionScope("codex", "turn", "")},
+			{ID: "session", Label: "Allow for session", Style: "secondary", Scope: clidesc.ClassifyOptionScope("codex", "session", "")},
+			{ID: "decline", Label: "Decline", Style: "danger", Scope: clidesc.ClassifyOptionScope("codex", "decline", "")},
 		},
 	}
+	d.emitPermissionDecision(p.ThreadID, firstNonEmpty(summary, item.Title), "permissions", "escalated", "", "user_approval_required")
 	resp, ok := d.waitInteraction(ctx, p.ThreadID, "item/permissions/requestApproval", p.Permissions, item)
 	if !ok || resp.Decision == "decline" || resp.Decision == "" {
+		if !ok {
+			d.emitPermissionDecision(p.ThreadID, firstNonEmpty(summary, item.Title), "permissions", "cancelled", "", "interaction_cancelled")
+		}
 		return map[string]any{"permissions": map[string]any{}, "scope": "turn"}, nil
 	}
 	scope := "turn"

@@ -2963,3 +2963,14 @@ func TestWatcherScanLockCtxCancelPromptly(t *testing.T) {
 	}
 	zWG.Wait()
 }
+
+func TestWatcherNewManagerEmptyEnabledCLIsFailClosed(t *testing.T) {
+	adapter := &blockingMockAdapter{name: "codex"}
+	mgr := NewManager(&config.Config{
+		MachineID:   "m-empty",
+		EnabledCLIs: nil,
+	}, nil, &mockTmux{}, []adapters.AgentAdapter{adapter}, nil)
+	if len(mgr.adapters) != 0 {
+		t.Fatalf("expected empty enabled_clis to fail closed with 0 adapters, got %d", len(mgr.adapters))
+	}
+}

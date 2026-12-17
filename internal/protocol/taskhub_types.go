@@ -39,7 +39,6 @@ type BotWorkspaceSummary struct {
 type BotPermissionsSummary struct {
 	CLIPermission      string `json:"cli_permission"`
 	EmitTasks          bool   `json:"emit_tasks"`
-	Network            bool   `json:"network"`
 	NotifyOwner        bool   `json:"notify_owner"`
 	ApprovalOnStart    bool   `json:"approval_on_start"`
 	ApprovalOnComplete bool   `json:"approval_on_complete"`
@@ -78,6 +77,7 @@ type BotSummary struct {
 	RetryStrategy   string                `json:"retry_strategy,omitempty"`
 	MaxHops         int                   `json:"max_hops"`
 	ActiveRuns      int                   `json:"active_runs"`
+	SoulPreview     string                `json:"soul_preview,omitempty"`
 	ValidationError string                `json:"validation_error,omitempty"`
 }
 
@@ -119,7 +119,6 @@ type TaskPermissionGrant struct {
 	WorkspaceMode      string `json:"workspace_mode,omitempty"`
 	CLIPermission      string `json:"cli_permission,omitempty"`
 	EmitTasks          *bool  `json:"emit_tasks,omitempty"`
-	Network            *bool  `json:"network,omitempty"`
 	ApprovalOnStart    *bool  `json:"approval_on_start,omitempty"`
 	ApprovalOnComplete *bool  `json:"approval_on_complete,omitempty"`
 }

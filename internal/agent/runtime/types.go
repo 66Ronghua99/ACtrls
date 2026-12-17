@@ -53,9 +53,8 @@ func (k SessionKey) String() string {
 }
 
 const (
-	ToolApprovalNone     = ""
-	ToolApprovalReadOnly = "readonly"
-	ToolApprovalAll      = "all"
+	ToolApprovalNone = ""
+	ToolApprovalAll  = "all"
 )
 
 // ConfigPatch represents an incremental update to a session's runtime configuration.
@@ -70,11 +69,8 @@ type ConfigPatch struct {
 }
 
 func (p ConfigPatch) EffectiveToolApprovalMode() string {
-	switch strings.ToLower(strings.TrimSpace(p.ToolApprovalMode)) {
-	case ToolApprovalAll:
+	if strings.ToLower(strings.TrimSpace(p.ToolApprovalMode)) == ToolApprovalAll {
 		return ToolApprovalAll
-	case ToolApprovalReadOnly:
-		return ToolApprovalReadOnly
 	}
 	if p.AutoApproveTools {
 		return ToolApprovalAll
@@ -114,6 +110,15 @@ type ActiveSessionSnapshot struct {
 	Running   bool
 }
 
+// PermissionDecision captures a structured permission/approval decision made by a runtime driver.
+type PermissionDecision struct {
+	ToolTitle string `json:"tool_title,omitempty"`
+	ToolKind  string `json:"tool_kind,omitempty"`
+	Verdict   string `json:"verdict"` // "auto_approved" | "escalated" | "cancelled"
+	OptionID  string `json:"option_id,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
 // DriverCallbacks receives asynchronous real-time events from a Driver.
 // All callbacks must be safe for concurrent invocation by drivers.
 type DriverCallbacks struct {
@@ -126,6 +131,7 @@ type DriverCallbacks struct {
 	OnTurnFinished         func(key SessionKey, turnID string, err error)
 	OnProcessExited        func(agentType string, sessionIDs []string, err error)
 	OnAutoApproved         func(key SessionKey, title, optionID string)
+	OnPermissionDecision   func(key SessionKey, dec PermissionDecision)
 }
 
 // Driver abstracts a native bidirectional CLI protocol backend (ACP or Codex app-server).

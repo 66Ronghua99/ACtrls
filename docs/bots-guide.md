@@ -41,7 +41,7 @@ After initializing or editing any Bot file, `agent-server` hashes `bot.yaml`, `S
 ### How `feature-branch-flow` Works
 
 1. **`dev-bot`** (`workspace: worktree`, `max_concurrency: 3`) implements subtasks concurrently on isolated branches (`hydra/dev-bot/<task-id>`) and emits `code.review`.
-2. **`review-bot`** (`workspace: inherit_worktree`, `cli_permission: readonly-auto`, `max_concurrency: 2`) inspects the developer's worktree read-only and either sends fixes back (`dev.code`) or approves integration (`branch.merge`).
+2. **`review-bot`** (`workspace: inherit_worktree`, `cli_permission: workspace-write`, `max_concurrency: 2`) inspects the developer's worktree (enforced by post-run `readonly-clean-tree` verification) and either sends fixes back (`dev.code`) or approves integration (`branch.merge`).
 3. **`branch-merge-bot`** (`workspace: branch_worktree`, `branch_field: target_branch`, `create_from_field: base_branch`, `max_concurrency: 3`) checks out `target_branch` (creating it from `base_branch` if missing), merges the reviewed subtask, and releases the worktree immediately when clean. Tasks targeting the **same** feature branch serialize automatically via the implicit `git-branch:<target_branch>` lock, while distinct feature branches run in parallel.
 4. **`release-merge-bot`** (`workspace: branch_worktree`, `branch_field: target_branch`, `max_concurrency: 1`, `approval.on_complete: true`) holds cross-bot locks on **both** `git-branch:{{fields.branch}}` and `git-branch:{{fields.target_branch}}`, merges the completed feature branch into `dev`, and pauses for Owner sign-off.
 
@@ -59,7 +59,7 @@ Choose the narrowest `workspace.mode` that fits the Bot's role:
 | **`readonly`** | No | — | Read-only access to the project root (verified clean-tree on completion). Ideal for watchers, auditors, and health digests. |
 | **`direct`** | No | `workspace-direct:<project_root>` | Direct write access in the project root, serialized per directory. Ideal for non-Git folders (notes, docs, scripts, ops configs). |
 | **`worktree`** | Yes | — | Fresh managed Git worktree on a dedicated task branch (`hydra/<bot>/<task>`). Ideal for parallel feature/bugfix development. |
-| **`inherit_worktree`** | Yes | — | Read-only attachment to the parent task's worktree (falls back to a detached worktree). Ideal for independent `readonly-auto` code review. |
+| **`inherit_worktree`** | Yes | — | Read-only attachment to the parent task's worktree (falls back to a detached worktree) with post-run `readonly-clean-tree` verification. Ideal for independent code review. |
 | **`branch_worktree`** | Yes | `git-branch:<target_branch>` | Managed Git worktree checking out a named branch (`branch_field`, optional `create_from_field`). Serialized per branch and released immediately when clean on completion. |
 
 ### `branch_worktree` Safety Guarantees
@@ -198,7 +198,7 @@ hydra --json bot schema
 
 `hydra bot schema` returns the live list of supported:
 - `workspace_modes` (including `requires_git` and `implicit_lock`)
-- `cli_permissions` (`default`, `readonly-auto`, `workspace-write`, `full-access`)
+- `cli_permissions` (`default`, `workspace-write`, `full-access`)
 - `lock_placeholders` (`budget.locks` template allowlist)
 - `depends_modes` (`task`, `chain`)
 - `starter_packs` (`solo`, `dev-pr-flow`, `feature-branch-flow`, `cron-ops`, `pr-ci-hardened`)

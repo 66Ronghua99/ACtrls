@@ -26,9 +26,10 @@ type fakeRuntime struct {
 	mu            sync.Mutex
 	nextSeq       int
 	sessions      map[string]string // sessionID -> prompt
-	actListeners         []func(runtime.SessionKey, protocol.LiveActivity)
-	turnListeners        []func(runtime.SessionKey, error)
-	interactionListeners []func(runtime.SessionKey, protocol.PendingInteraction)
+	actListeners                []func(runtime.SessionKey, protocol.LiveActivity)
+	turnListeners               []func(runtime.SessionKey, error)
+	interactionListeners        []func(runtime.SessionKey, protocol.PendingInteraction)
+	permissionDecisionListeners []func(runtime.SessionKey, runtime.PermissionDecision)
 	onCreate             func(sessionID, agentType, projectPath, prompt string, patch runtime.ConfigPatch)
 	onCreateErr          func(agentType, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
 	onSendPrompt         func(agentType, sessionID, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
@@ -106,6 +107,21 @@ func (f *fakeRuntime) AddInteractionRequestedListener(fn func(runtime.SessionKey
 	f.mu.Lock()
 	f.interactionListeners = append(f.interactionListeners, fn)
 	f.mu.Unlock()
+}
+
+func (f *fakeRuntime) AddPermissionDecisionListener(fn func(runtime.SessionKey, runtime.PermissionDecision)) {
+	f.mu.Lock()
+	f.permissionDecisionListeners = append(f.permissionDecisionListeners, fn)
+	f.mu.Unlock()
+}
+
+func (f *fakeRuntime) emitPermissionDecision(agentType, sid string, dec runtime.PermissionDecision) {
+	f.mu.Lock()
+	ls := append([]func(runtime.SessionKey, runtime.PermissionDecision){}, f.permissionDecisionListeners...)
+	f.mu.Unlock()
+	for _, fn := range ls {
+		fn(runtime.SessionKey{AgentType: agentType, SessionID: sid}, dec)
+	}
 }
 
 func (f *fakeRuntime) emitInteractionRequested(agentType, sid string, item protocol.PendingInteraction) {
@@ -1415,7 +1431,7 @@ func TestInheritWorktreeReadOnlyAutoGCProtectionAndCleanTreeCheck(t *testing.T) 
 		t.Fatalf("expected manual CleanupWorktree to reject worktree referenced by queued child task")
 	}
 
-	// Enable review-bot and verify it attaches to dWT with readonly-auto permission.
+	// Enable review-bot and verify it attaches to dWT with workspace-write permission and UseBotBroker=true.
 	if err := mgr.SetBotEnabled(ctx, protocol.SetBotEnabledRequest{ScopeRoot: repo, BotID: "review-bot", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -1431,8 +1447,8 @@ func TestInheritWorktreeReadOnlyAutoGCProtectionAndCleanTreeCheck(t *testing.T) 
 	if rWT != dWT {
 		t.Fatalf("expected review-bot to inherit parent worktree %q, got %q", dWT, rWT)
 	}
-	if rPatch.ToolApprovalMode != runtime.ToolApprovalReadOnly || rPatch.AutoApproveTools {
-		t.Fatalf("expected readonly-auto patch (ToolApprovalMode=readonly, AutoApproveTools=false), got %+v", rPatch)
+	if rPatch.ToolApprovalMode != runtime.ToolApprovalAll || !rPatch.AutoApproveTools || !rPatch.UseBotBroker {
+		t.Fatalf("expected workspace-write patch with UseBotBroker=true, got %+v", rPatch)
 	}
 
 	// Pause review-bot scheduling before failing the gate so auto-retry does not launch
@@ -1819,7 +1835,6 @@ permissions:
   cli_permission: workspace-write
   actions:
     emit_tasks: false
-    network: false
     notify_owner: false
   approval:
     on_start: false
@@ -2302,8 +2317,8 @@ func TestBotSchemaCompleteness(t *testing.T) {
 			t.Fatalf("unexpected workspace mode entry %+v", entry)
 		}
 	}
-	if len(schema.CLIPermissions) != 4 {
-		t.Fatalf("expected 4 cli permissions, got %d", len(schema.CLIPermissions))
+	if len(schema.CLIPermissions) != 3 {
+		t.Fatalf("expected 3 cli permissions, got %d", len(schema.CLIPermissions))
 	}
 	if len(schema.LockPlaceholders) != 5 {
 		t.Fatalf("expected 5 lock placeholders, got %d", len(schema.LockPlaceholders))
@@ -2382,7 +2397,7 @@ runtime: { cli: "agy", timeout_sec: 120 }
 workspace: { mode: "worktree" }
 permissions:
   cli_permission: "workspace-write"
-  actions: { emit_tasks: true, network: true, notify_owner: true }
+  actions: { emit_tasks: true, notify_owner: true }
 budget:
   max_concurrency: 3
   max_retries: 0
@@ -2398,8 +2413,8 @@ emits: ["finish"]
 runtime: { cli: "agy", timeout_sec: 120 }
 workspace: { mode: "inherit_worktree" }
 permissions:
-  cli_permission: "readonly-auto"
-  actions: { emit_tasks: true, network: true, notify_owner: true }
+  cli_permission: "workspace-write"
+  actions: { emit_tasks: true, notify_owner: true }
 budget: { max_concurrency: 2, max_retries: 0 }
 `), 0o600)
 	_ = os.WriteFile(filepath.Join(actrlDir, "bots", "solo-bot", "bot.yaml"), []byte(`id: solo-bot
@@ -2411,7 +2426,7 @@ runtime: { cli: "agy", timeout_sec: 120 }
 workspace: { mode: "readonly" }
 permissions:
   cli_permission: "default"
-  actions: { emit_tasks: true, network: false, notify_owner: true }
+  actions: { emit_tasks: true, notify_owner: true }
   approval: { on_start: false, on_complete: false }
 budget: { max_concurrency: 2, max_retries: 0 }
 `), 0o600)
@@ -2810,7 +2825,7 @@ workspace:
   create_from_field: "create_from"
 permissions:
   cli_permission: "workspace-write"
-  actions: { emit_tasks: true, network: false, notify_owner: true }
+  actions: { emit_tasks: true, notify_owner: true }
 budget:
   max_concurrency: 2
   max_retries: 2
@@ -3050,7 +3065,7 @@ workspace:
   create_from_field: "create_from"
 permissions:
   cli_permission: "workspace-write"
-  actions: { emit_tasks: true, network: false, notify_owner: true }
+  actions: { emit_tasks: true, notify_owner: true }
 budget:
   max_concurrency: 2
   max_retries: 0
@@ -3892,18 +3907,10 @@ func TestResolveCLIBinaryNonPATHAndReadOnlyPolicy(t *testing.T) {
 	sockPath := filepath.Join(globalDir, "run.sock")
 	tokenFile := filepath.Join(globalDir, "run-1.tok")
 
-	assertPrefixAutoApproved := func(t *testing.T, label, prefix string) {
+	assertPrefixValid := func(t *testing.T, label, prefix string) {
 		t.Helper()
-		for _, sub := range []string{
-			`task progress --message "checking"`,
-			`task emit --type code.review --title "Review"`,
-			`task ask --prompt "Proceed?" --option "Approve" --option "Reject"`,
-			`task complete --summary "done"`,
-		} {
-			cmd := prefix + " " + sub
-			if !runtime.IsReadOnlyAutoApprovedCommand(cmd) {
-				t.Fatalf("%s: expected generated command to pass IsReadOnlyAutoApprovedCommand, got rejected: %s", label, cmd)
-			}
+		if !strings.Contains(prefix, "--sock") || !strings.Contains(prefix, "--token-file") {
+			t.Fatalf("%s: expected --sock and --token-file in prefix, got %q", label, prefix)
 		}
 	}
 
@@ -3934,7 +3941,7 @@ func TestResolveCLIBinaryNonPATHAndReadOnlyPolicy(t *testing.T) {
 		if !strings.HasPrefix(prefix, hydraPath+" --sock ") {
 			t.Fatalf("expected runCLIPrefix to start with %q, got %q", hydraPath+" --sock ", prefix)
 		}
-		assertPrefixAutoApproved(t, "companion hydra", prefix)
+		assertPrefixValid(t, "companion hydra", prefix)
 
 		preamble := mgr.buildBotPreamble(
 			Task{ID: "tsk-1", RootID: "tsk-1", Type: "dev.code", Title: "Fix", ProjectRoot: globalDir},
@@ -3952,7 +3959,7 @@ func TestResolveCLIBinaryNonPATHAndReadOnlyPolicy(t *testing.T) {
 	})
 
 	// 2. Non-PATH hydra in a directory containing spaces / quotes is properly shell-quoted
-	// and remains compatible with runtime.IsReadOnlyAutoApprovedCommand.
+	// and keeps valid --sock / --token-file quoting.
 	t.Run("NonPATHHydraWithSpacesQuotedAndAutoApproved", func(t *testing.T) {
 		spacedDir := filepath.Join(t.TempDir(), "My Hydra's Bin")
 		hydraPath := makeExec(t, spacedDir, "hydra", 0o755)
@@ -3972,7 +3979,7 @@ func TestResolveCLIBinaryNonPATHAndReadOnlyPolicy(t *testing.T) {
 			t.Fatalf("resolveCLIBinary() = (%q, %q), want (%q, %q)", gotCmd, gotDisplay, wantQuoted, "hydra")
 		}
 		prefix := mgr.runCLIPrefix(tokenFile)
-		assertPrefixAutoApproved(t, "spaced hydra path", prefix)
+		assertPrefixValid(t, "spaced hydra path", prefix)
 	})
 
 	// 3. Fallback to non-PATH legacy actrl when neither hydra nor actrl is in PATH.
@@ -3995,7 +4002,7 @@ func TestResolveCLIBinaryNonPATHAndReadOnlyPolicy(t *testing.T) {
 			t.Fatalf("resolveCLIBinary() = (%q, %q), want (%q, %q)", gotCmd, gotDisplay, wantQuoted, "actrl")
 		}
 		prefix := mgr.runCLIPrefix(tokenFile)
-		assertPrefixAutoApproved(t, "non-PATH actrl", prefix)
+		assertPrefixValid(t, "non-PATH actrl", prefix)
 
 		preamble := mgr.buildBotPreamble(
 			Task{ID: "tsk-2", RootID: "tsk-2", Type: "dev.code", Title: "Fix", ProjectRoot: globalDir},
@@ -4058,7 +4065,7 @@ func TestResolveCLIBinaryNonPATHAndReadOnlyPolicy(t *testing.T) {
 		if gotCmd != hydraPath || gotDisplay != "hydra" {
 			t.Fatalf("resolveCLIBinary() with HOME/.local/bin/hydra = (%q, %q), want (%q, %q)", gotCmd, gotDisplay, hydraPath, "hydra")
 		}
-		assertPrefixAutoApproved(t, "home local bin hydra", mgr.runCLIPrefix(tokenFile))
+		assertPrefixValid(t, "home local bin hydra", mgr.runCLIPrefix(tokenFile))
 	})
 }
 
@@ -4250,7 +4257,7 @@ runtime: { cli: "agy", timeout_sec: 120 }
 workspace: { mode: "worktree" }
 permissions:
   cli_permission: "workspace-write"
-  actions: { emit_tasks: true, network: false, notify_owner: true }
+  actions: { emit_tasks: true, notify_owner: true }
 budget: { max_concurrency: 1, max_retries: 0 }
 `), 0o600)
 	_ = os.WriteFile(filepath.Join(actrlDir, "bots", "ro-bot", "bot.yaml"), []byte(`id: ro-bot
@@ -4262,7 +4269,7 @@ runtime: { cli: "agy", timeout_sec: 120 }
 workspace: { mode: "readonly" }
 permissions:
   cli_permission: "default"
-  actions: { emit_tasks: false, network: false, notify_owner: true }
+  actions: { emit_tasks: false, notify_owner: true }
   approval: { on_start: false, on_complete: false }
 budget: { max_concurrency: 1, max_retries: 0 }
 `), 0o600)
