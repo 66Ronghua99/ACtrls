@@ -772,10 +772,10 @@ func TestCodexDriverSuppressesTrailingUpdatesAfterCancelOrIdle(t *testing.T) {
 	}
 
 	// Trailing interaction request on an inactive/cancelled or closed thread returns immediately without blocking.
-	if _, ok := drv.waitInteraction(context.Background(), "thr-cancel", "item/commandExecution/requestApproval", nil, protocol.PendingInteraction{}); ok {
+	if _, ok := drv.waitInteraction(context.Background(), "thr-cancel", protocol.PendingInteraction{}); ok {
 		t.Fatalf("expected waitInteraction to reject trailing interaction on cancelled thread")
 	}
-	if _, ok := drv.waitInteraction(context.Background(), "thr-closed", "item/commandExecution/requestApproval", nil, protocol.PendingInteraction{}); ok {
+	if _, ok := drv.waitInteraction(context.Background(), "thr-closed", protocol.PendingInteraction{}); ok {
 		t.Fatalf("expected waitInteraction to reject trailing interaction on closed thread")
 	}
 

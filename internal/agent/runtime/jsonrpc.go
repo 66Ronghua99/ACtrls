@@ -725,6 +725,24 @@ func (c *jsonrpcConn) handleIncomingLine(line []byte) bool {
 	return !c.detached.Load() && !c.isDone()
 }
 
+type serverRequestIDContextKey struct{}
+
+func withServerRequestID(ctx context.Context, rawID json.RawMessage) context.Context {
+	if len(rawID) == 0 {
+		return ctx
+	}
+	cp := append(json.RawMessage(nil), rawID...)
+	return context.WithValue(ctx, serverRequestIDContextKey{}, cp)
+}
+
+func serverRequestIDFromContext(ctx context.Context) json.RawMessage {
+	if ctx == nil {
+		return nil
+	}
+	raw, _ := ctx.Value(serverRequestIDContextKey{}).(json.RawMessage)
+	return raw
+}
+
 func (c *jsonrpcConn) handleServerRequest(rawID json.RawMessage, method string, params json.RawMessage) {
 	if c.detached.Load() {
 		return
@@ -733,7 +751,7 @@ func (c *jsonrpcConn) handleServerRequest(rawID json.RawMessage, method string, 
 		_ = c.writeErrorResponse(rawID, -32601, "method not found: "+method)
 		return
 	}
-	res, err := c.handlers.OnRequest(c.ctx, method, params)
+	res, err := c.handlers.OnRequest(withServerRequestID(c.ctx, rawID), method, params)
 	if c.detached.Load() {
 		return
 	}
