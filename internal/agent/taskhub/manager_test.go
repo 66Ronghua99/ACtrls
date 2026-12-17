@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
@@ -4641,4 +4642,390 @@ func TestManagerArchiveTasksPreservesActiveStandaloneChains(t *testing.T) {
 			t.Fatalf("expected task %s archived=true, got %+v err=%v", id, tk, err)
 		}
 	}
+}
+
+func TestBuildBotPreambleProvenanceAndTaskGroupDescription(t *testing.T) {
+	ctx := context.Background()
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: filepath.Join(globalDir, "worktrees"),
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		RunSockPath: filepath.Join(globalDir, "run.sock"),
+	})
+	rc := &RunTokenContext{TokenFile: filepath.Join(globalDir, "run.tok")}
+	insertRun := func(t *testing.T, r TaskRun) {
+		t.Helper()
+		_, err := st.db.ExecContext(ctx, `
+			INSERT INTO task_runs (id, task_id, bot_id, attempt, agent_type, branch_name, status, started_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			r.ID, r.TaskID, r.BotID, r.Attempt, r.AgentType, r.BranchName, r.Status, time.Now().Unix(),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("StandaloneRootOmitsSystemVerifiedReferenceContext", func(t *testing.T) {
+		root, err := st.CreateTask(ctx, Task{
+			ID:          "tsk-root-only",
+			RootID:      "tsk-root-only",
+			Type:        "dev.code",
+			Title:       "Standalone root feature",
+			ProjectRoot: globalDir,
+			CreatedBy:   "owner",
+			BodyMD:      "Implement standalone feature",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		preamble := mgr.buildBotPreamble(
+			*root,
+			TaskRun{ID: "run-root-only", TaskID: root.ID, Attempt: 1},
+			BotSpec{ID: "dev-bot", SoulMD: "Test soul"},
+			nil,
+			rc,
+		)
+		if strings.Contains(preamble, "### System-Verified Reference Context") {
+			t.Fatalf("expected standalone root task to omit System-Verified Reference Context, got:\n%s", preamble)
+		}
+	})
+
+	t.Run("OneHopParentEqualsRootNoDuplicationAndLatestRunGate", func(t *testing.T) {
+		root, err := st.CreateTask(ctx, Task{
+			ID:          "tsk-root-1hop",
+			RootID:      "tsk-root-1hop",
+			Type:        "dev.code",
+			Title:       "Origin feature spec",
+			ProjectRoot: globalDir,
+			CreatedBy:   "owner",
+			Fields: map[string]any{
+				"base_branch":   "dev",
+				"target_branch": "feat/issue-37",
+			},
+			BodyMD: "Original owner acceptance criteria: preserve all edge cases.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		insertRun(t, TaskRun{
+			ID:         "run-1hop-a1",
+			TaskID:     root.ID,
+			BotID:      "old-bot",
+			Attempt:    1,
+			BranchName: "hydra/old-bot/attempt-1",
+			Status:     RunStatusFailed,
+		})
+		insertRun(t, TaskRun{
+			ID:         "run-1hop-a2",
+			TaskID:     root.ID,
+			BotID:      "dev-bot",
+			Attempt:    2,
+			BranchName: "hydra/dev-bot/tsk-root-1hop",
+			Status:     RunStatusCompleted,
+		})
+		// Seed early gate event + >200 progress events + latest gate event to verify
+		// GetLatestEventByKind never misses late gate events past ListEvents' default limit.
+		if _, err := st.AppendEvent(ctx, TaskEvent{
+			TaskID:  root.ID,
+			RunID:   "run-1hop-a1",
+			Kind:    "gate",
+			Summary: `Gate "go-test" failed (exit=1, 500ms)`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 205; i++ {
+			if _, err := st.AppendEvent(ctx, TaskEvent{
+				TaskID:  root.ID,
+				RunID:   "run-1hop-a2",
+				Kind:    "progress",
+				Summary: fmt.Sprintf("step %d", i),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := st.AppendEvent(ctx, TaskEvent{
+			TaskID:  root.ID,
+			RunID:   "run-1hop-a2",
+			Kind:    "gate",
+			Summary: `Gate "go-test" passed (exit=0, 1234ms)`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		child, err := st.CreateTask(ctx, Task{
+			ID:          "tsk-child-1hop",
+			RootID:      root.ID,
+			ParentID:    root.ID,
+			HopCount:    1,
+			Type:        "code.review",
+			Title:       "Review: Origin feature spec",
+			ProjectRoot: globalDir,
+			CreatedBy:   "bot:dev-bot",
+			BodyMD:      "Upstream bot claims everything works.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		preamble := mgr.buildBotPreamble(
+			*child,
+			TaskRun{ID: "run-child-1hop", TaskID: child.ID, Attempt: 1},
+			BotSpec{ID: "review-bot", SoulMD: "Review soul"},
+			nil,
+			rc,
+		)
+
+		for _, want := range []string{
+			"### System-Verified Reference Context (Read-Only, from tasks.db)",
+			"#### Origin Task",
+			"- ID: `tsk-root-1hop`",
+			"- Type: `dev.code`",
+			"- Title: Origin feature spec",
+			"- Created By: `owner`",
+			`"target_branch": "feat/issue-37"`,
+			"Original owner acceptance criteria: preserve all edge cases.",
+			"#### Direct Parent Context",
+			"- Direct Parent Bot: `dev-bot`",
+			"- Direct Parent Run Branch: `hydra/dev-bot/tsk-root-1hop`",
+			`- Direct Parent Latest Gate: Gate "go-test" passed (exit=0, 1234ms)`,
+		} {
+			if !strings.Contains(preamble, want) {
+				t.Fatalf("expected 1-hop preamble to contain %q, got:\n%s", want, preamble)
+			}
+		}
+		// Must not duplicate root task as a Direct Parent Task line when ParentID == RootID.
+		if strings.Contains(preamble, "- Direct Parent Task:") {
+			t.Fatalf("expected 1-hop preamble (ParentID == RootID) not to duplicate Direct Parent Task, got:\n%s", preamble)
+		}
+		// Must pick latest run, not attempt 1.
+		if strings.Contains(preamble, "hydra/old-bot/attempt-1") {
+			t.Fatalf("expected 1-hop preamble to use latest parent run branch, got:\n%s", preamble)
+		}
+		if strings.Contains(preamble, `Gate "go-test" failed`) {
+			t.Fatalf("expected 1-hop preamble to use latest gate event, got:\n%s", preamble)
+		}
+	})
+
+	t.Run("MultiHopParentDistinctFromRootIncludesBoth", func(t *testing.T) {
+		root, err := st.CreateTask(ctx, Task{
+			ID:          "tsk-root-mh",
+			RootID:      "tsk-root-mh",
+			Type:        "issue.triage",
+			Title:       "Triage issue #37",
+			ProjectRoot: globalDir,
+			CreatedBy:   "owner",
+			Fields:      map[string]any{"issue": 37},
+			BodyMD:      "Root issue specification for #37.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent, err := st.CreateTask(ctx, Task{
+			ID:          "tsk-parent-mh",
+			RootID:      root.ID,
+			ParentID:    root.ID,
+			HopCount:    1,
+			Type:        "dev.code",
+			Title:       "Implement #37 provenance context",
+			ProjectRoot: globalDir,
+			CreatedBy:   "bot:triage-bot",
+			BodyMD:      "Dev implementation details.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		insertRun(t, TaskRun{
+			ID:         "run-parent-mh",
+			TaskID:     parent.ID,
+			BotID:      "dev-bot",
+			Attempt:    1,
+			BranchName: "hydra/dev-bot/tsk-parent-mh",
+			Status:     RunStatusCompleted,
+		})
+		if _, err := st.AppendEvent(ctx, TaskEvent{
+			TaskID:  parent.ID,
+			RunID:   "run-parent-mh",
+			Kind:    "gate",
+			Summary: `Gate "web-build" passed (exit=0, 800ms)`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		grandchild, err := st.CreateTask(ctx, Task{
+			ID:          "tsk-grandchild-mh",
+			RootID:      root.ID,
+			ParentID:    parent.ID,
+			HopCount:    2,
+			Type:        "code.review",
+			Title:       "Review: Implement #37 provenance context",
+			ProjectRoot: globalDir,
+			CreatedBy:   "bot:dev-bot",
+			BodyMD:      "Please review my PR.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		preamble := mgr.buildBotPreamble(
+			*grandchild,
+			TaskRun{ID: "run-grandchild-mh", TaskID: grandchild.ID, Attempt: 1},
+			BotSpec{ID: "review-bot", SoulMD: "Review soul"},
+			nil,
+			rc,
+		)
+
+		for _, want := range []string{
+			"### System-Verified Reference Context (Read-Only, from tasks.db)",
+			"- ID: `tsk-root-mh`",
+			"- Type: `issue.triage`",
+			"- Title: Triage issue #37",
+			"- Created By: `owner`",
+			"Root issue specification for #37.",
+			"- Direct Parent Task: `tsk-parent-mh` (`dev.code`) — Implement #37 provenance context",
+			"- Direct Parent Bot: `dev-bot`",
+			"- Direct Parent Run Branch: `hydra/dev-bot/tsk-parent-mh`",
+			`- Direct Parent Latest Gate: Gate "web-build" passed (exit=0, 800ms)`,
+		} {
+			if !strings.Contains(preamble, want) {
+				t.Fatalf("expected multi-hop preamble to contain %q, got:\n%s", want, preamble)
+			}
+		}
+	})
+
+	t.Run("LargeUTF8OriginBodyTruncatedSafely", func(t *testing.T) {
+		// Repeat a 3-byte Chinese rune + 4-byte emoji so truncation lands inside multi-byte sequences.
+		unit := "需求说明🚀"
+		largeBody := strings.Repeat(unit, 800) + "TAIL_SENTINEL_MUST_NOT_APPEAR"
+		root, err := st.CreateTask(ctx, Task{
+			ID:          "tsk-root-utf8",
+			RootID:      "tsk-root-utf8",
+			Type:        "dev.code",
+			Title:       "Large UTF-8 root spec",
+			ProjectRoot: globalDir,
+			CreatedBy:   "owner",
+			BodyMD:      largeBody,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		child, err := st.CreateTask(ctx, Task{
+			ID:          "tsk-child-utf8",
+			RootID:      root.ID,
+			ParentID:    root.ID,
+			HopCount:    1,
+			Type:        "code.review",
+			Title:       "Review UTF-8 spec",
+			ProjectRoot: globalDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		preamble := mgr.buildBotPreamble(
+			*child,
+			TaskRun{ID: "run-child-utf8", TaskID: child.ID, Attempt: 1},
+			BotSpec{ID: "review-bot", SoulMD: "Review soul"},
+			nil,
+			rc,
+		)
+		if !utf8.ValidString(preamble) {
+			t.Fatalf("expected truncated preamble to remain valid UTF-8")
+		}
+		if !strings.Contains(preamble, "... (truncated)") {
+			t.Fatalf("expected truncated origin body marker in preamble, got:\n%s", preamble)
+		}
+		if strings.Contains(preamble, "TAIL_SENTINEL_MUST_NOT_APPEAR") {
+			t.Fatalf("expected tail sentinel to be truncated out of origin body")
+		}
+	})
+
+	t.Run("TaskGroupDescriptionInjectedAndUTF8Truncated", func(t *testing.T) {
+		longDesc := "架构背景：" + strings.Repeat("安全边界与审计要求🔒", 100) + "DESC_TAIL_SENTINEL"
+		tg, err := st.CreateTaskGroup(ctx, TaskGroup{
+			ID:          "tg-desc-1",
+			ProjectRoot: globalDir,
+			Title:       "Issue #37 Feature Group",
+			Description: longDesc,
+			Context:     map[string]any{"branch": "feat/issue-37"},
+			CreatedBy:   "owner",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tk, err := st.CreateTask(ctx, Task{
+			ID:          "tsk-tg-1",
+			RootID:      "tsk-tg-1",
+			Type:        "dev.code",
+			Title:       "Task inside group with description",
+			ProjectRoot: globalDir,
+			TaskGroupID: tg.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		preamble := mgr.buildBotPreamble(
+			*tk,
+			TaskRun{ID: "run-tg-1", TaskID: tk.ID, Attempt: 1},
+			BotSpec{ID: "dev-bot", SoulMD: "Dev soul"},
+			nil,
+			rc,
+		)
+		if !utf8.ValidString(preamble) {
+			t.Fatalf("expected preamble with truncated TaskGroup.Description to be valid UTF-8")
+		}
+		for _, want := range []string{
+			"- Task Group: Issue #37 Feature Group (`tg-desc-1`)",
+			"- Task Group Description: 架构背景：",
+			"... (truncated)",
+			`- Task Group Context: branch="feat/issue-37"`,
+		} {
+			if !strings.Contains(preamble, want) {
+				t.Fatalf("expected preamble to contain %q, got:\n%s", want, preamble)
+			}
+		}
+		if strings.Contains(preamble, "DESC_TAIL_SENTINEL") {
+			t.Fatalf("expected TaskGroup.Description tail sentinel to be truncated")
+		}
+
+		// Empty description should omit the Task Group Description line.
+		tgEmpty, err := st.CreateTaskGroup(ctx, TaskGroup{
+			ID:          "tg-desc-empty",
+			ProjectRoot: globalDir,
+			Title:       "No Desc Group",
+			CreatedBy:   "owner",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tkEmpty, err := st.CreateTask(ctx, Task{
+			ID:          "tsk-tg-empty",
+			RootID:      "tsk-tg-empty",
+			Type:        "dev.code",
+			Title:       "Task inside group without description",
+			ProjectRoot: globalDir,
+			TaskGroupID: tgEmpty.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		emptyPreamble := mgr.buildBotPreamble(
+			*tkEmpty,
+			TaskRun{ID: "run-tg-empty", TaskID: tkEmpty.ID, Attempt: 1},
+			BotSpec{ID: "dev-bot", SoulMD: "Dev soul"},
+			nil,
+			rc,
+		)
+		if strings.Contains(emptyPreamble, "- Task Group Description:") {
+			t.Fatalf("expected empty TaskGroup.Description to be omitted, got:\n%s", emptyPreamble)
+		}
+	})
 }
