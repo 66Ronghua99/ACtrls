@@ -2652,13 +2652,23 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 	meta, ok := d.sessions[payload.SessionID]
 	turnID := ""
 	suppressTurnUpdates := meta.turnUpdateSuppressed()
-	if ok {
-		turnID = meta.turnID
+	canTryBgWakeup := false
+	if ok && meta != nil {
+		if meta.activeTurn {
+			turnID = meta.turnID
+		} else if clidesc.HasBackgroundRunState(d.opts.AgentType) &&
+			(meta.cancelledTurnID == "" || meta.cancelledTurnID != meta.turnID) {
+			canTryBgWakeup = true
+		}
 	}
 	cb := d.cb
 	d.mu.Unlock()
 
 	key := SessionKey{AgentType: d.opts.AgentType, SessionID: payload.SessionID}
+	if suppressTurnUpdates && canTryBgWakeup && cb.CheckAdapterStillRunning != nil && cb.CheckAdapterStillRunning(key) {
+		suppressTurnUpdates = false
+		turnID = ""
+	}
 
 	switch payload.Update.SessionUpdate {
 	case "agent_message_chunk":
@@ -3018,6 +3028,11 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 		}
 		answered = true
 		chosen := strings.TrimSpace(resp.Decision)
+		lowerChosen := strings.ToLower(chosen)
+		if (lowerChosen == "cancel" || lowerChosen == "cancelled" || lowerChosen == "canceled") && !validOpts[chosen] {
+			emitDecision(cb, "cancelled", "", "interaction_cancelled")
+			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+		}
 		if chosen == "" {
 			if vals, exists := resp.Answers["q1"]; exists && len(vals) > 0 {
 				chosen = strings.TrimSpace(vals[0])

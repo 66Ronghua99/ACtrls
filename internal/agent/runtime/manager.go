@@ -271,8 +271,9 @@ func NewManager(
 			OnTurnFinished:         m.handleTurnFinished,
 			OnReplayDegraded:       m.handleReplayDegraded,
 			OnProcessExited:        m.handleProcessExited,
-			OnAutoApproved:         m.handleAutoApproved,
-			OnPermissionDecision:   m.handlePermissionDecision,
+			OnAutoApproved:           m.handleAutoApproved,
+			OnPermissionDecision:     m.handlePermissionDecision,
+			CheckAdapterStillRunning: m.checkAdapterStillRunning,
 		})
 		m.drivers[name] = d
 	}
@@ -3629,9 +3630,7 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 		}
 		ms.status = "running"
 		ms.hasExecutedTurn = true
-		if turnID == "" {
-			turnID = fmt.Sprintf("wakeup-%d", m.now().UnixNano())
-		}
+		turnID = fmt.Sprintf("wakeup-%d", m.now().UnixNano())
 		ms.startTurnLocked(turnID, baseSeq)
 		promoted = true
 	} else if ms.activeTurn == nil {

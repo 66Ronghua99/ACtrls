@@ -202,3 +202,120 @@ func TestAgyBackgroundRunningStatusWakeupAndPromptQueueDeferral(t *testing.T) {
 		t.Fatalf("timed out waiting for deferred queued prompt to dispatch after agy background work settled")
 	}
 }
+
+func TestAgyScanSessionNowSettlementAndEnqueueDuringBackground(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "proj")
+	nowUnix := time.Now().Unix()
+
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := &config.Config{
+		MachineID:    "m-agy-scan-now",
+		Mode:         config.ModeControl,
+		EnabledCLIs:  []string{"agy"},
+		AllowedRoots: []string{projDir},
+	}
+
+	const sid = "agy-bg-scan-now-1"
+	adp := &agyBgFakeAdapter{
+		records: []adapters.SessionRecord{
+			{
+				AgentType:          "agy",
+				SessionID:          sid,
+				ProjectPath:        projDir,
+				Title:              "Background ScanNow Session",
+				Status:             "running",
+				UpdatedAt:          nowUnix,
+				LatestAssistantSeq: 1,
+				LatestUserSeq:      1,
+			},
+		},
+	}
+
+	drv := newQueueTestDriver("agy")
+	var mgr *Manager
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{
+		OnTurnFinished: func(evCtx context.Context, agentType, sessionID string, turnErr error) {
+			if mgr != nil {
+				mgr.OnNativeTurnFinished(evCtx, agentType, sessionID, turnErr)
+			}
+		},
+	})
+	t.Cleanup(func() { rtMgr.Shutdown(context.Background()) })
+
+	mgr = NewManager(cfg, st, nil, []adapters.AgentAdapter{adp}, nil)
+	mgr.SetRuntime(rtMgr)
+	t.Cleanup(func() { mgr.Stop() })
+
+	var bgIdleCalled atomic.Int32
+	mgr.AddBackgroundIdleListener(func(agentType, sessionID string) {
+		if agentType == "agy" && sessionID == sid {
+			bgIdleCalled.Add(1)
+		}
+	})
+
+	mgr.InitBaseline(ctx)
+
+	// Run initial ACP turn and finish it while adapter DB stays RUNNING.
+	if rpcErr := rtMgr.SendPrompt(ctx, "agy", sid, projDir, runtime.PromptInput{Text: "kick off bg"}, runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("rtMgr.SendPrompt: %+v", rpcErr)
+	}
+	select {
+	case <-drv.sendCh:
+	case <-time.After(time.Second):
+		t.Fatalf("expected initial prompt dispatched")
+	}
+
+	adp.SetStatus(sid, "running", time.Now().Unix())
+	drv.mu.Lock()
+	cb := drv.cb
+	drv.mu.Unlock()
+	cb.OnTurnFinished(runtime.SessionKey{AgentType: "agy", SessionID: sid}, protocol.TurnOutcome{
+		TurnID: "turn-1",
+		State:  "completed",
+	})
+	if !mgr.IsAdapterBackgroundRunning("agy", sid) {
+		t.Fatalf("expected IsAdapterBackgroundRunning=true after ACP turn ended")
+	}
+
+	// 1. First prompt sent on empty queue while background is running MUST be queued (not dispatched).
+	resp1, rpcErr := mgr.SendPrompt(ctx, "agy", sid, "first bg-deferred prompt", nil, runtime.ConfigPatch{})
+	if rpcErr != nil || resp1 == nil || !resp1.Queued {
+		t.Fatalf("expected first prompt queued during agy background run, got resp=%+v err=%+v", resp1, rpcErr)
+	}
+
+	// 2. Second prompt sent while background is still running MUST also queue without triggering FIFO dispatch.
+	resp2, rpcErr := mgr.SendPrompt(ctx, "agy", sid, "second bg-deferred prompt", nil, runtime.ConfigPatch{})
+	if rpcErr != nil || resp2 == nil || !resp2.Queued {
+		t.Fatalf("expected second prompt queued during agy background run, got resp=%+v err=%+v", resp2, rpcErr)
+	}
+
+	select {
+	case unexpected := <-drv.sendCh:
+		t.Fatalf("prompt dispatched prematurely while agy background was running: %+v", unexpected)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// 3. Adapter settles to idle and ScanSessionNow observes it (before periodic scanAll).
+	//    ScanSessionNow MUST fire onAdapterBackgroundIdle and auto-dispatch the first queued prompt!
+	adp.SetStatus(sid, "idle", time.Now().Unix())
+	mgr.ScanSessionNow(ctx, "agy", sid)
+
+	if bgIdleCalled.Load() != 1 {
+		t.Fatalf("expected ScanSessionNow to trigger onAdapterBackgroundIdle once, got %d", bgIdleCalled.Load())
+	}
+	select {
+	case dispatched := <-drv.sendCh:
+		if dispatched.Text != "first bg-deferred prompt" {
+			t.Fatalf("expected first queued prompt dispatched after ScanSessionNow settled background, got %q", dispatched.Text)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for queued prompt dispatch after ScanSessionNow")
+	}
+}

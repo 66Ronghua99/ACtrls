@@ -678,14 +678,19 @@ func (m *Manager) ScanSessionNow(ctx context.Context, agentType, sessionID strin
 		if !m.isSessionPathAllowed(rec.AgentType, rec.SessionID, rec.ProjectPath) {
 			return
 		}
+		bgSettled := false
 		m.mu.Lock()
 		if cur, exists := m.sessions[key]; exists {
+			prevRawStatus := cur.rawAdapterStatus
 			wasSynthetic := strings.TrimSpace(cur.rec.FilePath) == ""
 			if rec.FilePath != "" {
 				cur.rec.FilePath = rec.FilePath
 			}
 			cur.rawAdapterStatus = rec.Status
 			cur.rawAdapterUpdatedAt = rec.UpdatedAt
+			if clidesc.HasBackgroundRunState(agentType) && prevRawStatus == "running" && rec.Status != "running" {
+				bgSettled = true
+			}
 			if wasSynthetic && strings.TrimSpace(rec.FilePath) != "" {
 				cur.rec.LatestAssistantSeq = rec.LatestAssistantSeq
 				cur.rec.LatestUserSeq = rec.LatestUserSeq
@@ -713,6 +718,9 @@ func (m *Manager) ScanSessionNow(ctx context.Context, agentType, sessionID strin
 			}
 		}
 		m.mu.Unlock()
+		if bgSettled {
+			m.onAdapterBackgroundIdle(ctx, agentType, sessionID)
+		}
 		return
 	}
 }
@@ -2869,7 +2877,9 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 	queueEligible := m.isPromptQueueEligible(agentType, cs, st)
 	if busyErr != nil {
 		rt := m.runtimeMgr()
-		if !queueEligible || rt == nil || !rt.IsSessionBusy(agentType, sessionID) {
+		rtBusy := rt != nil && rt.IsSessionBusy(agentType, sessionID)
+		bgRunning := m.IsAdapterBackgroundRunning(agentType, sessionID)
+		if !queueEligible || (!rtBusy && !bgRunning) {
 			return nil, busyErr
 		}
 		return m.enqueueQueuedPrompt(ctx, agentType, sessionID, cs, text, attachments, patch)

@@ -768,7 +768,15 @@ export interface ResumeTaskRequest {
 
 export interface ResolveTaskAskRequest {
   ask_id: string;
-  decision: "approve" | "reject" | "cancel" | "reply" | "retry" | "acknowledge";
+  decision:
+    | "approve"
+    | "reject"
+    | "cancel"
+    | "reply"
+    | "retry"
+    | "acknowledge"
+    | "submit_answers"
+    | (string & {});
   note?: string;
   option_id?: string;
   answers?: Record<string, string[]>;

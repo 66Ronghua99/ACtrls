@@ -91,18 +91,20 @@ type RunTokenContext struct {
 	GateCommands       []CommandGateSpec
 	ApprovalOnComplete bool
 	MaxRetries         int
-	Attempt            int
-	ReminderSent       bool
-	DeadlineUnix       int64
-	TimeoutSec         int
-	WatchdogTask       Task
-	WatchdogRun        TaskRun
-	WatchdogBot        BotSpec
-	WatchdogPaused     bool
-	WatchdogRemaining  time.Duration
-	WatchdogGen        uint64
-	BackgroundWaiting  bool
-	LastActivityKey    string
+	Attempt              int
+	ReminderSent         bool
+	ReminderSendInFlight bool
+	DeadlineUnix         int64
+	TimeoutSec           int
+	WatchdogTask         Task
+	WatchdogRun          TaskRun
+	WatchdogBot          BotSpec
+	WatchdogPaused       bool
+	WatchdogRemaining    time.Duration
+	WatchdogGen          uint64
+	BackgroundWaiting    bool
+	BackgroundWaitGen    uint64
+	LastActivityKey      string
 	CancelTimeout      context.CancelFunc
 	GateCancel         context.CancelFunc
 	checkpointMu       sync.Mutex
@@ -1808,10 +1810,17 @@ func (m *Manager) resolveRuntimeInteractionAskLocked(
 	}
 	optID := strings.TrimSpace(req.OptionID)
 	dec := strings.TrimSpace(req.Decision)
-	if dec == "cancel" && optID == "" {
+	decLower := strings.ToLower(dec)
+	switch {
+	case optID != "":
+		resp.Decision = optID
+	case decLower == "cancel" || decLower == "cancelled" || decLower == "canceled" ||
+		decLower == "decline" || decLower == "declined" || decLower == "reject" || decLower == "rejected":
+		resp.Decision = dec
+	case decLower == "submit_answers" || len(req.Answers) > 0 || len(req.CustomTexts) > 0:
 		resp.Decision = ""
-	} else {
-		resp.Decision = firstNonEmptyStr(optID, dec)
+	default:
+		resp.Decision = dec
 	}
 
 	m.mu.Lock()
@@ -1885,6 +1894,12 @@ func (m *Manager) resolveRuntimeInteractionAskLocked(
 			m.resumeRunTimeoutWatchdog(rc)
 			if curTask, tErr := m.store.GetTask(ctx, ask.TaskID); tErr == nil && curTask != nil && curTask.Status == TaskStatusNeedsYou {
 				_ = m.store.UpdateTaskStatus(ctx, ask.TaskID, TaskStatusRunning)
+			}
+		}
+	} else if alreadyGone {
+		if !m.hasOtherOpenAsks(ctx, ask.TaskID, ask.ID) {
+			if curTask, tErr := m.store.GetTask(ctx, ask.TaskID); tErr == nil && curTask != nil && curTask.Status == TaskStatusNeedsYou {
+				m.failOrphanedNeedsYouTask(ctx, *curTask, "runtime interaction expired after Bot run ended")
 			}
 		}
 	}
@@ -2572,6 +2587,12 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		return
 	}
 	rc.SessionID = sessionID
+	rc.WatchdogTask = task
+	rc.WatchdogRun = run
+	rc.WatchdogBot = bot
+	if eff.TimeoutSec > 0 && rc.TimeoutSec == 0 {
+		rc.TimeoutSec = eff.TimeoutSec
+	}
 	m.runsBySession[sKey] = rc
 	detaching := m.shuttingDown
 	m.mu.Unlock()
@@ -2852,6 +2873,10 @@ func (m *Manager) startRunTimeoutWatchdog(runCtx context.Context, task Task, run
 	rc.WatchdogBot = bot
 	if timeoutSec > 0 && rc.TimeoutSec == 0 {
 		rc.TimeoutSec = timeoutSec
+	}
+	if rc.WatchdogPaused {
+		m.mu.Unlock()
+		return
 	}
 	rc.WatchdogGen++
 	gen := rc.WatchdogGen
@@ -3134,6 +3159,12 @@ func (m *Manager) tryLaunchResumeInPlace(
 			reclaimedDS = ds
 		}
 		rc.SessionID = prevRun.SessionID
+		rc.WatchdogTask = task
+		rc.WatchdogRun = run
+		rc.WatchdogBot = bot
+		if eff.TimeoutSec > 0 && rc.TimeoutSec == 0 {
+			rc.TimeoutSec = eff.TimeoutSec
+		}
 		m.runsBySession[sKey] = rc
 		m.mu.Unlock()
 
@@ -3235,6 +3266,12 @@ func (m *Manager) tryLaunchResumeInPlace(
 			return true
 		}
 		rc.SessionID = sessionID
+		rc.WatchdogTask = task
+		rc.WatchdogRun = run
+		rc.WatchdogBot = bot
+		if eff.TimeoutSec > 0 && rc.TimeoutSec == 0 {
+			rc.TimeoutSec = eff.TimeoutSec
+		}
 		m.runsBySession[sKey] = rc
 		detaching := m.shuttingDown
 		m.mu.Unlock()
@@ -4601,9 +4638,17 @@ func (m *Manager) onRuntimeInteractionRequested(key runtime.SessionKey, item pro
 	defer m.wg.Done()
 
 	interactionID := strings.TrimSpace(item.InteractionID)
-	// Idempotent dedup: if an open runtime_interaction ask with the same deterministic
-	// interaction_id already exists (e.g. broker hot-reload replay), skip duplicate creation.
 	if interactionID != "" {
+		unlockInt := m.lockAsk("interaction:" + taskID + ":" + interactionID)
+		defer unlockInt()
+		// Re-check runtime state inside the per-interaction lock: if the interaction was
+		// already answered/cancelled concurrently (e.g. via SessionChatView or CancelTurn),
+		// do not create an orphaned open ask or pause the watchdog.
+		if m.rt != nil && !m.rt.HasPendingInteraction(key.AgentType, key.SessionID, interactionID) {
+			return
+		}
+		// Idempotent dedup: if an open runtime_interaction ask with the same deterministic
+		// interaction_id already exists (e.g. broker hot-reload replay), skip duplicate creation.
 		if existing, err := m.store.ListAsksByTask(m.baseCtx, taskID); err == nil {
 			for _, a := range existing {
 				if a.Status == AskStatusOpen && a.Kind == AskKindRuntimeInteraction {
@@ -4688,7 +4733,12 @@ func (m *Manager) onRuntimeInteractionResolved(key runtime.SessionKey, interacti
 	m.mu.Unlock()
 	defer m.wg.Done()
 
+	// Serialize with any concurrent onRuntimeInteractionRequested for the same
+	// (taskID, interactionID) before reading open asks, then release before taking
+	// any per-ask lock to prevent lock-order cycles with ResolveAsk.
+	unlockInt := m.lockAsk("interaction:" + taskID + ":" + interactionID)
 	asks, err := m.store.ListAsksByTask(m.baseCtx, taskID)
+	unlockInt()
 	if err != nil {
 		return
 	}
@@ -4798,11 +4848,32 @@ func (m *Manager) ReconcilePendingRuntimeAsks(ctx context.Context) {
 			if active {
 				m.resumeRunTimeoutWatchdog(rc)
 				_ = m.store.UpdateTaskStatus(ctx, taskID, TaskStatusRunning)
+			} else {
+				m.failOrphanedNeedsYouTask(ctx, *task, "runtime interaction expired after Bot run ended")
 			}
 		}
 		if updated, uErr := m.store.GetTask(ctx, taskID); uErr == nil && updated != nil {
 			m.emitTaskUpdated(*updated)
 		}
+	}
+}
+
+func (m *Manager) failOrphanedNeedsYouTask(ctx context.Context, task Task, reason string) {
+	if task.ActiveRunID != "" {
+		_ = m.store.FinishRun(ctx, task.ActiveRunID, RunStatusInterrupted, reason)
+	}
+	changed, err := m.store.FailOrphanedNeedsYouTask(ctx, task.ID, reason)
+	if err != nil || !changed {
+		return
+	}
+	ev, evErr := m.store.AppendEvent(ctx, TaskEvent{
+		TaskID:  task.ID,
+		RunID:   task.ActiveRunID,
+		Kind:    "lifecycle",
+		Summary: reason,
+	})
+	if evErr == nil && ev != nil {
+		m.emitEvent(protocol.EventTaskEventAppended, ev)
 	}
 }
 
@@ -4941,7 +5012,7 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 		return
 	}
 
-	m.handleNormalTurnEndedWithoutFinalize(key, rc, task, runID, botID, attempt, cli, sessID, workDir, tokenFile)
+	m.handleNormalTurnEndedWithoutFinalize(key, rc, task, runID, botID, attempt, cli, sessID, workDir, tokenFile, false, 0)
 }
 
 func (m *Manager) deferPrematureIdleReminderForBackground(
@@ -4957,6 +5028,8 @@ func (m *Manager) deferPrematureIdleReminderForBackground(
 		return
 	}
 	rc.BackgroundWaiting = true
+	rc.BackgroundWaitGen++
+	waitGen := rc.BackgroundWaitGen
 	wakeCh := make(chan struct{}, 1)
 	m.bgIdleWaiters[key] = wakeCh
 	pollInterval := m.opts.BackgroundPollInterval
@@ -4968,9 +5041,11 @@ func (m *Manager) deferPrematureIdleReminderForBackground(
 		defer m.wg.Done()
 		defer func() {
 			m.mu.Lock()
-			rc.BackgroundWaiting = false
-			if m.bgIdleWaiters[key] == wakeCh {
-				delete(m.bgIdleWaiters, key)
+			if rc.BackgroundWaitGen == waitGen {
+				rc.BackgroundWaiting = false
+				if m.bgIdleWaiters[key] == wakeCh {
+					delete(m.bgIdleWaiters, key)
+				}
 			}
 			m.mu.Unlock()
 		}()
@@ -4995,7 +5070,7 @@ func (m *Manager) deferPrematureIdleReminderForBackground(
 				return
 			}
 			m.mu.Lock()
-			stillActive := !m.shuttingDown && m.runsBySession[key] == rc && rc.State == runStateActive
+			stillActive := !m.shuttingDown && m.runsBySession[key] == rc && rc.State == runStateActive && rc.BackgroundWaitGen == waitGen
 			m.mu.Unlock()
 			if !stillActive {
 				return
@@ -5009,7 +5084,7 @@ func (m *Manager) deferPrematureIdleReminderForBackground(
 			if err != nil || task == nil || task.Status != TaskStatusRunning {
 				return
 			}
-			m.handleNormalTurnEndedWithoutFinalize(key, rc, task, runID, botID, attempt, cli, sessID, workDir, tokenFile)
+			m.handleNormalTurnEndedWithoutFinalize(key, rc, task, runID, botID, attempt, cli, sessID, workDir, tokenFile, true, waitGen)
 			return
 		}
 	}()
@@ -5022,14 +5097,41 @@ func (m *Manager) handleNormalTurnEndedWithoutFinalize(
 	runID, botID string,
 	attempt int,
 	cli, sessID, workDir, tokenFile string,
+	fromBgWaiter bool,
+	expectedWaitGen uint64,
 ) {
 	m.mu.Lock()
 	if m.shuttingDown || m.runsBySession[key] != rc || rc.State != runStateActive {
 		m.mu.Unlock()
 		return
 	}
+	if fromBgWaiter && rc.BackgroundWaitGen != expectedWaitGen {
+		// Already disarmed by an intervening onRuntimeTurnFinished (e.g. FinishBackgroundWakeup).
+		m.mu.Unlock()
+		return
+	}
+	// Disarm any active background waiter so FinishBackgroundWakeup and OnAdapterBackgroundIdle
+	// cannot both invoke handleNormalTurnEndedWithoutFinalize for the same idle transition.
+	if rc.BackgroundWaiting {
+		rc.BackgroundWaitGen++
+		rc.BackgroundWaiting = false
+		if ch := m.bgIdleWaiters[key]; ch != nil {
+			delete(m.bgIdleWaiters, key)
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+	if rc.ReminderSendInFlight {
+		// Reminder dispatch from this idle transition is still in flight; do not treat
+		// a concurrent FinishBackgroundWakeup turn-end as the reminder turn completing.
+		m.mu.Unlock()
+		return
+	}
 	if !rc.ReminderSent && m.rt != nil && sessID != "" {
 		rc.ReminderSent = true
+		rc.ReminderSendInFlight = true
 		m.wg.Add(1)
 		m.mu.Unlock()
 		m.persistRunCheckpointForContext(m.baseCtx, rc)
@@ -5037,6 +5139,11 @@ func (m *Manager) handleNormalTurnEndedWithoutFinalize(
 		reminder := fmt.Sprintf("Reminder: your turn ended without finalizing the task. Please run `%s task complete --summary \"...\"` or `%s task ask --prompt \"...\"`.", prefix, prefix)
 		go func() {
 			defer m.wg.Done()
+			defer func() {
+				m.mu.Lock()
+				rc.ReminderSendInFlight = false
+				m.mu.Unlock()
+			}()
 			if m.isReadOnly() || m.isShuttingDown() {
 				return
 			}
