@@ -952,3 +952,185 @@ func TestResolveContextFileHybridAndGuards(t *testing.T) {
 		t.Fatalf("expected ERR_BAD_REQUEST for end_line < start_line, got %v", rpcErr)
 	}
 }
+
+func TestOpenRootStepByStepBlocksIntermediateSymlinkTOCTOU(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "repo")
+	outside := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(proj, "sub", "deep"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "stolen.txt"), []byte("secret-outside\n"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "sub", "deep", "ok.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("write ok: %v", err)
+	}
+
+	projReal, err := filepath.EvalSymlinks(proj)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+
+	// Normal step-by-step open succeeds.
+	f, rpcErr := openFileStepByStep(projReal, filepath.Join("sub", "deep", "ok.txt"))
+	if rpcErr != nil {
+		t.Fatalf("expected normal openFileStepByStep to succeed, got %v", rpcErr)
+	}
+	_ = f.Close()
+
+	// Simulate TOCTOU swap: replace intermediate directory "sub" with a symlink to outside.
+	if err := os.RemoveAll(filepath.Join(projReal, "sub")); err != nil {
+		t.Fatalf("remove sub: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(projReal, "sub")); err != nil {
+		t.Fatalf("symlink sub: %v", err)
+	}
+
+	if _, rpcErr := openFileStepByStep(projReal, filepath.Join("sub", "stolen.txt")); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN on intermediate symlink swap in openFileStepByStep, got %v", rpcErr)
+	}
+	if dirRoot, rpcErr := openDirRootStepByStep(projReal, "sub"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		if dirRoot != nil {
+			_ = dirRoot.Close()
+		}
+		t.Fatalf("expected ERR_PATH_FORBIDDEN on intermediate symlink swap in openDirRootStepByStep, got %v", rpcErr)
+	}
+}
+
+func TestGitConfigBlockedEvenWithIncludeIgnored(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "repo")
+	if err := os.MkdirAll(filepath.Join(proj, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://token@example.com/repo.git\n"), 0o600); err != nil {
+		t.Fatalf("write .git/config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatalf("write .git/HEAD: %v", err)
+	}
+
+	svc := newTestService(t, root)
+
+	// Even with includeIgnored=true, .git/config must be omitted from ListTree.
+	entries, rpcErr := svc.ListTree(proj, ".git", true)
+	if rpcErr != nil {
+		t.Fatalf("ListTree(.git, includeIgnored=true): %v", rpcErr)
+	}
+	foundHead := false
+	for _, e := range entries {
+		if e.Name == "config" || e.Path == ".git/config" {
+			t.Fatalf(".git/config must never appear in ListTree even with includeIgnored=true: %+v", entries)
+		}
+		if e.Name == "HEAD" {
+			foundHead = true
+		}
+	}
+	if !foundHead {
+		t.Fatalf("expected .git/HEAD to be listed when includeIgnored=true, got %+v", entries)
+	}
+
+	// Direct ReadFile and ResolveContextFile on .git/config must be blocked.
+	if _, rpcErr := svc.ReadFile(proj, ".git/config"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for ReadFile(.git/config), got %v", rpcErr)
+	}
+	if _, rpcErr := svc.ResolveContextFile(proj, ".git/config", 0, 0, DefaultContextEmbedBytes); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for ResolveContextFile(.git/config), got %v", rpcErr)
+	}
+}
+
+func TestGitDiffRejectsExternalGitDir(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	root := t.TempDir()
+	proj := filepath.Join(root, "repo")
+	outside := t.TempDir()
+	extGitDir := filepath.Join(outside, "evil-gitdir")
+
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+	if err := os.MkdirAll(extGitDir, 0o755); err != nil {
+		t.Fatalf("mkdir extGitDir: %v", err)
+	}
+	cmd := exec.Command("git", "init", "--bare", extGitDir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v (%s)", err, string(out))
+	}
+	if err := os.WriteFile(filepath.Join(proj, ".git"), []byte("gitdir: "+extGitDir+"\n"), 0o644); err != nil {
+		t.Fatalf("write .git file: %v", err)
+	}
+
+	svc := newTestService(t, root)
+	if _, rpcErr := svc.GitDiff(context.Background(), proj); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for external gitdir:, got %v", rpcErr)
+	}
+}
+
+func TestListDirsUnrestrictedRootWarningAndAdditiveGlobs(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+
+	// Scoped root: UnrestrictedRootWarning must be false.
+	scopedSvc := newTestService(t, root)
+	resp, rpcErr := scopedSvc.ListDirs(root, false)
+	if rpcErr != nil {
+		t.Fatalf("ListDirs(scoped): %v", rpcErr)
+	}
+	if resp.UnrestrictedRootWarning {
+		t.Fatalf("expected UnrestrictedRootWarning=false for scoped root, got true")
+	}
+
+	// Root "/" in allowed_roots: UnrestrictedRootWarning must be true.
+	unrestrictedSvc := newTestService(t, string(filepath.Separator))
+	uResp, rpcErr := unrestrictedSvc.ListDirs(root, false)
+	if rpcErr != nil {
+		t.Fatalf("ListDirs(unrestricted): %v", rpcErr)
+	}
+	if !uResp.UnrestrictedRootWarning {
+		t.Fatalf("expected UnrestrictedRootWarning=true when filesystem root is allowed")
+	}
+
+	// Additive secretGlobs must not replace built-in rules, and nil guard fails closed.
+	if err := os.WriteFile(filepath.Join(proj, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "app.secret"), []byte("CUSTOM=1\n"), 0o600); err != nil {
+		t.Fatalf("write app.secret: %v", err)
+	}
+	pub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	g, err := guard.New(&config.Config{
+		MachineID:    "m1",
+		OwnerPubKey:  crypto.EncodePublicKey(pub),
+		Mode:         config.ModeControl,
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"codex"},
+	}, "")
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	extraSvc := NewService(g, []string{"*.secret"})
+	if _, rpcErr := extraSvc.ReadFile(proj, ".env"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected built-in .env still blocked with extra secretGlobs, got %v", rpcErr)
+	}
+	if _, rpcErr := extraSvc.ReadFile(proj, "app.secret"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected extra *.secret blocked, got %v", rpcErr)
+	}
+
+	nilSvc := NewService(nil, nil)
+	if _, rpcErr := nilSvc.ReadFile(proj, "app.secret"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected nil guard to fail closed on ReadFile, got %v", rpcErr)
+	}
+	if _, rpcErr := nilSvc.ListDirs(root, false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected nil guard to fail closed on ListDirs, got %v", rpcErr)
+	}
+}

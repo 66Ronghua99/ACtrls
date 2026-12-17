@@ -9,14 +9,14 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
-	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -54,27 +54,37 @@ var defaultIgnoredDirs = map[string]bool{
 	"__pycache__":  true,
 }
 
+func isDefaultIgnoredDir(name string) bool {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		name = strings.ToLower(name)
+	}
+	return defaultIgnoredDirs[name]
+}
+
 type Service struct {
-	guard       *guard.Guard
-	secretGlobs []string
+	guard  *guard.Guard
+	policy *fspolicy.Policy
 }
 
 func NewService(g *guard.Guard, secretGlobs []string) *Service {
-	globs := make([]string, 0, len(secretGlobs))
-	for _, pat := range secretGlobs {
-		pat = strings.ToLower(strings.TrimSpace(pat))
-		if pat != "" {
-			globs = append(globs, pat)
+	var policy *fspolicy.Policy
+	if g != nil {
+		if p := g.FSPolicy(); p != nil {
+			if len(secretGlobs) > 0 {
+				policy = p.WithExtraSecretGlobs(secretGlobs)
+			} else {
+				policy = p
+			}
 		}
 	}
 	return &Service{
-		guard:       g,
-		secretGlobs: globs,
+		guard:  g,
+		policy: policy,
 	}
 }
 
 func (s *Service) resolveSafePath(projectPath, target string) (string, string, *protocol.RPCError) {
-	if s.guard == nil {
+	if s.guard == nil || s.policy == nil {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "guard not configured"}
 	}
 	if strings.TrimSpace(projectPath) == "" {
@@ -83,7 +93,7 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 	if !filepath.IsAbs(strings.TrimSpace(projectPath)) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project path must be absolute"}
 	}
-	if !s.guard.IsPathAllowed(projectPath) {
+	if !s.policy.IsPathAllowed(projectPath) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project outside allowed roots"}
 	}
 	absProj := filepath.Clean(strings.TrimSpace(projectPath))
@@ -93,10 +103,10 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 		return "", "", &protocol.RPCError{Code: protocol.ErrNotFound, Message: "project not found"}
 	}
 	projReal = filepath.Clean(projReal)
-	if projReal == string(filepath.Separator) {
+	if fspolicy.IsFilesystemRoot(projReal) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "filesystem root cannot be opened as a project"}
 	}
-	if !s.guard.IsPathAllowed(projReal) {
+	if !s.policy.IsPathAllowed(projReal) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project outside allowed roots"}
 	}
 	matchedRoot, ok := s.matchingAllowedRoot(projReal)
@@ -127,7 +137,7 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 			return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
 		}
 	}
-	if config.IsSensitivePath(candidate) {
+	if s.policy.IsHostHardDenied(candidate) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive paths is blocked"}
 	}
 
@@ -145,7 +155,7 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 	if !isWithinDir(realTarget, projReal) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
 	}
-	if !s.guard.IsPathAllowed(realTarget) {
+	if !s.policy.IsPathAllowed(realTarget) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path outside allowed roots"}
 	}
 	return projReal, realTarget, nil
@@ -163,8 +173,11 @@ func isWithinDir(path, dir string) bool {
 }
 
 func (s *Service) matchingAllowedRoot(resolved string) (string, bool) {
+	if s.policy == nil {
+		return "", false
+	}
 	best := ""
-	for _, root := range s.guard.AllowedRoots() {
+	for _, root := range s.policy.AllowedRoots() {
 		if isWithinDir(resolved, root) && len(root) > len(best) {
 			best = root
 		}
@@ -211,28 +224,35 @@ func (s *Service) hasSecretProjectPath(absProj, projReal, matchedRoot string) bo
 }
 
 func (s *Service) isSecretName(name string) bool {
+	if s.policy == nil {
+		return true
+	}
 	if name == "" || name == "." || name == ".." {
 		return false
 	}
-	base := strings.ToLower(filepath.Base(name))
+	base := filepath.Base(name)
 	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
 		return false
 	}
-	for _, pat := range s.secretGlobs {
-		if ok, _ := filepath.Match(pat, base); ok {
-			return true
-		}
+	if s.policy.IsSecretPath(base) || s.policy.IsSecretPath(strings.ToLower(base)) {
+		return true
 	}
-	return config.IsSensitiveDirName(base)
+	return fspolicy.IsSensitiveDirName(base)
 }
 
 func (s *Service) hasSecretSegment(relPath string) bool {
+	if s.policy == nil {
+		return true
+	}
 	if relPath == "" || relPath == "." {
 		return false
 	}
 	normalized := filepath.ToSlash(relPath)
 	lowerNorm := strings.ToLower(normalized)
-	for _, sub := range config.DefaultDeniedSubpaths() {
+	if s.policy.IsSecretPath(normalized) || s.policy.IsSecretPath(lowerNorm) {
+		return true
+	}
+	for _, sub := range fspolicy.DefaultDeniedSubpaths() {
 		if lowerNorm == sub ||
 			strings.HasPrefix(lowerNorm, sub+"/") ||
 			strings.HasSuffix(lowerNorm, "/"+sub) ||
@@ -252,8 +272,14 @@ func (s *Service) hasSecretSegment(relPath string) bool {
 }
 
 // isSecretTarget checks BOTH the requested path segments/basename and the
-// symlink-resolved path segments/basename within the project against secretGlobs.
+// symlink-resolved path segments/basename within the project against fspolicy.
 func (s *Service) isSecretTarget(projectPath, projReal, reqPath, realTarget string) bool {
+	if s.policy == nil {
+		return true
+	}
+	if s.policy.IsSecretFile(realTarget, projReal) {
+		return true
+	}
 	relReal, err := filepath.Rel(projReal, realTarget)
 	if err != nil {
 		return true
@@ -297,6 +323,107 @@ func (s *Service) isSecretTarget(projectPath, projReal, reqPath, realTarget stri
 	return s.isSecretName(filepath.Base(cleanReq))
 }
 
+// openDirRootStepByStep opens projReal with os.OpenRoot and walks each segment
+// of relDir one component at a time via Lstat + OpenRoot so intermediate
+// symlink swaps cannot escape projReal between validation and I/O (TOCTOU).
+func openDirRootStepByStep(projReal, relDir string) (*os.Root, *protocol.RPCError) {
+	cur, err := os.OpenRoot(projReal)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "project not found"}
+		}
+		if errors.Is(err, os.ErrPermission) {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: err.Error()}
+		}
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+	cleanRel := filepath.Clean(relDir)
+	if cleanRel == "" || cleanRel == "." {
+		return cur, nil
+	}
+	if cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
+		_ = cur.Close()
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(cleanRel), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			_ = cur.Close()
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
+		}
+		info, lerr := cur.Lstat(seg)
+		if lerr != nil {
+			_ = cur.Close()
+			if errors.Is(lerr, os.ErrNotExist) {
+				return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: lerr.Error()}
+			}
+			if errors.Is(lerr, os.ErrPermission) || strings.Contains(lerr.Error(), "escapes") {
+				return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: lerr.Error()}
+			}
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: lerr.Error()}
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			_ = cur.Close()
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "symlink directory traversal blocked"}
+		}
+		if !info.IsDir() {
+			_ = cur.Close()
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "path is not a directory"}
+		}
+		next, oerr := cur.OpenRoot(seg)
+		_ = cur.Close()
+		if oerr != nil {
+			if errors.Is(oerr, os.ErrNotExist) {
+				return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: oerr.Error()}
+			}
+			if errors.Is(oerr, os.ErrPermission) || strings.Contains(oerr.Error(), "escapes") {
+				return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: oerr.Error()}
+			}
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: oerr.Error()}
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+// openFileStepByStep opens relPath inside projReal by traversing every parent
+// directory step-by-step via openDirRootStepByStep and opening the leaf with
+// non-following read-only flags.
+func openFileStepByStep(projReal, relPath string) (*os.File, *protocol.RPCError) {
+	cleanRel := filepath.Clean(relPath)
+	if cleanRel == "" || cleanRel == "." {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cannot read directory as file"}
+	}
+	if cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
+	}
+	dirRel := filepath.Dir(cleanRel)
+	base := filepath.Base(cleanRel)
+	dirRoot, rpcErr := openDirRootStepByStep(projReal, dirRel)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	defer dirRoot.Close()
+
+	if linfo, lerr := dirRoot.Lstat(base); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "symlink file open blocked"}
+	}
+
+	f, err := dirRoot.OpenFile(base, openReadOnlyFlags, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: err.Error()}
+		}
+		if errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "escapes") {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: err.Error()}
+		}
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+	return f, nil
+}
+
 func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]protocol.FileTreeEntry, *protocol.RPCError) {
 	projReal, dirReal, rpcErr := s.resolveSafePath(projectPath, relDir)
 	if rpcErr != nil {
@@ -305,15 +432,30 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 	if s.isSecretTarget(projectPath, projReal, relDir, dirReal) {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing secret paths is blocked"}
 	}
-	dirInfo, err := os.Stat(dirReal)
-	if err != nil {
-		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: err.Error()}
-	}
-	if !dirInfo.IsDir() {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "path is not a directory"}
+	relDirClean, err := filepath.Rel(projReal, dirReal)
+	if err != nil || relDirClean == ".." || strings.HasPrefix(relDirClean, ".."+string(filepath.Separator)) {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
 	}
 
-	entries, err := os.ReadDir(dirReal)
+	dirRoot, rpcErr := openDirRootStepByStep(projReal, relDirClean)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	defer dirRoot.Close()
+
+	dirFile, err := dirRoot.Open(".")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: err.Error()}
+		}
+		if errors.Is(err, os.ErrPermission) {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: err.Error()}
+		}
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+	defer dirFile.Close()
+
+	entries, err := dirFile.ReadDir(-1)
 	if err != nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 	}
@@ -321,7 +463,13 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 	out := make([]protocol.FileTreeEntry, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
-		if s.isSecretName(name) {
+		entryRel := name
+		if relDirClean != "." && relDirClean != "" {
+			entryRel = filepath.Join(relDirClean, name)
+		}
+		// Always block secret names and multi-segment secret paths (e.g. .git/config)
+		// even when includeIgnored=true.
+		if s.isSecretName(name) || s.hasSecretSegment(entryRel) {
 			continue
 		}
 		full := filepath.Join(dirReal, name)
@@ -339,7 +487,7 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 			continue
 		}
 		isDir := info.IsDir()
-		if !includeIgnored && isDir && defaultIgnoredDirs[name] {
+		if !includeIgnored && isDir && isDefaultIgnoredDir(name) {
 			continue
 		}
 		rel, err := filepath.Rel(projReal, full)
@@ -373,10 +521,10 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 // It is strictly read-only, enforces ControlGuard allowlists and sensitive-path
 // denylists across symlinks, and never returns file contents.
 func (s *Service) ListDirs(reqPath string, showHidden bool) (*protocol.DirListResponse, *protocol.RPCError) {
-	if s.guard == nil {
+	if s.guard == nil || s.policy == nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "guard not configured"}
 	}
-	allowedRoots := s.guard.AllowedRoots()
+	allowedRoots := s.policy.AllowedRoots()
 	if len(allowedRoots) == 0 {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "no allowed roots configured"}
 	}
@@ -437,13 +585,13 @@ func (s *Service) ListDirs(reqPath string, showHidden bool) (*protocol.DirListRe
 		if !showHidden && strings.HasPrefix(name, ".") {
 			continue
 		}
-		if s.isSecretName(name) || config.IsSensitiveDirName(name) {
+		if s.isSecretName(name) || fspolicy.IsSensitiveDirName(name) {
 			continue
 		}
 		full := filepath.Join(dirReal, name)
 		var entryReal string
 		if isSymlink {
-			if config.IsSensitivePath(full) {
+			if s.policy.IsHostHardDenied(full) {
 				continue
 			}
 			resolved, err := filepath.EvalSymlinks(full)
@@ -458,7 +606,7 @@ func (s *Service) ListDirs(reqPath string, showHidden bool) (*protocol.DirListRe
 		} else {
 			entryReal = full
 		}
-		if !s.guard.IsPathAllowed(entryReal) {
+		if !s.policy.IsPathAllowed(entryReal) {
 			continue
 		}
 		matchedRoot, ok := s.matchingAllowedRoot(entryReal)
@@ -496,12 +644,13 @@ func (s *Service) ListDirs(reqPath string, showHidden bool) (*protocol.DirListRe
 	}
 
 	return &protocol.DirListResponse{
-		CurrentPath:  dirReal,
-		ParentPath:   parentPath,
-		HomePath:     homePath,
-		AllowedRoots: allowedRoots,
-		Entries:      out,
-		Truncated:    truncated,
+		CurrentPath:             dirReal,
+		ParentPath:              parentPath,
+		HomePath:                homePath,
+		AllowedRoots:            allowedRoots,
+		Entries:                 out,
+		Truncated:               truncated,
+		UnrestrictedRootWarning: s.policy.HasUnrestrictedRoot(),
 	}, nil
 }
 
@@ -518,12 +667,15 @@ func (s *Service) resolveAllowedHomeDir() string {
 }
 
 func (s *Service) resolveBrowsableDir(target string) (string, *protocol.RPCError) {
+	if s.policy == nil {
+		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "guard not configured"}
+	}
 	absTarget, err := filepath.Abs(target)
 	if err != nil {
 		return "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid directory path"}
 	}
 	absTarget = filepath.Clean(absTarget)
-	if config.IsSensitivePath(absTarget) {
+	if s.policy.IsHostHardDenied(absTarget) {
 		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive directory is blocked"}
 	}
 	dirReal, err := filepath.EvalSymlinks(absTarget)
@@ -537,7 +689,7 @@ func (s *Service) resolveBrowsableDir(target string) (string, *protocol.RPCError
 		return "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid directory path"}
 	}
 	dirReal = filepath.Clean(dirReal)
-	if !s.guard.IsPathAllowed(dirReal) {
+	if !s.policy.IsPathAllowed(dirReal) {
 		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "directory outside allowed roots or blocked"}
 	}
 	matchedRoot, ok := s.matchingAllowedRoot(dirReal)
@@ -600,24 +752,9 @@ func (s *Service) ReadFile(projectPath, reqPath string) (*protocol.FileContentRe
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
 	}
 
-	root, err := os.OpenRoot(projReal)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "project not found"}
-		}
-		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-	}
-	defer root.Close()
-
-	f, err := root.OpenFile(rel, openReadOnlyFlags, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: err.Error()}
-		}
-		if errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "escapes") {
-			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: err.Error()}
-		}
-		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	f, rpcErr := openFileStepByStep(projReal, rel)
+	if rpcErr != nil {
+		return nil, rpcErr
 	}
 	defer f.Close()
 
@@ -698,7 +835,7 @@ func (s *Service) SearchFiles(projectPath, query string, limit int) (*protocol.F
 		name := d.Name()
 		isSymlink := d.Type()&os.ModeSymlink != 0
 		if d.IsDir() {
-			if defaultIgnoredDirs[name] || s.isSecretName(name) || config.IsSensitiveDirName(name) {
+			if isDefaultIgnoredDir(name) || s.isSecretName(name) || fspolicy.IsSensitiveDirName(name) {
 				return filepath.SkipDir
 			}
 			rel, err := filepath.Rel(projReal, path)
@@ -868,21 +1005,9 @@ func (s *Service) ResolveContextFile(projectPath, relPath string, startLine, end
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
 	}
 
-	root, err := os.OpenRoot(projReal)
-	if err != nil {
-		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "project not found"}
-	}
-	defer root.Close()
-
-	f, err := root.OpenFile(rel, openReadOnlyFlags, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: err.Error()}
-		}
-		if errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "escapes") {
-			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: err.Error()}
-		}
-		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	f, rpcErr := openFileStepByStep(projReal, rel)
+	if rpcErr != nil {
+		return nil, rpcErr
 	}
 	defer f.Close()
 
@@ -1108,15 +1233,9 @@ func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.Gi
 		return nil, rpcErr
 	}
 
-	// Prevent git from walking above projReal to discover parent repositories.
-	ceiling := filepath.Dir(projReal)
-	if ceiling == projReal {
-		ceiling = ""
-	}
-
-	topOut, _, err := runGitBounded(ctx, projReal, ceiling, 4096, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("not a git repo or git failed: %v", err)}
+	topOut, _, rpcErr := s.runGitBounded(ctx, projReal, 4096, "rev-parse", "--show-toplevel")
+	if rpcErr != nil {
+		return nil, rpcErr
 	}
 	topPath := strings.TrimSpace(string(topOut))
 	if topPath == "" {
@@ -1127,13 +1246,13 @@ func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.Gi
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "git repository root invalid"}
 	}
 	topReal = filepath.Clean(topReal)
-	if topReal != projReal || !s.guard.IsPathAllowed(topReal) {
+	if topReal != projReal || !s.policy.IsPathAllowed(topReal) {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "git repository escapes project directory"}
 	}
 
-	statusOut, statusTrunc, err := runGitBounded(ctx, projReal, ceiling, MaxGitDiffBytes, "-c", "core.quotePath=false", "status", "--short")
-	if err != nil {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("not a git repo or git failed: %v", err)}
+	statusOut, statusTrunc, rpcErr := s.runGitBounded(ctx, projReal, MaxGitDiffBytes, "-c", "core.quotePath=false", "status", "--short")
+	if rpcErr != nil {
+		return nil, rpcErr
 	}
 	if statusTrunc {
 		if idx := bytes.LastIndexByte(statusOut, '\n'); idx >= 0 {
@@ -1147,18 +1266,18 @@ func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.Gi
 
 	excludes := s.gitExcludePathspecs()
 	statArgs := append([]string{"diff", "--no-ext-diff", "--no-textconv", "--stat", "--", "."}, excludes...)
-	statOut, statTrunc, err := runGitBounded(ctx, projReal, ceiling, MaxGitDiffBytes, statArgs...)
-	if err != nil {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("git diff --stat failed: %v", err)}
+	statOut, statTrunc, rpcErr := s.runGitBounded(ctx, projReal, MaxGitDiffBytes, statArgs...)
+	if rpcErr != nil {
+		return nil, rpcErr
 	}
 	if statTrunc {
 		statOut = trimIncompleteTrailingUTF8(statOut)
 	}
 
 	diffArgs := append([]string{"diff", "--no-ext-diff", "--no-textconv", "--", "."}, excludes...)
-	diffOut, diffTrunc, err := runGitBounded(ctx, projReal, ceiling, MaxGitDiffBytes, diffArgs...)
-	if err != nil {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("git diff failed: %v", err)}
+	diffOut, diffTrunc, rpcErr := s.runGitBounded(ctx, projReal, MaxGitDiffBytes, diffArgs...)
+	if rpcErr != nil {
+		return nil, rpcErr
 	}
 	if diffTrunc {
 		diffOut = append(trimIncompleteTrailingUTF8(diffOut), []byte("\n... [diff truncated at 512 KiB] ...")...)
@@ -1172,11 +1291,13 @@ func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.Gi
 }
 
 func (s *Service) gitExcludePathspecs() []string {
-	deniedDirs := config.DefaultDeniedDirNames()
-	deniedSubpaths := config.DefaultDeniedSubpaths()
-	specs := make([]string, 0, (len(s.secretGlobs)+len(deniedDirs)+len(deniedSubpaths))*4)
-	addSingleSegment := func(pat string) {
-		if strings.ContainsAny(pat, "/:") {
+	secretGlobs := s.policy.SecretDenyGlobs()
+	deniedDirs := fspolicy.DefaultDeniedDirNames()
+	deniedSubpaths := fspolicy.DefaultDeniedSubpaths()
+	specs := make([]string, 0, (len(secretGlobs)+len(deniedDirs)+len(deniedSubpaths))*4)
+	addPattern := func(pat string) {
+		pat = strings.Trim(strings.TrimSpace(pat), "/")
+		if pat == "" || strings.Contains(pat, ":") {
 			return
 		}
 		specs = append(specs,
@@ -1186,22 +1307,14 @@ func (s *Service) gitExcludePathspecs() []string {
 			":(exclude,glob,icase)**/"+pat+"/**",
 		)
 	}
-	for _, pat := range s.secretGlobs {
-		addSingleSegment(pat)
+	for _, pat := range secretGlobs {
+		addPattern(pat)
 	}
 	for _, dir := range deniedDirs {
-		addSingleSegment(dir)
+		addPattern(dir)
 	}
 	for _, sub := range deniedSubpaths {
-		if strings.Contains(sub, ":") {
-			continue
-		}
-		specs = append(specs,
-			":(exclude,glob,icase)"+sub,
-			":(exclude,glob,icase)**/"+sub,
-			":(exclude,glob,icase)"+sub+"/**",
-			":(exclude,glob,icase)**/"+sub+"/**",
-		)
+		addPattern(sub)
 	}
 	return specs
 }
@@ -1281,53 +1394,17 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func gitSafeEnv(ceilingDir string) []string {
-	blocked := map[string]bool{
-		"GIT_DIR":                          true,
-		"GIT_WORK_TREE":                    true,
-		"GIT_COMMON_DIR":                   true,
-		"GIT_INDEX_FILE":                   true,
-		"GIT_OBJECT_DIRECTORY":             true,
-		"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
-		"GIT_EXTERNAL_DIFF":                true,
-		"GIT_CONFIG_PARAMETERS":            true,
-		"GIT_CONFIG_COUNT":                 true,
-		"GIT_CEILING_DIRECTORIES":          true,
-		"GIT_TERMINAL_PROMPT":              true,
+func (s *Service) runGitBounded(ctx context.Context, dir string, maxBytes int, args ...string) ([]byte, bool, *protocol.RPCError) {
+	cmd, err := s.policy.SafeGitCommand(ctx, dir, nil, args...)
+	if err != nil {
+		return nil, false, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: fmt.Sprintf("git repository rejected: %v", err)}
 	}
-	base := os.Environ()
-	env := make([]string, 0, len(base)+2)
-	for _, kv := range base {
-		k, _, ok := strings.Cut(kv, "=")
-		if ok && blocked[k] {
-			continue
-		}
-		env = append(env, kv)
-	}
-	env = append(env, "GIT_TERMINAL_PROMPT=0")
-	if ceilingDir != "" {
-		env = append(env, "GIT_CEILING_DIRECTORIES="+ceilingDir)
-	}
-	return env
-}
-
-func runGitBounded(ctx context.Context, dir, ceilingDir string, maxBytes int, args ...string) ([]byte, bool, error) {
-	fullArgs := make([]string, 0, 8+len(args))
-	fullArgs = append(fullArgs,
-		"-C", dir,
-		"-c", "core.fsmonitor=false",
-		"-c", "diff.external=",
-		"-c", "core.hooksPath=/dev/null",
-	)
-	fullArgs = append(fullArgs, args...)
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = gitSafeEnv(ceilingDir)
 	stdout := &limitedBuffer{limit: maxBytes}
 	stderr := &limitedBuffer{limit: maxGitStderrBytes}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
-		return nil, false, err
+		return nil, false, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("not a git repo or git failed: %v", err)}
 	}
 	return stdout.buf.Bytes(), stdout.truncated, nil
 }

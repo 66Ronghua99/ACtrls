@@ -124,8 +124,9 @@ func stripRebindContextEnvelope(md string) string {
 	if !strings.HasPrefix(trimmed, rebindContextStartTag) {
 		return md
 	}
-	endIdx := strings.Index(trimmed, rebindContextEndTag)
-	if endIdx < 0 {
+	startIdx := 0
+	endIdx := strings.LastIndex(trimmed, rebindContextEndTag)
+	if endIdx <= startIdx || endIdx < len(rebindContextStartTag) {
 		return md
 	}
 	rest := strings.TrimSpace(trimmed[endIdx+len(rebindContextEndTag):])

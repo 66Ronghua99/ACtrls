@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 )
 
@@ -204,7 +205,7 @@ func TestRealGitRepoAndNestedRepoIsolationAndEnvSanitization(t *testing.T) {
 	t.Setenv("GIT_INDEX_FILE", "")
 	cmd := exec.Command("git", "rev-parse", "HEAD")
 	cmd.Dir = proj
-	cmd.Env = mgr.cleanGitEnv("", "", "")
+	cmd.Env = fspolicy.SafeGitEnv(os.Environ())
 	out, err := cmd.CombinedOutput()
 	if err != nil || strings.TrimSpace(string(out)) != origHead {
 		t.Fatalf("project git HEAD changed or broken: got=%q want=%q err=%v", string(out), origHead, err)
@@ -289,5 +290,158 @@ func TestGuardsAndConcurrency(t *testing.T) {
 	}
 	if got := toCaseInsensitiveExcludeGlob("*.pem"); got != "*.[pP][eE][mM]" {
 		t.Fatalf("unexpected case-insensitive glob for *.pem: %q", got)
+	}
+}
+
+func TestFailClosedWhenGuardNil(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	cpRoot := filepath.Join(root, "checkpoints")
+	writeFile(t, filepath.Join(proj, "main.go"), "package main\n")
+
+	mgr := NewManager(cpRoot, defaultTestCfg(), nil, nil)
+	ctx := context.Background()
+
+	sha, reason, err := mgr.Capture(ctx, proj, "nil-guard-ref")
+	if err != nil || sha != "" || !strings.Contains(reason, "guard") {
+		t.Fatalf("expected nil guard Capture to fail closed, got sha=%q reason=%q err=%v", sha, reason, err)
+	}
+
+	dummySHA := strings.Repeat("a", 40)
+	diffResp, err := mgr.DiffToWorkingTree(ctx, proj, dummySHA)
+	if err != nil || diffResp == nil || diffResp.Available || !strings.Contains(diffResp.Reason, "guard") {
+		t.Fatalf("expected nil guard DiffToWorkingTree to fail closed, got resp=%+v err=%v", diffResp, err)
+	}
+
+	if _, _, err := mgr.Restore(ctx, proj, dummySHA, "pre-restore"); err == nil || !strings.Contains(err.Error(), "guard") {
+		t.Fatalf("expected nil guard Restore to return error, got %v", err)
+	}
+}
+
+func TestGitignoreNegationCannotLeakSecretsIntoShadowIndex(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	cpRoot := filepath.Join(root, "checkpoints")
+
+	// A .gitignore with !.env would bypass `git add -A` + info/exclude.
+	writeFile(t, filepath.Join(proj, ".gitignore"), "*\n!.env\n!.env.local\n!main.go\n")
+	writeFile(t, filepath.Join(proj, ".env"), "DB_PASSWORD=top-secret-v1\n")
+	writeFile(t, filepath.Join(proj, ".env.local"), "API_TOKEN=secret-local-v1\n")
+	writeFile(t, filepath.Join(proj, "custom.secret"), "CUSTOM_KEY=secret-custom\n")
+	writeFile(t, filepath.Join(proj, "main.go"), "package main\nfunc main() {}\n")
+
+	// Also add a symlink inside proj pointing to an outside file to verify symlink skipping.
+	outside := t.TempDir()
+	writeFile(t, filepath.Join(outside, "outside.txt"), "outside-content\n")
+	if err := os.Symlink(filepath.Join(outside, "outside.txt"), filepath.Join(proj, "link.txt")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	g := newTestGuard(t, []string{root})
+	mgr := NewManager(cpRoot, defaultTestCfg(), g, []string{"*.secret"})
+	ctx := context.Background()
+
+	sha1, unavail, err := mgr.Capture(ctx, proj, "neg-1")
+	if err != nil || unavail != "" || len(sha1) != 40 {
+		t.Fatalf("Capture failed: sha=%q unavail=%q err=%v", sha1, unavail, err)
+	}
+
+	// Inspect the actual shadow tree to confirm neither secrets nor symlinks were staged.
+	canonicalProj, err := filepath.EvalSymlinks(proj)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	shadowDir := mgr.shadowDirFor(canonicalProj)
+	out, err := mgr.runGit(ctx, canonicalProj, shadowDir, "", "", nil, "ls-tree", "-r", "--name-only", sha1)
+	if err != nil {
+		t.Fatalf("ls-tree: %v", err)
+	}
+	treeListing := string(out)
+	for _, forbidden := range []string{".env", ".env.local", "custom.secret", "link.txt"} {
+		if strings.Contains(treeListing, forbidden) {
+			t.Fatalf("shadow tree leaked forbidden entry %q:\n%s", forbidden, treeListing)
+		}
+	}
+	if !strings.Contains(treeListing, "main.go") {
+		t.Fatalf("expected main.go in shadow tree, got:\n%s", treeListing)
+	}
+
+	// Mutate .env and main.go; diff must never include .env, restore must leave .env untouched.
+	writeFile(t, filepath.Join(proj, ".env"), "DB_PASSWORD=top-secret-v2\n")
+	writeFile(t, filepath.Join(proj, "main.go"), "package main\nfunc main() { println(2) }\n")
+
+	diffResp, err := mgr.DiffToWorkingTree(ctx, proj, sha1)
+	if err != nil || !diffResp.Available {
+		t.Fatalf("DiffToWorkingTree: %+v err=%v", diffResp, err)
+	}
+	if strings.Contains(diffResp.Diff, "DB_PASSWORD") || strings.Contains(diffResp.Diff, ".env") {
+		t.Fatalf("diff leaked .env:\n%s", diffResp.Diff)
+	}
+	if _, _, err := mgr.Restore(ctx, proj, sha1, "neg-undo"); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if got := readFileStr(t, filepath.Join(proj, ".env")); got != "DB_PASSWORD=top-secret-v2\n" {
+		t.Fatalf(".env was overwritten by restore: %q", got)
+	}
+}
+
+func TestEmptyProjectAndMaxBytesCapAndShadowIndexIsolation(t *testing.T) {
+	root := t.TempDir()
+	cpRoot := filepath.Join(root, "checkpoints")
+	g := newTestGuard(t, []string{root})
+	ctx := context.Background()
+
+	// 1. Project containing only a secret file captures a valid empty tree.
+	emptyProj := filepath.Join(root, "only-secret")
+	writeFile(t, filepath.Join(emptyProj, ".env"), "ONLY_SECRET=1\n")
+	mgr := NewManager(cpRoot, defaultTestCfg(), g, nil)
+	emptySHA, unavail, err := mgr.Capture(ctx, emptyProj, "empty-1")
+	if err != nil || unavail != "" || len(emptySHA) != 40 {
+		t.Fatalf("expected empty tree capture to succeed, got sha=%q unavail=%q err=%v", emptySHA, unavail, err)
+	}
+
+	// 2. MaxMB cap skips gracefully without error.
+	bigProj := filepath.Join(root, "big-proj")
+	writeFile(t, filepath.Join(bigProj, "big.bin"), strings.Repeat("x", 2*1024*1024))
+	mbCfg := defaultTestCfg()
+	mbCfg.MaxMB = 1
+	mbMgr := NewManager(cpRoot, mbCfg, g, nil)
+	sha, reason, err := mbMgr.Capture(ctx, bigProj, "big-1")
+	if err != nil || sha != "" || !strings.Contains(reason, "checkpoint size limit") {
+		t.Fatalf("expected maxBytes skip, got sha=%q reason=%q err=%v", sha, reason, err)
+	}
+
+	// 3. Shadow index isolation: user's staged .git/index in a real repo is untouched by Capture.
+	gitProj := filepath.Join(root, "git-idx-proj")
+	writeFile(t, filepath.Join(gitProj, "tracked.txt"), "v1\n")
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = gitProj
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init")
+	runGit("add", "tracked.txt")
+	runGit("commit", "-m", "init")
+	// Stage a change in user's .git/index and add an unstaged untracked file.
+	writeFile(t, filepath.Join(gitProj, "tracked.txt"), "v2-staged\n")
+	runGit("add", "tracked.txt")
+	writeFile(t, filepath.Join(gitProj, "untracked.txt"), "untracked\n")
+	beforeStatus := runGit("status", "--short")
+
+	if sha, unavail, err := mgr.Capture(ctx, gitProj, "idx-1"); err != nil || unavail != "" || len(sha) != 40 {
+		t.Fatalf("Capture on git repo failed: sha=%q unavail=%q err=%v", sha, unavail, err)
+	}
+	afterStatus := runGit("status", "--short")
+	if beforeStatus != afterStatus {
+		t.Fatalf("Capture mutated user's .git/index: before=%q after=%q", beforeStatus, afterStatus)
 	}
 }
