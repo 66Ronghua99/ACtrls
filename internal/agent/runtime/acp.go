@@ -849,20 +849,42 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, pr
 		} `json:"sessions"`
 	}
 	if err := conn.Call(listCtx, "session/list", map[string]any{}, &listRes); err == nil && len(listRes.Sessions) > 0 {
-		first := listRes.Sessions[0]
-		if first.SessionID != "" && first.CWD != "" {
+		var candSessionID, candCWD string
+		d.mu.Lock()
+		for _, s := range listRes.Sessions {
+			sid := strings.TrimSpace(s.SessionID)
+			cwd := strings.TrimSpace(s.CWD)
+			if sid == "" || cwd == "" {
+				continue
+			}
+			if _, isOpen := d.sessions[sid]; isOpen {
+				continue
+			}
+			candSessionID = sid
+			candCWD = cwd
+			break
+		}
+		d.mu.Unlock()
+		if candSessionID != "" {
 			var res acpSessionResponse
 			if rErr := conn.Call(listCtx, "session/resume", map[string]any{
-				"sessionId":  first.SessionID,
-				"cwd":        first.CWD,
+				"sessionId":  candSessionID,
+				"cwd":        candCWD,
 				"mcpServers": []any{},
 			}, &res); rErr == nil {
-				_ = conn.Call(listCtx, "session/close", map[string]any{"sessionId": first.SessionID}, nil)
+				d.mu.Lock()
+				_, openedConcurrently := d.sessions[candSessionID]
+				d.mu.Unlock()
+				if !openedConcurrently {
+					_ = conn.Call(listCtx, "session/close", map[string]any{"sessionId": candSessionID}, nil)
+				}
 				cfg, _, _ := parseACPSessionConfig(res, "default", policy.AllowFullAccess)
 				cfg.PromptCapabilities = d.promptCapabilitiesCopy()
 				cat := catalogFromSessionConfig(d.opts.AgentType, cfg)
 				d.mu.Lock()
-				delete(d.sessionCommands, first.SessionID)
+				if _, nowOpen := d.sessions[candSessionID]; !nowOpen {
+					delete(d.sessionCommands, candSessionID)
+				}
 				d.catalog = cat
 				d.catalogFetchedAt = time.Now()
 				cp := *cat
@@ -875,6 +897,17 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, pr
 
 	d.mu.Lock()
 	fallbackCmds := d.projectCommandsLocked(projectPath)
+	for _, meta := range d.sessions {
+		if meta != nil && len(meta.config.AvailableModels) > 0 {
+			cat := catalogFromSessionConfig(d.opts.AgentType, meta.config)
+			d.catalog = cat
+			d.catalogFetchedAt = time.Now()
+			cp := *cat
+			cp.Commands = fallbackCmds
+			d.mu.Unlock()
+			return &cp, nil
+		}
+	}
 	d.mu.Unlock()
 	if staleCatalog != nil {
 		staleCatalog.Commands = fallbackCmds
@@ -1951,16 +1984,18 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 					cleanup:   cleanup,
 				})
 			}
-			reattached = append(reattached, ReattachedSession{
-				SessionID:    meta.sessionID,
-				ProjectPath:  meta.projectPath,
-				AppDataDir:   meta.appDataDir,
-				UseBotBroker: botBroker,
-				Config:       meta.config,
-				Commands:     cloneSlashCommands(meta.commands),
-				Running:      meta.activeTurn,
-				TurnID:       meta.turnID,
-			})
+			if !(meta.forkUnowned && !meta.activeTurn) {
+				reattached = append(reattached, ReattachedSession{
+					SessionID:    meta.sessionID,
+					ProjectPath:  meta.projectPath,
+					AppDataDir:   meta.appDataDir,
+					UseBotBroker: botBroker,
+					Config:       meta.config,
+					Commands:     cloneSlashCommands(meta.commands),
+					Running:      meta.activeTurn,
+					TurnID:       meta.turnID,
+				})
+			}
 		}
 	}
 	d.mu.Unlock()
@@ -2914,7 +2949,9 @@ func summarizeACPRawInput(raw json.RawMessage) string {
 		for _, k := range []string{"command", "CommandLine", "cmd", "path", "Path", "file_path"} {
 			if v, ok := obj[k]; ok {
 				if s, okStr := v.(string); okStr && strings.TrimSpace(s) != "" {
-					return truncateACPDisplay(s, maxACPToolContentSummaryRunes)
+					if cleaned := truncateACPDisplay(s, maxACPToolContentSummaryRunes); cleaned != "" {
+						return cleaned
+					}
 				}
 			}
 		}
