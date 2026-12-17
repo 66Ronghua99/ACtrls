@@ -33,6 +33,7 @@ type fakeRuntime struct {
 	interactionResolvedListeners []func(runtime.SessionKey, string)
 	permissionDecisionListeners []func(runtime.SessionKey, runtime.PermissionDecision)
 	pendingInteractions         map[runtime.SessionKey]map[string]protocol.PendingInteraction
+	busySessions                map[runtime.SessionKey]bool
 	lastOutcomes                map[runtime.SessionKey]protocol.TurnOutcome
 	onCreate                    func(sessionID, agentType, projectPath, prompt string, patch runtime.ConfigPatch)
 	onCreateErr                 func(agentType, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
@@ -194,6 +195,29 @@ func (f *fakeRuntime) emitPermissionDecision(agentType, sid string, dec runtime.
 	for _, fn := range ls {
 		fn(runtime.SessionKey{AgentType: agentType, SessionID: sid}, dec)
 	}
+}
+
+func (f *fakeRuntime) setSessionBusy(agentType, sid string, busy bool) {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sid}
+	f.mu.Lock()
+	if f.busySessions == nil {
+		f.busySessions = make(map[runtime.SessionKey]bool)
+	}
+	if busy {
+		f.busySessions[key] = true
+	} else {
+		delete(f.busySessions, key)
+	}
+	f.mu.Unlock()
+}
+
+func (f *fakeRuntime) IsSessionBusy(agentType, sid string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.busySessions == nil {
+		return false
+	}
+	return f.busySessions[runtime.SessionKey{AgentType: agentType, SessionID: sid}]
 }
 
 func (f *fakeRuntime) emitInteractionRequested(agentType, sid string, item protocol.PendingInteraction) {

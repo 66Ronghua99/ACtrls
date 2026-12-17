@@ -319,3 +319,129 @@ func TestAgyScanSessionNowSettlementAndEnqueueDuringBackground(t *testing.T) {
 		t.Fatalf("timed out waiting for queued prompt dispatch after ScanSessionNow")
 	}
 }
+
+func TestPromptQueueTOCTOURecoveryOnBackgroundIdleSettlement(t *testing.T) {
+	cases := []struct {
+		name string
+		call func(ctx context.Context, mgr *Manager, sid string)
+	}{
+		{
+			name: "OnNativeTurnFinished",
+			call: func(ctx context.Context, mgr *Manager, sid string) {
+				mgr.OnNativeTurnFinished(ctx, "agy", sid, nil)
+			},
+		},
+		{
+			name: "tryStartFIFOOrTargetDispatch",
+			call: func(_ context.Context, mgr *Manager, sid string) {
+				mgr.tryStartFIFOOrTargetDispatch("agy", sid, "")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tmp := t.TempDir()
+			projDir := filepath.Join(tmp, "proj")
+			nowUnix := time.Now().Unix()
+
+			st, err := store.Open(filepath.Join(tmp, "state.db"))
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+
+			cfg := &config.Config{
+				MachineID:    "m-toctou-" + tc.name,
+				Mode:         config.ModeControl,
+				EnabledCLIs:  []string{"agy"},
+				AllowedRoots: []string{projDir},
+			}
+			sid := "agy-toctou-" + tc.name
+			adp := &agyBgFakeAdapter{
+				records: []adapters.SessionRecord{
+					{
+						AgentType:          "agy",
+						SessionID:          sid,
+						ProjectPath:        projDir,
+						Title:              "TOCTOU Test Session",
+						Status:             "running",
+						UpdatedAt:          nowUnix,
+						LatestAssistantSeq: 1,
+						LatestUserSeq:      1,
+					},
+				},
+			}
+
+			drv := newQueueTestDriver("agy")
+			rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{})
+			t.Cleanup(func() { rtMgr.Shutdown(context.Background()) })
+
+			mgr := NewManager(cfg, st, nil, []adapters.AgentAdapter{adp}, nil)
+			mgr.SetRuntime(rtMgr)
+			t.Cleanup(func() { mgr.Stop() })
+
+			mgr.InitBaseline(ctx)
+			if !mgr.IsAdapterBackgroundRunning("agy", sid) {
+				t.Fatalf("expected IsAdapterBackgroundRunning=true initially")
+			}
+
+			// Seed a queued prompt while waitingBackgroundIdle is false (as if queued during active native turn).
+			key := mgr.runs.Key("agy", sid)
+			mgr.queueMu.Lock()
+			mgr.promptQueues = map[string]*sessionPromptQueue{
+				key: {
+					agentType: "agy",
+					sessionID: sid,
+					items: []*queuedPrompt{
+						{
+							QueueID:     "q-toctou-1",
+							AgentType:   "agy",
+							SessionID:   sid,
+							ProjectPath: projDir,
+							Text:        "must not strand in waitingBackgroundIdle",
+							State:       "queued",
+						},
+					},
+				},
+			}
+			// Hold queueMu while launching the caller so it reads IsAdapterBackgroundRunning()==true
+			// and blocks on m.queueMu.Lock().
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tc.call(ctx, mgr, sid)
+			}()
+
+			// Wait briefly for goroutine to pass IsAdapterBackgroundRunning() and block on queueMu.Lock().
+			time.Sleep(30 * time.Millisecond)
+
+			// Simulate background work settling to idle in the TOCTOU window BEFORE the caller
+			// acquires queueMu and sets waitingBackgroundIdle=true (no further onAdapterBackgroundIdle will fire).
+			mgr.mu.Lock()
+			if cs, ok := mgr.sessions[key]; ok {
+				cs.rawAdapterStatus = "idle"
+				cs.rec.Status = "idle"
+				mgr.sessions[key] = cs
+			}
+			mgr.mu.Unlock()
+			mgr.queueMu.Unlock()
+
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for %s to finish", tc.name)
+			}
+
+			select {
+			case dispatched := <-drv.sendCh:
+				if dispatched.Text != "must not strand in waitingBackgroundIdle" {
+					t.Fatalf("unexpected dispatched prompt: %q", dispatched.Text)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("queued prompt stranded in waitingBackgroundIdle=true after TOCTOU race in %s", tc.name)
+			}
+		})
+	}
+}

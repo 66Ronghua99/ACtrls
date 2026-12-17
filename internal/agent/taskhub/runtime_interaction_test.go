@@ -1132,3 +1132,418 @@ func TestBotRuntimeInteractionRealACPAndCodexDecisionMapping(t *testing.T) {
 		}
 	})
 }
+
+func TestRehydratedNeedsYouRuntimeInteractionWatchdogFires(t *testing.T) {
+	ctx := context.Background()
+	repo := setupRehydrateBotRepo(t, "", 1, 0, 60)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	rt := newBrokerFakeRuntime()
+	opts := ManagerOptions{
+		GlobalDir:           globalDir,
+		SchedTick:           20 * time.Millisecond,
+		CronTick:            time.Hour,
+		JanitorTick:         time.Hour,
+		SessionDrainTimeout: -1,
+		HumanWaitTimeout:    24 * time.Hour,
+	}
+	mgr1 := NewManager(cfg, g, st, rt, opts)
+	if _, err := mgr1.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "worker-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	mgr1.Start(ctx)
+
+	task, err := mgr1.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "work.item",
+		Title:       "Rehydrated paused HumanWaitTimeout test",
+		ProjectRoot: repo,
+		Fields:      map[string]any{"slot": "rehydrate-watchdog"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := waitForRunBound(t, st, task.ID)
+
+	// Bridge a runtime_interaction ask so the run is paused in TaskStatusNeedsYou.
+	rt.emitInteractionRequested(run.AgentType, run.SessionID, protocol.PendingInteraction{
+		InteractionID: "int-rehydrate-timeout",
+		AgentType:     run.AgentType,
+		SessionID:     run.SessionID,
+		Kind:          "approval",
+		Title:         "Approve before restart",
+	})
+	det1, err := mgr1.GetTaskDetail(ctx, task.ID)
+	if err != nil || det1.Task.Status != TaskStatusNeedsYou {
+		t.Fatalf("expected task in needs_you before restart, got detail=%+v err=%v", det1, err)
+	}
+
+	mgr1.DetachShutdown()
+
+	// Restart with a short HumanWaitTimeout; rehydrated paused run MUST spawn its
+	// HumanWaitTimeout watchdog and populate watchdog metadata before registration.
+	opts2 := opts
+	opts2.HumanWaitTimeout = 200 * time.Millisecond
+	mgr2 := NewManager(cfg, g, st, rt, opts2)
+	mgr2.Start(ctx)
+	defer mgr2.Shutdown()
+
+	key := runtime.SessionKey{AgentType: run.AgentType, SessionID: run.SessionID}
+	mgr2.mu.Lock()
+	rc2 := mgr2.runsBySession[key]
+	if rc2 == nil {
+		mgr2.mu.Unlock()
+		t.Fatalf("expected rehydrated run registered in runsBySession")
+	}
+	if rc2.WatchdogTask.ID != task.ID || rc2.WatchdogRun.ID != run.ID || rc2.TimeoutSec <= 0 {
+		mgr2.mu.Unlock()
+		t.Fatalf("expected watchdog metadata populated on rehydrated rc, got task=%q run=%q timeout=%d",
+			rc2.WatchdogTask.ID, rc2.WatchdogRun.ID, rc2.TimeoutSec)
+	}
+	if !rc2.WatchdogPaused || rc2.WatchdogGen == 0 {
+		mgr2.mu.Unlock()
+		t.Fatalf("expected rehydrated paused watchdog active (paused=true, gen>0), got paused=%v gen=%d",
+			rc2.WatchdogPaused, rc2.WatchdogGen)
+	}
+	mgr2.mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		got, gErr := st.GetTask(ctx, task.ID)
+		if gErr == nil && got != nil && got.Status == TaskStatusFailed {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	got, _ := st.GetTask(ctx, task.ID)
+	t.Fatalf("expected rehydrated needs_you run to time out under HumanWaitTimeout, got status=%q", got.Status)
+}
+
+func TestEarlyPauseAndResumeBeforeStartRunTimeoutWatchdog(t *testing.T) {
+	ctx := context.Background()
+	mgr, _, projDir := setupRuntimeInteractionManager(t, 60, nil)
+
+	task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Early pause+resume before startRunTimeoutWatchdog",
+		ProjectRoot: projDir,
+	}, "owner")
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	cli, sid := waitForActiveSession(t, mgr, task.ID)
+	key := runtime.SessionKey{AgentType: cli, SessionID: sid}
+
+	// Reset rc to simulate the window right after m.runsBySession[key] = rc and
+	// BEFORE launchRun calls startRunTimeoutWatchdog(origCtx, ...).
+	origCtx, origCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer origCancel()
+
+	mgr.mu.Lock()
+	rc := mgr.runsBySession[key]
+	if rc == nil {
+		mgr.mu.Unlock()
+		t.Fatalf("expected active rc")
+	}
+	if rc.CancelTimeout != nil {
+		rc.CancelTimeout()
+	}
+	rc.WatchdogGen = 0
+	rc.WatchdogPaused = false
+	rc.WatchdogRemaining = 0
+	rc.TimeoutSec = 1
+	rc.DeadlineUnix = time.Now().Unix() + 1
+	rc.CancelTimeout = origCancel
+	wTask := rc.WatchdogTask
+	wRun := rc.WatchdogRun
+	wBot := rc.WatchdogBot
+	mgr.mu.Unlock()
+
+	// Early interaction arrives AND resolves before startRunTimeoutWatchdog runs.
+	mgr.pauseRunTimeoutWatchdog(rc)
+	mgr.resumeRunTimeoutWatchdog(rc)
+
+	mgr.mu.Lock()
+	resumedGen := rc.WatchdogGen
+	paused := rc.WatchdogPaused
+	mgr.mu.Unlock()
+	if paused || resumedGen != 2 {
+		t.Fatalf("expected resumed watchdog with gen=2 paused=false, got paused=%v gen=%d", paused, resumedGen)
+	}
+
+	// Late startRunTimeoutWatchdog with the already-cancelled origCtx MUST NOT clobber gen=2.
+	mgr.startRunTimeoutWatchdog(origCtx, wTask, wRun, wBot, rc, 1)
+
+	mgr.mu.Lock()
+	afterGen := rc.WatchdogGen
+	mgr.mu.Unlock()
+	if afterGen != resumedGen {
+		t.Fatalf("startRunTimeoutWatchdog clobbered resumed watchdog gen: %d -> %d", resumedGen, afterGen)
+	}
+
+	// The resumed watchdog (gen=2) must still fire and fail the task.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		det, dErr := mgr.GetTaskDetail(ctx, task.ID)
+		if dErr == nil && det != nil && det.Task.Status == TaskStatusFailed {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	det, _ := mgr.GetTaskDetail(ctx, task.ID)
+	t.Fatalf("expected resumed watchdog to fire after late startRunTimeoutWatchdog, got status=%q", det.Task.Status)
+}
+
+func TestBackgroundWaiterDefersWhileRuntimeBusyAndDeliversSingleReminder(t *testing.T) {
+	ctx := context.Background()
+	var adapterRunning atomic.Bool
+	adapterRunning.Store(true)
+
+	mgr, rt, projDir := setupRuntimeInteractionManager(t, 60, func(o *ManagerOptions) {
+		o.CheckAdapterStillRunning = func(_, _ string) bool {
+			return adapterRunning.Load()
+		}
+		o.BackgroundPollInterval = 10 * time.Millisecond
+		o.BackgroundWaitCap = 5 * time.Second
+	})
+
+	var reminderCalls atomic.Int32
+	rt.onSendPrompt = func(agentType, sid, _, _ string, _ runtime.ConfigPatch) *protocol.RPCError {
+		if rt.IsSessionBusy(agentType, sid) {
+			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
+		}
+		reminderCalls.Add(1)
+		return nil
+	}
+
+	task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Background waiter busy race test",
+		ProjectRoot: projDir,
+	}, "owner")
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	cli, sid := waitForActiveSession(t, mgr, task.ID)
+
+	// Main turn ends while adapter reports background running -> enters bgWaiter.
+	rt.emitTurnFinished(cli, sid, nil)
+	time.Sleep(40 * time.Millisecond)
+
+	// Simulate watcher setting rawAdapterStatus="idle" BEFORE FinishBackgroundWakeup finishes
+	// an active wakeup-* turn (runtime IsSessionBusy is still true!).
+	rt.setSessionBusy(cli, sid, true)
+	adapterRunning.Store(false)
+
+	// Wait across several BackgroundPollInterval ticks: bgWaiter MUST stay deferred while rtBusy.
+	time.Sleep(80 * time.Millisecond)
+	if got := reminderCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 reminders while runtime session is still busy, got %d", got)
+	}
+
+	// FinishBackgroundWakeup completes the wakeup-* turn and fires onRuntimeTurnFinished + OnAdapterBackgroundIdle.
+	rt.setSessionBusy(cli, sid, false)
+	rt.emitTurnFinished(cli, sid, nil)
+	mgr.OnAdapterBackgroundIdle(cli, sid)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if reminderCalls.Load() == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	if got := reminderCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 reminder delivered after FinishBackgroundWakeup, got %d", got)
+	}
+	det, err := mgr.GetTaskDetail(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("GetTaskDetail: %v", err)
+	}
+	if det.Task.Status != TaskStatusRunning {
+		t.Fatalf("expected task to remain running after single reminder, got %q", det.Task.Status)
+	}
+}
+
+func TestFastReminderTurnCompletionNotSwallowedAndBusyFallback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("FastReminderTurnFinishesDuringSendPrompt", func(t *testing.T) {
+		mgr, rt, projDir := setupRuntimeInteractionManager(t, 60, nil)
+		rt.onSendPrompt = func(agentType, sid, _, _ string, _ runtime.ConfigPatch) *protocol.RPCError {
+			// Simulate an ultra-fast reminder turn that completes BEFORE SendPrompt returns.
+			rt.emitTurnFinished(agentType, sid, nil)
+			return nil
+		}
+
+		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "dev.code",
+			Title:       "Fast reminder turn completion test",
+			ProjectRoot: projDir,
+		}, "owner")
+		if err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+		cli, sid := waitForActiveSession(t, mgr, task.ID)
+
+		rt.emitTurnFinished(cli, sid, nil)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			det, dErr := mgr.GetTaskDetail(ctx, task.ID)
+			if dErr == nil && det != nil && det.Task.Status == TaskStatusFailed {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		det, _ := mgr.GetTaskDetail(ctx, task.ID)
+		t.Fatalf("expected fast reminder turn completion to finalize failed task (not swallowed), got status=%q", det.Task.Status)
+	})
+
+	t.Run("ErrSessionBusyRevertsReminderSent", func(t *testing.T) {
+		mgr, rt, projDir := setupRuntimeInteractionManager(t, 60, nil)
+		var attempt atomic.Int32
+		rt.onSendPrompt = func(_, _, _, _ string, _ runtime.ConfigPatch) *protocol.RPCError {
+			if attempt.Add(1) == 1 {
+				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
+			}
+			return nil
+		}
+
+		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "dev.code",
+			Title:       "ErrSessionBusy reminder retry test",
+			ProjectRoot: projDir,
+		}, "owner")
+		if err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+		cli, sid := waitForActiveSession(t, mgr, task.ID)
+		key := runtime.SessionKey{AgentType: cli, SessionID: sid}
+
+		// First turn end hits ErrSessionBusy -> ReminderSent must revert to false.
+		rt.emitTurnFinished(cli, sid, nil)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mgr.mu.Lock()
+			rc := mgr.runsBySession[key]
+			sent := rc != nil && rc.ReminderSent
+			mgr.mu.Unlock()
+			if attempt.Load() >= 1 && !sent {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if attempt.Load() != 1 {
+			t.Fatalf("expected 1 failed busy SendPrompt attempt, got %d", attempt.Load())
+		}
+
+		// Next turn end (from the active turn completing) MUST deliver the reminder and keep task running.
+		rt.emitTurnFinished(cli, sid, nil)
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if attempt.Load() == 2 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if attempt.Load() != 2 {
+			t.Fatalf("expected second reminder SendPrompt after ErrSessionBusy revert, got %d", attempt.Load())
+		}
+		det, err := mgr.GetTaskDetail(ctx, task.ID)
+		if err != nil || det.Task.Status != TaskStatusRunning {
+			t.Fatalf("expected task to remain running after reminder delivery, got detail=%+v err=%v", det, err)
+		}
+	})
+}
+
+func TestFailOrphanedNeedsYouTaskCancelsStagedChildrenAndNotifiesDependents(t *testing.T) {
+	ctx := context.Background()
+	mgr, rt, projDir := setupRuntimeInteractionManager(t, 60, nil)
+
+	parent, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Parent orphaned needs_you task",
+		ProjectRoot: projDir,
+	}, "owner")
+	if err != nil {
+		t.Fatalf("CreateTask parent: %v", err)
+	}
+	cli, sid := waitForActiveSession(t, mgr, parent.ID)
+	key := runtime.SessionKey{AgentType: cli, SessionID: sid}
+
+	// Create a staged child owned by parent and a queued dependent task waiting on parent.
+	stagedChild, err := mgr.store.CreateTask(ctx, Task{
+		ID:          "tsk-staged-orphan-child",
+		ProjectRoot: projDir,
+		Type:        "dev.code",
+		Title:       "Staged child of orphaned parent",
+		Status:      TaskStatusStaged,
+		ParentID:    parent.ID,
+		RootID:      parent.RootID,
+		CreatedBy:   "dev-bot",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask stagedChild: %v", err)
+	}
+	dependent, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Dependent waiting on parent",
+		ProjectRoot: projDir,
+		DependsOn:   []string{parent.ID},
+		DependsMode: "chain",
+	}, "owner")
+	if err != nil {
+		t.Fatalf("CreateTask dependent: %v", err)
+	}
+
+	// Transition parent into needs_you via runtime_interaction, then simulate dead run + gone interaction.
+	rt.emitInteractionRequested(cli, sid, protocol.PendingInteraction{
+		InteractionID: "int-orphan-cleanup",
+		AgentType:     cli,
+		SessionID:     sid,
+		Kind:          "approval",
+		Title:         "Approval before crash",
+	})
+	mgr.mu.Lock()
+	rc := mgr.runsBySession[key]
+	delete(mgr.runsByID, rc.RunID)
+	delete(mgr.runsBySession, key)
+	rc.State = runStateClosed
+	mgr.mu.Unlock()
+	rt.mu.Lock()
+	delete(rt.pendingInteractions[key], "int-orphan-cleanup")
+	rt.mu.Unlock()
+
+	mgr.ReconcilePendingRuntimeAsks(ctx)
+
+	gotParent, err := mgr.store.GetTask(ctx, parent.ID)
+	if err != nil || gotParent.Status != TaskStatusFailed {
+		t.Fatalf("expected parent failed, got %+v err=%v", gotParent, err)
+	}
+	gotChild, err := mgr.store.GetTask(ctx, stagedChild.ID)
+	if err != nil || gotChild.Status != TaskStatusCancelled {
+		t.Fatalf("expected staged child cancelled on orphaned parent failure, got %+v err=%v", gotChild, err)
+	}
+	depDetail, err := mgr.GetTaskDetail(ctx, dependent.ID)
+	if err != nil {
+		t.Fatalf("GetTaskDetail dependent: %v", err)
+	}
+	foundBlocked := false
+	for _, ev := range depDetail.Events {
+		if ev.Kind == "lifecycle" && strings.Contains(ev.Summary, "Blocked: upstream chain task") {
+			foundBlocked = true
+			break
+		}
+	}
+	if !foundBlocked {
+		t.Fatalf("expected dependent task to receive blocked lifecycle event, got events=%+v", depDetail.Events)
+	}
+}

@@ -91,10 +91,9 @@ type RunTokenContext struct {
 	GateCommands       []CommandGateSpec
 	ApprovalOnComplete bool
 	MaxRetries         int
-	Attempt              int
-	ReminderSent         bool
-	ReminderSendInFlight bool
-	DeadlineUnix         int64
+	Attempt            int
+	ReminderSent       bool
+	DeadlineUnix       int64
 	TimeoutSec           int
 	WatchdogTask         Task
 	WatchdogRun          TaskRun
@@ -2864,7 +2863,7 @@ func (m *Manager) notifyChainDependentsBlocked(ctx context.Context, task Task, t
 
 func (m *Manager) startRunTimeoutWatchdog(runCtx context.Context, task Task, run TaskRun, bot BotSpec, rc *RunTokenContext, timeoutSec int) {
 	m.mu.Lock()
-	if m.shuttingDown {
+	if m.shuttingDown || m.runsByID[run.ID] != rc || rc.State != runStateActive {
 		m.mu.Unlock()
 		return
 	}
@@ -2874,7 +2873,7 @@ func (m *Manager) startRunTimeoutWatchdog(runCtx context.Context, task Task, run
 	if timeoutSec > 0 && rc.TimeoutSec == 0 {
 		rc.TimeoutSec = timeoutSec
 	}
-	if rc.WatchdogPaused {
+	if rc.WatchdogGen > 0 {
 		m.mu.Unlock()
 		return
 	}
@@ -4866,6 +4865,7 @@ func (m *Manager) failOrphanedNeedsYouTask(ctx context.Context, task Task, reaso
 	if err != nil || !changed {
 		return
 	}
+	_ = m.store.CancelStagedChildren(ctx, task.ID)
 	ev, evErr := m.store.AppendEvent(ctx, TaskEvent{
 		TaskID:  task.ID,
 		RunID:   task.ActiveRunID,
@@ -4875,6 +4875,8 @@ func (m *Manager) failOrphanedNeedsYouTask(ctx context.Context, task Task, reaso
 	if evErr == nil && ev != nil {
 		m.emitEvent(protocol.EventTaskEventAppended, ev)
 	}
+	m.notifyChainDependentsBlocked(ctx, task, "failed")
+	m.triggerSchedule()
 }
 
 func (m *Manager) onRuntimePermissionDecision(key runtime.SessionKey, dec runtime.PermissionDecision) {
@@ -5075,8 +5077,19 @@ func (m *Manager) deferPrematureIdleReminderForBackground(
 			if !stillActive {
 				return
 			}
-			// If background work is still running and we haven't hit the cap, keep waiting.
-			if !capReached && m.opts.CheckAdapterStillRunning != nil && m.opts.CheckAdapterStillRunning(key.AgentType, key.SessionID) {
+			// If background work is still running or the runtime session is still busy
+			// (e.g. an active agy reactive-wakeup turn that FinishBackgroundWakeup has not
+			// yet settled), keep waiting so FinishBackgroundWakeup -> onRuntimeTurnFinished
+			// owns the idle transition cleanly.
+			rtBusy := false
+			if m.rt != nil {
+				if bl, ok := m.rt.(interface {
+					IsSessionBusy(agentType, sessionID string) bool
+				}); ok {
+					rtBusy = bl.IsSessionBusy(key.AgentType, key.SessionID)
+				}
+			}
+			if !capReached && ((m.opts.CheckAdapterStillRunning != nil && m.opts.CheckAdapterStillRunning(key.AgentType, key.SessionID)) || rtBusy) {
 				continue
 			}
 
@@ -5123,31 +5136,56 @@ func (m *Manager) handleNormalTurnEndedWithoutFinalize(
 			}
 		}
 	}
-	if rc.ReminderSendInFlight {
-		// Reminder dispatch from this idle transition is still in flight; do not treat
-		// a concurrent FinishBackgroundWakeup turn-end as the reminder turn completing.
-		m.mu.Unlock()
-		return
-	}
 	if !rc.ReminderSent && m.rt != nil && sessID != "" {
 		rc.ReminderSent = true
-		rc.ReminderSendInFlight = true
 		m.wg.Add(1)
 		m.mu.Unlock()
 		m.persistRunCheckpointForContext(m.baseCtx, rc)
 		prefix := m.runCLIPrefix(tokenFile)
 		reminder := fmt.Sprintf("Reminder: your turn ended without finalizing the task. Please run `%s task complete --summary \"...\"` or `%s task ask --prompt \"...\"`.", prefix, prefix)
+		taskID := task.ID
 		go func() {
 			defer m.wg.Done()
-			defer func() {
-				m.mu.Lock()
-				rc.ReminderSendInFlight = false
-				m.mu.Unlock()
-			}()
 			if m.isReadOnly() || m.isShuttingDown() {
+				if !m.isShuttingDown() {
+					m.mu.Lock()
+					if !m.shuttingDown && m.runsBySession[key] == rc && rc.State == runStateActive {
+						rc.ReminderSent = false
+					}
+					m.mu.Unlock()
+					m.persistRunCheckpointForContext(m.baseCtx, rc)
+				}
 				return
 			}
-			_ = m.rt.SendPrompt(m.baseCtx, cli, sessID, workDir, runtime.PromptInput{Text: reminder}, runtime.ConfigPatch{UseBotBroker: true})
+			rpcErr := m.rt.SendPrompt(m.baseCtx, cli, sessID, workDir, runtime.PromptInput{Text: reminder}, runtime.ConfigPatch{UseBotBroker: true})
+			if rpcErr == nil {
+				return
+			}
+			if rpcErr.Code == protocol.ErrSessionBusy {
+				// Another turn (e.g. reactive wakeup) is still active; clear ReminderSent so
+				// that turn's onRuntimeTurnFinished delivers the reminder when it finishes.
+				m.mu.Lock()
+				if !m.shuttingDown && m.runsBySession[key] == rc && rc.State == runStateActive {
+					rc.ReminderSent = false
+				}
+				m.mu.Unlock()
+				m.persistRunCheckpointForContext(m.baseCtx, rc)
+				return
+			}
+			if m.isShuttingDown() {
+				return
+			}
+			curTask, tErr := m.store.GetTask(m.baseCtx, taskID)
+			if tErr != nil || curTask == nil || curTask.Status != TaskStatusRunning {
+				return
+			}
+			_, bot, _, _ := m.resolveBotForTask(m.baseCtx, curTask.ProjectRoot, curTask.Type, botID)
+			var bSpec BotSpec
+			if bot != nil {
+				bSpec = *bot
+			}
+			errMsg := fmt.Sprintf("failed to send reminder prompt: %s", rpcErr.Message)
+			m.failRunAndMaybeRetryWithStatus(m.baseCtx, *curTask, TaskRun{ID: runID, TaskID: curTask.ID, BotID: botID, Attempt: attempt}, bSpec, RunStatusInterrupted, false, errMsg)
 		}()
 		return
 	}
@@ -6850,6 +6888,10 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 			Attempt:            run.Attempt,
 			ReminderSent:       cp.ReminderSent,
 			DeadlineUnix:       deadlineUnix,
+			TimeoutSec:         timeoutSec,
+			WatchdogTask:       *task,
+			WatchdogRun:        run,
+			WatchdogBot:        botSpec,
 			CancelTimeout:      cancelTimeout,
 		}
 
@@ -6914,26 +6956,33 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 				if rem <= 0 {
 					rem = 30 * time.Second
 				}
-				cancelTimeout()
 				waitTimeout := m.opts.HumanWaitTimeout
 				if waitTimeout <= 0 {
 					waitTimeout = defaultHumanWaitTimeout
 				}
-				waitCtx, waitCancel := context.WithTimeout(m.baseCtx, waitTimeout)
+				var waitCtx context.Context
 				m.mu.Lock()
-				rc.TimeoutSec = timeoutSec
-				rc.WatchdogPaused = true
-				rc.WatchdogRemaining = rem
-				rc.CancelTimeout = waitCancel
+				takenOver := rc.WatchdogGen > 0
+				if !takenOver {
+					var waitCancel context.CancelFunc
+					waitCtx, waitCancel = context.WithTimeout(m.baseCtx, waitTimeout)
+					rc.TimeoutSec = timeoutSec
+					rc.WatchdogPaused = true
+					rc.WatchdogRemaining = rem
+					rc.CancelTimeout = waitCancel
+				}
 				m.mu.Unlock()
-				watchdogs = append(watchdogs, rehydratedWatchdog{
-					runCtx:     waitCtx,
-					task:       *task,
-					run:        run,
-					bot:        botSpec,
-					rc:         rc,
-					timeoutSec: int(waitTimeout.Seconds()),
-				})
+				if !takenOver {
+					cancelTimeout()
+					watchdogs = append(watchdogs, rehydratedWatchdog{
+						runCtx:     waitCtx,
+						task:       *task,
+						run:        run,
+						bot:        botSpec,
+						rc:         rc,
+						timeoutSec: int(waitTimeout.Seconds()),
+					})
+				}
 			} else {
 				watchdogs = append(watchdogs, rehydratedWatchdog{
 					runCtx:     runCtx,
