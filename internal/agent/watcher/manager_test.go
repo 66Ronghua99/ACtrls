@@ -2203,7 +2203,7 @@ func TestWatcherStaleDiskRunningReconciledByRuntimeAndAbort(t *testing.T) {
 	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "stale-1", "next prompt", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt after stale abort failed: %+v", rpcErr)
 	}
-	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "stale-1"}, "t1", nil)
+	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "stale-1"}, runtime.TurnOutcomeFromError("t1", nil))
 	mgr.scanAll(ctx, false)
 	list2, _ := mgr.ListSessions(ctx)
 	if len(list2) != 1 || list2[0].Status != "idle" {

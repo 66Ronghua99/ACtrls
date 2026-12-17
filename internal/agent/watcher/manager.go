@@ -243,6 +243,9 @@ func (m *Manager) SetRuntime(rt *runtime.Manager) {
 	m.lifeMu.Lock()
 	m.rt = rt
 	m.lifeMu.Unlock()
+	if rt != nil {
+		rt.SetDefaultWatcherHooks(m.LookupSessionSeqWatermark, m.ScanSessionNow)
+	}
 }
 
 // SetBotSessionLookup attaches a predicate identifying autonomous Task Hub Bot sessions.
@@ -459,6 +462,149 @@ func (m *Manager) LookupSessionAppDataDir(agentType, sessionID string) string {
 		return ""
 	}
 	return cs.rec.AppDataDir
+}
+
+// LookupSessionSeqWatermark returns the latest persisted assistant and user display sequence
+// watermarks known to watcher for (agentType, sessionID), including any rebind history prefix offset.
+// Used by runtime.Manager to lock turnBaseSeq when a native turn starts and to verify whether
+// partial output landed on disk when a turn ends.
+func (m *Manager) LookupSessionSeqWatermark(agentType, sessionID string) (assistantSeq int64, userSeq int64) {
+	key := m.runs.Key(agentType, sessionID)
+	m.mu.RLock()
+	cs, ok := m.sessions[key]
+	m.mu.RUnlock()
+
+	var prefixLen int64
+	var st *store.SessionState
+	if m.state != nil {
+		if s, err := m.state.Get(agentType, sessionID); err == nil && s != nil {
+			st = s
+			if s.HistoryPrefixJSON != "" {
+				prefixLen = int64(len(parseHistoryPrefix(s.HistoryPrefixJSON)))
+			}
+		}
+	}
+
+	if ok {
+		assistantSeq = cs.rec.LatestAssistantSeq
+		userSeq = cs.rec.LatestUserSeq
+	} else if st != nil {
+		assistantSeq = st.LastContentSeq
+		userSeq = st.LastUserSeq
+	}
+	if prefixLen > 0 {
+		if assistantSeq > 0 {
+			assistantSeq += prefixLen
+		} else {
+			assistantSeq = prefixLen
+		}
+		if userSeq > 0 {
+			userSeq += prefixLen
+		} else {
+			userSeq = prefixLen
+		}
+	}
+	return assistantSeq, userSeq
+}
+
+// ScanSessionNow performs a targeted, single-session transcript rescan bounded to 1 second
+// so turn-end projection handoff observes fresh disk watermarks before releasing activeTurn.
+func (m *Manager) ScanSessionNow(ctx context.Context, agentType, sessionID string) {
+	if m.isStopping() {
+		return
+	}
+	adapter, ok := m.adapters[agentType]
+	if !ok || adapter == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = m.baseCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if scanCtx.Err() != nil {
+		return
+	}
+
+	key := m.runs.Key(agentType, sessionID)
+	m.mu.RLock()
+	cs, hasCached := m.sessions[key]
+	m.mu.RUnlock()
+
+	if hasCached && strings.TrimSpace(cs.rec.FilePath) != "" && adapters.IsUnderAnyRoot(cs.rec.FilePath, adapter.WatchRoots()) {
+		rec, err := adapter.ParseSessionFile(cs.rec.FilePath)
+		if err == nil && rec != nil {
+			m.mu.Lock()
+			if cur, exists := m.sessions[key]; exists {
+				if rec.LatestAssistantSeq > cur.rec.LatestAssistantSeq {
+					cur.rec.LatestAssistantSeq = rec.LatestAssistantSeq
+				}
+				if rec.LatestUserSeq > cur.rec.LatestUserSeq {
+					cur.rec.LatestUserSeq = rec.LatestUserSeq
+				}
+				if rec.LatestAssistantMarkdown != "" {
+					cur.rec.LatestAssistantMarkdown = rec.LatestAssistantMarkdown
+				}
+				if rec.UpdatedAt > cur.rec.UpdatedAt {
+					cur.rec.UpdatedAt = rec.UpdatedAt
+				}
+				if rec.Title != "" && cur.rec.Title == "" {
+					cur.rec.Title = rec.Title
+				}
+				m.sessions[key] = cur
+			}
+			m.mu.Unlock()
+		}
+		return
+	}
+
+	// Fallback for newly created sessions not yet cached: bounded single-adapter discover.
+	discoverRoots := append([]string(nil), m.cfg.AllowedRoots...)
+	m.lifeMu.Lock()
+	wtDir := m.managedWorktreeDir
+	m.lifeMu.Unlock()
+	discoverCtx := adapters.WithManagedWorktreeDir(scanCtx, wtDir)
+	recs, err := adapter.Discover(discoverCtx, discoverRoots)
+	if err != nil {
+		return
+	}
+	for _, rec := range recs {
+		if rec.SessionID != sessionID {
+			continue
+		}
+		if !m.isSessionPathAllowed(rec.AgentType, rec.SessionID, rec.ProjectPath) {
+			return
+		}
+		m.mu.Lock()
+		if cur, exists := m.sessions[key]; exists {
+			if rec.FilePath != "" {
+				cur.rec.FilePath = rec.FilePath
+			}
+			if rec.LatestAssistantSeq > cur.rec.LatestAssistantSeq {
+				cur.rec.LatestAssistantSeq = rec.LatestAssistantSeq
+			}
+			if rec.LatestUserSeq > cur.rec.LatestUserSeq {
+				cur.rec.LatestUserSeq = rec.LatestUserSeq
+			}
+			if rec.LatestAssistantMarkdown != "" {
+				cur.rec.LatestAssistantMarkdown = rec.LatestAssistantMarkdown
+			}
+			if rec.UpdatedAt > cur.rec.UpdatedAt {
+				cur.rec.UpdatedAt = rec.UpdatedAt
+			}
+			m.sessions[key] = cur
+		} else {
+			m.sessions[key] = cachedSession{
+				rec:  rec,
+				mode: "native",
+			}
+		}
+		m.mu.Unlock()
+		return
+	}
 }
 
 func (m *Manager) suppressStaleRunningLocked(key string, updatedAt int64, status string) {
@@ -2074,6 +2220,21 @@ func (m *Manager) ReadMessages(ctx context.Context, agentType, sessionID string,
 	msgs, err := m.readFullDisplayMessages(agentType, sessionID, cs, st, true)
 	if err != nil {
 		return nil, err
+	}
+	// Server-side turn ownership: while a healthy native turn owns live output, suppress
+	// uncommitted mid-turn assistant echoes (seq > turnBaseSeq) so clients never render
+	// duplicate bubbles alongside live_segments. Always preserve user messages and prior turns.
+	if rt := m.runtimeMgr(); rt != nil {
+		if active, turnBaseSeq, suppressMidTurnAssistant := rt.ActiveTurnOwnership(agentType, sessionID); active && suppressMidTurnAssistant {
+			filtered := make([]protocol.ContentMessage, 0, len(msgs))
+			for _, msg := range msgs {
+				if msg.Role == "assistant" && msg.Seq > turnBaseSeq {
+					continue
+				}
+				filtered = append(filtered, msg)
+			}
+			msgs = filtered
+		}
 	}
 	if st == nil || st.PendingRewindBeforeSeq <= 0 {
 		msgs = m.overlayPendingUserMessages(m.runs.Key(agentType, sessionID), msgs)

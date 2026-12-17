@@ -1457,7 +1457,15 @@ func (d *ACPDriver) finishACPTurn(sessionID, turnID string, promptRes json.RawMe
 	}
 
 	if isCurrent && cb.OnTurnFinished != nil {
-		cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, turnID, turnErr)
+		outcome := TurnOutcomeFromError(turnID, turnErr)
+		if wasCancelled {
+			outcome = protocol.TurnOutcome{
+				TurnID:     turnID,
+				State:      "cancelled",
+				StopReason: "cancelled",
+			}
+		}
+		cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, outcome)
 	}
 }
 
@@ -1588,7 +1596,10 @@ func (d *ACPDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
 	if conn == nil || !hasActiveTurn {
 		if cb.OnTurnFinished != nil {
-			cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, "", nil)
+			cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, protocol.TurnOutcome{
+				State:      "cancelled",
+				StopReason: "cancelled",
+			})
 		}
 		return nil
 	}
@@ -2339,7 +2350,7 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 		}
 		if payload.Update.Content != nil && payload.Update.Content.Type == "text" && payload.Update.Content.Text != "" {
 			if cb.OnContentDelta != nil {
-				cb.OnContentDelta(key, turnID, payload.Update.Content.Text)
+				cb.OnContentDelta(key, turnID, "", payload.Update.Content.Text)
 			}
 		}
 	case "agent_thought_chunk":

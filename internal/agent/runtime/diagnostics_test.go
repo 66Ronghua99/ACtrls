@@ -48,7 +48,7 @@ func TestManagerLastErrorLifecycleAndSanitization(t *testing.T) {
 
 	// Simulate turn failure with secret-bearing multiline error.
 	rawErr := errors.New("API error (attempt 8/8):\nAuthorization: Bearer secret_tok_99999999 failed at https://api.example.com?key=AIzaSySecret1234567890123456: EOF")
-	drv.cb.OnTurnFinished(SessionKey{AgentType: "agy", SessionID: "s-err"}, "t1", rawErr)
+	drv.cb.OnTurnFinished(SessionKey{AgentType: "agy", SessionID: "s-err"}, TurnOutcomeFromError("t1", rawErr))
 
 	ov, ok := mgr.OverlaySummary("agy", "s-err")
 	if !ok {
@@ -93,7 +93,7 @@ func TestManagerLastErrorLifecycleAndSanitization(t *testing.T) {
 	}
 
 	// Clean turn completion stays idle with empty error.
-	drv.cb.OnTurnFinished(SessionKey{AgentType: "agy", SessionID: "s-err"}, "t2", nil)
+	drv.cb.OnTurnFinished(SessionKey{AgentType: "agy", SessionID: "s-err"}, TurnOutcomeFromError("t2", nil))
 	ov3, _ := mgr.OverlaySummary("agy", "s-err")
 	if ov3.Status != "idle" || ov3.LastError != "" || ov3.LastErrorAt != 0 {
 		t.Fatalf("expected clean idle after success, got %+v", ov3)

@@ -14,16 +14,21 @@ const (
 	OptionScopeReject = "reject"
 )
 
-// Descriptor captures explicit per-CLI mode, interactive-question, and approval-option semantics.
+// Descriptor captures explicit per-CLI mode, interactive-question, approval-option,
+// and streaming/transcript-ownership semantics.
 type Descriptor struct {
-	AgentType       string
-	SafeModes       map[string]struct{}
-	PrivilegedModes map[string]struct{}
-	QuestionKinds   map[string]struct{}
-	QuestionTitles  map[string]struct{}
-	OnceOptions     map[string]struct{}
-	SessionOptions  map[string]struct{}
-	RejectOptions   map[string]struct{}
+	AgentType               string
+	SafeModes               map[string]struct{}
+	PrivilegedModes         map[string]struct{}
+	QuestionKinds           map[string]struct{}
+	QuestionTitles          map[string]struct{}
+	OnceOptions             map[string]struct{}
+	SessionOptions          map[string]struct{}
+	RejectOptions           map[string]struct{}
+	WritesMidTurnTranscript bool
+	HasBackgroundRunState   bool
+	HasNativeSegmentID      bool
+	ParserVersion           int
 }
 
 func makeSet(items ...string) map[string]struct{} {
@@ -74,44 +79,60 @@ var (
 
 	descriptors = map[string]Descriptor{
 		"agy": {
-			AgentType:       "agy",
-			SafeModes:       makeSet("default", "plan", "ask", "edit", "code", "normal", "safe", "review", "chat"),
-			PrivilegedModes: makeSet(commonPrivilegedModes...),
-			QuestionKinds:   makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input", "elicitation", "question", "ask"),
-			QuestionTitles:  makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input", "elicitation"),
-			OnceOptions:     makeSet(commonACPOptionsOnce...),
-			SessionOptions:  makeSet(commonACPOptionsSession...),
-			RejectOptions:   makeSet(commonACPOptionsReject...),
+			AgentType:               "agy",
+			SafeModes:               makeSet("default", "plan", "ask", "edit", "code", "normal", "safe", "review", "chat"),
+			PrivilegedModes:         makeSet(commonPrivilegedModes...),
+			QuestionKinds:           makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input", "elicitation", "question", "ask"),
+			QuestionTitles:          makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input", "elicitation"),
+			OnceOptions:             makeSet(commonACPOptionsOnce...),
+			SessionOptions:          makeSet(commonACPOptionsSession...),
+			RejectOptions:           makeSet(commonACPOptionsReject...),
+			WritesMidTurnTranscript: true,
+			HasBackgroundRunState:   true,
+			HasNativeSegmentID:      false,
+			ParserVersion:           0,
 		},
 		"codex": {
-			AgentType:       "codex",
-			SafeModes:       makeSet("default", "plan", "ask", "edit", "code", "normal", "safe", "suggest", "read-only", "workspace-write"),
-			PrivilegedModes: makeSet(commonPrivilegedModes...),
-			QuestionKinds:   makeSet("requestUserInput", "item/tool/requestUserInput", "ask_user_question", "ask_question", "question", "ask"),
-			QuestionTitles:  makeSet("requestUserInput", "item/tool/requestUserInput", "ask_user_question", "ask_question"),
-			OnceOptions:     makeSet("accept", "turn", "allow_once", "allow", "approve"),
-			SessionOptions:  makeSet("acceptForSession", "acceptWithExecpolicyAmendment", "session", "allow_always", "allow_session"),
-			RejectOptions:   makeSet("decline", "cancel", "reject_once", "reject_always", "reject", "deny"),
+			AgentType:               "codex",
+			SafeModes:               makeSet("default", "plan", "ask", "edit", "code", "normal", "safe", "suggest", "read-only", "workspace-write"),
+			PrivilegedModes:         makeSet(commonPrivilegedModes...),
+			QuestionKinds:           makeSet("requestUserInput", "item/tool/requestUserInput", "ask_user_question", "ask_question", "question", "ask"),
+			QuestionTitles:          makeSet("requestUserInput", "item/tool/requestUserInput", "ask_user_question", "ask_question"),
+			OnceOptions:             makeSet("accept", "turn", "allow_once", "allow", "approve"),
+			SessionOptions:          makeSet("acceptForSession", "acceptWithExecpolicyAmendment", "session", "allow_always", "allow_session"),
+			RejectOptions:           makeSet("decline", "cancel", "reject_once", "reject_always", "reject", "deny"),
+			WritesMidTurnTranscript: true,
+			HasBackgroundRunState:   false,
+			HasNativeSegmentID:      true,
+			ParserVersion:           0,
 		},
 		"omp": {
-			AgentType:       "omp",
-			SafeModes:       makeSet("default", "plan", "ask", "edit", "code", "normal", "safe", "review"),
-			PrivilegedModes: makeSet(commonPrivilegedModes...),
-			QuestionKinds:   makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input", "question", "ask"),
-			QuestionTitles:  makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input"),
-			OnceOptions:     makeSet(commonACPOptionsOnce...),
-			SessionOptions:  makeSet(commonACPOptionsSession...),
-			RejectOptions:   makeSet(commonACPOptionsReject...),
+			AgentType:               "omp",
+			SafeModes:               makeSet("default", "plan", "ask", "edit", "code", "normal", "safe", "review"),
+			PrivilegedModes:         makeSet(commonPrivilegedModes...),
+			QuestionKinds:           makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input", "question", "ask"),
+			QuestionTitles:          makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input"),
+			OnceOptions:             makeSet(commonACPOptionsOnce...),
+			SessionOptions:          makeSet(commonACPOptionsSession...),
+			RejectOptions:           makeSet(commonACPOptionsReject...),
+			WritesMidTurnTranscript: false,
+			HasBackgroundRunState:   false,
+			HasNativeSegmentID:      false,
+			ParserVersion:           0,
 		},
 		"kimi-code": {
-			AgentType:       "kimi-code",
-			SafeModes:       makeSet("default", "plan", "ask", "edit", "code", "normal", "safe", "chat"),
-			PrivilegedModes: makeSet(commonPrivilegedModes...),
-			QuestionKinds:   makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input", "question", "ask"),
-			QuestionTitles:  makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input"),
-			OnceOptions:     makeSet(commonACPOptionsOnce...),
-			SessionOptions:  makeSet(commonACPOptionsSession...),
-			RejectOptions:   makeSet(commonACPOptionsReject...),
+			AgentType:               "kimi-code",
+			SafeModes:               makeSet("default", "plan", "ask", "edit", "code", "normal", "safe", "chat"),
+			PrivilegedModes:         makeSet(commonPrivilegedModes...),
+			QuestionKinds:           makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input", "question", "ask"),
+			QuestionTitles:          makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input"),
+			OnceOptions:             makeSet(commonACPOptionsOnce...),
+			SessionOptions:          makeSet(commonACPOptionsSession...),
+			RejectOptions:           makeSet(commonACPOptionsReject...),
+			WritesMidTurnTranscript: true,
+			HasBackgroundRunState:   false,
+			HasNativeSegmentID:      false,
+			ParserVersion:           0,
 		},
 	}
 )
@@ -129,6 +150,36 @@ func NormalizeAgentType(agentType string) string {
 func Lookup(agentType string) (Descriptor, bool) {
 	desc, ok := descriptors[NormalizeAgentType(agentType)]
 	return desc, ok
+}
+
+// WritesMidTurnTranscript reports whether agentType flushes intermediate assistant
+// transcript entries to disk before the active turn finishes.
+func WritesMidTurnTranscript(agentType string) bool {
+	desc, ok := Lookup(agentType)
+	return ok && desc.WritesMidTurnTranscript
+}
+
+// HasBackgroundRunState reports whether agentType exposes out-of-band background
+// run-state metadata on disk (e.g. agy conversation summaries).
+func HasBackgroundRunState(agentType string) bool {
+	desc, ok := Lookup(agentType)
+	return ok && desc.HasBackgroundRunState
+}
+
+// HasNativeSegmentID reports whether agentType's streaming protocol emits stable
+// native segment/item identifiers per assistant text block.
+func HasNativeSegmentID(agentType string) bool {
+	desc, ok := Lookup(agentType)
+	return ok && desc.HasNativeSegmentID
+}
+
+// ParserVersion returns the transcript parser schema version for agentType (0 if unknown).
+func ParserVersion(agentType string) int {
+	desc, ok := Lookup(agentType)
+	if !ok {
+		return 0
+	}
+	return desc.ParserVersion
 }
 
 // IsPrivilegedAgentMode reports whether mode requires allow_full_access=true for agentType.

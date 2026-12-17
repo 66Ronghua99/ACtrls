@@ -125,7 +125,7 @@ func (d *stubRewindDriver) SendPrompt(_ context.Context, sessionID string, input
 		fn(sessionID, input)
 	}
 	if cb.OnTurnFinished != nil {
-		cb.OnTurnFinished(runtime.SessionKey{AgentType: d.agentType, SessionID: sessionID}, "turn-done", nil)
+		cb.OnTurnFinished(runtime.SessionKey{AgentType: d.agentType, SessionID: sessionID}, runtime.TurnOutcomeFromError("turn-done", nil))
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -408,7 +409,7 @@ func TestACPDriverDynamicConfigApprovalsAndFullAccess(t *testing.T) {
 	doneCh := make(chan error, 4)
 
 	drv.SetCallbacks(DriverCallbacks{
-		OnContentDelta: func(_ SessionKey, _ string, delta string) {
+		OnContentDelta: func(_ SessionKey, _, _ string, delta string) {
 			mu.Lock()
 			deltas = append(deltas, delta)
 			mu.Unlock()
@@ -421,8 +422,12 @@ func TestACPDriverDynamicConfigApprovalsAndFullAccess(t *testing.T) {
 		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
 			reqCh <- item
 		},
-		OnTurnFinished: func(_ SessionKey, _ string, err error) {
-			doneCh <- err
+		OnTurnFinished: func(_ SessionKey, outcome protocol.TurnOutcome) {
+			if outcome.Error != "" {
+				doneCh <- errors.New(outcome.Error)
+			} else {
+				doneCh <- nil
+			}
 		},
 	})
 
@@ -526,9 +531,9 @@ func TestACPDriverCancelTurnWithoutActiveConnNotifiesTurnFinished(t *testing.T) 
 
 	doneCh := make(chan SessionKey, 1)
 	drv.SetCallbacks(DriverCallbacks{
-		OnTurnFinished: func(key SessionKey, _ string, err error) {
-			if err != nil {
-				t.Errorf("unexpected error in OnTurnFinished: %v", err)
+		OnTurnFinished: func(key SessionKey, outcome protocol.TurnOutcome) {
+			if outcome.Error != "" {
+				t.Errorf("unexpected error in OnTurnFinished: %s", outcome.Error)
 			}
 			doneCh <- key
 		},
@@ -947,7 +952,7 @@ func TestACPDriverSuppressesTrailingUpdatesWhenInactiveOrCancelled(t *testing.T)
 	var activities []protocol.LiveActivity
 	var commands []protocol.SlashCommand
 	drv.SetCallbacks(DriverCallbacks{
-		OnContentDelta: func(_ SessionKey, _ string, delta string) {
+		OnContentDelta: func(_ SessionKey, _, _ string, delta string) {
 			mu.Lock()
 			deltas = append(deltas, delta)
 			mu.Unlock()
@@ -1927,7 +1932,7 @@ func TestACPDriverElicitationEndToEndWithFakeServer(t *testing.T) {
 	doneCh := make(chan error, 4)
 
 	drv.SetCallbacks(DriverCallbacks{
-		OnContentDelta: func(_ SessionKey, _ string, delta string) {
+		OnContentDelta: func(_ SessionKey, _, _ string, delta string) {
 			mu.Lock()
 			deltas = append(deltas, delta)
 			mu.Unlock()
@@ -1935,8 +1940,12 @@ func TestACPDriverElicitationEndToEndWithFakeServer(t *testing.T) {
 		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
 			reqCh <- item
 		},
-		OnTurnFinished: func(_ SessionKey, _ string, err error) {
-			doneCh <- err
+		OnTurnFinished: func(_ SessionKey, outcome protocol.TurnOutcome) {
+			if outcome.Error != "" {
+				doneCh <- errors.New(outcome.Error)
+			} else {
+				doneCh <- nil
+			}
 		},
 	})
 

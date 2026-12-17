@@ -1390,7 +1390,10 @@ func (d *CodexDriver) clearTurnStartingOnError(threadID string) {
 	d.mu.Unlock()
 	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
 	if finishPending && cb.OnTurnFinished != nil {
-		cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, "", nil)
+		cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, protocol.TurnOutcome{
+			State:      "cancelled",
+			StopReason: "cancelled",
+		})
 	}
 }
 
@@ -1440,7 +1443,11 @@ func (d *CodexDriver) sendTurnInterrupt(conn *jsonrpcConn, threadID, turnID stri
 		d.mu.Unlock()
 		syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
 		if stillCancelled && cb.OnTurnFinished != nil {
-			cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, turnID, nil)
+			cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, protocol.TurnOutcome{
+				TurnID:     turnID,
+				State:      "cancelled",
+				StopReason: "cancelled",
+			})
 		}
 	}
 }
@@ -1670,7 +1677,10 @@ func (d *CodexDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
 	if conn == nil || (turnID == "" && !pendingStartCancel) {
 		if cb.OnTurnFinished != nil {
-			cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: sessionID}, "", nil)
+			cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: sessionID}, protocol.TurnOutcome{
+				State:      "cancelled",
+				StopReason: "cancelled",
+			})
 		}
 		return nil
 	}
@@ -2097,7 +2107,7 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				return
 			}
 			if cb.OnContentDelta != nil {
-				cb.OnContentDelta(SessionKey{AgentType: "codex", SessionID: p.ThreadID}, p.TurnID, p.Delta)
+				cb.OnContentDelta(SessionKey{AgentType: "codex", SessionID: p.ThreadID}, p.TurnID, "", p.Delta)
 			}
 		}
 
@@ -2263,7 +2273,15 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				turnErr = fmt.Errorf("%s", protocol.SanitizeErrorSummary(msg))
 			}
 			if cb.OnTurnFinished != nil {
-				cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: p.ThreadID}, p.Turn.ID, turnErr)
+				outcome := TurnOutcomeFromError(p.Turn.ID, turnErr)
+				if wasCancelled {
+					outcome = protocol.TurnOutcome{
+						TurnID:     p.Turn.ID,
+						State:      "cancelled",
+						StopReason: "cancelled",
+					}
+				}
+				cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: p.ThreadID}, outcome)
 			}
 		}
 	}
