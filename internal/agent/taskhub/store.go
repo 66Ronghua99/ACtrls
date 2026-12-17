@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -234,6 +235,78 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migrate tasks.db index: %w", err)
 		}
 	}
+	if err := s.migratePermissionGrants(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// migratePermissionGrants idempotently rewrites persisted legacy permission_grant_json rows:
+// - converts "cli_permission": "readonly-auto" -> "workspace-write"
+// - strips legacy "network" keys
+func (s *Store) migratePermissionGrants() error {
+	rows, err := s.db.Query(`SELECT id, permission_grant_json FROM tasks WHERE permission_grant_json != ''`)
+	if err != nil {
+		return fmt.Errorf("query tasks permission_grant_json: %w", err)
+	}
+	type grantUpdate struct {
+		id      string
+		newJSON string
+	}
+	var updates []grantUpdate
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan tasks permission_grant_json: %w", err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(raw), &obj); err != nil || obj == nil {
+			continue
+		}
+		changed := false
+		if v, ok := obj["cli_permission"].(string); ok && strings.TrimSpace(v) == "readonly-auto" {
+			obj["cli_permission"] = CLIPermWorkspaceWrite
+			changed = true
+		}
+		if _, hasNet := obj["network"]; hasNet {
+			delete(obj, "network")
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+		b, err := json.Marshal(obj)
+		if err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("marshal migrated permission_grant_json for %s: %w", id, err)
+		}
+		updates = append(updates, grantUpdate{id: id, newJSON: string(b)})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin permission_grant migration tx: %w", err)
+	}
+	for _, u := range updates {
+		if _, err := tx.Exec(`UPDATE tasks SET permission_grant_json = ? WHERE id = ?`, u.newJSON, u.id); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("update migrated permission_grant_json for %s: %w", u.id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit permission_grant migration tx: %w", err)
+	}
+	log.Printf("taskhub: migrated %d legacy permission_grant rows in tasks.db", len(updates))
 	return nil
 }
 
@@ -822,6 +895,26 @@ func (s *Store) CountQueuedForType(ctx context.Context, projectRoot, taskType st
 		SELECT COUNT(*) FROM tasks
 		WHERE archived = 0 AND project_root = ? AND type = ? AND status IN (?, ?)`,
 		projectRoot, taskType, TaskStatusReady, TaskStatusPendingApproval,
+	).Scan(&count)
+	return count, err
+}
+
+func (s *Store) CountQueuedAndStagedForType(ctx context.Context, projectRoot, taskType string) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM tasks
+		WHERE archived = 0 AND project_root = ? AND type = ? AND status IN (?, ?, ?)`,
+		projectRoot, taskType, TaskStatusReady, TaskStatusPendingApproval, TaskStatusStaged,
+	).Scan(&count)
+	return count, err
+}
+
+func (s *Store) CountStagedChildrenByParent(ctx context.Context, parentID string) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM tasks
+		WHERE archived = 0 AND parent_id = ? AND status = ?`,
+		parentID, TaskStatusStaged,
 	).Scan(&count)
 	return count, err
 }

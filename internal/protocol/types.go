@@ -286,6 +286,7 @@ type InteractionOption struct {
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
 	Style       string `json:"style,omitempty"` // "primary" | "secondary" | "danger"
+	Scope       string `json:"scope,omitempty"` // "once" | "session" | "reject"
 }
 
 type InteractionQuestion struct {

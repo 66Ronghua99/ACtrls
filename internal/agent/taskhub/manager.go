@@ -225,6 +225,11 @@ func NewManager(
 		}); ok {
 			il.AddInteractionRequestedListener(m.onRuntimeInteractionRequested)
 		}
+		if pl, ok := rt.(interface {
+			AddPermissionDecisionListener(fn func(key runtime.SessionKey, dec runtime.PermissionDecision))
+		}); ok {
+			pl.AddPermissionDecisionListener(m.onRuntimePermissionDecision)
+		}
 	}
 	return m
 }
@@ -855,7 +860,6 @@ func (m *Manager) buildBotSummary(ctx context.Context, b BotSpec, groupID, valEr
 		Permissions: protocol.BotPermissionsSummary{
 			CLIPermission:      b.Permissions.CLIPermission,
 			EmitTasks:          b.Permissions.Actions.EmitTasks,
-			Network:            b.Permissions.Actions.Network,
 			NotifyOwner:        b.Permissions.Actions.NotifyOwner,
 			ApprovalOnStart:    b.Permissions.Approval.OnStart,
 			ApprovalOnComplete: b.Permissions.Approval.OnComplete,
@@ -868,8 +872,29 @@ func (m *Manager) buildBotSummary(ctx context.Context, b BotSpec, groupID, valEr
 		RetryStrategy:   b.Budget.EffectiveRetryStrategy(),
 		MaxHops:         b.Budget.MaxHops,
 		ActiveRuns:      activeRuns,
+		SoulPreview:     truncateRunes(b.SoulMD, maxSoulPreviewRunes),
 		ValidationError: valErr,
 	}
+}
+
+const (
+	maxSoulPreviewRunes = 1500
+	maxStageEmitPerRun  = 32
+)
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }
 
 func (m *Manager) ListBots(ctx context.Context, extraProjectRoot string) (*protocol.ListBotsResponse, error) {
@@ -1618,7 +1643,7 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusRunning)
 			replyText := fmt.Sprintf("Owner replied to your ask (%s): decision=%s\n%s\nPlease continue and finalize with `%s task complete --summary \"...\"`.",
 				ask.Prompt, req.Decision, req.Note, m.runCLIPrefix(tokenFile))
-			_ = m.rt.SendPrompt(ctx, cli, sessID, workDir, runtime.PromptInput{Text: replyText}, runtime.ConfigPatch{})
+			_ = m.rt.SendPrompt(ctx, cli, sessID, workDir, runtime.PromptInput{Text: replyText}, runtime.ConfigPatch{UseBotBroker: true})
 		} else {
 			_ = m.store.CancelStagedChildren(ctx, task.ID)
 			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
@@ -2333,7 +2358,9 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 }
 
 func buildRuntimeConfigPatch(eff EffectivePolicy) runtime.ConfigPatch {
-	patch := runtime.ConfigPatch{}
+	patch := runtime.ConfigPatch{
+		UseBotBroker: true,
+	}
 	switch eff.CLIPermission {
 	case CLIPermFullAccess:
 		v := "full-access"
@@ -2345,10 +2372,6 @@ func buildRuntimeConfigPatch(eff EffectivePolicy) runtime.ConfigPatch {
 		patch.PermissionMode = &v
 		patch.AutoApproveTools = true
 		patch.ToolApprovalMode = runtime.ToolApprovalAll
-	case CLIPermReadOnlyAuto:
-		v := "default"
-		patch.PermissionMode = &v
-		patch.ToolApprovalMode = runtime.ToolApprovalReadOnly
 	default:
 		v := "default"
 		patch.PermissionMode = &v
@@ -3091,6 +3114,14 @@ func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protoc
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("max_hops (%d) exceeded", maxHops)}
 	}
 
+	stagedByParent, err := m.store.CountStagedChildrenByParent(ctx, rc.TaskID)
+	if err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: fmt.Sprintf("count staged children: %v", err)}
+	}
+	if stagedByParent >= maxStageEmitPerRun {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("per-run emit fan-out limit (%d) exceeded", maxStageEmitPerRun)}
+	}
+
 	// Confine emitted child tasks strictly to the parent's project scope (prevent cross-project escape).
 	projRoot := rc.ProjectRoot
 	if strings.TrimSpace(req.ProjectRoot) != "" {
@@ -3142,6 +3173,15 @@ func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protoc
 	} else if childBot != nil {
 		if _, err := ResolveEffectivePolicy(m.cfg, *childBot, req.PermissionGrant, req.RuntimeOverride); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
+		}
+		if childBot.Budget.MaxQueued > 0 {
+			queued, qErr := m.store.CountQueuedAndStagedForType(ctx, projRoot, targetType)
+			if qErr != nil {
+				return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: fmt.Sprintf("count queued tasks: %v", qErr)}
+			}
+			if queued >= childBot.Budget.MaxQueued {
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("queue limit (%d) reached for bot %q", childBot.Budget.MaxQueued, childBot.ID)}
+			}
 		}
 		groupID = reg.BotGroup[childBot.ID]
 	}
@@ -3250,6 +3290,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	rc.State = runStateCompleting
 	rc.GateCancel = gateCancel
 	workDir := rc.WorkDir
+	wsMode := rc.WorkspaceMode
 	verifyClean := rc.VerifyCleanTree
 	baseHEAD := rc.BaselineGitHEAD
 	baseStatus := rc.BaselineGitStatus
@@ -3297,6 +3338,12 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 				OutputTail: "read-only workspace was modified during run: " + diffSummary,
 			})
 		}
+	} else if wsMode == WorkspaceReadOnly || wsMode == WorkspaceInheritWorktree {
+		gateResults = append(gateResults, GateResult{
+			Name:    "readonly-clean-tree",
+			Passed:  true,
+			Skipped: true,
+		})
 	}
 	if allPassed {
 		cmdResults, cmdPassed := RunCommandGates(gateCtx, workDir, gates)
@@ -3305,22 +3352,31 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	}
 	if !m.isShuttingDown() {
 		for _, gr := range gateResults {
-			state := "passed"
-			if !gr.Passed {
-				state = "failed"
+			var summary string
+			detail := map[string]any{
+				"passed":      gr.Passed,
+				"cmd":         gr.Cmd,
+				"exit_code":   gr.ExitCode,
+				"duration_ms": gr.DurationMs,
+				"timed_out":   gr.TimedOut,
+				"output_tail": gr.OutputTail,
+			}
+			if gr.Skipped {
+				summary = fmt.Sprintf("Gate %q skipped (non-git)", gr.Name)
+				detail["skipped"] = true
+			} else {
+				state := "passed"
+				if !gr.Passed {
+					state = "failed"
+				}
+				summary = fmt.Sprintf("Gate %q %s (exit=%d, %dms)", gr.Name, state, gr.ExitCode, gr.DurationMs)
 			}
 			ev, _ := m.store.AppendEvent(m.baseCtx, TaskEvent{
 				TaskID:  task.ID,
 				RunID:   rc.RunID,
 				Kind:    "gate",
-				Summary: fmt.Sprintf("Gate %q %s (exit=%d, %dms)", gr.Name, state, gr.ExitCode, gr.DurationMs),
-				Detail: map[string]any{
-					"cmd":         gr.Cmd,
-					"exit_code":   gr.ExitCode,
-					"duration_ms": gr.DurationMs,
-					"timed_out":   gr.TimedOut,
-					"output_tail": gr.OutputTail,
-				},
+				Summary: summary,
+				Detail:  detail,
 			})
 			if ev != nil {
 				m.emitEvent(protocol.EventTaskEventAppended, ev)
@@ -4129,6 +4185,50 @@ func (m *Manager) onRuntimeInteractionRequested(key runtime.SessionKey, item pro
 	}
 }
 
+func (m *Manager) onRuntimePermissionDecision(key runtime.SessionKey, dec runtime.PermissionDecision) {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
+	rc := m.runsBySession[key]
+	if rc == nil || rc.State != runStateActive {
+		m.mu.Unlock()
+		return
+	}
+	taskID := rc.TaskID
+	runID := rc.RunID
+	m.mu.Unlock()
+
+	title := strings.TrimSpace(dec.ToolTitle)
+	if title == "" {
+		title = strings.TrimSpace(dec.ToolKind)
+	}
+	if title == "" {
+		title = "tool permission"
+	}
+	summary := fmt.Sprintf("Permission %s: %s", dec.Verdict, truncateUTF8(title, 120))
+	if dec.Reason != "" {
+		summary += fmt.Sprintf(" (%s)", dec.Reason)
+	}
+	ev, err := m.store.AppendEvent(m.baseCtx, TaskEvent{
+		TaskID:  taskID,
+		RunID:   runID,
+		Kind:    "permission.decision",
+		Summary: summary,
+		Detail: map[string]any{
+			"tool_title": dec.ToolTitle,
+			"tool_kind":  dec.ToolKind,
+			"verdict":    dec.Verdict,
+			"option_id":  dec.OptionID,
+			"reason":     dec.Reason,
+		},
+	})
+	if err == nil && ev != nil {
+		m.emitEvent(protocol.EventTaskEventAppended, ev)
+	}
+}
+
 func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 	m.mu.Lock()
 	if m.shuttingDown {
@@ -4197,7 +4297,7 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 			if m.isReadOnly() || m.isShuttingDown() {
 				return
 			}
-			_ = m.rt.SendPrompt(m.baseCtx, cli, sessID, workDir, runtime.PromptInput{Text: reminder}, runtime.ConfigPatch{})
+			_ = m.rt.SendPrompt(m.baseCtx, cli, sessID, workDir, runtime.PromptInput{Text: reminder}, runtime.ConfigPatch{UseBotBroker: true})
 		}()
 		return
 	}

@@ -151,7 +151,7 @@ func TestTunnelDispatchTaskHubSignedAndReadRPCs(t *testing.T) {
 		t.Fatalf("get_bot_schema failed: %v", rpcErr)
 	}
 	schemaResp, ok := schemaAny.(protocol.BotSchemaResponse)
-	if !ok || len(schemaResp.WorkspaceModes) != 6 || len(schemaResp.CLIPermissions) != 4 {
+	if !ok || len(schemaResp.WorkspaceModes) != 6 || len(schemaResp.CLIPermissions) != 3 {
 		t.Fatalf("unexpected get_bot_schema response: %#v", schemaAny)
 	}
 

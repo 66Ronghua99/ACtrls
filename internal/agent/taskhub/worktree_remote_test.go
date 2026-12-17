@@ -750,7 +750,7 @@ runtime: { cli: "agy", timeout_sec: 120 }
 workspace: { mode: "worktree" }
 permissions:
   cli_permission: "workspace-write"
-  actions: { emit_tasks: false, network: false, notify_owner: false }
+  actions: { emit_tasks: false, notify_owner: false }
 budget: { max_concurrency: 1, max_retries: 3, retry_strategy: "fresh" }
 `), 0o600)
 

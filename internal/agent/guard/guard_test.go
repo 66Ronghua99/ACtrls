@@ -654,8 +654,25 @@ func TestValidateModelPolicy(t *testing.T) {
 	if rpcErr := g.ValidateAgentMode("agy", "plan"); rpcErr != nil {
 		t.Fatalf("expected agent_mode=plan allowed, got %v", rpcErr)
 	}
+	if rpcErr := g.ValidateAgentMode("agy", "unknown_future_mode"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected clidesc fail-closed ERR_PATH_FORBIDDEN for unknown agent_mode when allow_full_access=false, got %v", rpcErr)
+	}
 	if rpcErr := g.ValidateAgentMode("codex", "auto"); rpcErr != nil {
 		t.Fatalf("expected agent_mode=auto allowed when allow_full_access=true, got %v", rpcErr)
+	}
+
+	// Empty enabled_clis must fail closed in ValidateCLIAndPath.
+	emptyGuard, err := New(&config.Config{
+		MachineID:   "m_empty_cli",
+		OwnerPubKey: crypto.EncodePublicKey(ownerPub),
+		Mode:        config.ModeControl,
+		EnabledCLIs: nil,
+	}, "")
+	if err != nil {
+		t.Fatalf("New emptyGuard: %v", err)
+	}
+	if rpcErr := emptyGuard.ValidateCLIAndPath("agy", ""); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected empty enabled_clis to fail closed with ERR_PATH_FORBIDDEN, got %v", rpcErr)
 	}
 }
 

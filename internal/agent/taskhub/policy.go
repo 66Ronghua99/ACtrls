@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
-	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -17,7 +17,6 @@ type EffectivePolicy struct {
 	CLIPermission      string
 	WorkspaceMode      string
 	EmitTasks          bool
-	Network            bool
 	NotifyOwner        bool
 	ApprovalOnStart    bool
 	ApprovalOnComplete bool
@@ -47,12 +46,10 @@ func cliPermRank(perm string) (int, bool) {
 	switch perm {
 	case CLIPermDefault:
 		return 0, true
-	case CLIPermReadOnlyAuto:
-		return 1, true
 	case CLIPermWorkspaceWrite:
-		return 2, true
+		return 1, true
 	case CLIPermFullAccess:
-		return 3, true
+		return 2, true
 	default:
 		return -1, false
 	}
@@ -80,7 +77,7 @@ func ResolveEffectivePolicy(
 	if cli == "" {
 		return EffectivePolicy{}, fmt.Errorf("bot %q has empty runtime.cli", bot.ID)
 	}
-	if cfg != nil && len(cfg.EnabledCLIs) > 0 {
+	if cfg != nil {
 		enabled := false
 		for _, c := range cfg.EnabledCLIs {
 			if strings.TrimSpace(c) == cli {
@@ -101,7 +98,6 @@ func ResolveEffectivePolicy(
 		CLIPermission:      strings.TrimSpace(bot.Permissions.CLIPermission),
 		WorkspaceMode:      strings.TrimSpace(bot.Workspace.Mode),
 		EmitTasks:          bot.Permissions.Actions.EmitTasks,
-		Network:            bot.Permissions.Actions.Network,
 		NotifyOwner:        bot.Permissions.Actions.NotifyOwner,
 		ApprovalOnStart:    bot.Permissions.Approval.OnStart,
 		ApprovalOnComplete: bot.Permissions.Approval.OnComplete,
@@ -153,12 +149,6 @@ func ResolveEffectivePolicy(
 			}
 			eff.EmitTasks = *grant.EmitTasks
 		}
-		if grant.Network != nil {
-			if *grant.Network && !eff.Network {
-				return EffectivePolicy{}, fmt.Errorf("task grant cannot enable network when bot disallows it")
-			}
-			eff.Network = *grant.Network
-		}
 		if grant.ApprovalOnStart != nil {
 			if !*grant.ApprovalOnStart && eff.ApprovalOnStart {
 				return EffectivePolicy{}, fmt.Errorf("task grant cannot disable bot approval.on_start")
@@ -173,10 +163,14 @@ func ResolveEffectivePolicy(
 		}
 	}
 
-	// Readonly / none / inherit_worktree workspaces never allow elevated write CLI permissions.
-	// Only "default" and "readonly-auto" are permitted; write permissions fail-safe down to "default".
-	if (eff.WorkspaceMode == WorkspaceNone || eff.WorkspaceMode == WorkspaceReadOnly || eff.WorkspaceMode == WorkspaceInheritWorktree) &&
-		eff.CLIPermission != CLIPermDefault && eff.CLIPermission != CLIPermReadOnlyAuto {
+	// WorkspaceNone has no repository workspace and only permits "default".
+	// WorkspaceReadOnly and WorkspaceInheritWorktree permit "default" and "workspace-write"
+	// (backed by post-run readonly-clean-tree verification), never "full-access".
+	if eff.WorkspaceMode == WorkspaceNone && eff.CLIPermission != CLIPermDefault {
+		eff.CLIPermission = CLIPermDefault
+	}
+	if (eff.WorkspaceMode == WorkspaceReadOnly || eff.WorkspaceMode == WorkspaceInheritWorktree) &&
+		eff.CLIPermission == CLIPermFullAccess {
 		eff.CLIPermission = CLIPermDefault
 	}
 
@@ -197,7 +191,7 @@ func ResolveEffectivePolicy(
 		if eff.CLIPermission == "full-access" && !pol.AllowFullAccess {
 			return EffectivePolicy{}, fmt.Errorf("cli_permission=full-access forbidden by machine cli_policies[%q]", cli)
 		}
-		if eff.AgentMode != "" && guard.IsFullAccessAgentMode(eff.AgentMode) && !pol.AllowFullAccess {
+		if eff.AgentMode != "" && clidesc.IsPrivilegedAgentMode(cli, eff.AgentMode) && !pol.AllowFullAccess {
 			return EffectivePolicy{}, fmt.Errorf("agent_mode %q forbidden when allow_full_access=false", eff.AgentMode)
 		}
 		if eff.Model != "" && len(pol.AllowedModels) > 0 {

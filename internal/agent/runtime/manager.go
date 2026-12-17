@@ -13,8 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
-	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/agent/store"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -155,10 +155,11 @@ type Manager struct {
 	brokerQueuedByProc map[string][]queuedBrokerEvent
 	botBroker          botBrokerState
 
-	listenersMu           sync.RWMutex
-	activityListeners     []func(key SessionKey, act protocol.LiveActivity)
-	turnFinishedListeners []func(key SessionKey, err error)
-	interactionListeners  []func(key SessionKey, item protocol.PendingInteraction)
+	listenersMu                 sync.RWMutex
+	activityListeners           []func(key SessionKey, act protocol.LiveActivity)
+	turnFinishedListeners       []func(key SessionKey, err error)
+	interactionListeners        []func(key SessionKey, item protocol.PendingInteraction)
+	permissionDecisionListeners []func(key SessionKey, dec PermissionDecision)
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -212,6 +213,7 @@ func NewManager(
 			OnTurnFinished:         m.handleTurnFinished,
 			OnProcessExited:        m.handleProcessExited,
 			OnAutoApproved:         m.handleAutoApproved,
+			OnPermissionDecision:   m.handlePermissionDecision,
 		})
 		m.drivers[name] = d
 	}
@@ -1667,7 +1669,7 @@ func (m *Manager) validatePatch(agentType string, patch ConfigPatch) *protocol.R
 			if strings.ContainsAny(mode, "\x00\r\n") || len(mode) > 128 {
 				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid agent_mode identifier"}
 			}
-			if guard.IsFullAccessAgentMode(mode) && !policy.AllowFullAccess {
+			if clidesc.IsPrivilegedAgentMode(agentType, mode) && !policy.AllowFullAccess {
 				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "auto-approval agent_mode is disabled by local machine policy"}
 			}
 		}
@@ -1675,7 +1677,7 @@ func (m *Manager) validatePatch(agentType string, patch ConfigPatch) *protocol.R
 	return nil
 }
 
-func filterAllowedModes(modes []protocol.ModeOption, allowFull bool) []protocol.ModeOption {
+func filterAllowedModes(agentType string, modes []protocol.ModeOption, allowFull bool) []protocol.ModeOption {
 	if allowFull || len(modes) == 0 {
 		out := make([]protocol.ModeOption, len(modes))
 		copy(out, modes)
@@ -1683,7 +1685,7 @@ func filterAllowedModes(modes []protocol.ModeOption, allowFull bool) []protocol.
 	}
 	out := make([]protocol.ModeOption, 0, len(modes))
 	for _, m := range modes {
-		if !guard.IsFullAccessAgentMode(m.ID) {
+		if !clidesc.IsPrivilegedAgentMode(agentType, m.ID) {
 			out = append(out, m)
 		}
 	}
@@ -1761,7 +1763,7 @@ func (m *Manager) ListCatalog(ctx context.Context, agentType, projectPath string
 	cat.AllowFullAccess = policy.AllowFullAccess
 	cat.DefaultPermission = defPerm
 	cat.Models = filterAllowedModels(cat.Models, policy.AllowedModels)
-	cat.Modes = filterAllowedModes(cat.Modes, policy.AllowFullAccess)
+	cat.Modes = filterAllowedModes(agentType, cat.Modes, policy.AllowFullAccess)
 	cat.Commands = cloneSlashCommands(cat.Commands)
 
 	m.mu.Lock()
@@ -1857,8 +1859,8 @@ func (m *Manager) normalizeSessionConfig(agentType string, cfg protocol.SessionC
 	cfg.AllowFullAccess = policy.AllowFullAccess
 	cfg.PermissionMode = normalizePermissionMode(cfg.PermissionMode, policy)
 	cfg.AvailableModels = filterAllowedModels(cfg.AvailableModels, policy.AllowedModels)
-	cfg.AvailableAgentModes = filterAllowedModes(cfg.AvailableAgentModes, policy.AllowFullAccess)
-	if !policy.AllowFullAccess && guard.IsFullAccessAgentMode(cfg.CurrentAgentMode) {
+	cfg.AvailableAgentModes = filterAllowedModes(agentType, cfg.AvailableAgentModes, policy.AllowFullAccess)
+	if !policy.AllowFullAccess && clidesc.IsPrivilegedAgentMode(agentType, cfg.CurrentAgentMode) {
 		cfg.CurrentAgentMode = "default"
 	}
 	if cfg.AvailableModels == nil {
@@ -2804,6 +2806,19 @@ func (m *Manager) handleAutoApproved(key SessionKey, title, optionID string) {
 	}
 }
 
+func (m *Manager) handlePermissionDecision(key SessionKey, dec PermissionDecision) {
+	if m.callbacks.Audit != nil {
+		m.callbacks.Audit("runtime_permission_decision", dec.Verdict, fmt.Sprintf("agent=%s session=%s tool=%q kind=%s option=%s reason=%q", key.AgentType, key.SessionID, dec.ToolTitle, dec.ToolKind, dec.OptionID, dec.Reason))
+	}
+	m.listenersMu.RLock()
+	listeners := make([]func(SessionKey, PermissionDecision), len(m.permissionDecisionListeners))
+	copy(listeners, m.permissionDecisionListeners)
+	m.listenersMu.RUnlock()
+	for _, fn := range listeners {
+		fn(key, dec)
+	}
+}
+
 // --- Driver callbacks ---
 
 func (m *Manager) handleConfigChanged(key SessionKey, cfg protocol.SessionConfigState) {
@@ -2924,6 +2939,17 @@ func (m *Manager) AddInteractionRequestedListener(fn func(key SessionKey, item p
 	}
 	m.listenersMu.Lock()
 	m.interactionListeners = append(m.interactionListeners, fn)
+	m.listenersMu.Unlock()
+}
+
+// AddPermissionDecisionListener registers a callback invoked whenever a driver makes a permission decision
+// (auto_approved, escalated, or cancelled).
+func (m *Manager) AddPermissionDecisionListener(fn func(key SessionKey, dec PermissionDecision)) {
+	if fn == nil {
+		return
+	}
+	m.listenersMu.Lock()
+	m.permissionDecisionListeners = append(m.permissionDecisionListeners, fn)
 	m.listenersMu.Unlock()
 }
 

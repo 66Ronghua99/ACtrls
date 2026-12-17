@@ -122,7 +122,6 @@ permissions:
   cli_permission: workspace-write
   actions:
     emit_tasks: true
-    network: false
     notify_owner: true
   approval:
     on_start: false
@@ -1100,7 +1099,6 @@ permissions:
   cli_permission: workspace-write
   actions:
     emit_tasks: true
-    network: false
     notify_owner: true
   approval:
     on_start: false
@@ -1751,7 +1749,6 @@ permissions:
   cli_permission: workspace-write
   actions:
     emit_tasks: true
-    network: false
     notify_owner: true
   approval:
     on_start: false
@@ -1904,7 +1901,6 @@ permissions:
   cli_permission: workspace-write
   actions:
     emit_tasks: false
-    network: false
     notify_owner: false
   approval:
     on_start: false
@@ -2043,10 +2039,9 @@ runtime:
 workspace:
   mode: readonly
 permissions:
-  cli_permission: readonly-auto
+  cli_permission: workspace-write
   actions:
     emit_tasks: false
-    network: false
     notify_owner: true
   approval:
     on_start: false
@@ -2191,10 +2186,9 @@ runtime:
 workspace:
   mode: readonly
 permissions:
-  cli_permission: readonly-auto
+  cli_permission: workspace-write
   actions:
     emit_tasks: false
-    network: false
     notify_owner: true
   approval:
     on_start: false
@@ -2365,10 +2359,9 @@ runtime:
 workspace:
   mode: none
 permissions:
-  cli_permission: readonly-auto
+  cli_permission: workspace-write
   actions:
     emit_tasks: false
-    network: false
     notify_owner: true
   approval:
     on_start: false
@@ -2498,4 +2491,138 @@ budget:
 		})
 	}
 }
+
+func TestRehydrateSurvivingRunsDedicatedBotBrokerAndHumanFallback(t *testing.T) {
+	ctx := context.Background()
+	repo := setupRehydrateBotRepo(t, "", 2, 0, 120)
+	globalDir := t.TempDir()
+	worktreeDir := filepath.Join(globalDir, "worktrees")
+	tokenDir := filepath.Join(globalDir, "tokens")
+
+	cfg, g := newTestGuard(t, []string{repo})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	rt := newBrokerFakeRuntime()
+	var mu sync.Mutex
+	botBrokerBySID := make(map[string]bool)
+	started := make(chan string, 4)
+	rt.fakeRuntime.onCreate = func(sid, _, _, prompt string, patch runtime.ConfigPatch) {
+		mu.Lock()
+		botBrokerBySID[sid] = patch.UseBotBroker
+		mu.Unlock()
+		started <- extractTokenFromPrompt(t, prompt)
+	}
+
+	opts := ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: worktreeDir,
+		RunSockPath: filepath.Join(globalDir, "run.sock"),
+		TokenDir:    tokenDir,
+	}
+
+	mgr1 := NewManager(cfg, g, st, rt, opts)
+	mgr1.Start(ctx)
+	trustAllBots(t, mgr1, repo)
+
+	// 1. Start a live Bot run -> must pass UseBotBroker: true.
+	t1, err := mgr1.CreateTask(ctx, protocol.CreateTaskRequest{
+		ProjectRoot: repo,
+		Type:        "work.item",
+		Title:       "Dedicated Bot Broker surviving run",
+		Fields:      map[string]any{"slot": "bot-broker-1"},
+	}, "owner")
+	if err != nil {
+		t.Fatalf("CreateTask(t1): %v", err)
+	}
+	var tok1 string
+	select {
+	case tok1 = <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for t1 start")
+	}
+	// Wait for run binding + checkpoint persistence.
+	var run1 *TaskRun
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, _ := st.ListRuns(ctx, t1.ID)
+		if len(runs) > 0 && runs[0].SessionID != "" && runs[0].CheckpointJSON != "" {
+			run1 = &runs[0]
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if run1 == nil {
+		t.Fatalf("t1 run never persisted session/checkpoint")
+	}
+	mu.Lock()
+	usedBotBroker := botBrokerBySID[run1.SessionID]
+	mu.Unlock()
+	if !usedBotBroker {
+		t.Fatalf("expected TaskHub to pass UseBotBroker=true for Bot run %s", run1.SessionID)
+	}
+
+	// 2. Simulate a pre-upgrade Bot run surviving on the human broker (same LiveSessionChecker view).
+	t2, err := mgr1.CreateTask(ctx, protocol.CreateTaskRequest{
+		ProjectRoot: repo,
+		Type:        "work.item",
+		Title:       "Pre-upgrade human broker fallback run",
+		Fields:      map[string]any{"slot": "human-broker-fallback"},
+	}, "owner")
+	if err != nil {
+		t.Fatalf("CreateTask(t2): %v", err)
+	}
+	var tok2 string
+	select {
+	case tok2 = <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for t2 start")
+	}
+	var run2 *TaskRun
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, _ := st.ListRuns(ctx, t2.ID)
+		if len(runs) > 0 && runs[0].SessionID != "" && runs[0].CheckpointJSON != "" {
+			run2 = &runs[0]
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if run2 == nil {
+		t.Fatalf("t2 run never persisted session/checkpoint")
+	}
+	// Simulate that run2 was originally attached from the pre-upgrade human broker.
+	mu.Lock()
+	botBrokerBySID[run2.SessionID] = false
+	mu.Unlock()
+
+	mgr1.DetachShutdown()
+
+	// Restart Manager #2 -> rehydrateSurvivingRuns must preserve BOTH runs!
+	mgr2 := NewManager(cfg, g, st, rt, opts)
+	mgr2.Start(ctx)
+	defer mgr2.Shutdown()
+
+	rc1, ok1 := mgr2.LookupRunToken(tok1)
+	if !ok1 || rc1 == nil {
+		t.Fatalf("expected dedicated Bot Broker run %s to rehydrate cleanly", run1.SessionID)
+	}
+	rc2, ok2 := mgr2.LookupRunToken(tok2)
+	if !ok2 || rc2 == nil {
+		t.Fatalf("expected pre-upgrade human broker run %s to rehydrate cleanly", run2.SessionID)
+	}
+	if rt.wasClosed(run1.AgentType, run1.SessionID) || rt.wasClosed(run2.AgentType, run2.SessionID) {
+		t.Fatalf("expected neither surviving run to be closed during rehydration")
+	}
+	if _, _, err := mgr2.CompleteRun(ctx, rc1, "bot broker done", nil); err != nil {
+		t.Fatalf("CompleteRun(rc1): %v", err)
+	}
+	if _, _, err := mgr2.CompleteRun(ctx, rc2, "human fallback done", nil); err != nil {
+		t.Fatalf("CompleteRun(rc2): %v", err)
+	}
+}
+
 

@@ -164,7 +164,7 @@ func TestUDSBotSchemaAndTaskGroupDraftFlow(t *testing.T) {
 	if err := json.Unmarshal(recSchema.Body.Bytes(), &schema); err != nil {
 		t.Fatal(err)
 	}
-	if len(schema.WorkspaceModes) != 6 || len(schema.CLIPermissions) != 4 || len(schema.StarterPacks) != 5 {
+	if len(schema.WorkspaceModes) != 6 || len(schema.CLIPermissions) != 3 || len(schema.StarterPacks) != 5 {
 		t.Fatalf("unexpected bot schema: %+v", schema)
 	}
 

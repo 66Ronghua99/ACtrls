@@ -2500,55 +2500,49 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 
 	// Detect if this is an interactive user question (never auto-answered even in full-access).
 	isQuestion := clidesc.IsInteractiveQuestion(d.opts.AgentType, req.ToolCall.Title, req.ToolCall.Kind, req.ToolCall.RawInput)
+	sessionKey := SessionKey{AgentType: d.opts.AgentType, SessionID: req.SessionID}
+	toolTitle := strings.TrimSpace(req.ToolCall.Title)
+	toolKind := strings.TrimSpace(req.ToolCall.Kind)
+	emitDecision := func(cb DriverCallbacks, verdict, optionID, reason string) {
+		if cb.OnPermissionDecision != nil {
+			cb.OnPermissionDecision(sessionKey, PermissionDecision{
+				ToolTitle: toolTitle,
+				ToolKind:  toolKind,
+				Verdict:   verdict,
+				OptionID:  optionID,
+				Reason:    reason,
+			})
+		}
+	}
 
 	d.mu.Lock()
 	meta := d.sessions[req.SessionID]
+	cb := d.cb
 	if meta != nil && meta.cancelledTurnID != "" && meta.cancelledTurnID == meta.turnID {
 		d.mu.Unlock()
+		emitDecision(cb, "cancelled", "", "turn_cancelled")
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
-	autoApproveAll := !isQuestion && meta != nil && (meta.autoApproveTools || meta.toolApprovalMode == ToolApprovalAll || (meta.permissionMode == "full-access" && meta.allowFull))
-	autoApproveReadOnly := !isQuestion && !autoApproveAll && meta != nil && meta.toolApprovalMode == ToolApprovalReadOnly
-	cb := d.cb
+	isFullAccess := meta != nil && meta.permissionMode == "full-access" && meta.allowFull
+	autoApproveAll := !isQuestion && meta != nil && (meta.autoApproveTools || meta.toolApprovalMode == ToolApprovalAll || isFullAccess)
 	d.mu.Unlock()
 
 	if autoApproveAll {
 		if optID := pickAutoApproveOption(d.opts.AgentType, req.Options); optID != "" {
 			if cb.OnAutoApproved != nil {
-				cb.OnAutoApproved(SessionKey{AgentType: d.opts.AgentType, SessionID: req.SessionID}, strings.TrimSpace(req.ToolCall.Title), optID)
+				cb.OnAutoApproved(sessionKey, toolTitle, optID)
 			}
+			reason := "auto_approve_tools"
+			if isFullAccess {
+				reason = "full_access"
+			}
+			emitDecision(cb, "auto_approved", optID, reason)
 			return map[string]any{
 				"outcome": map[string]any{
 					"outcome":  "selected",
 					"optionId": optID,
 				},
 			}, nil
-		}
-	}
-	if autoApproveReadOnly {
-		allowed, _ := EvaluateACPReadOnlyPermission(req.ToolCall.Title, req.ToolCall.Kind, req.ToolCall.RawInput)
-		if allowed {
-			if optID := pickAutoApproveOption(d.opts.AgentType, req.Options); optID != "" {
-				if cb.OnAutoApproved != nil {
-					cb.OnAutoApproved(SessionKey{AgentType: d.opts.AgentType, SessionID: req.SessionID}, strings.TrimSpace(req.ToolCall.Title), optID)
-				}
-				return map[string]any{
-					"outcome": map[string]any{
-						"outcome":  "selected",
-						"optionId": optID,
-					},
-				}, nil
-			}
-		} else {
-			if optID := pickAutoRejectOption(d.opts.AgentType, req.Options); optID != "" {
-				return map[string]any{
-					"outcome": map[string]any{
-						"outcome":  "selected",
-						"optionId": optID,
-					},
-				}, nil
-			}
-			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 		}
 	}
 
@@ -2558,6 +2552,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 	d.mu.Lock()
 	if cur := d.sessions[req.SessionID]; cur == nil || (cur.cancelledTurnID != "" && cur.cancelledTurnID == cur.turnID) || (!cur.activeTurn && cur.turnID != "") {
 		d.mu.Unlock()
+		emitDecision(cb, "cancelled", "", "session_inactive")
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
 	d.pending[interactionID] = &acpPendingReq{
@@ -2573,15 +2568,16 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 		d.mu.Unlock()
 	}()
 
-	title := strings.TrimSpace(req.ToolCall.Title)
+	title := toolTitle
 	if title == "" {
 		title = "Tool approval required"
 	}
 	summary := summarizeACPRawInput(req.ToolCall.RawInput)
 	opts := make([]protocol.InteractionOption, 0, len(req.Options))
 	for _, o := range req.Options {
+		scope := clidesc.ClassifyOptionScope(d.opts.AgentType, o.OptionID, o.Kind)
 		style := "secondary"
-		switch clidesc.ClassifyOptionScope(d.opts.AgentType, o.OptionID, o.Kind) {
+		switch scope {
 		case clidesc.OptionScopeOnce, clidesc.OptionScopeSession:
 			style = "primary"
 		case clidesc.OptionScopeReject:
@@ -2595,6 +2591,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 			ID:    o.OptionID,
 			Label: label,
 			Style: style,
+			Scope: scope,
 		})
 	}
 
@@ -2626,8 +2623,16 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 		}
 	}
 
+	escalateReason := "user_approval_required"
+	if isQuestion {
+		escalateReason = "interactive_question"
+	} else if autoApproveAll {
+		escalateReason = "no_auto_approve_option"
+	}
+	emitDecision(cb, "escalated", "", escalateReason)
+
 	if cb.OnInteractionRequested != nil {
-		cb.OnInteractionRequested(SessionKey{AgentType: d.opts.AgentType, SessionID: req.SessionID}, pendingItem)
+		cb.OnInteractionRequested(sessionKey, pendingItem)
 	}
 
 	validOpts := make(map[string]bool, len(req.Options))
@@ -2638,6 +2643,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 	select {
 	case resp, ok := <-ch:
 		if !ok {
+			emitDecision(cb, "cancelled", "", "interaction_cancelled")
 			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 		}
 		chosen := strings.TrimSpace(resp.Decision)
@@ -2649,6 +2655,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 			}
 		}
 		if chosen == "" || (len(validOpts) > 0 && !validOpts[chosen]) {
+			emitDecision(cb, "cancelled", "", "invalid_option")
 			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 		}
 		return map[string]any{
@@ -2658,6 +2665,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 			},
 		}, nil
 	case <-ctx.Done():
+		emitDecision(cb, "cancelled", "", "context_cancelled")
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
 }
@@ -2676,24 +2684,6 @@ func pickAutoApproveOption(agentType string, opts []struct {
 	}
 	for _, o := range opts {
 		if clidesc.ClassifyOptionScope(agentType, o.OptionID, o.Kind) == clidesc.OptionScopeSession {
-			return o.OptionID
-		}
-	}
-	return ""
-}
-
-func pickAutoRejectOption(agentType string, opts []struct {
-	OptionID string `json:"optionId"`
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-}) string {
-	for _, o := range opts {
-		if o.Kind == "reject_once" {
-			return o.OptionID
-		}
-	}
-	for _, o := range opts {
-		if clidesc.ClassifyOptionScope(agentType, o.OptionID, o.Kind) == clidesc.OptionScopeReject {
 			return o.OptionID
 		}
 	}

@@ -206,7 +206,7 @@ func NewManager(
 		if a == nil {
 			continue
 		}
-		if len(enabled) == 0 || enabled[a.Name()] {
+		if enabled[a.Name()] {
 			amap[a.Name()] = a
 		}
 	}

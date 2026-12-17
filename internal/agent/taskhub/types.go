@@ -58,7 +58,6 @@ const (
 	DependsModeChain = "chain"
 
 	CLIPermDefault        = "default"
-	CLIPermReadOnlyAuto   = "readonly-auto"
 	CLIPermWorkspaceWrite = "workspace-write"
 	CLIPermFullAccess     = "full-access"
 
@@ -107,7 +106,6 @@ type BotWorkspaceSpec struct {
 
 type BotActionsSpec struct {
 	EmitTasks   bool `yaml:"emit_tasks" json:"emit_tasks"`
-	Network     bool `yaml:"network" json:"network"`
 	NotifyOwner bool `yaml:"notify_owner" json:"notify_owner"`
 }
 
