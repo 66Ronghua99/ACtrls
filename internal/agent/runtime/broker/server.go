@@ -63,12 +63,8 @@ func NewServer(opts Options) (*Server, error) {
 	}
 	opts.SocketPath = strings.TrimSpace(opts.SocketPath)
 	opts.LockPath = strings.TrimSpace(opts.LockPath)
-	if !opts.BotMode {
-		if strings.EqualFold(strings.TrimSpace(os.Getenv(envBrokerRole)), "bot") {
-			opts.BotMode = true
-		} else if opts.SocketPath != "" && filepath.Clean(opts.SocketPath) == filepath.Clean(DefaultBotSocketPath(opts.ConfigDir)) {
-			opts.BotMode = true
-		}
+	if !opts.BotMode && strings.EqualFold(strings.TrimSpace(os.Getenv(envBrokerRole)), "bot") {
+		opts.BotMode = true
 	}
 	if opts.SocketPath == "" {
 		if envSock := strings.TrimSpace(os.Getenv(envBrokerSocket)); envSock != "" {
@@ -78,6 +74,9 @@ func NewServer(opts Options) (*Server, error) {
 		} else {
 			opts.SocketPath = DefaultSocketPath(opts.ConfigDir)
 		}
+	}
+	if !opts.BotMode && filepath.Clean(opts.SocketPath) == filepath.Clean(DefaultBotSocketPath(opts.ConfigDir)) {
+		opts.BotMode = true
 	}
 	if opts.LockPath == "" {
 		if envLock := strings.TrimSpace(os.Getenv(envBrokerLock)); envLock != "" {

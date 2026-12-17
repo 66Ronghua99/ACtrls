@@ -141,12 +141,13 @@ type Manager struct {
 	catalogCache map[catalogCacheKey]catalogCacheEntry
 	stopping     bool
 
-	brokerDialMu       sync.Mutex
-	brokerMu           sync.Mutex
-	brokerEnabled      bool
-	brokerOpts         broker.SpawnOptions
-	brokerClient       *broker.Client
-	brokerGen          atomic.Uint64
+	brokerDialMu          sync.Mutex
+	brokerMu              sync.Mutex
+	brokerEnabled         bool
+	brokerOpts            broker.SpawnOptions
+	brokerClient          *broker.Client
+	brokerAttachingClient *broker.Client
+	brokerGen             atomic.Uint64
 	brokerClientGen    uint64
 	brokerConns        map[string]*jsonrpcConn
 	brokerDialHolding  bool
@@ -285,6 +286,7 @@ func (m *Manager) Shutdown(ctx context.Context) {
 	m.brokerClientGen = m.brokerGen.Add(1)
 	client := m.brokerClient
 	m.brokerClient = nil
+	m.brokerAttachingClient = nil
 	m.brokerConns = make(map[string]*jsonrpcConn)
 	m.brokerDialHolding = false
 	m.brokerHoldingProcs = nil
@@ -341,7 +343,7 @@ func (m *Manager) SetBrokerConfig(opts broker.SpawnOptions) {
 			bad.SetBrokerProvider(m.ensureBrokerClient, m.registerBrokerConn, m.unregisterBrokerConn)
 		}
 		if bba, ok := d.(BotBrokerAwareDriver); ok {
-			bba.SetBotBrokerProvider(m.ensureBotBrokerClient)
+			bba.SetBotBrokerProvider(m.ensureBotBrokerClient, m.registerBotBrokerConn, m.unregisterBotBrokerConn)
 		}
 	}
 }
@@ -367,7 +369,7 @@ func (m *Manager) SetBotBrokerConfig(opts broker.SpawnOptions) {
 
 	for _, d := range drivers {
 		if bba, ok := d.(BotBrokerAwareDriver); ok {
-			bba.SetBotBrokerProvider(m.ensureBotBrokerClient)
+			bba.SetBotBrokerProvider(m.ensureBotBrokerClient, m.registerBotBrokerConn, m.unregisterBotBrokerConn)
 		}
 	}
 }
@@ -378,17 +380,19 @@ func (m *Manager) registerBrokerConn(procID string, conn *jsonrpcConn) {
 	}
 	m.brokerMu.Lock()
 	bc := conn.BrokerClient()
-	if bc != nil && (bc == m.botBroker.client || bc == m.botBroker.attachingClient) {
-		if m.botBroker.conns == nil {
-			m.botBroker.conns = make(map[string]*jsonrpcConn)
+	if bc == nil || (bc != m.brokerClient && bc != m.brokerAttachingClient) {
+		m.brokerMu.Unlock()
+		if m.isStopping() {
+			conn.Detach()
+		} else {
+			conn.TriggerRemoteExit(fmt.Errorf("runtime broker disconnected"))
 		}
-		m.botBroker.conns[procID] = conn
-	} else {
-		if m.brokerConns == nil {
-			m.brokerConns = make(map[string]*jsonrpcConn)
-		}
-		m.brokerConns[procID] = conn
+		return
 	}
+	if m.brokerConns == nil {
+		m.brokerConns = make(map[string]*jsonrpcConn)
+	}
+	m.brokerConns[procID] = conn
 	m.brokerMu.Unlock()
 }
 
@@ -397,21 +401,41 @@ func (m *Manager) unregisterBrokerConn(procID string, conn *jsonrpcConn) {
 		return
 	}
 	m.brokerMu.Lock()
-	var bc *broker.Client
-	if conn != nil {
-		bc = conn.BrokerClient()
+	if cur, ok := m.brokerConns[procID]; ok && (conn == nil || cur == conn) {
+		delete(m.brokerConns, procID)
 	}
-	if bc != nil && (bc == m.botBroker.client || bc == m.botBroker.attachingClient) {
-		if cur, ok := m.botBroker.conns[procID]; ok && (conn == nil || cur == conn) {
-			delete(m.botBroker.conns, procID)
+	m.brokerMu.Unlock()
+}
+
+func (m *Manager) registerBotBrokerConn(procID string, conn *jsonrpcConn) {
+	if procID == "" || conn == nil {
+		return
+	}
+	m.brokerMu.Lock()
+	bc := conn.BrokerClient()
+	if bc == nil || (bc != m.botBroker.client && bc != m.botBroker.attachingClient) {
+		m.brokerMu.Unlock()
+		if m.isStopping() {
+			conn.Detach()
+		} else {
+			conn.TriggerRemoteExit(fmt.Errorf("bot runtime broker disconnected"))
 		}
-	} else {
-		if cur, ok := m.brokerConns[procID]; ok && (conn == nil || cur == conn) {
-			delete(m.brokerConns, procID)
-		}
-		if cur, ok := m.botBroker.conns[procID]; ok && conn != nil && cur == conn {
-			delete(m.botBroker.conns, procID)
-		}
+		return
+	}
+	if m.botBroker.conns == nil {
+		m.botBroker.conns = make(map[string]*jsonrpcConn)
+	}
+	m.botBroker.conns[procID] = conn
+	m.brokerMu.Unlock()
+}
+
+func (m *Manager) unregisterBotBrokerConn(procID string, conn *jsonrpcConn) {
+	if procID == "" {
+		return
+	}
+	m.brokerMu.Lock()
+	if cur, ok := m.botBroker.conns[procID]; ok && (conn == nil || cur == conn) {
+		delete(m.botBroker.conns, procID)
 	}
 	m.brokerMu.Unlock()
 }
@@ -561,6 +585,7 @@ func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 			// Invalidate gen so a racing Dial/DialOrSpawn cannot cache this already-dead client.
 			m.brokerClientGen = m.brokerGen.Add(1)
 			m.brokerClient = nil
+			m.brokerAttachingClient = nil
 			m.brokerDialHolding = false
 			m.brokerHoldingProcs = nil
 			m.brokerQueuedByProc = nil
@@ -792,7 +817,7 @@ func (m *Manager) ensureBotBrokerClient(ctx context.Context) (*broker.Client, er
 	}
 	if !m.botBroker.enabled {
 		m.brokerMu.Unlock()
-		return m.ensureBrokerClient(ctx)
+		return nil, fmt.Errorf("bot runtime broker is not configured")
 	}
 	opts := m.botBroker.opts
 	opts.BotMode = true
@@ -809,7 +834,7 @@ func (m *Manager) ensureBotBrokerClient(ctx context.Context) (*broker.Client, er
 	}
 	if !m.botBroker.enabled {
 		m.brokerMu.Unlock()
-		return m.ensureBrokerClient(ctx)
+		return nil, fmt.Errorf("bot runtime broker is not configured")
 	}
 	opts = m.botBroker.opts
 	opts.BotMode = true
@@ -915,6 +940,7 @@ func (m *Manager) attachExistingHuman(ctx context.Context) error {
 		_ = client.Close()
 		return fmt.Errorf("runtime broker disconnected during attach")
 	}
+	m.brokerAttachingClient = client
 	m.brokerMu.Unlock()
 
 	m.mu.Lock()
@@ -1002,6 +1028,7 @@ func (m *Manager) attachExistingHuman(ctx context.Context) error {
 	stopping = m.stopping
 	m.mu.Unlock()
 	m.brokerMu.Lock()
+	m.brokerAttachingClient = nil
 	if aborted || stopping || m.brokerClientGen != gen {
 		if m.brokerClientGen == gen {
 			m.brokerDialHolding = false
@@ -1458,6 +1485,7 @@ func (m *Manager) Detach() {
 	m.brokerClientGen = m.brokerGen.Add(1)
 	client := m.brokerClient
 	m.brokerClient = nil
+	m.brokerAttachingClient = nil
 	m.brokerConns = make(map[string]*jsonrpcConn)
 	m.brokerDialHolding = false
 	m.brokerHoldingProcs = nil

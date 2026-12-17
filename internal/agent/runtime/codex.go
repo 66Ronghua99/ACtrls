@@ -107,10 +107,12 @@ type CodexDriver struct {
 	pending            map[string]*codexPendingReq
 	catalog            *protocol.CLICatalog
 	skillCache         map[string]codexSkillCacheEntry
-	brokerEnsureFn     func(ctx context.Context) (*broker.Client, error)
-	brokerBotEnsureFn  func(ctx context.Context) (*broker.Client, error)
-	brokerRegisterFn   func(procID string, conn *jsonrpcConn)
-	brokerUnregisterFn func(procID string, conn *jsonrpcConn)
+	brokerEnsureFn        func(ctx context.Context) (*broker.Client, error)
+	brokerBotEnsureFn     func(ctx context.Context) (*broker.Client, error)
+	brokerRegisterFn      func(procID string, conn *jsonrpcConn)
+	brokerUnregisterFn    func(procID string, conn *jsonrpcConn)
+	brokerBotRegisterFn   func(procID string, conn *jsonrpcConn)
+	brokerBotUnregisterFn func(procID string, conn *jsonrpcConn)
 	attachedByClient   map[*broker.Client]codexAttachedState
 	detached           bool
 	baseCtx            context.Context
@@ -186,9 +188,15 @@ func (d *CodexDriver) SetBrokerProvider(
 	d.mu.Unlock()
 }
 
-func (d *CodexDriver) SetBotBrokerProvider(ensureBotFn func(ctx context.Context) (*broker.Client, error)) {
+func (d *CodexDriver) SetBotBrokerProvider(
+	ensureBotFn func(ctx context.Context) (*broker.Client, error),
+	registerBotConnFn func(procID string, conn *jsonrpcConn),
+	unregisterBotConnFn func(procID string, conn *jsonrpcConn),
+) {
 	d.mu.Lock()
 	d.brokerBotEnsureFn = ensureBotFn
+	d.brokerBotRegisterFn = registerBotConnFn
+	d.brokerBotUnregisterFn = unregisterBotConnFn
 	d.mu.Unlock()
 }
 
@@ -345,12 +353,23 @@ func (d *CodexDriver) ensureConnFor(ctx context.Context, policy config.CLIPolicy
 			return existing, nil
 		}
 	}
-	ensureFn := d.brokerEnsureFn
-	if useBotBroker && d.brokerBotEnsureFn != nil {
-		ensureFn = d.brokerBotEnsureFn
+	var ensureFn func(ctx context.Context) (*broker.Client, error)
+	var registerFn func(procID string, conn *jsonrpcConn)
+	var unregisterFn func(procID string, conn *jsonrpcConn)
+	if useBotBroker {
+		if d.brokerBotEnsureFn != nil {
+			ensureFn = d.brokerBotEnsureFn
+			registerFn = d.brokerBotRegisterFn
+			unregisterFn = d.brokerBotUnregisterFn
+		} else if d.brokerEnsureFn != nil {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("codex bot runtime broker is not configured")
+		}
+	} else {
+		ensureFn = d.brokerEnsureFn
+		registerFn = d.brokerRegisterFn
+		unregisterFn = d.brokerUnregisterFn
 	}
-	registerFn := d.brokerRegisterFn
-	unregisterFn := d.brokerUnregisterFn
 	d.mu.Unlock()
 
 	handlers := rpcHandlers{
@@ -375,6 +394,7 @@ func (d *CodexDriver) ensureConnFor(ctx context.Context, policy config.CLIPolicy
 			return nil, fmt.Errorf("codex broker ensure proc: %w", err)
 		}
 		conn = newBrokerJSONRPCConn(d.baseCtx, client, snap.ProcID, snap.StderrTail, snap.NextRPCIDFloor, handlers)
+		conn.brokerBot = useBotBroker
 		if registerFn != nil {
 			registerFn(snap.ProcID, conn)
 		}
@@ -420,6 +440,9 @@ func (d *CodexDriver) ensureConnFor(ctx context.Context, policy config.CLIPolicy
 		_ = conn.Notify("initialized", map[string]any{})
 	}
 
+	if conn.isDone() {
+		return nil, fmt.Errorf("codex broker connection closed during attach")
+	}
 	d.mu.Lock()
 	if d.detached || d.baseCtx.Err() != nil {
 		det := d.detached
@@ -447,15 +470,17 @@ func (d *CodexDriver) ensureConnFor(ctx context.Context, policy config.CLIPolicy
 
 func (d *CodexDriver) handleConnExit(exited *jsonrpcConn, err error) {
 	d.mu.Lock()
-	unregisterFn := d.brokerUnregisterFn
-	matchedSlot := false
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
+	matchedHuman := false
+	matchedBot := false
 	if d.conn == exited {
 		d.conn = nil
-		matchedSlot = true
+		matchedHuman = true
 	}
 	if d.botConn == exited {
 		d.botConn = nil
-		matchedSlot = true
+		matchedBot = true
 	}
 	var tids []string
 	exitedSet := make(map[string]struct{})
@@ -463,7 +488,8 @@ func (d *CodexDriver) handleConnExit(exited *jsonrpcConn, err error) {
 		if meta == nil {
 			continue
 		}
-		if meta.conn == exited || (meta.conn == nil && matchedSlot) {
+		slotMatched := (meta.botBroker && matchedBot) || (!meta.botBroker && matchedHuman)
+		if meta.conn == exited || (meta.conn == nil && slotMatched) {
 			tids = append(tids, tid)
 			exitedSet[tid] = struct{}{}
 			delete(d.threads, tid)
@@ -478,9 +504,7 @@ func (d *CodexDriver) handleConnExit(exited *jsonrpcConn, err error) {
 	cb := d.cb
 	d.mu.Unlock()
 
-	if unregisterFn != nil && exited != nil && exited.IsBrokerBacked() {
-		unregisterFn(exited.BrokerProcID(), exited)
-	}
+	unregisterBrokerConn(exited, humanUnreg, botUnreg)
 
 	if cb.OnProcessExited != nil && len(tids) > 0 {
 		cb.OnProcessExited("codex", tids, err)
@@ -491,7 +515,8 @@ func (d *CodexDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duratio
 	var toClose []*jsonrpcConn
 	now := time.Now()
 	d.mu.Lock()
-	unregisterFn := d.brokerUnregisterFn
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	if d.conn != nil && d.countThreadsForConnLocked(d.conn) == 0 && now.Sub(d.lastUsedAt) >= idleTTL {
 		toClose = append(toClose, d.conn)
 		d.conn = nil
@@ -502,9 +527,7 @@ func (d *CodexDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duratio
 	}
 	d.mu.Unlock()
 	for _, conn := range toClose {
-		if unregisterFn != nil && conn.IsBrokerBacked() {
-			unregisterFn(conn.BrokerProcID(), conn)
-		}
+		unregisterBrokerConn(conn, humanUnreg, botUnreg)
 		_ = conn.Close(ctx)
 	}
 }
@@ -1677,7 +1700,8 @@ func (d *CodexDriver) CloseSession(ctx context.Context, sessionID string) error 
 			close(pr.ch)
 		}
 	}
-	unregisterFn := d.brokerUnregisterFn
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	d.mu.Unlock()
 
 	if conn != nil {
@@ -1701,9 +1725,7 @@ func (d *CodexDriver) CloseSession(ctx context.Context, sessionID string) error 
 		}
 		d.mu.Unlock()
 		if shouldClose {
-			if unregisterFn != nil && conn.IsBrokerBacked() {
-				unregisterFn(conn.BrokerProcID(), conn)
-			}
+			unregisterBrokerConn(conn, humanUnreg, botUnreg)
 			_ = conn.Close(ctx)
 		}
 	}
@@ -1742,13 +1764,12 @@ func (d *CodexDriver) Shutdown(ctx context.Context) error {
 	}
 	d.threads = make(map[string]*codexThreadMeta)
 	d.attachedByClient = make(map[*broker.Client]codexAttachedState)
-	unregisterFn := d.brokerUnregisterFn
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	d.mu.Unlock()
 	var firstErr error
 	for _, conn := range conns {
-		if unregisterFn != nil && conn.IsBrokerBacked() {
-			unregisterFn(conn.BrokerProcID(), conn)
-		}
+		unregisterBrokerConn(conn, humanUnreg, botUnreg)
 		if err := conn.Close(ctx); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -1804,7 +1825,11 @@ func (d *CodexDriver) attachFromBroker(client *broker.Client, procs []broker.Pro
 		return nil
 	}
 	registerFn := d.brokerRegisterFn
-	unregisterFn := d.brokerUnregisterFn
+	if botBroker {
+		registerFn = d.brokerBotRegisterFn
+	}
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	if d.attachedByClient == nil {
 		d.attachedByClient = make(map[*broker.Client]codexAttachedState)
 	}
@@ -1826,6 +1851,7 @@ func (d *CodexDriver) attachFromBroker(client *broker.Client, procs []broker.Pro
 			OnNotification: d.handleNotification,
 			OnExit:         d.handleConnExit,
 		})
+		conn.brokerBot = botBroker
 		if prev := d.slotConnLocked(botBroker); prev != nil {
 			oldConns = append(oldConns, prev)
 		}
@@ -1880,9 +1906,7 @@ func (d *CodexDriver) attachFromBroker(client *broker.Client, procs []broker.Pro
 
 	for _, oldConn := range oldConns {
 		if oldConn.IsBrokerBacked() {
-			if unregisterFn != nil {
-				unregisterFn(oldConn.BrokerProcID(), oldConn)
-			}
+			unregisterBrokerConn(oldConn, humanUnreg, botUnreg)
 			oldConn.Detach()
 		} else {
 			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2031,15 +2055,14 @@ func (d *CodexDriver) Detach() {
 	}
 	d.threads = make(map[string]*codexThreadMeta)
 	d.attachedByClient = make(map[*broker.Client]codexAttachedState)
-	unregisterFn := d.brokerUnregisterFn
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	d.mu.Unlock()
 	d.detachMu.Unlock()
 
 	for _, conn := range conns {
 		if conn.IsBrokerBacked() {
-			if unregisterFn != nil {
-				unregisterFn(conn.BrokerProcID(), conn)
-			}
+			unregisterBrokerConn(conn, humanUnreg, botUnreg)
 			conn.Detach()
 		} else {
 			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

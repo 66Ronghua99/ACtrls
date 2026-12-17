@@ -228,3 +228,41 @@ func TestACPDriverRetryErrorNotificationsAndStderr(t *testing.T) {
 		t.Fatalf("expected stopReason=error failure, got %v", err)
 	}
 }
+
+func TestACPStderrRetryScopedByDirAndBotBroker(t *testing.T) {
+	drv := NewACPDriver(ACPDriverOptions{AgentType: "agy"})
+	var mu sync.Mutex
+	seen := make(map[string][]protocol.LiveActivity)
+	drv.SetCallbacks(DriverCallbacks{
+		OnActivity: func(key SessionKey, act protocol.LiveActivity) {
+			mu.Lock()
+			seen[key.SessionID] = append(seen[key.SessionID], act)
+			mu.Unlock()
+		},
+	})
+
+	drv.mu.Lock()
+	drv.sessions["human-s1"] = &acpSessionMeta{sessionID: "human-s1", appDataDir: "", botBroker: false, activeTurn: true, turnID: "t1"}
+	drv.sessions["bot-s1"] = &acpSessionMeta{sessionID: "bot-s1", appDataDir: "", botBroker: true, activeTurn: true, turnID: "t2"}
+	drv.mu.Unlock()
+
+	drv.handleStderrLineForDir("", true, "API error (attempt 2/8): unexpected EOF; retrying in 4s")
+
+	mu.Lock()
+	botCount := len(seen["bot-s1"])
+	humanCount := len(seen["human-s1"])
+	mu.Unlock()
+	if botCount != 1 || humanCount != 0 {
+		t.Fatalf("expected bot stderr retry attributed only to bot-s1, got bot=%d human=%d", botCount, humanCount)
+	}
+
+	drv.handleStderrLineForDir("", false, "API error (attempt 3/8): unexpected EOF; retrying in 6s")
+
+	mu.Lock()
+	botCount = len(seen["bot-s1"])
+	humanCount = len(seen["human-s1"])
+	mu.Unlock()
+	if botCount != 1 || humanCount != 1 {
+		t.Fatalf("expected human stderr retry attributed only to human-s1, got bot=%d human=%d", botCount, humanCount)
+	}
+}

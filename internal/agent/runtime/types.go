@@ -181,6 +181,10 @@ type BrokerAttachableDriver interface {
 // BotBrokerAwareDriver is optionally implemented by BrokerAttachableDrivers that
 // route UseBotBroker sessions to a dedicated Bot runtime broker instance.
 type BotBrokerAwareDriver interface {
-	SetBotBrokerProvider(ensureBotFn func(ctx context.Context) (*broker.Client, error))
+	SetBotBrokerProvider(
+		ensureBotFn func(ctx context.Context) (*broker.Client, error),
+		registerBotConnFn func(procID string, conn *jsonrpcConn),
+		unregisterBotConnFn func(procID string, conn *jsonrpcConn),
+	)
 	AttachFromBotBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession
 }

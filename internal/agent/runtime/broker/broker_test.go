@@ -1986,3 +1986,26 @@ func TestKillAllResponseBeforeDisconnectRace(t *testing.T) {
 		}
 	})
 }
+
+func TestNewServerDetectsBotModeFromEnvSocket(t *testing.T) {
+	root := makeShortTempDir(t)
+	cfgDir := filepath.Join(root, "cfg")
+	botSock := DefaultBotSocketPath(cfgDir)
+	t.Setenv(envBrokerRole, "")
+	t.Setenv(envBrokerSocket, botSock)
+	t.Setenv(envBrokerLock, "")
+
+	srv, err := NewServer(Options{ConfigDir: cfgDir})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if !srv.opts.BotMode {
+		t.Fatalf("expected BotMode=true when %s points to DefaultBotSocketPath (%s)", envBrokerSocket, botSock)
+	}
+	if srv.opts.SocketPath != botSock {
+		t.Fatalf("SocketPath = %q, want %q", srv.opts.SocketPath, botSock)
+	}
+	if wantLock := DefaultBotLockPath(cfgDir); srv.opts.LockPath != wantLock {
+		t.Fatalf("LockPath = %q, want %q", srv.opts.LockPath, wantLock)
+	}
+}

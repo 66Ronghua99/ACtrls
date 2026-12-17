@@ -80,6 +80,7 @@ type jsonrpcConn struct {
 
 	brokerClient   *broker.Client
 	brokerProcID   string
+	brokerBot      bool
 	initialIDFloor int64
 	detached       atomic.Bool
 	lastSeq        atomic.Uint64
@@ -257,6 +258,25 @@ func (c *jsonrpcConn) Done() <-chan struct{} {
 
 func (c *jsonrpcConn) IsBrokerBacked() bool {
 	return c != nil && c.brokerClient != nil
+}
+
+func (c *jsonrpcConn) IsBotBroker() bool {
+	return c != nil && c.brokerBot
+}
+
+func unregisterBrokerConn(conn *jsonrpcConn, humanUnreg, botUnreg func(string, *jsonrpcConn)) {
+	if conn == nil || !conn.IsBrokerBacked() {
+		return
+	}
+	if conn.IsBotBroker() {
+		if botUnreg != nil {
+			botUnreg(conn.BrokerProcID(), conn)
+		}
+		return
+	}
+	if humanUnreg != nil {
+		humanUnreg(conn.BrokerProcID(), conn)
+	}
 }
 
 func (c *jsonrpcConn) BrokerClient() *broker.Client {
