@@ -95,6 +95,16 @@ export interface BotCardProps {
 export interface BotCardViewProps extends BotCardProps {
   expanded: boolean;
   onToggleExpand: () => void;
+  trustPreviewOpen?: boolean;
+  onOpenTrustPreview?: () => void;
+  onCancelTrustPreview?: () => void;
+}
+
+export const SOUL_PREVIEW_TRUNCATION_RUNES = 1500;
+
+export function isSoulPreviewTruncated(preview?: string): boolean {
+  if (!preview) return false;
+  return Array.from(preview).length >= SOUL_PREVIEW_TRUNCATION_RUNES;
 }
 
 function botStatusIndicator(bot: BotSummary): { dotClass: string; label: string } {
@@ -111,6 +121,9 @@ export function BotCardView({
   busyAction,
   expanded,
   onToggleExpand,
+  trustPreviewOpen = false,
+  onOpenTrustPreview,
+  onCancelTrustPreview,
   onOpenMemory,
   onSignedAction,
 }: BotCardViewProps) {
@@ -177,14 +190,8 @@ export function BotCardView({
             <button
               type="button"
               disabled={busyAction}
-              onClick={() =>
-                void onSignedAction("trust_bot", {
-                  scope_root: b.scope_root,
-                  bot_id: b.id,
-                  config_hash: b.config_hash,
-                  enabled: true,
-                })
-              }
+              aria-expanded={trustPreviewOpen}
+              onClick={() => (trustPreviewOpen ? onCancelTrustPreview?.() : onOpenTrustPreview?.())}
               className="h-6 inline-flex items-center gap-1 rounded bg-warning-solid hover:opacity-90 px-2 text-[10.5px] font-medium text-accent-fg disabled:opacity-50"
             >
               <ShieldCheck className="h-3 w-3" />
@@ -211,6 +218,105 @@ export function BotCardView({
           )}
         </div>
       </div>
+
+      {b.trust_status !== "trusted" && trustPreviewOpen && (
+        <div
+          data-testid={`bot-trust-preview-${b.id}`}
+          className="border-t border-warning-line bg-warning-subtle px-2.5 py-2.5 space-y-2"
+        >
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-warning">
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              Review permissions &amp; SOUL.md before{" "}
+              {b.trust_status === "modified" ? "Re-Trusting" : "Trusting"} {b.name}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+            <div className="rounded border border-line-subtle bg-surface px-2 py-1">
+              <span className="text-fg-muted">CLI Permission: </span>
+              <span className="font-mono font-medium text-fg">
+                {b.permissions.cli_permission || "default"}
+              </span>
+            </div>
+            <div className="rounded border border-line-subtle bg-surface px-2 py-1">
+              <span className="text-fg-muted">Workspace Mode: </span>
+              <span className="font-mono font-medium text-fg">{b.workspace.mode}</span>
+            </div>
+          </div>
+
+          <div className="rounded border border-line-subtle bg-surface px-2 py-1.5 space-y-1">
+            <div className="text-[10px] font-medium uppercase tracking-wider text-fg-muted">
+              Gate Commands
+            </div>
+            {b.gate_commands && b.gate_commands.length > 0 ? (
+              <ul className="space-y-0.5">
+                {b.gate_commands.map((cmd, idx) => (
+                  <li
+                    key={`${idx}-${cmd}`}
+                    className="font-mono text-[10.5px] text-code-fg bg-code rounded px-1.5 py-0.5 break-all"
+                  >
+                    {cmd}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="text-[11px] text-fg-muted">None configured</div>
+            )}
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-2 text-[10px] font-medium uppercase tracking-wider text-fg-muted">
+              <span>SOUL.md Preview</span>
+              {isSoulPreviewTruncated(b.soul_preview) && (
+                <span
+                  data-testid={`bot-soul-truncated-${b.id}`}
+                  className="normal-case font-normal text-warning"
+                >
+                  Truncated at 1,500 chars
+                </span>
+              )}
+            </div>
+            {b.soul_preview ? (
+              <pre className="max-h-44 overflow-auto rounded-lg border border-line-subtle bg-code px-2.5 py-2 font-mono text-[11px] leading-relaxed text-code-fg whitespace-pre-wrap break-words">
+                {b.soul_preview}
+              </pre>
+            ) : (
+              <div className="rounded-lg border border-line-subtle bg-surface px-2.5 py-1.5 text-[11px] text-fg-muted">
+                No SOUL.md content available.
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-0.5">
+            <button
+              type="button"
+              disabled={busyAction}
+              onClick={() => onCancelTrustPreview?.()}
+              className="h-7 rounded-md border border-line bg-surface hover:bg-hover px-2.5 text-[11px] font-medium text-fg-secondary disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={busyAction}
+              onClick={() => {
+                onCancelTrustPreview?.();
+                void onSignedAction("trust_bot", {
+                  scope_root: b.scope_root,
+                  bot_id: b.id,
+                  config_hash: b.config_hash,
+                  enabled: true,
+                });
+              }}
+              className="h-7 inline-flex items-center gap-1 rounded-md bg-warning-solid hover:opacity-90 px-3 text-[11px] font-semibold text-accent-fg disabled:opacity-50"
+            >
+              <ShieldCheck className="h-3 w-3" />
+              <span>{b.trust_status === "modified" ? "Confirm Re-Trust" : "Confirm Trust"}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {expanded && (
         <div className="border-t border-line-subtle bg-surface-subtle px-2.5 py-2 space-y-1.5">
@@ -262,12 +368,16 @@ export function BotCardView({
 
 export function BotCard(props: BotCardProps) {
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  const [trustPreviewOpen, setTrustPreviewOpen] = useState(false);
   const expanded = userExpanded ?? Boolean(props.bot.validation_error);
   return (
     <BotCardView
       {...props}
       expanded={expanded}
       onToggleExpand={() => setUserExpanded(!expanded)}
+      trustPreviewOpen={trustPreviewOpen && props.bot.trust_status !== "trusted"}
+      onOpenTrustPreview={() => setTrustPreviewOpen(true)}
+      onCancelTrustPreview={() => setTrustPreviewOpen(false)}
     />
   );
 }
