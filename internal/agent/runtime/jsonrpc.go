@@ -46,6 +46,14 @@ func (e *JSONRPCError) Error() string {
 // It runs in its own goroutine so it may block awaiting user input without stalling reads.
 type ServerRequestHandler func(ctx context.Context, method string, params json.RawMessage) (any, error)
 
+func withJSONRPCRequestID(ctx context.Context, rawID json.RawMessage) context.Context {
+	return withServerRequestID(ctx, rawID)
+}
+
+func jsonRPCRequestIDFromContext(ctx context.Context) json.RawMessage {
+	return serverRequestIDFromContext(ctx)
+}
+
 // NotificationHandler handles an incoming JSON-RPC notification (no id).
 type NotificationHandler func(method string, params json.RawMessage)
 
@@ -740,7 +748,10 @@ func serverRequestIDFromContext(ctx context.Context) json.RawMessage {
 		return nil
 	}
 	raw, _ := ctx.Value(serverRequestIDContextKey{}).(json.RawMessage)
-	return raw
+	if len(raw) == 0 {
+		return nil
+	}
+	return append(json.RawMessage(nil), raw...)
 }
 
 func (c *jsonrpcConn) handleServerRequest(rawID json.RawMessage, method string, params json.RawMessage) {

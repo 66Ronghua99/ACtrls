@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,10 +54,24 @@ func enrichACPJSONRPCError(err error) error {
 	return fmt.Errorf("%s", sanitized)
 }
 
-func parseACPPromptResultError(raw json.RawMessage) error {
-	if len(raw) == 0 {
-		return nil
+func classifyACPPromptOutcome(turnID string, raw json.RawMessage, callErr error, wasCancelled bool) protocol.TurnOutcome {
+	if wasCancelled {
+		return protocol.TurnOutcome{
+			TurnID:     turnID,
+			State:      "cancelled",
+			StopReason: "cancelled",
+		}
 	}
+	if callErr != nil {
+		return protocol.TurnOutcome{
+			TurnID:     turnID,
+			State:      "error",
+			StopReason: "rpc_error",
+			Error:      enrichACPJSONRPCError(callErr).Error(),
+		}
+	}
+
+	trimmed := bytes.TrimSpace(raw)
 	var res struct {
 		StopReason      string          `json:"stopReason"`
 		StopReasonSnake string          `json:"stop_reason"`
@@ -64,25 +79,81 @@ func parseACPPromptResultError(raw json.RawMessage) error {
 		Message         string          `json:"message"`
 		Reason          string          `json:"reason"`
 	}
-	if json.Unmarshal(raw, &res) != nil {
-		return nil
-	}
-	stopReason := strings.ToLower(strings.TrimSpace(firstNonEmpty(res.StopReason, res.StopReasonSnake)))
-	if stopReason == "cancelled" || stopReason == "canceled" {
-		return nil
-	}
-	if detail := protocol.ExtractSanitizedError(res.Error); detail != "" {
-		return fmt.Errorf("%s", detail)
-	}
-	switch stopReason {
-	case "error", "failed", "failure", "timeout", "timed_out", "network_error", "api_error", "rate_limit", "rate_limited", "aborted_error":
-		detail := protocol.ExtractSanitizedError(nil, res.Message, res.Reason)
-		if detail != "" {
-			return fmt.Errorf("%s", detail)
+	if len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, &res); err != nil {
+			return protocol.TurnOutcome{
+				TurnID:     turnID,
+				State:      "error",
+				StopReason: "malformed_result",
+				Error:      "agent returned malformed prompt result",
+			}
 		}
-		return fmt.Errorf("agent stopped with %s", stopReason)
 	}
-	return nil
+
+	stopReason := strings.ToLower(strings.TrimSpace(firstNonEmpty(res.StopReason, res.StopReasonSnake)))
+	if detail := protocol.ExtractSanitizedError(res.Error); detail != "" {
+		return protocol.TurnOutcome{
+			TurnID:     turnID,
+			State:      "error",
+			StopReason: firstNonEmpty(stopReason, "error"),
+			Error:      detail,
+		}
+	}
+
+	detail := protocol.ExtractSanitizedError(nil, res.Message, res.Reason)
+	switch stopReason {
+	case "", "end_turn", "stop", "completed":
+		return protocol.TurnOutcome{
+			TurnID:     turnID,
+			State:      "completed",
+			StopReason: firstNonEmpty(stopReason, "end_turn"),
+		}
+	case "cancelled", "canceled":
+		return protocol.TurnOutcome{
+			TurnID:     turnID,
+			State:      "cancelled",
+			StopReason: "cancelled",
+		}
+	case "max_tokens", "max_turn_requests":
+		return protocol.TurnOutcome{
+			TurnID:     turnID,
+			State:      "truncated",
+			StopReason: stopReason,
+			Error:      firstNonEmpty(detail, fmt.Sprintf("agent stopped early (%s)", stopReason)),
+		}
+	case "refusal":
+		return protocol.TurnOutcome{
+			TurnID:     turnID,
+			State:      "interrupted",
+			StopReason: "refusal",
+			Error:      firstNonEmpty(detail, "agent refused to complete this request"),
+		}
+	case "error", "failed", "failure", "timeout", "timed_out", "network_error", "api_error", "rate_limit", "rate_limited", "aborted_error":
+		return protocol.TurnOutcome{
+			TurnID:     turnID,
+			State:      "error",
+			StopReason: stopReason,
+			Error:      firstNonEmpty(detail, fmt.Sprintf("agent stopped with %s", stopReason)),
+		}
+	default:
+		return protocol.TurnOutcome{
+			TurnID:     turnID,
+			State:      "error",
+			StopReason: "unknown:" + stopReason,
+			Error:      firstNonEmpty(detail, fmt.Sprintf("agent stopped with unexpected reason: %s", stopReason)),
+		}
+	}
+}
+
+func parseACPPromptResultError(raw json.RawMessage) error {
+	outcome := classifyACPPromptOutcome("", raw, nil, false)
+	if outcome.State == "completed" || outcome.State == "cancelled" {
+		return nil
+	}
+	if outcome.Error != "" {
+		return fmt.Errorf("%s", outcome.Error)
+	}
+	return fmt.Errorf("agent stopped with %s", outcome.StopReason)
 }
 
 func classifyACPRetryStderr(line string) (string, bool) {

@@ -74,6 +74,8 @@ type acpPersistedSession struct {
 	TurnID           string                      `json:"turn_id,omitempty"`
 	PromptRPCID      int64                       `json:"prompt_rpc_id,omitempty"`
 	CancelledTurnID  string                      `json:"cancelled_turn_id,omitempty"`
+	ForkUnowned      bool                        `json:"fork_unowned,omitempty"`
+	ForkedAt         int64                       `json:"forked_at,omitempty"`
 }
 
 type acpConnKey struct {
@@ -106,9 +108,19 @@ type acpSessionMeta struct {
 	promptRPCID      int64
 	turnCancel       context.CancelFunc
 	cancelledTurnID  string
+	lastToolCallID   string
+	forkUnowned      bool
+	forkedAt         time.Time
 	lastRetryEmit    time.Time
 	lastRetryLabel   string
 }
+
+const (
+	acpCatalogTTL                 = 5 * time.Minute
+	maxProjectCommandCacheEntries = 64
+	maxACPToolContentSummaryRunes = 300
+	maxACPToolContentDetailRunes  = 1200
+)
 
 func (m *acpSessionMeta) turnUpdateSuppressed() bool {
 	return m == nil || !m.activeTurn || (m.cancelledTurnID != "" && m.cancelledTurnID == m.turnID)
@@ -126,9 +138,10 @@ type ACPDriver struct {
 	connBin            string
 	sessions           map[string]*acpSessionMeta
 	sessionCommands    map[string][]protocol.SlashCommand
-	cachedCommands     []protocol.SlashCommand
+	projectCommands    map[string][]protocol.SlashCommand
 	pending            map[string]*acpPendingReq
 	catalog            *protocol.CLICatalog
+	catalogFetchedAt   time.Time
 	promptCaps         *protocol.PromptCapabilities
 	supportsFork       bool
 	brokerEnsureFn        func(ctx context.Context) (*broker.Client, error)
@@ -159,6 +172,7 @@ func NewACPDriver(opts ACPDriverOptions) *ACPDriver {
 		conns:            make(map[acpConnKey]*acpConnEntry),
 		sessions:         make(map[string]*acpSessionMeta),
 		sessionCommands:  make(map[string][]protocol.SlashCommand),
+		projectCommands:  make(map[string][]protocol.SlashCommand),
 		pending:          make(map[string]*acpPendingReq),
 		attachedByClient: make(map[*broker.Client]acpAttachedState),
 		baseCtx:          ctx,
@@ -258,6 +272,10 @@ func (d *ACPDriver) snapshotPersistedSessionLocked(meta *acpSessionMeta) (*broke
 			cfgIDs[k] = v
 		}
 	}
+	var forkedAtUnix int64
+	if !meta.forkedAt.IsZero() {
+		forkedAtUnix = meta.forkedAt.Unix()
+	}
 	persisted := acpPersistedSession{
 		SessionID:        meta.sessionID,
 		ProjectPath:      meta.projectPath,
@@ -274,6 +292,8 @@ func (d *ACPDriver) snapshotPersistedSessionLocked(meta *acpSessionMeta) (*broke
 		TurnID:           meta.turnID,
 		PromptRPCID:      meta.promptRPCID,
 		CancelledTurnID:  meta.cancelledTurnID,
+		ForkUnowned:      meta.forkUnowned,
+		ForkedAt:         forkedAtUnix,
 	}
 	raw, err := json.Marshal(persisted)
 	if err != nil {
@@ -719,11 +739,23 @@ func (d *ACPDriver) handleConnExit(exited *jsonrpcConn, err error) {
 }
 
 func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration) {
+	type evictedFork struct {
+		conn *jsonrpcConn
+		sid  string
+	}
+	var evictedForks []evictedFork
 	var toClose []*jsonrpcConn
 	now := time.Now()
 	d.mu.Lock()
 	humanUnreg := d.brokerUnregisterFn
 	botUnreg := d.brokerBotUnregisterFn
+	for sid, meta := range d.sessions {
+		if meta != nil && meta.forkUnowned && !meta.activeTurn && now.Sub(meta.forkedAt) >= idleTTL {
+			evictedForks = append(evictedForks, evictedFork{conn: meta.conn, sid: sid})
+			delete(d.sessions, sid)
+			delete(d.sessionCommands, sid)
+		}
+	}
 	for k, entry := range d.conns {
 		if entry == nil || entry.conn == nil {
 			delete(d.conns, k)
@@ -739,6 +771,13 @@ func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 		delete(d.conns, k)
 	}
 	d.mu.Unlock()
+	for _, ef := range evictedForks {
+		if ef.conn != nil && ef.conn.IsBrokerBacked() {
+			if bc := ef.conn.BrokerClient(); bc != nil {
+				_ = bc.DeleteSession(ef.conn.BrokerProcID(), ef.sid)
+			}
+		}
+	}
 	for _, conn := range toClose {
 		unregisterBrokerConn(conn, humanUnreg, botUnreg)
 		_ = conn.Close(ctx)
@@ -746,24 +785,33 @@ func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 }
 
 // ListCatalog discovers available models/efforts/modes for this ACP CLI without creating stray sessions.
-func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, _ string) (*protocol.CLICatalog, error) {
+func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, projectPath string) (*protocol.CLICatalog, error) {
+	now := time.Now()
 	d.mu.Lock()
-	cachedCmds := d.bestCachedCommandsLocked()
-	if d.catalog != nil && len(d.catalog.Models) > 0 {
+	cachedCmds := d.projectCommandsLocked(projectPath)
+	if d.catalog != nil && len(d.catalog.Models) > 0 && !d.catalogFetchedAt.IsZero() && now.Sub(d.catalogFetchedAt) < acpCatalogTTL {
 		cp := *d.catalog
-		cp.Commands = cloneSlashCommands(cachedCmds)
+		cp.Commands = cachedCmds
 		d.mu.Unlock()
 		return &cp, nil
 	}
-	for _, meta := range d.sessions {
-		if len(meta.config.AvailableModels) > 0 {
-			cat := catalogFromSessionConfig(d.opts.AgentType, meta.config)
-			d.catalog = cat
-			cp := *cat
-			cp.Commands = cloneSlashCommands(cachedCmds)
-			d.mu.Unlock()
-			return &cp, nil
+	if d.catalog == nil {
+		for _, meta := range d.sessions {
+			if len(meta.config.AvailableModels) > 0 {
+				cat := catalogFromSessionConfig(d.opts.AgentType, meta.config)
+				d.catalog = cat
+				d.catalogFetchedAt = now
+				cp := *cat
+				cp.Commands = cachedCmds
+				d.mu.Unlock()
+				return &cp, nil
+			}
 		}
+	}
+	var staleCatalog *protocol.CLICatalog
+	if d.catalog != nil && len(d.catalog.Models) > 0 {
+		cp := *d.catalog
+		staleCatalog = &cp
 	}
 	d.mu.Unlock()
 
@@ -772,8 +820,9 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, _ 
 		if cat, err := d.probeAgyModelsCLI(ctx, policy); err == nil && len(cat.Models) > 0 {
 			d.mu.Lock()
 			d.catalog = cat
+			d.catalogFetchedAt = time.Now()
 			cp := *cat
-			cp.Commands = cloneSlashCommands(d.bestCachedCommandsLocked())
+			cp.Commands = d.projectCommandsLocked(projectPath)
 			d.mu.Unlock()
 			return &cp, nil
 		}
@@ -782,6 +831,12 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, _ 
 	// Probe an existing session via session/list + read-only session/resume + immediate session/close.
 	conn, releaseConn, err := d.acquireConn(ctx, policy)
 	if err != nil {
+		if staleCatalog != nil {
+			d.mu.Lock()
+			staleCatalog.Commands = d.projectCommandsLocked(projectPath)
+			d.mu.Unlock()
+			return staleCatalog, nil
+		}
 		return nil, err
 	}
 	defer releaseConn()
@@ -809,8 +864,9 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, _ 
 				d.mu.Lock()
 				delete(d.sessionCommands, first.SessionID)
 				d.catalog = cat
+				d.catalogFetchedAt = time.Now()
 				cp := *cat
-				cp.Commands = cloneSlashCommands(d.bestCachedCommandsLocked())
+				cp.Commands = d.projectCommandsLocked(projectPath)
 				d.mu.Unlock()
 				return &cp, nil
 			}
@@ -818,8 +874,12 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, _ 
 	}
 
 	d.mu.Lock()
-	fallbackCmds := cloneSlashCommands(d.bestCachedCommandsLocked())
+	fallbackCmds := d.projectCommandsLocked(projectPath)
 	d.mu.Unlock()
+	if staleCatalog != nil {
+		staleCatalog.Commands = fallbackCmds
+		return staleCatalog, nil
+	}
 	return &protocol.CLICatalog{
 		AgentType:          d.opts.AgentType,
 		NativeSupported:    true,
@@ -1064,12 +1124,15 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 	d.mu.Lock()
 	initialCmds := cloneSlashCommands(d.sessionCommands[sid])
 	if len(initialCmds) == 0 {
-		initialCmds = cloneSlashCommands(d.cachedCommands)
+		initialCmds = d.projectCommandsLocked(req.ProjectPath)
+	} else {
+		d.setProjectCommandsLocked(req.ProjectPath, initialCmds)
 	}
 	meta.commands = initialCmds
 	d.sessions[sid] = meta
 	if len(cfg.AvailableModels) > 0 {
 		d.catalog = catalogFromSessionConfig(d.opts.AgentType, cfg)
+		d.catalogFetchedAt = time.Now()
 	}
 	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(meta)
 	d.mu.Unlock()
@@ -1145,6 +1208,12 @@ func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ s
 	cfg, configIDs, hasConfigOpts := parseACPSessionConfig(res, srcPerm, policy.AllowFullAccess)
 	cfg.PromptCapabilities = d.promptCapabilitiesCopy()
 	d.mu.Lock()
+	forkCmds := cloneSlashCommands(d.sessionCommands[newID])
+	if len(forkCmds) == 0 {
+		forkCmds = d.projectCommandsLocked(projectPath)
+	} else {
+		d.setProjectCommandsLocked(projectPath, forkCmds)
+	}
 	forkMeta := &acpSessionMeta{
 		sessionID:      newID,
 		projectPath:    projectPath,
@@ -1156,7 +1225,9 @@ func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ s
 		config:         cfg,
 		configIDs:      configIDs,
 		hasConfigOpts:  hasConfigOpts,
-		commands:       cloneSlashCommands(d.cachedCommands),
+		commands:       forkCmds,
+		forkUnowned:    true,
+		forkedAt:       time.Now(),
 	}
 	d.sessions[newID] = forkMeta
 	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(forkMeta)
@@ -1262,6 +1333,7 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		d.mu.Unlock()
 		return nil, fmt.Errorf("acp session %q closed during config update", sessionID)
 	}
+	meta.forkUnowned = false
 	meta.allowFull = policy.AllowFullAccess
 	if patch.AutoApproveTools {
 		meta.autoApproveTools = true
@@ -1377,12 +1449,15 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 		meta.turnCancel()
 	}
 	turnCtx, turnCancel := context.WithCancel(d.baseCtx)
+	meta.forkUnowned = false
 	meta.activeTurn = true
 	meta.turnID = turnID
 	meta.promptRPCID = rpcID
 	meta.turnCancel = turnCancel
 	meta.cancelledTurnID = ""
+	meta.lastToolCallID = ""
 	meta.lastRetryLabel = ""
+	cb := d.cb
 	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(meta)
 	d.mu.Unlock()
 
@@ -1415,6 +1490,10 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 		return err
 	}
 
+	if cb.OnTurnStarted != nil {
+		cb.OnTurnStarted(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, turnID)
+	}
+
 	// ACP session/prompt blocks until the turn finishes; wait asynchronously so SendPrompt RPC returns immediately.
 	go d.waitPromptResponse(turnCtx, conn, sessionID, turnID, ch, cleanup)
 	return nil
@@ -1434,6 +1513,7 @@ func (d *ACPDriver) finishACPTurn(sessionID, turnID string, promptRes json.RawMe
 	if cur, exists := d.sessions[sessionID]; exists && cur.turnID == turnID {
 		cur.activeTurn = false
 		cur.promptRPCID = 0
+		cur.lastToolCallID = ""
 		if cur.turnCancel != nil {
 			cur.turnCancel()
 			cur.turnCancel = nil
@@ -1447,24 +1527,8 @@ func (d *ACPDriver) finishACPTurn(sessionID, turnID string, promptRes json.RawMe
 
 	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
 
-	var turnErr error
-	if !wasCancelled {
-		if callErr != nil {
-			turnErr = enrichACPJSONRPCError(callErr)
-		} else if resErr := parseACPPromptResultError(promptRes); resErr != nil {
-			turnErr = resErr
-		}
-	}
-
 	if isCurrent && cb.OnTurnFinished != nil {
-		outcome := TurnOutcomeFromError(turnID, turnErr)
-		if wasCancelled {
-			outcome = protocol.TurnOutcome{
-				TurnID:     turnID,
-				State:      "cancelled",
-				StopReason: "cancelled",
-			}
-		}
+		outcome := classifyACPPromptOutcome(turnID, promptRes, callErr, wasCancelled)
 		cb.OnTurnFinished(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, outcome)
 	}
 }
@@ -1681,6 +1745,7 @@ func (d *ACPDriver) Shutdown(ctx context.Context) error {
 	}
 	d.sessions = make(map[string]*acpSessionMeta)
 	d.sessionCommands = make(map[string][]protocol.SlashCommand)
+	d.projectCommands = make(map[string][]protocol.SlashCommand)
 	d.attachedByClient = make(map[*broker.Client]acpAttachedState)
 	humanUnreg := d.brokerUnregisterFn
 	botUnreg := d.brokerBotUnregisterFn
@@ -1839,6 +1904,10 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 				cfgIDs = make(map[string]string)
 			}
 			cmds := cloneSlashCommands(ps.Commands)
+			var forkedAt time.Time
+			if ps.ForkedAt > 0 {
+				forkedAt = time.Unix(ps.ForkedAt, 0)
+			}
 			meta := &acpSessionMeta{
 				sessionID:        ps.SessionID,
 				projectPath:      ps.ProjectPath,
@@ -1857,14 +1926,17 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 				turnID:           ps.TurnID,
 				promptRPCID:      ps.PromptRPCID,
 				cancelledTurnID:  ps.CancelledTurnID,
+				forkUnowned:      ps.ForkUnowned,
+				forkedAt:         forkedAt,
 			}
 			d.sessions[meta.sessionID] = meta
 			if len(cmds) > 0 {
 				d.sessionCommands[meta.sessionID] = cloneSlashCommands(cmds)
-				d.cachedCommands = cloneSlashCommands(cmds)
+				d.setProjectCommandsLocked(meta.projectPath, cmds)
 			}
 			if len(cfg.AvailableModels) > 0 {
 				d.catalog = catalogFromSessionConfig(d.opts.AgentType, cfg)
+				d.catalogFetchedAt = time.Now()
 			}
 			if meta.activeTurn && meta.promptRPCID > 0 {
 				turnCtx, turnCancel := context.WithCancel(d.baseCtx)
@@ -2053,6 +2125,7 @@ func (d *ACPDriver) Detach() {
 	}
 	d.sessions = make(map[string]*acpSessionMeta)
 	d.sessionCommands = make(map[string][]protocol.SlashCommand)
+	d.projectCommands = make(map[string][]protocol.SlashCommand)
 	d.attachedByClient = make(map[*broker.Client]acpAttachedState)
 	humanUnreg := d.brokerUnregisterFn
 	botUnreg := d.brokerBotUnregisterFn
@@ -2240,13 +2313,64 @@ func parseACPAvailableCommands(agentType string, raw []acpAvailableCommand) []pr
 	return out
 }
 
-func (d *ACPDriver) bestCachedCommandsLocked() []protocol.SlashCommand {
-	if len(d.cachedCommands) > 0 {
-		return d.cachedCommands
+func normalizeProjectCommandKey(projectPath string) string {
+	trimmed := strings.TrimSpace(projectPath)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Clean(trimmed)
+}
+
+func (d *ACPDriver) setProjectCommandsLocked(projectPath string, cmds []protocol.SlashCommand) {
+	key := normalizeProjectCommandKey(projectPath)
+	if key == "" {
+		return
+	}
+	if len(cmds) == 0 {
+		delete(d.projectCommands, key)
+		return
+	}
+	if d.projectCommands == nil {
+		d.projectCommands = make(map[string][]protocol.SlashCommand)
+	}
+	if _, exists := d.projectCommands[key]; !exists && len(d.projectCommands) >= maxProjectCommandCacheEntries {
+		activeProjects := make(map[string]struct{}, len(d.sessions))
+		for _, m := range d.sessions {
+			if m != nil {
+				if pk := normalizeProjectCommandKey(m.projectPath); pk != "" {
+					activeProjects[pk] = struct{}{}
+				}
+			}
+		}
+		evicted := false
+		for k := range d.projectCommands {
+			if _, active := activeProjects[k]; !active {
+				delete(d.projectCommands, k)
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			for k := range d.projectCommands {
+				delete(d.projectCommands, k)
+				break
+			}
+		}
+	}
+	d.projectCommands[key] = cloneSlashCommands(cmds)
+}
+
+func (d *ACPDriver) projectCommandsLocked(projectPath string) []protocol.SlashCommand {
+	key := normalizeProjectCommandKey(projectPath)
+	if key == "" {
+		return nil
+	}
+	if cmds := d.projectCommands[key]; len(cmds) > 0 {
+		return cloneSlashCommands(cmds)
 	}
 	for _, meta := range d.sessions {
-		if len(meta.commands) > 0 {
-			return meta.commands
+		if meta != nil && normalizeProjectCommandKey(meta.projectPath) == key && len(meta.commands) > 0 {
+			return cloneSlashCommands(meta.commands)
 		}
 	}
 	return nil
@@ -2308,6 +2432,8 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 		SessionID string `json:"sessionId"`
 		Update    struct {
 			SessionUpdate string `json:"sessionUpdate"`
+			ToolCallID    string `json:"toolCallId"`
+			ToolCallIDSnk string `json:"tool_call_id"`
 			Content       *struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
@@ -2364,6 +2490,21 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 	case "tool_call", "tool_call_update":
 		if suppressTurnUpdates {
 			return
+		}
+		toolCallID := strings.TrimSpace(firstNonEmpty(payload.Update.ToolCallID, payload.Update.ToolCallIDSnk))
+		emitBoundary := payload.Update.SessionUpdate == "tool_call"
+		d.mu.Lock()
+		if cur, exists := d.sessions[payload.SessionID]; exists && cur != nil {
+			if payload.Update.SessionUpdate == "tool_call" {
+				cur.lastToolCallID = toolCallID
+			} else if toolCallID != "" && toolCallID != cur.lastToolCallID {
+				emitBoundary = true
+				cur.lastToolCallID = toolCallID
+			}
+		}
+		d.mu.Unlock()
+		if emitBoundary && cb.OnSegmentBoundary != nil {
+			cb.OnSegmentBoundary(key, turnID, "", "tool_call")
 		}
 		if cb.OnActivity != nil {
 			label := strings.TrimSpace(payload.Update.Title)
@@ -2457,16 +2598,14 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 				}
 			}
 		}
-		d.sessionCommands[payload.SessionID] = cmds
-		if len(cmds) > 0 {
-			d.cachedCommands = cmds
-		}
+		d.sessionCommands[payload.SessionID] = cloneSlashCommands(cmds)
 		shouldEmit := false
 		var bClient *broker.Client
 		var bProcID, bSID string
 		var bMeta json.RawMessage
 		if m, exists := d.sessions[payload.SessionID]; exists {
-			m.commands = cmds
+			m.commands = cloneSlashCommands(cmds)
+			d.setProjectCommandsLocked(m.projectPath, cmds)
 			shouldEmit = true
 			bClient, bProcID, bSID, bMeta = d.snapshotPersistedSessionLocked(m)
 		}
@@ -2489,15 +2628,22 @@ func (d *ACPDriver) handleServerRequest(ctx context.Context, method string, para
 	}
 }
 
+type acpToolCallLocation struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+}
+
 func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.RawMessage) (any, error) {
 
 	var req struct {
 		SessionID string `json:"sessionId"`
 		ToolCall  struct {
-			ToolCallID string          `json:"toolCallId"`
-			Title      string          `json:"title"`
-			Kind       string          `json:"kind"`
-			RawInput   json.RawMessage `json:"rawInput"`
+			ToolCallID string                `json:"toolCallId"`
+			Title      string                `json:"title"`
+			Kind       string                `json:"kind"`
+			RawInput   json.RawMessage       `json:"rawInput"`
+			Content    json.RawMessage       `json:"content"`
+			Locations  []acpToolCallLocation `json:"locations"`
 		} `json:"toolCall"`
 		Options []struct {
 			OptionID string `json:"optionId"`
@@ -2557,7 +2703,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 		}
 	}
 
-	interactionID := "acp-" + uuid.NewString()
+	interactionID := DeterministicInteractionID(d.opts.AgentType, req.SessionID, jsonRPCRequestIDFromContext(ctx))
 	ch := make(chan InteractionResponse, 1)
 
 	d.mu.Lock()
@@ -2573,10 +2719,16 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 	}
 	d.mu.Unlock()
 
+	answered := false
 	defer func() {
 		d.mu.Lock()
 		delete(d.pending, interactionID)
+		resolveCB := d.cb.OnInteractionResolved
+		detached := d.detached
 		d.mu.Unlock()
+		if !answered && !detached && resolveCB != nil {
+			resolveCB(sessionKey, interactionID)
+		}
 	}()
 
 	title := toolTitle
@@ -2584,6 +2736,14 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 		title = "Tool approval required"
 	}
 	summary := summarizeACPRawInput(req.ToolCall.RawInput)
+	contentDetail := summarizeACPToolCallContent(req.ToolCall.Content, req.ToolCall.Locations)
+	detail := ""
+	if summary == "" && contentDetail != "" {
+		summary = truncateACPDisplay(contentDetail, maxACPToolContentSummaryRunes)
+		detail = contentDetail
+	} else if summary != "" && contentDetail != "" && contentDetail != summary {
+		detail = contentDetail
+	}
 	opts := make([]protocol.InteractionOption, 0, len(req.Options))
 	for _, o := range req.Options {
 		scope := clidesc.ClassifyOptionScope(d.opts.AgentType, o.OptionID, o.Kind)
@@ -2613,6 +2773,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 		Kind:          "approval",
 		Title:         title,
 		Summary:       summary,
+		Detail:        detail,
 		Options:       opts,
 		CreatedAt:     time.Now().Unix(),
 	}
@@ -2657,6 +2818,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 			emitDecision(cb, "cancelled", "", "interaction_cancelled")
 			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 		}
+		answered = true
 		chosen := strings.TrimSpace(resp.Decision)
 		if chosen == "" {
 			if vals, exists := resp.Answers["q1"]; exists && len(vals) > 0 {
@@ -2727,25 +2889,206 @@ func summarizeACPQuestionPrompt(rawInput json.RawMessage, fallbackTitle string) 
 	return fallbackTitle
 }
 
+func truncateACPDisplay(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\x00", ""))
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
 func summarizeACPRawInput(raw json.RawMessage) string {
-	if len(raw) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("[]")) || bytes.Equal(trimmed, []byte(`""`)) {
 		return ""
 	}
 	var obj map[string]any
-	if json.Unmarshal(raw, &obj) == nil {
+	if json.Unmarshal(trimmed, &obj) == nil {
+		if len(obj) == 0 {
+			return ""
+		}
 		for _, k := range []string{"command", "CommandLine", "cmd", "path", "Path", "file_path"} {
 			if v, ok := obj[k]; ok {
 				if s, okStr := v.(string); okStr && strings.TrimSpace(s) != "" {
-					return strings.TrimSpace(s)
+					return truncateACPDisplay(s, maxACPToolContentSummaryRunes)
 				}
 			}
 		}
 	}
-	s := strings.TrimSpace(string(raw))
-	if len(s) > 300 {
-		s = s[:300] + "..."
+	var rawStr string
+	if json.Unmarshal(trimmed, &rawStr) == nil {
+		return truncateACPDisplay(rawStr, maxACPToolContentSummaryRunes)
 	}
-	return s
+	return truncateACPDisplay(string(trimmed), maxACPToolContentSummaryRunes)
+}
+
+func summarizeACPToolCallContent(content json.RawMessage, locations []acpToolCallLocation) string {
+	var parts []string
+	usedRunes := 0
+	truncated := false
+	appendPart := func(s string) {
+		if truncated {
+			return
+		}
+		clean := strings.TrimSpace(strings.ReplaceAll(s, "\x00", ""))
+		if clean == "" {
+			return
+		}
+		for _, existing := range parts {
+			if existing == clean {
+				return
+			}
+		}
+		sepCost := 0
+		if len(parts) > 0 {
+			sepCost = 1
+		}
+		remaining := maxACPToolContentDetailRunes - usedRunes - sepCost
+		if remaining <= 0 {
+			truncated = true
+			return
+		}
+		runes := []rune(clean)
+		if len(runes) > remaining {
+			parts = append(parts, string(runes[:remaining]))
+			usedRunes = maxACPToolContentDetailRunes
+			truncated = true
+			return
+		}
+		parts = append(parts, clean)
+		usedRunes += sepCost + len(runes)
+	}
+
+	type acpContentItem struct {
+		Type       string          `json:"type"`
+		Text       string          `json:"text"`
+		Command    string          `json:"command"`
+		Output     string          `json:"output"`
+		Path       string          `json:"path"`
+		OldText    string          `json:"oldText"`
+		NewText    string          `json:"newText"`
+		TerminalID string          `json:"terminalId"`
+		Content    json.RawMessage `json:"content"`
+	}
+
+	var extractItem func(raw json.RawMessage, depth int)
+	extractItem = func(raw json.RawMessage, depth int) {
+		if depth > 8 {
+			return
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return
+		}
+		if trimmed[0] == '"' {
+			var s string
+			if json.Unmarshal(trimmed, &s) == nil {
+				appendPart(s)
+			}
+			return
+		}
+		if trimmed[0] == '[' {
+			var items []json.RawMessage
+			if json.Unmarshal(trimmed, &items) == nil {
+				for _, item := range items {
+					extractItem(item, depth+1)
+				}
+			}
+			return
+		}
+		var item acpContentItem
+		if json.Unmarshal(trimmed, &item) != nil {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(item.Type)) {
+		case "content":
+			if len(item.Content) > 0 {
+				extractItem(item.Content, depth+1)
+			} else if item.Text != "" {
+				appendPart(item.Text)
+			}
+		case "text":
+			appendPart(item.Text)
+		case "diff":
+			var lines []string
+			if p := strings.TrimSpace(strings.ReplaceAll(item.Path, "\x00", "")); p != "" {
+				lines = append(lines, "diff "+p)
+			}
+			if oldTxt := strings.TrimSpace(strings.ReplaceAll(item.OldText, "\x00", "")); oldTxt != "" {
+				lines = append(lines, "- "+truncateACPDisplay(oldTxt, 300))
+			}
+			if newTxt := strings.TrimSpace(strings.ReplaceAll(item.NewText, "\x00", "")); newTxt != "" {
+				lines = append(lines, "+ "+truncateACPDisplay(newTxt, 300))
+			}
+			if len(lines) > 0 {
+				appendPart(strings.Join(lines, "\n"))
+			}
+		case "terminal":
+			if item.Command != "" {
+				appendPart(item.Command)
+			} else if item.Text != "" {
+				appendPart(item.Text)
+			} else if item.Output != "" {
+				appendPart(item.Output)
+			} else if tid := strings.TrimSpace(item.TerminalID); tid != "" {
+				appendPart("terminal:" + tid)
+			}
+		default:
+			if item.Text != "" {
+				appendPart(item.Text)
+			} else if item.Command != "" {
+				appendPart(item.Command)
+			} else if len(item.Content) > 0 {
+				extractItem(item.Content, depth+1)
+			}
+		}
+	}
+
+	extractItem(content, 0)
+
+	if len(locations) > 0 {
+		var locParts []string
+		for _, loc := range locations {
+			p := strings.TrimSpace(strings.ReplaceAll(loc.Path, "\x00", ""))
+			if p == "" {
+				continue
+			}
+			entry := p
+			if loc.Line > 0 {
+				entry = fmt.Sprintf("%s:%d", p, loc.Line)
+			}
+			locParts = append(locParts, entry)
+		}
+		if len(locParts) > 0 {
+			if len(parts) == 0 {
+				appendPart(strings.Join(locParts, ", "))
+			} else {
+				joinedSoFar := strings.Join(parts, "\n")
+				var missingLocs []string
+				for _, lp := range locParts {
+					if !strings.Contains(joinedSoFar, lp) {
+						missingLocs = append(missingLocs, lp)
+					}
+				}
+				if len(missingLocs) > 0 {
+					appendPart("Locations: " + strings.Join(missingLocs, ", "))
+				}
+			}
+		}
+	}
+
+	if len(parts) == 0 {
+		return ""
+	}
+	res := strings.Join(parts, "\n")
+	if truncated {
+		return res + "..."
+	}
+	return res
 }
 
 // --- ACP Elicitation (mode="form") ---
@@ -2846,7 +3189,7 @@ func (d *ACPDriver) handleElicitationRequest(ctx context.Context, params json.Ra
 	sessionID := strings.TrimSpace(firstNonEmpty(req.SessionID, req.SessionIDSnake))
 	parsed := parseACPElicitationForm(req.Message, req.RequestedSchema)
 
-	interactionID := "acp-elicit-" + uuid.NewString()
+	interactionID := DeterministicInteractionID(d.opts.AgentType, sessionID, jsonRPCRequestIDFromContext(ctx))
 	ch := make(chan InteractionResponse, 1)
 
 	// Never auto-answer elicitation/create under any permission or tool-approval mode.
