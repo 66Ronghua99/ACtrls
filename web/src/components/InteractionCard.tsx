@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { AlertTriangle, Check, HelpCircle, Send } from "lucide-react";
-import type { PendingInteraction } from "@hydra/protocol";
+import { AlertTriangle, Check, ChevronDown, ChevronUp, HelpCircle, Send } from "lucide-react";
+import type { InteractionOption, PendingInteraction } from "@hydra/protocol";
 
 export interface InteractionAnswerPayload {
   interaction_id: string;
@@ -15,14 +15,74 @@ interface Props {
   onRespond: (payload: InteractionAnswerPayload) => void;
 }
 
+export function shouldOfferPreviewToggle(summary?: string, detail?: string): boolean {
+  const isLong = (text?: string) => {
+    if (!text) return false;
+    return text.length > 120 || text.split("\n").length > 3;
+  };
+  if (isLong(summary)) return true;
+  if (detail && detail !== summary && isLong(detail)) return true;
+  return false;
+}
+
+export interface ApprovalOptionAppearance {
+  buttonClass: string;
+  badgeLabel: string | null;
+  badgeClass: string;
+  title?: string;
+}
+
+export function approvalOptionAppearance(opt: InteractionOption): ApprovalOptionAppearance {
+  if (opt.scope === "session") {
+    return {
+      buttonClass: "border-warning-line bg-warning-subtle hover:bg-elevated text-warning font-semibold",
+      badgeLabel: "Session",
+      badgeClass:
+        "rounded border border-warning-line bg-surface px-1 py-0.5 text-[9.5px] font-mono uppercase tracking-wide text-warning",
+      title: opt.description || "Approves matching actions for this entire session (not just once)",
+    };
+  }
+  if (opt.scope === "once") {
+    return {
+      buttonClass: "border-success-line bg-success-subtle hover:bg-elevated text-success font-semibold",
+      badgeLabel: "Once",
+      badgeClass:
+        "rounded border border-success-line bg-surface px-1 py-0.5 text-[9.5px] font-mono uppercase tracking-wide text-success",
+      title: opt.description || "Approves this action once",
+    };
+  }
+  if (opt.scope === "reject") {
+    return {
+      buttonClass: "border-danger-line bg-danger-subtle hover:bg-elevated text-danger",
+      badgeLabel: null,
+      badgeClass: "",
+      title: opt.description || "Rejects this action",
+    };
+  }
+  const buttonClass =
+    opt.style === "primary"
+      ? "border-success-line bg-success-subtle hover:bg-elevated text-success font-semibold"
+      : opt.style === "danger"
+        ? "border-danger-line bg-danger-subtle hover:bg-elevated text-danger"
+        : "border-line bg-elevated hover:bg-active text-fg";
+  return {
+    buttonClass,
+    badgeLabel: null,
+    badgeClass: "",
+    title: opt.description,
+  };
+}
+
 export function InteractionCard({ interactions, submittingId, onRespond }: Props) {
   const active = interactions[0];
   const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
   const [customByQ, setCustomByQ] = useState<Record<string, string>>({});
+  const [previewExpanded, setPreviewExpanded] = useState(false);
 
   useEffect(() => {
     setSelectedByQ({});
     setCustomByQ({});
+    setPreviewExpanded(false);
   }, [active?.interaction_id]);
 
   if (!active) return null;
@@ -148,13 +208,14 @@ export function InteractionCard({ interactions, submittingId, onRespond }: Props
   }
 
   // Approval card (command execution, file change, permissions)
-  const options =
+  const options: InteractionOption[] =
     active.options && active.options.length > 0
       ? active.options
       : [
-          { id: "accept", label: "允许一次", style: "primary" as const },
-          { id: "decline", label: "拒绝", style: "danger" as const },
+          { id: "accept", label: "允许一次", style: "primary", scope: "once" },
+          { id: "decline", label: "拒绝", style: "danger", scope: "reject" },
         ];
+  const canTogglePreview = shouldOfferPreviewToggle(active.summary, active.detail);
 
   return (
     <section
@@ -175,36 +236,73 @@ export function InteractionCard({ interactions, submittingId, onRespond }: Props
       </div>
 
       {active.summary && (
-        <pre className="max-h-28 overflow-auto rounded-lg border border-line-subtle bg-code px-2.5 py-2 font-mono text-[11.5px] leading-snug text-code-fg whitespace-pre-wrap break-all">
+        <pre
+          data-testid="interaction-summary-preview"
+          className={`${
+            previewExpanded ? "max-h-[60dvh]" : "max-h-28"
+          } overflow-auto rounded-lg border border-line-subtle bg-code px-2.5 py-2 font-mono text-[11.5px] leading-snug text-code-fg whitespace-pre-wrap break-all`}
+        >
           {active.summary}
         </pre>
       )}
       {active.detail && active.detail !== active.summary && (
-        <p className="text-[11px] text-fg-muted break-words">{active.detail}</p>
+        <pre
+          data-testid="interaction-detail-preview"
+          className={`${
+            previewExpanded ? "max-h-[60dvh]" : "max-h-20"
+          } overflow-auto rounded-lg border border-line-subtle bg-surface-subtle px-2.5 py-1.5 font-mono text-[11px] leading-snug text-fg-muted whitespace-pre-wrap break-words`}
+        >
+          {active.detail}
+        </pre>
+      )}
+      {canTogglePreview && (
+        <div>
+          <button
+            type="button"
+            data-testid="interaction-preview-toggle"
+            aria-expanded={previewExpanded}
+            onClick={() => setPreviewExpanded((prev) => !prev)}
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-accent-text hover:underline"
+          >
+            {previewExpanded ? (
+              <>
+                <ChevronUp className="h-3 w-3" />
+                <span>Collapse preview</span>
+              </>
+            ) : (
+              <>
+                <ChevronDown className="h-3 w-3" />
+                <span>Expand full command</span>
+              </>
+            )}
+          </button>
+        </div>
       )}
 
       <div className="flex flex-wrap items-center gap-2">
         {options.map((opt) => {
-          const styleClass =
-            opt.style === "primary"
-              ? "border-success-line bg-success-subtle hover:bg-elevated text-success font-semibold"
-              : opt.style === "danger"
-                ? "border-danger-line bg-danger-subtle hover:bg-elevated text-danger"
-                : "border-line bg-elevated hover:bg-active text-fg";
+          const appearance = approvalOptionAppearance(opt);
           return (
             <button
               key={opt.id}
               type="button"
               disabled={busy}
+              title={appearance.title}
+              data-option-scope={opt.scope ?? ""}
               onClick={() =>
                 onRespond({
                   interaction_id: active.interaction_id,
                   decision: opt.id,
                 })
               }
-              className={`min-h-9 rounded-lg border px-3 py-1.5 text-xs transition disabled:opacity-45 ${styleClass}`}
+              className={`min-h-9 inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition disabled:opacity-45 ${appearance.buttonClass}`}
             >
-              {busy ? "..." : opt.label}
+              <span>{busy ? "..." : opt.label}</span>
+              {!busy && appearance.badgeLabel && (
+                <span data-testid="option-scope-badge" className={appearance.badgeClass}>
+                  {appearance.badgeLabel}
+                </span>
+              )}
             </button>
           );
         })}

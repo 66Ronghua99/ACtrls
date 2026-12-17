@@ -896,9 +896,8 @@ function makeBot(overrides: Partial<BotSummary>): BotSummary {
       mode: "worktree",
     },
     permissions: {
-      cli_permission: "full",
+      cli_permission: "full-access",
       emit_tasks: true,
-      network: false,
       notify_owner: true,
       approval_on_start: false,
       approval_on_complete: false,
@@ -1257,10 +1256,14 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
       enabled: false,
     });
 
+    const onOpenTrustPreview = vi.fn();
+    const onCancelTrustPreview = vi.fn();
     const modifiedBot = makeBot({
       id: "review-bot",
       trust_status: "modified",
       config_hash: "sha256-new",
+      gate_commands: ["go test ./..."],
+      soul_preview: "# Review Bot\nReview diffs carefully.",
     });
     const modifiedTree = BotCardView({
       bot: modifiedBot,
@@ -1268,16 +1271,37 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
       busyAction: false,
       expanded: false,
       onToggleExpand,
+      trustPreviewOpen: false,
+      onOpenTrustPreview,
+      onCancelTrustPreview,
       onOpenMemory,
       onSignedAction,
     });
+    onSignedAction.mockClear();
     await findButtonsByText(modifiedTree, "Re-Trust")[0]!.props.onClick?.();
+    expect(onOpenTrustPreview).toHaveBeenCalledTimes(1);
+    expect(onSignedAction).not.toHaveBeenCalled();
+
+    const previewTree = BotCardView({
+      bot: modifiedBot,
+      showScopeBadge: false,
+      busyAction: false,
+      expanded: false,
+      onToggleExpand,
+      trustPreviewOpen: true,
+      onOpenTrustPreview,
+      onCancelTrustPreview,
+      onOpenMemory,
+      onSignedAction,
+    });
+    await findButtonsByText(previewTree, "Confirm Re-Trust")[0]!.props.onClick?.();
     expect(onSignedAction).toHaveBeenCalledWith("trust_bot", {
       scope_root: "/repo/hydra",
       bot_id: "review-bot",
       config_hash: "sha256-new",
       enabled: true,
     });
+    expect(onCancelTrustPreview).toHaveBeenCalledTimes(1);
   });
 
   it("renders GlobalBotsSection collapsed when healthy, auto-expanded on untrusted or validation errors, and respects toggle overrides", () => {

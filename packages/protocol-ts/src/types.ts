@@ -163,11 +163,14 @@ export interface SessionConfigState {
   runtime_active: boolean;
 }
 
+export type InteractionOptionScope = "once" | "session" | "reject";
+
 export interface InteractionOption {
   id: string;
   label: string;
   description?: string;
   style?: "primary" | "secondary" | "danger";
+  scope?: InteractionOptionScope;
 }
 
 export interface InteractionQuestion {
@@ -405,6 +408,7 @@ export interface DirListResponse {
   allowed_roots: string[];
   entries: DirEntry[];
   truncated?: boolean;
+  unrestricted_root_warning?: boolean;
 }
 
 export interface FileContentResponse {
@@ -483,10 +487,11 @@ export interface BotWorkspaceSummary {
   retain_hours?: number;
 }
 
+export type BotCLIPermission = "default" | "workspace-write" | "full-access";
+
 export interface BotPermissionsSummary {
-  cli_permission: string;
+  cli_permission: BotCLIPermission;
   emit_tasks: boolean;
-  network: boolean;
   notify_owner: boolean;
   approval_on_start: boolean;
   approval_on_complete: boolean;
@@ -525,6 +530,7 @@ export interface BotSummary {
   retry_strategy?: "resume" | "fresh";
   max_hops: number;
   active_runs: number;
+  soul_preview?: string;
   validation_error?: string;
 }
 
@@ -564,9 +570,8 @@ export interface ListBotsResponse {
 
 export interface TaskPermissionGrant {
   workspace_mode?: BotWorkspaceMode;
-  cli_permission?: string;
+  cli_permission?: BotCLIPermission;
   emit_tasks?: boolean;
-  network?: boolean;
   approval_on_start?: boolean;
   approval_on_complete?: boolean;
 }
