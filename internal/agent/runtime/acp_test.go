@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/updater"
@@ -823,9 +824,10 @@ func TestACPDriverIsolatedAppDataDirRoutingAndLifecycle(t *testing.T) {
 	}
 	root := t.TempDir()
 	geminiDir := filepath.Join(root, ".gemini")
-	orcaHashDir := filepath.Join(root, "Library", "Application Support", "orca", "agy-sessions", "hash-abc")
+	orcaHashDir := filepath.Join(geminiDir, "orca", "agy-sessions", "hash-abc")
+	outsideDir := filepath.Join(root, "Library", "Application Support", "orca", "agy-sessions", "hash-abc")
 	projDir := filepath.Join(root, "codes", "CoResidentAgents")
-	for _, d := range []string{geminiDir, orcaHashDir, projDir} {
+	for _, d := range []string{geminiDir, orcaHashDir, outsideDir, projDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -881,7 +883,7 @@ func TestACPDriverIsolatedAppDataDirRoutingAndLifecycle(t *testing.T) {
 		t.Fatalf("expected 2 spawns (default '', orca %q), got %q", expectedRel, lines)
 	}
 
-	// 3. Reject relative or symlinked app_data_dir.
+	// 3. Reject relative, parent-traversal, or symlinked app_data_dir.
 	if _, err := drv.OpenSession(ctx, OpenSessionRequest{
 		AgentType:   "agy",
 		SessionID:   "bad-rel",
@@ -890,6 +892,24 @@ func TestACPDriverIsolatedAppDataDirRoutingAndLifecycle(t *testing.T) {
 		Policy:      policy,
 	}); err == nil {
 		t.Fatalf("expected relative app_data_dir rejected")
+	}
+	if _, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "agy",
+		SessionID:   "bad-outside",
+		ProjectPath: projDir,
+		AppDataDir:  outsideDir,
+		Policy:      policy,
+	}); err == nil {
+		t.Fatalf("expected parent-traversal app_data_dir outside geminiDir rejected")
+	}
+	if _, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "agy",
+		SessionID:   "bad-parent",
+		ProjectPath: projDir,
+		AppDataDir:  root,
+		Policy:      policy,
+	}); err == nil {
+		t.Fatalf("expected parent app_data_dir (rel == '..') rejected")
 	}
 	symDir := filepath.Join(root, "sym-orca")
 	if err := os.Symlink(orcaHashDir, symDir); err != nil {
@@ -910,8 +930,8 @@ func TestACPDriverIsolatedAppDataDirRoutingAndLifecycle(t *testing.T) {
 		t.Fatalf("CloseSession orca: %v", err)
 	}
 	drv.mu.Lock()
-	_, hasDefault := drv.conns[""]
-	_, hasOrca := drv.conns[orcaHashDir]
+	_, hasDefault := drv.conns[acpConnKey{}]
+	_, hasOrca := drv.conns[acpConnKey{dirKey: orcaHashDir}]
 	drv.mu.Unlock()
 	if !hasDefault || hasOrca {
 		t.Fatalf("expected default conn alive and orca conn closed, hasDefault=%v hasOrca=%v", hasDefault, hasOrca)
@@ -1265,9 +1285,9 @@ func TestIsACPQuestionRequestClassification(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := isACPQuestionRequest(tc.title, tc.kind, json.RawMessage(tc.rawInput))
+			got := clidesc.IsInteractiveQuestion("agy", tc.title, tc.kind, json.RawMessage(tc.rawInput))
 			if got != tc.want {
-				t.Fatalf("isACPQuestionRequest(%q, %q, %s) = %v, want %v", tc.title, tc.kind, tc.rawInput, got, tc.want)
+				t.Fatalf("IsInteractiveQuestion(agy, %q, %q, %s) = %v, want %v", tc.title, tc.kind, tc.rawInput, got, tc.want)
 			}
 		})
 	}
@@ -1299,11 +1319,6 @@ func TestACPDriverQuestionFalsePositiveAndRealQuestionHandling(t *testing.T) {
 		sessionID:        "s-ww",
 		permissionMode:   "default",
 		autoApproveTools: true,
-	}
-	drv.sessions["s-ro"] = &acpSessionMeta{
-		sessionID:        "s-ro",
-		permissionMode:   "default",
-		toolApprovalMode: ToolApprovalReadOnly,
 	}
 	drv.mu.Unlock()
 
@@ -1363,45 +1378,13 @@ func TestACPDriverQuestionFalsePositiveAndRealQuestionHandling(t *testing.T) {
 		}
 	}
 
-	// 2. readonly-auto auto-approves read-only shell/file tools mentioning question,
-	//    and auto-rejects mutating shell commands mentioning question (never stalling as a question).
-	res, err := drv.handleServerRequest(context.Background(), "session/request_permission", makeParams(
-		"s-ro",
-		"git grep ask_question",
-		"execute",
-		map[string]any{"command": "git grep ask_question"},
-	))
-	if err != nil || res.(map[string]any)["outcome"].(map[string]any)["optionId"] != "allow_once" {
-		t.Fatalf("expected readonly-auto to allow git grep ask_question, got res=%+v err=%v", res, err)
-	}
-
-	res, err = drv.handleServerRequest(context.Background(), "session/request_permission", makeParams(
-		"s-ro",
-		"read question_handler.go",
-		"read",
-		map[string]any{"path": "internal/question_handler.go"},
-	))
-	if err != nil || res.(map[string]any)["outcome"].(map[string]any)["optionId"] != "allow_once" {
-		t.Fatalf("expected readonly-auto to allow read on question_handler.go, got res=%+v err=%v", res, err)
-	}
-
-	res, err = drv.handleServerRequest(context.Background(), "session/request_permission", makeParams(
-		"s-ro",
-		`git commit -m "fix interactive question"`,
-		"execute",
-		map[string]any{"command": `git commit -m "fix interactive question"`},
-	))
-	if err != nil || res.(map[string]any)["outcome"].(map[string]any)["optionId"] != "reject_once" {
-		t.Fatalf("expected readonly-auto to reject mutating git commit mentioning question without blocking, got res=%+v err=%v", res, err)
-	}
-
 	cbMu.Lock()
 	if len(requested) != 0 {
 		t.Fatalf("expected zero blocking interactions for non-question tool calls, got %+v", requested)
 	}
 	cbMu.Unlock()
 
-	// 3. Genuine interactive questions MUST still block for user input even with autoApproveTools=true or readonly-auto.
+	// 2. Genuine interactive questions MUST still block for user input even with autoApproveTools=true.
 	realQuestions := []struct {
 		name      string
 		sessionID string
@@ -1424,8 +1407,8 @@ func TestACPDriverQuestionFalsePositiveAndRealQuestionHandling(t *testing.T) {
 			rawInput:  map[string]any{},
 		},
 		{
-			name:      "ask_user_question kind in readonly-auto",
-			sessionID: "s-ro",
+			name:      "ask_user_question kind in workspace-write",
+			sessionID: "s-ww",
 			title:     "Ask User Question",
 			kind:      "ask_user_question",
 			rawInput:  map[string]any{"question": "Confirm scope?"},
@@ -1775,12 +1758,11 @@ func TestACPElicitationNeverAutoAnsweredAndGuards(t *testing.T) {
 		activeTurn:       true,
 		turnID:           "t-auto",
 	}
-	drv.sessions["s-ro"] = &acpSessionMeta{
-		sessionID:        "s-ro",
-		permissionMode:   "default",
-		toolApprovalMode: ToolApprovalReadOnly,
-		activeTurn:       true,
-		turnID:           "t-ro",
+	drv.sessions["s-def"] = &acpSessionMeta{
+		sessionID:      "s-def",
+		permissionMode: "default",
+		activeTurn:     true,
+		turnID:         "t-def",
 	}
 	drv.sessions["s-cancel"] = &acpSessionMeta{
 		sessionID:       "s-cancel",
@@ -1837,7 +1819,7 @@ func TestACPElicitationNeverAutoAnsweredAndGuards(t *testing.T) {
 		}
 	}
 
-	// 3. Never auto-answered under full-access, autoApproveTools, or readonly-auto;
+	// 3. Never auto-answered under full-access, autoApproveTools, or default;
 	//    test CancelTurn, CloseSession, and context cancellation each returning cancel + resolving interaction.
 	cases := []struct {
 		name      string
@@ -1855,9 +1837,9 @@ func TestACPElicitationNeverAutoAnsweredAndGuards(t *testing.T) {
 			cancelFn:  func(_ context.CancelFunc) { _ = drv.CancelTurn(context.Background(), "s-auto") },
 		},
 		{
-			name:      "readonly-auto cancelled via CloseSession",
-			sessionID: "s-ro",
-			cancelFn:  func(_ context.CancelFunc) { _ = drv.CloseSession(context.Background(), "s-ro") },
+			name:      "default cancelled via CloseSession",
+			sessionID: "s-def",
+			cancelFn:  func(_ context.CancelFunc) { _ = drv.CloseSession(context.Background(), "s-def") },
 		},
 	}
 
@@ -2098,5 +2080,115 @@ func TestACPDriverElicitationEndToEndWithFakeServer(t *testing.T) {
 	mu.Unlock()
 	if !strings.Contains(joinedURL, `"action":"decline"`) {
 		t.Fatalf("expected action=decline echoed for url elicitation, got %q", joinedURL)
+	}
+}
+
+func TestACPPermissionDecisionsAndOptionScopes(t *testing.T) {
+	drv := NewACPDriver(ACPDriverOptions{AgentType: "agy"})
+	var mu sync.Mutex
+	var decisions []PermissionDecision
+	var interactions []protocol.PendingInteraction
+	drv.SetCallbacks(DriverCallbacks{
+		OnPermissionDecision: func(_ SessionKey, dec PermissionDecision) {
+			mu.Lock()
+			decisions = append(decisions, dec)
+			mu.Unlock()
+		},
+		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
+			mu.Lock()
+			interactions = append(interactions, item)
+			mu.Unlock()
+		},
+	})
+	drv.mu.Lock()
+	drv.sessions["s-auto"] = &acpSessionMeta{sessionID: "s-auto", autoApproveTools: true, activeTurn: true, turnID: "t1"}
+	drv.sessions["s-ask"] = &acpSessionMeta{sessionID: "s-ask", permissionMode: "default", activeTurn: true, turnID: "t2"}
+	drv.sessions["s-cancel"] = &acpSessionMeta{sessionID: "s-cancel", activeTurn: true, turnID: "t3", cancelledTurnID: "t3"}
+	drv.mu.Unlock()
+
+	makeReq := func(sid, title, kind string) json.RawMessage {
+		raw, _ := json.Marshal(map[string]any{
+			"sessionId": sid,
+			"toolCall": map[string]any{
+				"toolCallId": "tc-1",
+				"title":      title,
+				"kind":       kind,
+				"rawInput":   map[string]any{"command": "echo hi"},
+			},
+			"options": []map[string]any{
+				{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+				{"optionId": "allow_always", "name": "Allow always", "kind": "allow_always"},
+				{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+			},
+		})
+		return raw
+	}
+
+	// 1. auto_approved
+	if _, err := drv.handleServerRequest(context.Background(), "session/request_permission", makeReq("s-auto", "Run echo", "execute")); err != nil {
+		t.Fatalf("auto_approved err: %v", err)
+	}
+	// 2. cancelled (already-cancelled turn)
+	if _, err := drv.handleServerRequest(context.Background(), "session/request_permission", makeReq("s-cancel", "Cancelled tool", "execute")); err != nil {
+		t.Fatalf("cancelled err: %v", err)
+	}
+	// 3. escalated -> then cancelled via ctx cancel, verifying InteractionOption.Scope
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = drv.handleServerRequest(ctx, "session/request_permission", makeReq("s-ask", "Edit file", "edit"))
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(interactions)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(interactions) != 1 {
+		t.Fatalf("expected 1 escalated interaction, got %d", len(interactions))
+	}
+	opts := interactions[0].Options
+	if len(opts) != 3 || opts[0].Scope != "once" || opts[1].Scope != "session" || opts[2].Scope != "reject" {
+		t.Fatalf("expected InteractionOption.Scope once/session/reject, got %+v", opts)
+	}
+	var sawAuto, sawTurnCancel, sawEscalated, sawCtxCancel bool
+	for _, d := range decisions {
+		switch {
+		case d.Verdict == "auto_approved" && d.OptionID == "allow_once" && d.ToolTitle == "Run echo":
+			sawAuto = true
+		case d.Verdict == "cancelled" && d.Reason == "turn_cancelled":
+			sawTurnCancel = true
+		case d.Verdict == "escalated" && d.ToolTitle == "Edit file":
+			sawEscalated = true
+		case d.Verdict == "cancelled" && d.Reason == "context_cancelled":
+			sawCtxCancel = true
+		}
+	}
+	if !sawAuto || !sawTurnCancel || !sawEscalated || !sawCtxCancel {
+		t.Fatalf("missing expected permission decisions; got %+v", decisions)
+	}
+}
+
+func TestConfigPatchInternalFieldsWireDeserializationBlocked(t *testing.T) {
+	raw := []byte(`{"permission_mode":"default","auto_approve_tools":true,"AutoApproveTools":true,"tool_approval_mode":"all","ToolApprovalMode":"all","use_bot_broker":true,"UseBotBroker":true}`)
+	var patch ConfigPatch
+	if err := json.Unmarshal(raw, &patch); err != nil {
+		t.Fatalf("json.Unmarshal ConfigPatch: %v", err)
+	}
+	if patch.AutoApproveTools || patch.ToolApprovalMode != "" || patch.UseBotBroker {
+		t.Fatalf("internal ConfigPatch fields must never deserialize from wire JSON, got %+v", patch)
+	}
+	if patch.EffectiveToolApprovalMode() != ToolApprovalNone {
+		t.Fatalf("expected EffectiveToolApprovalMode=%q, got %q", ToolApprovalNone, patch.EffectiveToolApprovalMode())
 	}
 }

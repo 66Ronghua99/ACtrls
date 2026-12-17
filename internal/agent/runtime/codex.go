@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -52,9 +53,17 @@ type codexPersistedThread struct {
 	CancelledTurnID  string                      `json:"cancelled_turn_id,omitempty"`
 }
 
+type codexAttachedState struct {
+	procs      []broker.ProcSnapshot
+	tombstones []broker.ExitedTombstone
+	botBroker  bool
+}
+
 type codexThreadMeta struct {
 	threadID         string
 	projectPath      string
+	botBroker        bool
+	conn             *jsonrpcConn
 	permissionMode   string
 	allowFull        bool
 	autoApproveTools bool
@@ -91,17 +100,21 @@ type CodexDriver struct {
 	detachMu    sync.RWMutex
 	mu          sync.Mutex
 	cb          DriverCallbacks
-	conn        *jsonrpcConn
-	lastUsedAt  time.Time
-	threads     map[string]*codexThreadMeta
-	pending     map[string]*codexPendingReq
+	conn               *jsonrpcConn
+	botConn            *jsonrpcConn
+	lastUsedAt         time.Time
+	botLastUsedAt      time.Time
+	threads            map[string]*codexThreadMeta
+	pending            map[string]*codexPendingReq
 	catalog            *protocol.CLICatalog
 	skillCache         map[string]codexSkillCacheEntry
-	brokerEnsureFn     func(ctx context.Context) (*broker.Client, error)
-	brokerRegisterFn   func(procID string, conn *jsonrpcConn)
-	brokerUnregisterFn func(procID string, conn *jsonrpcConn)
-	attachedProcs      []broker.ProcSnapshot
-	attachedTombstones []broker.ExitedTombstone
+	brokerEnsureFn        func(ctx context.Context) (*broker.Client, error)
+	brokerBotEnsureFn     func(ctx context.Context) (*broker.Client, error)
+	brokerRegisterFn      func(procID string, conn *jsonrpcConn)
+	brokerUnregisterFn    func(procID string, conn *jsonrpcConn)
+	brokerBotRegisterFn   func(procID string, conn *jsonrpcConn)
+	brokerBotUnregisterFn func(procID string, conn *jsonrpcConn)
+	attachedByClient   map[*broker.Client]codexAttachedState
 	detached           bool
 	baseCtx            context.Context
 	cancel             context.CancelFunc
@@ -122,12 +135,13 @@ func NewCodexDriver(opts CodexDriverOptions) *CodexDriver {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &CodexDriver{
-		opts:       opts,
-		threads:    make(map[string]*codexThreadMeta),
-		pending:    make(map[string]*codexPendingReq),
-		skillCache: make(map[string]codexSkillCacheEntry),
-		baseCtx:    ctx,
-		cancel:     cancel,
+		opts:             opts,
+		threads:          make(map[string]*codexThreadMeta),
+		pending:          make(map[string]*codexPendingReq),
+		skillCache:       make(map[string]codexSkillCacheEntry),
+		attachedByClient: make(map[*broker.Client]codexAttachedState),
+		baseCtx:          ctx,
+		cancel:           cancel,
 	}
 }
 
@@ -175,12 +189,48 @@ func (d *CodexDriver) SetBrokerProvider(
 	d.mu.Unlock()
 }
 
+func (d *CodexDriver) SetBotBrokerProvider(
+	ensureBotFn func(ctx context.Context) (*broker.Client, error),
+	registerBotConnFn func(procID string, conn *jsonrpcConn),
+	unregisterBotConnFn func(procID string, conn *jsonrpcConn),
+) {
+	d.mu.Lock()
+	d.brokerBotEnsureFn = ensureBotFn
+	d.brokerBotRegisterFn = registerBotConnFn
+	d.brokerBotUnregisterFn = unregisterBotConnFn
+	d.mu.Unlock()
+}
+
+func (d *CodexDriver) connForMetaLocked(meta *codexThreadMeta) *jsonrpcConn {
+	if meta != nil && meta.conn != nil {
+		return meta.conn
+	}
+	if meta != nil && meta.botBroker {
+		return d.botConn
+	}
+	return d.conn
+}
+
+func (d *CodexDriver) countThreadsForConnLocked(conn *jsonrpcConn) int {
+	if conn == nil {
+		return 0
+	}
+	n := 0
+	for _, m := range d.threads {
+		if m != nil && d.connForMetaLocked(m) == conn {
+			n++
+		}
+	}
+	return n
+}
+
 func (d *CodexDriver) snapshotPersistedThreadLocked(meta *codexThreadMeta) (*broker.Client, string, string, json.RawMessage) {
-	if meta == nil || d.conn == nil || !d.conn.IsBrokerBacked() {
+	conn := d.connForMetaLocked(meta)
+	if meta == nil || conn == nil || !conn.IsBrokerBacked() {
 		return nil, "", "", nil
 	}
-	client := d.conn.BrokerClient()
-	procID := d.conn.BrokerProcID()
+	client := conn.BrokerClient()
+	procID := conn.BrokerProcID()
 	if client == nil || procID == "" {
 		return nil, "", "", nil
 	}
@@ -213,6 +263,53 @@ func (d *CodexDriver) isDetached() bool {
 }
 
 func (d *CodexDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (*jsonrpcConn, error) {
+	return d.ensureConnFor(ctx, policy, false)
+}
+
+func (d *CodexDriver) connForThread(ctx context.Context, sessionID string, policy config.CLIPolicy) (*jsonrpcConn, error) {
+	d.mu.Lock()
+	meta := d.threads[sessionID]
+	useBot := meta != nil && meta.botBroker
+	if meta != nil && meta.conn != nil {
+		select {
+		case <-meta.conn.Done():
+		default:
+			c := meta.conn
+			if useBot {
+				d.botLastUsedAt = time.Now()
+			} else {
+				d.lastUsedAt = time.Now()
+			}
+			d.mu.Unlock()
+			return c, nil
+		}
+	}
+	d.mu.Unlock()
+	return d.ensureConnFor(ctx, policy, useBot)
+}
+
+func (d *CodexDriver) slotConnLocked(useBotBroker bool) *jsonrpcConn {
+	if useBotBroker {
+		return d.botConn
+	}
+	return d.conn
+}
+
+func (d *CodexDriver) setSlotConnLocked(useBotBroker bool, conn *jsonrpcConn, now time.Time) {
+	if useBotBroker {
+		d.botConn = conn
+		if !now.IsZero() {
+			d.botLastUsedAt = now
+		}
+	} else {
+		d.conn = conn
+		if !now.IsZero() {
+			d.lastUsedAt = now
+		}
+	}
+}
+
+func (d *CodexDriver) ensureConnFor(ctx context.Context, policy config.CLIPolicy, useBotBroker bool) (*jsonrpcConn, error) {
 	bin := d.resolveBinary(policy)
 	d.mu.Lock()
 	if d.detached {
@@ -223,15 +320,14 @@ func (d *CodexDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (
 		d.mu.Unlock()
 		return nil, d.baseCtx.Err()
 	}
-	if d.conn != nil {
+	if existing := d.slotConnLocked(useBotBroker); existing != nil {
 		select {
-		case <-d.conn.Done():
-			d.conn = nil
+		case <-existing.Done():
+			d.setSlotConnLocked(useBotBroker, nil, time.Time{})
 		default:
-			c := d.conn
-			d.lastUsedAt = time.Now()
+			d.setSlotConnLocked(useBotBroker, existing, time.Now())
 			d.mu.Unlock()
-			return c, nil
+			return existing, nil
 		}
 	}
 	d.mu.Unlock()
@@ -248,20 +344,33 @@ func (d *CodexDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (
 		d.mu.Unlock()
 		return nil, d.baseCtx.Err()
 	}
-	if d.conn != nil {
+	if existing := d.slotConnLocked(useBotBroker); existing != nil {
 		select {
-		case <-d.conn.Done():
-			d.conn = nil
+		case <-existing.Done():
+			d.setSlotConnLocked(useBotBroker, nil, time.Time{})
 		default:
-			c := d.conn
-			d.lastUsedAt = time.Now()
+			d.setSlotConnLocked(useBotBroker, existing, time.Now())
 			d.mu.Unlock()
-			return c, nil
+			return existing, nil
 		}
 	}
-	ensureFn := d.brokerEnsureFn
-	registerFn := d.brokerRegisterFn
-	unregisterFn := d.brokerUnregisterFn
+	var ensureFn func(ctx context.Context) (*broker.Client, error)
+	var registerFn func(procID string, conn *jsonrpcConn)
+	var unregisterFn func(procID string, conn *jsonrpcConn)
+	if useBotBroker {
+		if d.brokerBotEnsureFn != nil {
+			ensureFn = d.brokerBotEnsureFn
+			registerFn = d.brokerBotRegisterFn
+			unregisterFn = d.brokerBotUnregisterFn
+		} else if d.brokerEnsureFn != nil {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("codex bot runtime broker is not configured")
+		}
+	} else {
+		ensureFn = d.brokerEnsureFn
+		registerFn = d.brokerRegisterFn
+		unregisterFn = d.brokerUnregisterFn
+	}
 	d.mu.Unlock()
 
 	handlers := rpcHandlers{
@@ -286,6 +395,7 @@ func (d *CodexDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (
 			return nil, fmt.Errorf("codex broker ensure proc: %w", err)
 		}
 		conn = newBrokerJSONRPCConn(d.baseCtx, client, snap.ProcID, snap.StderrTail, snap.NextRPCIDFloor, handlers)
+		conn.brokerBot = useBotBroker
 		if registerFn != nil {
 			registerFn(snap.ProcID, conn)
 		}
@@ -331,6 +441,9 @@ func (d *CodexDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (
 		_ = conn.Notify("initialized", map[string]any{})
 	}
 
+	if conn.isDone() {
+		return nil, fmt.Errorf("codex broker connection closed during attach")
+	}
 	d.mu.Lock()
 	if d.detached || d.baseCtx.Err() != nil {
 		det := d.detached
@@ -351,38 +464,48 @@ func (d *CodexDriver) ensureConn(ctx context.Context, policy config.CLIPolicy) (
 		}
 		return nil, err
 	}
-	d.conn = conn
-	d.lastUsedAt = time.Now()
+	d.setSlotConnLocked(useBotBroker, conn, time.Now())
 	d.mu.Unlock()
 	return conn, nil
 }
 
 func (d *CodexDriver) handleConnExit(exited *jsonrpcConn, err error) {
 	d.mu.Lock()
-	unregisterFn := d.brokerUnregisterFn
-	if d.conn != exited {
-		d.mu.Unlock()
-		if unregisterFn != nil && exited != nil && exited.IsBrokerBacked() {
-			unregisterFn(exited.BrokerProcID(), exited)
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
+	matchedHuman := false
+	matchedBot := false
+	if d.conn == exited {
+		d.conn = nil
+		matchedHuman = true
+	}
+	if d.botConn == exited {
+		d.botConn = nil
+		matchedBot = true
+	}
+	var tids []string
+	exitedSet := make(map[string]struct{})
+	for tid, meta := range d.threads {
+		if meta == nil {
+			continue
 		}
-		return
+		slotMatched := (meta.botBroker && matchedBot) || (!meta.botBroker && matchedHuman)
+		if meta.conn == exited || (meta.conn == nil && slotMatched) {
+			tids = append(tids, tid)
+			exitedSet[tid] = struct{}{}
+			delete(d.threads, tid)
+		}
 	}
-	tids := make([]string, 0, len(d.threads))
-	for tid := range d.threads {
-		tids = append(tids, tid)
-	}
-	d.threads = make(map[string]*codexThreadMeta)
 	for id, pr := range d.pending {
-		close(pr.ch)
-		delete(d.pending, id)
+		if _, affected := exitedSet[pr.threadID]; affected {
+			close(pr.ch)
+			delete(d.pending, id)
+		}
 	}
-	d.conn = nil
 	cb := d.cb
 	d.mu.Unlock()
 
-	if unregisterFn != nil && exited != nil && exited.IsBrokerBacked() {
-		unregisterFn(exited.BrokerProcID(), exited)
-	}
+	unregisterBrokerConn(exited, humanUnreg, botUnreg)
 
 	if cb.OnProcessExited != nil && len(tids) > 0 {
 		cb.OnProcessExited("codex", tids, err)
@@ -390,19 +513,24 @@ func (d *CodexDriver) handleConnExit(exited *jsonrpcConn, err error) {
 }
 
 func (d *CodexDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration) {
+	var toClose []*jsonrpcConn
+	now := time.Now()
 	d.mu.Lock()
-	if d.conn == nil || len(d.threads) > 0 || time.Since(d.lastUsedAt) < idleTTL {
-		d.mu.Unlock()
-		return
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
+	if d.conn != nil && d.countThreadsForConnLocked(d.conn) == 0 && now.Sub(d.lastUsedAt) >= idleTTL {
+		toClose = append(toClose, d.conn)
+		d.conn = nil
 	}
-	conn := d.conn
-	d.conn = nil
-	unregisterFn := d.brokerUnregisterFn
+	if d.botConn != nil && d.countThreadsForConnLocked(d.botConn) == 0 && now.Sub(d.botLastUsedAt) >= idleTTL {
+		toClose = append(toClose, d.botConn)
+		d.botConn = nil
+	}
 	d.mu.Unlock()
-	if unregisterFn != nil && conn.IsBrokerBacked() {
-		unregisterFn(conn.BrokerProcID(), conn)
+	for _, conn := range toClose {
+		unregisterBrokerConn(conn, humanUnreg, botUnreg)
+		_ = conn.Close(ctx)
 	}
-	_ = conn.Close(ctx)
 }
 
 func codexBuiltInCommands() []protocol.SlashCommand {
@@ -582,6 +710,10 @@ func (d *CodexDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, 
 	if err != nil {
 		return nil, err
 	}
+	return d.listCatalogOnConn(ctx, conn, projectPath)
+}
+
+func (d *CodexDriver) listCatalogOnConn(ctx context.Context, conn *jsonrpcConn, projectPath string) (*protocol.CLICatalog, error) {
 
 	d.mu.Lock()
 	cached := cloneCLICatalog(d.catalog)
@@ -680,9 +812,6 @@ func codexPolicyArgsForMode(permMode string, allowFull bool, toolApprovalMode st
 	if toolApprovalMode == ToolApprovalAll {
 		return "never", "workspace-write", map[string]any{"type": "workspaceWrite"}
 	}
-	if toolApprovalMode == ToolApprovalReadOnly {
-		return "untrusted", "read-only", map[string]any{"type": "readOnly"}
-	}
 	return "on-request", "workspace-write", map[string]any{"type": "workspaceWrite"}
 }
 
@@ -699,7 +828,7 @@ func effortsForCodexModel(models []protocol.ModelOption, modelID string) []strin
 }
 
 func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error) {
-	conn, err := d.ensureConn(ctx, req.Policy)
+	conn, err := d.ensureConnFor(ctx, req.Policy, req.UseBotBroker)
 	if err != nil {
 		return nil, err
 	}
@@ -707,7 +836,7 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 	cat := d.catalog
 	d.mu.Unlock()
 	if cat == nil || len(cat.Models) == 0 {
-		cat, _ = d.ListCatalog(ctx, req.Policy, req.ProjectPath)
+		cat, _ = d.listCatalogOnConn(ctx, conn, req.ProjectPath)
 	}
 	var models []protocol.ModelOption
 	if cat != nil {
@@ -797,6 +926,8 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 	meta := &codexThreadMeta{
 		threadID:         tid,
 		projectPath:      req.ProjectPath,
+		botBroker:        req.UseBotBroker,
+		conn:             conn,
 		permissionMode:   permMode,
 		allowFull:        req.Policy.AllowFullAccess,
 		autoApproveTools: req.Patch.AutoApproveTools,
@@ -866,7 +997,7 @@ func (d *CodexDriver) resolveTurnID(ctx context.Context, conn *jsonrpcConn, sess
 
 // RevertSession natively truncates Codex durable conversation history to before the target turn.
 func (d *CodexDriver) RevertSession(ctx context.Context, sessionID, projectPath, beforeTurnID string, userTurnIndex int, policy config.CLIPolicy) error {
-	conn, err := d.ensureConn(ctx, policy)
+	conn, err := d.connForThread(ctx, sessionID, policy)
 	if err != nil {
 		return err
 	}
@@ -896,7 +1027,7 @@ func (d *CodexDriver) SupportsMidHistoryFork() bool { return true }
 // ForkSession natively forks a Codex thread at the current tail (userTurnIndex < 0 && lastTurnID == "")
 // or inclusively through a historical turn (lastTurnId).
 func (d *CodexDriver) ForkSession(ctx context.Context, sessionID, projectPath, lastTurnID string, userTurnIndex int, policy config.CLIPolicy) (string, error) {
-	conn, err := d.ensureConn(ctx, policy)
+	conn, err := d.connForThread(ctx, sessionID, policy)
 	if err != nil {
 		return "", err
 	}
@@ -940,8 +1071,10 @@ func (d *CodexDriver) ForkSession(ctx context.Context, sessionID, projectPath, l
 	if d.catalog != nil {
 		models = d.catalog.Models
 	}
+	var srcBotBroker bool
 	if src, ok := d.threads[sessionID]; ok {
 		permMode = src.permissionMode
+		srcBotBroker = src.botBroker
 	}
 	curModel := strings.TrimSpace(res.Model)
 	curEffort := strings.TrimSpace(res.ReasoningEffort)
@@ -958,6 +1091,8 @@ func (d *CodexDriver) ForkSession(ctx context.Context, sessionID, projectPath, l
 	forkMeta := &codexThreadMeta{
 		threadID:       newID,
 		projectPath:    projectPath,
+		botBroker:      srcBotBroker,
+		conn:           conn,
 		permissionMode: permMode,
 		allowFull:      policy.AllowFullAccess,
 		config:         cfg,
@@ -970,7 +1105,7 @@ func (d *CodexDriver) ForkSession(ctx context.Context, sessionID, projectPath, l
 }
 
 func (d *CodexDriver) UpdateConfig(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error) {
-	conn, err := d.ensureConn(ctx, policy)
+	conn, err := d.connForThread(ctx, sessionID, policy)
 	if err != nil {
 		return nil, err
 	}
@@ -1060,7 +1195,7 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 	if !input.HasContent() {
 		return fmt.Errorf("prompt text or attachments required")
 	}
-	conn, err := d.ensureConn(ctx, policy)
+	conn, err := d.connForThread(ctx, sessionID, policy)
 	if err != nil {
 		return err
 	}
@@ -1271,7 +1406,7 @@ func (d *CodexDriver) setActiveTurnID(threadID, turnID string) {
 			cur.cancelledTurnID = turnID
 			cur.activeTurnID = ""
 			cur.turnActive = false
-			interruptConn = d.conn
+			interruptConn = d.connForMetaLocked(cur)
 		} else if cur.turnActive && (cur.cancelledTurnID == "" || cur.cancelledTurnID != turnID) {
 			cur.activeTurnID = turnID
 		}
@@ -1502,13 +1637,14 @@ func (d *CodexDriver) RespondInteraction(_ context.Context, _ string, resp Inter
 
 func (d *CodexDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	d.mu.Lock()
-	conn := d.conn
+	var conn *jsonrpcConn
 	turnID := ""
 	pendingStartCancel := false
 	var bClient *broker.Client
 	var bProcID, bTID string
 	var bMeta json.RawMessage
 	if meta, ok := d.threads[sessionID]; ok {
+		conn = d.connForMetaLocked(meta)
 		turnID = meta.activeTurnID
 		if turnID == "" && meta.turnActive && conn != nil {
 			meta.pendingCancel = true
@@ -1520,6 +1656,8 @@ func (d *CodexDriver) CancelTurn(ctx context.Context, sessionID string) error {
 			meta.cancelledTurnID = turnID
 		}
 		bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(meta)
+	} else {
+		conn = d.conn
 	}
 	for id, pr := range d.pending {
 		if pr.threadID == sessionID {
@@ -1551,7 +1689,8 @@ func (d *CodexDriver) CancelTurn(ctx context.Context, sessionID string) error {
 
 func (d *CodexDriver) CloseSession(ctx context.Context, sessionID string) error {
 	d.mu.Lock()
-	conn := d.conn
+	meta := d.threads[sessionID]
+	conn := d.connForMetaLocked(meta)
 	delete(d.threads, sessionID)
 	for id, pr := range d.pending {
 		if pr.threadID == sessionID {
@@ -1559,7 +1698,8 @@ func (d *CodexDriver) CloseSession(ctx context.Context, sessionID string) error 
 			close(pr.ch)
 		}
 	}
-	unregisterFn := d.brokerUnregisterFn
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	d.mu.Unlock()
 
 	if conn != nil {
@@ -1573,15 +1713,17 @@ func (d *CodexDriver) CloseSession(ctx context.Context, sessionID string) error 
 		cancel()
 
 		d.mu.Lock()
-		shouldClose := d.conn == conn && len(d.threads) == 0
-		if shouldClose {
+		shouldClose := false
+		if d.conn == conn && d.countThreadsForConnLocked(conn) == 0 {
 			d.conn = nil
+			shouldClose = true
+		} else if d.botConn == conn && d.countThreadsForConnLocked(conn) == 0 {
+			d.botConn = nil
+			shouldClose = true
 		}
 		d.mu.Unlock()
 		if shouldClose {
-			if unregisterFn != nil && conn.IsBrokerBacked() {
-				unregisterFn(conn.BrokerProcID(), conn)
-			}
+			unregisterBrokerConn(conn, humanUnreg, botUnreg)
 			_ = conn.Close(ctx)
 		}
 	}
@@ -1605,29 +1747,47 @@ func reconcileCodexEffort(models []protocol.ModelOption, modelID, current string
 func (d *CodexDriver) Shutdown(ctx context.Context) error {
 	d.cancel()
 	d.mu.Lock()
-	conn := d.conn
-	d.conn = nil
+	var conns []*jsonrpcConn
+	if d.conn != nil {
+		conns = append(conns, d.conn)
+		d.conn = nil
+	}
+	if d.botConn != nil {
+		conns = append(conns, d.botConn)
+		d.botConn = nil
+	}
 	for id, pr := range d.pending {
 		delete(d.pending, id)
 		close(pr.ch)
 	}
 	d.threads = make(map[string]*codexThreadMeta)
-	d.attachedProcs = nil
-	d.attachedTombstones = nil
-	unregisterFn := d.brokerUnregisterFn
+	d.attachedByClient = make(map[*broker.Client]codexAttachedState)
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	d.mu.Unlock()
-	if conn != nil {
-		if unregisterFn != nil && conn.IsBrokerBacked() {
-			unregisterFn(conn.BrokerProcID(), conn)
+	var firstErr error
+	for _, conn := range conns {
+		unregisterBrokerConn(conn, humanUnreg, botUnreg)
+		if err := conn.Close(ctx); err != nil && firstErr == nil {
+			firstErr = err
 		}
-		return conn.Close(ctx)
 	}
-	return nil
+	return firstErr
 }
 
 // AttachFromBroker reconstructs the live Codex app-server connection and thread metadata
-// from a running broker without replaying buffered frames yet.
+// from a running human broker without replaying buffered frames yet.
 func (d *CodexDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession {
+	return d.attachFromBroker(client, procs, tombstones, false)
+}
+
+// AttachFromBotBroker reconstructs the live Codex app-server connection and thread metadata
+// from the dedicated Bot runtime broker without replaying buffered frames yet.
+func (d *CodexDriver) AttachFromBotBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession {
+	return d.attachFromBroker(client, procs, tombstones, true)
+}
+
+func (d *CodexDriver) attachFromBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone, botBroker bool) []ReattachedSession {
 	if client == nil {
 		return nil
 	}
@@ -1663,9 +1823,24 @@ func (d *CodexDriver) AttachFromBroker(client *broker.Client, procs []broker.Pro
 		return nil
 	}
 	registerFn := d.brokerRegisterFn
-	unregisterFn := d.brokerUnregisterFn
-	d.attachedProcs = append([]broker.ProcSnapshot(nil), matchedProcs...)
-	d.attachedTombstones = append([]broker.ExitedTombstone(nil), matchedTombstones...)
+	if botBroker {
+		registerFn = d.brokerBotRegisterFn
+	}
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
+	if d.attachedByClient == nil {
+		d.attachedByClient = make(map[*broker.Client]codexAttachedState)
+	}
+	for c, st := range d.attachedByClient {
+		if st.botBroker == botBroker {
+			delete(d.attachedByClient, c)
+		}
+	}
+	d.attachedByClient[client] = codexAttachedState{
+		procs:      append([]broker.ProcSnapshot(nil), matchedProcs...),
+		tombstones: append([]broker.ExitedTombstone(nil), matchedTombstones...),
+		botBroker:  botBroker,
+	}
 
 	now := time.Now()
 	for _, snap := range matchedProcs {
@@ -1674,11 +1849,11 @@ func (d *CodexDriver) AttachFromBroker(client *broker.Client, procs []broker.Pro
 			OnNotification: d.handleNotification,
 			OnExit:         d.handleConnExit,
 		})
-		if d.conn != nil {
-			oldConns = append(oldConns, d.conn)
+		conn.brokerBot = botBroker
+		if prev := d.slotConnLocked(botBroker); prev != nil {
+			oldConns = append(oldConns, prev)
 		}
-		d.conn = conn
-		d.lastUsedAt = now
+		d.setSlotConnLocked(botBroker, conn, now)
 		regs = append(regs, connReg{procID: snap.ProcID, conn: conn})
 
 		for tid, rawMeta := range snap.Sessions {
@@ -1698,6 +1873,8 @@ func (d *CodexDriver) AttachFromBroker(client *broker.Client, procs []broker.Pro
 			meta := &codexThreadMeta{
 				threadID:         pt.ThreadID,
 				projectPath:      pt.ProjectPath,
+				botBroker:        botBroker,
+				conn:             conn,
 				permissionMode:   pt.PermissionMode,
 				allowFull:        pt.AllowFull,
 				autoApproveTools: pt.AutoApproveTools,
@@ -1713,12 +1890,13 @@ func (d *CodexDriver) AttachFromBroker(client *broker.Client, procs []broker.Pro
 				d.catalog = catalogFromSessionConfig("codex", cfg)
 			}
 			reattached = append(reattached, ReattachedSession{
-				SessionID:   meta.threadID,
-				ProjectPath: meta.projectPath,
-				Config:      meta.config,
-				Commands:    combineCodexCommands(nil),
-				Running:     turnActive,
-				TurnID:      meta.activeTurnID,
+				SessionID:    meta.threadID,
+				ProjectPath:  meta.projectPath,
+				UseBotBroker: botBroker,
+				Config:       meta.config,
+				Commands:     combineCodexCommands(nil),
+				Running:      turnActive,
+				TurnID:       meta.activeTurnID,
 			})
 		}
 	}
@@ -1726,9 +1904,7 @@ func (d *CodexDriver) AttachFromBroker(client *broker.Client, procs []broker.Pro
 
 	for _, oldConn := range oldConns {
 		if oldConn.IsBrokerBacked() {
-			if unregisterFn != nil {
-				unregisterFn(oldConn.BrokerProcID(), oldConn)
-			}
+			unregisterBrokerConn(oldConn, humanUnreg, botUnreg)
 			oldConn.Detach()
 		} else {
 			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1751,10 +1927,11 @@ func (d *CodexDriver) ReplayFromBroker(ctx context.Context, client *broker.Clien
 		return nil
 	}
 	d.mu.Lock()
-	procs := d.attachedProcs
-	tombstones := d.attachedTombstones
-	d.attachedProcs = nil
-	d.attachedTombstones = nil
+	state := d.attachedByClient[client]
+	delete(d.attachedByClient, client)
+	procs := state.procs
+	tombstones := state.tombstones
+	botBroker := state.botBroker
 	cb := d.cb
 	d.mu.Unlock()
 
@@ -1765,8 +1942,8 @@ func (d *CodexDriver) ReplayFromBroker(ctx context.Context, client *broker.Clien
 		}
 		d.mu.Lock()
 		var conn *jsonrpcConn
-		if d.conn != nil && d.conn.BrokerProcID() == snap.ProcID {
-			conn = d.conn
+		if slot := d.slotConnLocked(botBroker); slot != nil && slot.BrokerProcID() == snap.ProcID && slot.BrokerClient() == client {
+			conn = slot
 		}
 		d.mu.Unlock()
 		if conn == nil || conn.IsDetached() || d.isDetached() || conn.isDone() {
@@ -1852,30 +2029,38 @@ func (d *CodexDriver) ReplayFromBroker(ctx context.Context, client *broker.Clien
 	return firstErr
 }
 
-// Detach disconnects the broker-backed Codex connection without terminating the detached CLI process.
+// Detach disconnects the broker-backed Codex connections without terminating the detached CLI processes.
 func (d *CodexDriver) Detach() {
 	// Wait for any in-flight SendPrompt (markTurnStarting + stdin write) to complete
 	// before flipping detached so no phantom active_turn=true can be persisted.
 	d.detachMu.Lock()
 	d.mu.Lock()
 	d.detached = true
-	conn := d.conn
-	if conn != nil && conn.IsBrokerBacked() {
-		conn.detached.Store(true)
+	var conns []*jsonrpcConn
+	if d.conn != nil {
+		if d.conn.IsBrokerBacked() {
+			d.conn.detached.Store(true)
+		}
+		conns = append(conns, d.conn)
+		d.conn = nil
 	}
-	d.conn = nil
+	if d.botConn != nil {
+		if d.botConn.IsBrokerBacked() {
+			d.botConn.detached.Store(true)
+		}
+		conns = append(conns, d.botConn)
+		d.botConn = nil
+	}
 	d.threads = make(map[string]*codexThreadMeta)
-	d.attachedProcs = nil
-	d.attachedTombstones = nil
-	unregisterFn := d.brokerUnregisterFn
+	d.attachedByClient = make(map[*broker.Client]codexAttachedState)
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	d.mu.Unlock()
 	d.detachMu.Unlock()
 
-	if conn != nil {
+	for _, conn := range conns {
 		if conn.IsBrokerBacked() {
-			if unregisterFn != nil {
-				unregisterFn(conn.BrokerProcID(), conn)
-			}
+			unregisterBrokerConn(conn, humanUnreg, botUnreg)
 			conn.Detach()
 		} else {
 			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1972,7 +2157,7 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 					cur.cancelledTurnID = p.Turn.ID
 					cur.activeTurnID = ""
 					cur.turnActive = false
-					interruptConn = d.conn
+					interruptConn = d.connForMetaLocked(cur)
 				} else if cur.cancelledTurnID != p.Turn.ID {
 					cur.turnActive = true
 					cur.activeTurnID = p.Turn.ID
@@ -2139,6 +2324,21 @@ func (d *CodexDriver) waitInteraction(ctx context.Context, threadID, method stri
 	}
 }
 
+func (d *CodexDriver) emitPermissionDecision(threadID, toolTitle, toolKind, verdict, optionID, reason string) {
+	d.mu.Lock()
+	cb := d.cb
+	d.mu.Unlock()
+	if cb.OnPermissionDecision != nil {
+		cb.OnPermissionDecision(SessionKey{AgentType: "codex", SessionID: threadID}, PermissionDecision{
+			ToolTitle: toolTitle,
+			ToolKind:  toolKind,
+			Verdict:   verdict,
+			OptionID:  optionID,
+			Reason:    reason,
+		})
+	}
+}
+
 func (d *CodexDriver) handleCommandApproval(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		ThreadID string `json:"threadId"`
@@ -2149,36 +2349,22 @@ func (d *CodexDriver) handleCommandApproval(ctx context.Context, params json.Raw
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
-	d.mu.Lock()
-	meta := d.threads[p.ThreadID]
-	mode := ""
-	if meta != nil {
-		mode = meta.toolApprovalMode
-	}
-	cb := d.cb
-	d.mu.Unlock()
-	if mode == ToolApprovalReadOnly {
-		if IsReadOnlyAutoApprovedCommand(p.Command) {
-			if cb.OnAutoApproved != nil {
-				cb.OnAutoApproved(SessionKey{AgentType: "codex", SessionID: p.ThreadID}, strings.TrimSpace(p.Command), "accept")
-			}
-			return map[string]any{"decision": "accept"}, nil
-		}
-		return map[string]any{"decision": "decline"}, nil
-	}
+	cmdSummary := strings.TrimSpace(p.Command)
 	item := protocol.PendingInteraction{
 		Kind:    "approval",
 		Title:   "Approve command execution",
-		Summary: strings.TrimSpace(p.Command),
+		Summary: cmdSummary,
 		Detail:  strings.TrimSpace(firstNonEmpty(p.Reason, p.CWD)),
 		Options: []protocol.InteractionOption{
-			{ID: "accept", Label: "Allow once", Style: "primary"},
-			{ID: "acceptForSession", Label: "Allow for session", Style: "secondary"},
-			{ID: "decline", Label: "Decline", Style: "danger"},
+			{ID: "accept", Label: "Allow once", Style: "primary", Scope: clidesc.ClassifyOptionScope("codex", "accept", "")},
+			{ID: "acceptForSession", Label: "Allow for session", Style: "secondary", Scope: clidesc.ClassifyOptionScope("codex", "acceptForSession", "")},
+			{ID: "decline", Label: "Decline", Style: "danger", Scope: clidesc.ClassifyOptionScope("codex", "decline", "")},
 		},
 	}
+	d.emitPermissionDecision(p.ThreadID, firstNonEmpty(cmdSummary, item.Title), "command", "escalated", "", "user_approval_required")
 	resp, ok := d.waitInteraction(ctx, p.ThreadID, "item/commandExecution/requestApproval", nil, item)
 	if !ok {
+		d.emitPermissionDecision(p.ThreadID, firstNonEmpty(cmdSummary, item.Title), "command", "cancelled", "", "interaction_cancelled")
 		return map[string]any{"decision": "cancel"}, nil
 	}
 	decision := strings.TrimSpace(resp.Decision)
@@ -2197,26 +2383,22 @@ func (d *CodexDriver) handleFileChangeApproval(ctx context.Context, params json.
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
-	d.mu.Lock()
-	meta := d.threads[p.ThreadID]
-	isReadOnly := meta != nil && meta.toolApprovalMode == ToolApprovalReadOnly
-	d.mu.Unlock()
-	if isReadOnly {
-		return map[string]any{"decision": "decline"}, nil
-	}
+	summary := strings.TrimSpace(firstNonEmpty(p.GrantRoot, p.Reason, "Apply proposed workspace file edits"))
 	item := protocol.PendingInteraction{
 		Kind:    "approval",
 		Title:   "Approve file changes",
-		Summary: strings.TrimSpace(firstNonEmpty(p.GrantRoot, p.Reason, "Apply proposed workspace file edits")),
+		Summary: summary,
 		Detail:  strings.TrimSpace(p.Reason),
 		Options: []protocol.InteractionOption{
-			{ID: "accept", Label: "Allow once", Style: "primary"},
-			{ID: "acceptForSession", Label: "Allow for session", Style: "secondary"},
-			{ID: "decline", Label: "Decline", Style: "danger"},
+			{ID: "accept", Label: "Allow once", Style: "primary", Scope: clidesc.ClassifyOptionScope("codex", "accept", "")},
+			{ID: "acceptForSession", Label: "Allow for session", Style: "secondary", Scope: clidesc.ClassifyOptionScope("codex", "acceptForSession", "")},
+			{ID: "decline", Label: "Decline", Style: "danger", Scope: clidesc.ClassifyOptionScope("codex", "decline", "")},
 		},
 	}
+	d.emitPermissionDecision(p.ThreadID, summary, "file_change", "escalated", "", "user_approval_required")
 	resp, ok := d.waitInteraction(ctx, p.ThreadID, "item/fileChange/requestApproval", nil, item)
 	if !ok {
+		d.emitPermissionDecision(p.ThreadID, summary, "file_change", "cancelled", "", "interaction_cancelled")
 		return map[string]any{"decision": "cancel"}, nil
 	}
 	decision := strings.TrimSpace(resp.Decision)
@@ -2235,13 +2417,6 @@ func (d *CodexDriver) handlePermissionsApproval(ctx context.Context, params json
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
-	d.mu.Lock()
-	meta := d.threads[p.ThreadID]
-	isReadOnly := meta != nil && meta.toolApprovalMode == ToolApprovalReadOnly
-	d.mu.Unlock()
-	if isReadOnly {
-		return map[string]any{"permissions": map[string]any{}, "scope": "turn"}, nil
-	}
 	summary := strings.TrimSpace(p.Reason)
 	if summary == "" {
 		summary = strings.TrimSpace(string(p.Permissions))
@@ -2251,13 +2426,17 @@ func (d *CodexDriver) handlePermissionsApproval(ctx context.Context, params json
 		Title:   "Approve additional permissions",
 		Summary: summary,
 		Options: []protocol.InteractionOption{
-			{ID: "turn", Label: "Allow for turn", Style: "primary"},
-			{ID: "session", Label: "Allow for session", Style: "secondary"},
-			{ID: "decline", Label: "Decline", Style: "danger"},
+			{ID: "turn", Label: "Allow for turn", Style: "primary", Scope: clidesc.ClassifyOptionScope("codex", "turn", "")},
+			{ID: "session", Label: "Allow for session", Style: "secondary", Scope: clidesc.ClassifyOptionScope("codex", "session", "")},
+			{ID: "decline", Label: "Decline", Style: "danger", Scope: clidesc.ClassifyOptionScope("codex", "decline", "")},
 		},
 	}
+	d.emitPermissionDecision(p.ThreadID, firstNonEmpty(summary, item.Title), "permissions", "escalated", "", "user_approval_required")
 	resp, ok := d.waitInteraction(ctx, p.ThreadID, "item/permissions/requestApproval", p.Permissions, item)
 	if !ok || resp.Decision == "decline" || resp.Decision == "" {
+		if !ok {
+			d.emitPermissionDecision(p.ThreadID, firstNonEmpty(summary, item.Title), "permissions", "cancelled", "", "interaction_cancelled")
+		}
 		return map[string]any{"permissions": map[string]any{}, "scope": "turn"}, nil
 	}
 	scope := "turn"

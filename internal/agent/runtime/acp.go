@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -75,10 +76,22 @@ type acpPersistedSession struct {
 	CancelledTurnID  string                      `json:"cancelled_turn_id,omitempty"`
 }
 
+type acpConnKey struct {
+	dirKey    string
+	botBroker bool
+}
+
+type acpAttachedState struct {
+	procs      []broker.ProcSnapshot
+	tombstones []broker.ExitedTombstone
+	botBroker  bool
+}
+
 type acpSessionMeta struct {
 	sessionID        string
 	projectPath      string
 	appDataDir       string
+	botBroker        bool
 	conn             *jsonrpcConn
 	permissionMode   string
 	allowFull        bool
@@ -109,7 +122,7 @@ type ACPDriver struct {
 	detachMu           sync.RWMutex
 	mu                 sync.Mutex
 	cb                 DriverCallbacks
-	conns              map[string]*acpConnEntry // "" = default app-data-dir; non-empty = clean abs isolated app-data-dir
+	conns              map[acpConnKey]*acpConnEntry // keyed by (clean app-data-dir, botBroker)
 	connBin            string
 	sessions           map[string]*acpSessionMeta
 	sessionCommands    map[string][]protocol.SlashCommand
@@ -118,11 +131,13 @@ type ACPDriver struct {
 	catalog            *protocol.CLICatalog
 	promptCaps         *protocol.PromptCapabilities
 	supportsFork       bool
-	brokerEnsureFn     func(ctx context.Context) (*broker.Client, error)
-	brokerRegisterFn   func(procID string, conn *jsonrpcConn)
-	brokerUnregisterFn func(procID string, conn *jsonrpcConn)
-	attachedProcs      []broker.ProcSnapshot
-	attachedTombstones []broker.ExitedTombstone
+	brokerEnsureFn        func(ctx context.Context) (*broker.Client, error)
+	brokerBotEnsureFn     func(ctx context.Context) (*broker.Client, error)
+	brokerRegisterFn      func(procID string, conn *jsonrpcConn)
+	brokerUnregisterFn    func(procID string, conn *jsonrpcConn)
+	brokerBotRegisterFn   func(procID string, conn *jsonrpcConn)
+	brokerBotUnregisterFn func(procID string, conn *jsonrpcConn)
+	attachedByClient   map[*broker.Client]acpAttachedState
 	detached           bool
 	baseCtx            context.Context
 	cancel             context.CancelFunc
@@ -140,13 +155,14 @@ func NewACPDriver(opts ACPDriverOptions) *ACPDriver {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ACPDriver{
-		opts:            opts,
-		conns:           make(map[string]*acpConnEntry),
-		sessions:        make(map[string]*acpSessionMeta),
-		sessionCommands: make(map[string][]protocol.SlashCommand),
-		pending:         make(map[string]*acpPendingReq),
-		baseCtx:         ctx,
-		cancel:          cancel,
+		opts:             opts,
+		conns:            make(map[acpConnKey]*acpConnEntry),
+		sessions:         make(map[string]*acpSessionMeta),
+		sessionCommands:  make(map[string][]protocol.SlashCommand),
+		pending:          make(map[string]*acpPendingReq),
+		attachedByClient: make(map[*broker.Client]acpAttachedState),
+		baseCtx:          ctx,
+		cancel:           cancel,
 	}
 }
 
@@ -207,6 +223,18 @@ func (d *ACPDriver) SetBrokerProvider(
 	d.mu.Unlock()
 }
 
+func (d *ACPDriver) SetBotBrokerProvider(
+	ensureBotFn func(ctx context.Context) (*broker.Client, error),
+	registerBotConnFn func(procID string, conn *jsonrpcConn),
+	unregisterBotConnFn func(procID string, conn *jsonrpcConn),
+) {
+	d.mu.Lock()
+	d.brokerBotEnsureFn = ensureBotFn
+	d.brokerBotRegisterFn = registerBotConnFn
+	d.brokerBotUnregisterFn = unregisterBotConnFn
+	d.mu.Unlock()
+}
+
 func (d *ACPDriver) isDetached() bool {
 	d.mu.Lock()
 	det := d.detached
@@ -262,7 +290,7 @@ func syncBrokerUpsert(client *broker.Client, procID, sessionID string, raw json.
 }
 
 func (d *ACPDriver) acquireConn(ctx context.Context, policy config.CLIPolicy) (*jsonrpcConn, func(), error) {
-	return d.acquireConnForDir(ctx, policy, "")
+	return d.acquireConnForDir(ctx, policy, "", false)
 }
 
 func normalizeAppDataDirKey(appDataDir string) (string, error) {
@@ -301,7 +329,9 @@ func (d *ACPDriver) buildACPArgsForDir(appDataDir string) ([]string, error) {
 		geminiDir = filepath.Join(home, ".gemini")
 	}
 	rel, err := filepath.Rel(filepath.Clean(geminiDir), filepath.Clean(appDataDir))
-	if err != nil || strings.TrimSpace(rel) == "" || rel == "." || strings.HasPrefix(rel, "-") || filepath.IsAbs(rel) {
+	if err != nil || strings.TrimSpace(rel) == "" || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
+		strings.HasPrefix(rel, "-") || filepath.IsAbs(rel) || strings.ContainsRune(rel, 0) {
 		return nil, fmt.Errorf("compute relative agy --app-data-dir for %q: %v", appDataDir, err)
 	}
 	return append(args, "--app-data-dir", rel), nil
@@ -321,11 +351,12 @@ func (d *ACPDriver) makeReleaseConnFn(entry *acpConnEntry) func() {
 	}
 }
 
-func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPolicy, appDataDir string) (*jsonrpcConn, func(), error) {
+func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPolicy, appDataDir string, useBotBroker bool) (*jsonrpcConn, func(), error) {
 	dirKey, err := normalizeAppDataDirKey(appDataDir)
 	if err != nil {
 		return nil, nil, err
 	}
+	connKey := acpConnKey{dirKey: dirKey, botBroker: useBotBroker}
 	bin := d.resolveBinary(policy)
 	d.mu.Lock()
 	if d.detached {
@@ -336,10 +367,10 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 		d.mu.Unlock()
 		return nil, nil, d.baseCtx.Err()
 	}
-	if entry := d.conns[dirKey]; entry != nil && entry.conn != nil {
+	if entry := d.conns[connKey]; entry != nil && entry.conn != nil {
 		select {
 		case <-entry.conn.Done():
-			delete(d.conns, dirKey)
+			delete(d.conns, connKey)
 		default:
 			entry.inUse++
 			entry.lastUsedAt = time.Now()
@@ -362,10 +393,10 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 		d.mu.Unlock()
 		return nil, nil, d.baseCtx.Err()
 	}
-	if entry := d.conns[dirKey]; entry != nil && entry.conn != nil {
+	if entry := d.conns[connKey]; entry != nil && entry.conn != nil {
 		select {
 		case <-entry.conn.Done():
-			delete(d.conns, dirKey)
+			delete(d.conns, connKey)
 		default:
 			entry.inUse++
 			entry.lastUsedAt = time.Now()
@@ -374,16 +405,31 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 			return c, d.makeReleaseConnFn(entry), nil
 		}
 	}
-	ensureFn := d.brokerEnsureFn
-	registerFn := d.brokerRegisterFn
-	unregisterFn := d.brokerUnregisterFn
+	var ensureFn func(ctx context.Context) (*broker.Client, error)
+	var registerFn func(procID string, conn *jsonrpcConn)
+	var unregisterFn func(procID string, conn *jsonrpcConn)
+	if useBotBroker {
+		if d.brokerBotEnsureFn != nil {
+			ensureFn = d.brokerBotEnsureFn
+			registerFn = d.brokerBotRegisterFn
+			unregisterFn = d.brokerBotUnregisterFn
+		} else if d.brokerEnsureFn != nil {
+			d.mu.Unlock()
+			return nil, nil, fmt.Errorf("%s bot runtime broker is not configured", d.opts.AgentType)
+		}
+	} else {
+		ensureFn = d.brokerEnsureFn
+		registerFn = d.brokerRegisterFn
+		unregisterFn = d.brokerUnregisterFn
+	}
 	d.mu.Unlock()
 
 	connDirKey := dirKey
+	connBotBroker := useBotBroker
 	handlers := rpcHandlers{
 		OnRequest:      d.handleServerRequest,
 		OnNotification: d.handleNotification,
-		OnStderrLine:   func(line string) { d.handleStderrLineForDir(connDirKey, line) },
+		OnStderrLine:   func(line string) { d.handleStderrLineForDir(connDirKey, connBotBroker, line) },
 		OnExit:         d.handleConnExit,
 	}
 
@@ -417,6 +463,7 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 			return nil, nil, fmt.Errorf("%s broker ensure proc: %w", d.opts.AgentType, err)
 		}
 		conn = newBrokerJSONRPCConn(d.baseCtx, client, snap.ProcID, snap.StderrTail, snap.NextRPCIDFloor, handlers)
+		conn.brokerBot = useBotBroker
 		if registerFn != nil {
 			registerFn(snap.ProcID, conn)
 		}
@@ -455,6 +502,9 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 			return nil, nil, fmt.Errorf("%s acp initialize: %w", d.opts.AgentType, err)
 		}
 	}
+	if conn.isDone() {
+		return nil, nil, fmt.Errorf("%s broker connection closed during attach", d.opts.AgentType)
+	}
 	parsedCaps := parseACPInitPromptCapabilities(initRes)
 	supportsFork := parseACPInitSupportsFork(initRes)
 
@@ -479,7 +529,7 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 		return nil, nil, err
 	}
 	if d.conns == nil {
-		d.conns = make(map[string]*acpConnEntry)
+		d.conns = make(map[acpConnKey]*acpConnEntry)
 	}
 	entry := &acpConnEntry{
 		conn:       conn,
@@ -487,14 +537,14 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 		lastUsedAt: time.Now(),
 		inUse:      1,
 	}
-	d.conns[dirKey] = entry
+	d.conns[connKey] = entry
 	d.connBin = bin
 	if parsedCaps != nil || d.promptCaps == nil {
 		d.promptCaps = parsedCaps
 	}
 	if supportsFork {
 		d.supportsFork = true
-	} else if dirKey == "" {
+	} else if dirKey == "" && !useBotBroker {
 		d.supportsFork = false
 	}
 	d.mu.Unlock()
@@ -653,16 +703,15 @@ func (d *ACPDriver) handleConnExit(exited *jsonrpcConn, err error) {
 		}
 	}
 	cb := d.cb
-	unregisterFn := d.brokerUnregisterFn
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	d.mu.Unlock()
 
 	for _, cancel := range turnCancels {
 		cancel()
 	}
 
-	if unregisterFn != nil && exited != nil && exited.IsBrokerBacked() {
-		unregisterFn(exited.BrokerProcID(), exited)
-	}
+	unregisterBrokerConn(exited, humanUnreg, botUnreg)
 
 	if cb.OnProcessExited != nil && len(sids) > 0 {
 		cb.OnProcessExited(d.opts.AgentType, sids, err)
@@ -673,7 +722,8 @@ func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 	var toClose []*jsonrpcConn
 	now := time.Now()
 	d.mu.Lock()
-	unregisterFn := d.brokerUnregisterFn
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	for k, entry := range d.conns {
 		if entry == nil || entry.conn == nil {
 			delete(d.conns, k)
@@ -690,9 +740,7 @@ func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 	}
 	d.mu.Unlock()
 	for _, conn := range toClose {
-		if unregisterFn != nil && conn.IsBrokerBacked() {
-			unregisterFn(conn.BrokerProcID(), conn)
-		}
+		unregisterBrokerConn(conn, humanUnreg, botUnreg)
 		_ = conn.Close(ctx)
 	}
 }
@@ -952,7 +1000,7 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 	if err != nil {
 		return nil, err
 	}
-	conn, releaseConn, err := d.acquireConnForDir(ctx, req.Policy, dirKey)
+	conn, releaseConn, err := d.acquireConnForDir(ctx, req.Policy, dirKey, req.UseBotBroker)
 	if err != nil {
 		return nil, err
 	}
@@ -1002,6 +1050,7 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 		sessionID:        sid,
 		projectPath:      req.ProjectPath,
 		appDataDir:       dirKey,
+		botBroker:        req.UseBotBroker,
 		conn:             conn,
 		permissionMode:   permMode,
 		allowFull:        req.Policy.AllowFullAccess,
@@ -1051,7 +1100,16 @@ func (d *ACPDriver) SupportsMidHistoryFork() bool { return false }
 
 // ForkSession invokes native ACP v1 `session/fork` at the current end of sessionID.
 func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ string, _ int, policy config.CLIPolicy) (string, error) {
-	conn, releaseConn, err := d.acquireConn(ctx, policy)
+	d.mu.Lock()
+	var srcAppDataDir string
+	var srcBotBroker bool
+	if src, ok := d.sessions[sessionID]; ok && src != nil {
+		srcAppDataDir = src.appDataDir
+		srcBotBroker = src.botBroker
+	}
+	d.mu.Unlock()
+
+	conn, releaseConn, err := d.acquireConnForDir(ctx, policy, srcAppDataDir, srcBotBroker)
 	if err != nil {
 		return "", err
 	}
@@ -1060,7 +1118,7 @@ func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ s
 	d.mu.Lock()
 	canFork := d.supportsFork
 	srcPerm := normalizePermissionMode("", policy)
-	if src, ok := d.sessions[sessionID]; ok {
+	if src, ok := d.sessions[sessionID]; ok && src != nil {
 		srcPerm = src.permissionMode
 	}
 	d.mu.Unlock()
@@ -1090,7 +1148,8 @@ func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ s
 	forkMeta := &acpSessionMeta{
 		sessionID:      newID,
 		projectPath:    projectPath,
-		appDataDir:     "",
+		appDataDir:     srcAppDataDir,
+		botBroker:      srcBotBroker,
 		conn:           conn,
 		permissionMode: srcPerm,
 		allowFull:      policy.AllowFullAccess,
@@ -1301,7 +1360,7 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 		return fmt.Errorf("acp connection for session %q exited", sessionID)
 	default:
 	}
-	if entry := d.conns[meta.appDataDir]; entry != nil && entry.conn == conn {
+	if entry := d.conns[acpConnKey{dirKey: meta.appDataDir, botBroker: meta.botBroker}]; entry != nil && entry.conn == conn {
 		entry.lastUsedAt = time.Now()
 	}
 	var caps *protocol.PromptCapabilities
@@ -1506,7 +1565,7 @@ func (d *ACPDriver) CancelTurn(ctx context.Context, sessionID string) error {
 		conn = meta.conn
 	}
 	if conn == nil {
-		if def := d.conns[""]; def != nil {
+		if def := d.conns[acpConnKey{}]; def != nil {
 			conn = def.conn
 		}
 	}
@@ -1541,11 +1600,11 @@ func (d *ACPDriver) CloseSession(ctx context.Context, sessionID string) error {
 	d.mu.Lock()
 	meta := d.sessions[sessionID]
 	var conn *jsonrpcConn
-	var dirKey string
+	var connKey acpConnKey
 	var turnCancel context.CancelFunc
 	if meta != nil {
 		conn = meta.conn
-		dirKey = meta.appDataDir
+		connKey = acpConnKey{dirKey: meta.appDataDir, botBroker: meta.botBroker}
 		turnCancel = meta.turnCancel
 	}
 	delete(d.sessions, sessionID)
@@ -1556,7 +1615,8 @@ func (d *ACPDriver) CloseSession(ctx context.Context, sessionID string) error {
 			close(pr.ch)
 		}
 	}
-	unregisterFn := d.brokerUnregisterFn
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	d.mu.Unlock()
 	if turnCancel != nil {
 		turnCancel()
@@ -1573,16 +1633,14 @@ func (d *ACPDriver) CloseSession(ctx context.Context, sessionID string) error {
 		cancel()
 
 		d.mu.Lock()
-		entry := d.conns[dirKey]
+		entry := d.conns[connKey]
 		shouldClose := entry != nil && entry.conn == conn && entry.inUse == 0 && d.countSessionsForConnLocked(conn) == 0
 		if shouldClose {
-			delete(d.conns, dirKey)
+			delete(d.conns, connKey)
 		}
 		d.mu.Unlock()
 		if shouldClose {
-			if unregisterFn != nil && conn.IsBrokerBacked() {
-				unregisterFn(conn.BrokerProcID(), conn)
-			}
+			unregisterBrokerConn(conn, humanUnreg, botUnreg)
 			_ = conn.Close(ctx)
 		}
 	}
@@ -1598,7 +1656,7 @@ func (d *ACPDriver) Shutdown(ctx context.Context) error {
 			conns = append(conns, entry.conn)
 		}
 	}
-	d.conns = make(map[string]*acpConnEntry)
+	d.conns = make(map[acpConnKey]*acpConnEntry)
 	for id, pr := range d.pending {
 		delete(d.pending, id)
 		close(pr.ch)
@@ -1612,18 +1670,16 @@ func (d *ACPDriver) Shutdown(ctx context.Context) error {
 	}
 	d.sessions = make(map[string]*acpSessionMeta)
 	d.sessionCommands = make(map[string][]protocol.SlashCommand)
-	d.attachedProcs = nil
-	d.attachedTombstones = nil
-	unregisterFn := d.brokerUnregisterFn
+	d.attachedByClient = make(map[*broker.Client]acpAttachedState)
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	d.mu.Unlock()
 	for _, cancel := range turnCancels {
 		cancel()
 	}
 	var firstErr error
 	for _, conn := range conns {
-		if unregisterFn != nil && conn.IsBrokerBacked() {
-			unregisterFn(conn.BrokerProcID(), conn)
-		}
+		unregisterBrokerConn(conn, humanUnreg, botUnreg)
 		if err := conn.Close(ctx); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -1631,9 +1687,19 @@ func (d *ACPDriver) Shutdown(ctx context.Context) error {
 	return firstErr
 }
 
-// AttachFromBroker reconstructs live ACP connections and session metadata from a running broker
+// AttachFromBroker reconstructs live ACP connections and session metadata from a running human broker
 // without replaying buffered frames yet.
 func (d *ACPDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession {
+	return d.attachFromBroker(client, procs, tombstones, false)
+}
+
+// AttachFromBotBroker reconstructs live ACP connections and session metadata from the dedicated
+// Bot runtime broker without replaying buffered frames yet.
+func (d *ACPDriver) AttachFromBotBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession {
+	return d.attachFromBroker(client, procs, tombstones, true)
+}
+
+func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone, botBroker bool) []ReattachedSession {
 	if client == nil {
 		return nil
 	}
@@ -1679,12 +1745,27 @@ func (d *ACPDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcS
 		return nil
 	}
 	registerFn := d.brokerRegisterFn
-	unregisterFn := d.brokerUnregisterFn
-	if d.conns == nil {
-		d.conns = make(map[string]*acpConnEntry)
+	if botBroker {
+		registerFn = d.brokerBotRegisterFn
 	}
-	d.attachedProcs = append([]broker.ProcSnapshot(nil), matchedProcs...)
-	d.attachedTombstones = append([]broker.ExitedTombstone(nil), matchedTombstones...)
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
+	if d.conns == nil {
+		d.conns = make(map[acpConnKey]*acpConnEntry)
+	}
+	if d.attachedByClient == nil {
+		d.attachedByClient = make(map[*broker.Client]acpAttachedState)
+	}
+	for c, st := range d.attachedByClient {
+		if st.botBroker == botBroker {
+			delete(d.attachedByClient, c)
+		}
+	}
+	d.attachedByClient[client] = acpAttachedState{
+		procs:      append([]broker.ProcSnapshot(nil), matchedProcs...),
+		tombstones: append([]broker.ExitedTombstone(nil), matchedTombstones...),
+		botBroker:  botBroker,
+	}
 
 	now := time.Now()
 	for _, snap := range matchedProcs {
@@ -1692,17 +1773,20 @@ func (d *ACPDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcS
 		if dirKey != "" {
 			dirKey = filepath.Clean(dirKey)
 		}
+		connKey := acpConnKey{dirKey: dirKey, botBroker: botBroker}
 		connDirKey := dirKey
+		connBotBroker := botBroker
 		conn := newBrokerJSONRPCConn(d.baseCtx, client, snap.ProcID, snap.StderrTail, snap.NextRPCIDFloor, rpcHandlers{
 			OnRequest:      d.handleServerRequest,
 			OnNotification: d.handleNotification,
-			OnStderrLine:   func(line string) { d.handleStderrLineForDir(connDirKey, line) },
+			OnStderrLine:   func(line string) { d.handleStderrLineForDir(connDirKey, connBotBroker, line) },
 			OnExit:         d.handleConnExit,
 		})
-		if prev := d.conns[dirKey]; prev != nil && prev.conn != nil {
+		conn.brokerBot = botBroker
+		if prev := d.conns[connKey]; prev != nil && prev.conn != nil {
 			oldConns = append(oldConns, prev.conn)
 		}
-		d.conns[dirKey] = &acpConnEntry{
+		d.conns[connKey] = &acpConnEntry{
 			conn:       conn,
 			appDataDir: dirKey,
 			lastUsedAt: now,
@@ -1717,7 +1801,7 @@ func (d *ACPDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcS
 			}
 			if supportsFork {
 				d.supportsFork = true
-			} else if dirKey == "" {
+			} else if dirKey == "" && !botBroker {
 				d.supportsFork = false
 			}
 		}
@@ -1748,6 +1832,7 @@ func (d *ACPDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcS
 				sessionID:        ps.SessionID,
 				projectPath:      ps.ProjectPath,
 				appDataDir:       dirKey,
+				botBroker:        botBroker,
 				conn:             conn,
 				permissionMode:   ps.PermissionMode,
 				allowFull:        ps.AllowFull,
@@ -1784,13 +1869,14 @@ func (d *ACPDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcS
 				})
 			}
 			reattached = append(reattached, ReattachedSession{
-				SessionID:   meta.sessionID,
-				ProjectPath: meta.projectPath,
-				AppDataDir:  meta.appDataDir,
-				Config:      meta.config,
-				Commands:    cloneSlashCommands(meta.commands),
-				Running:     meta.activeTurn,
-				TurnID:      meta.turnID,
+				SessionID:    meta.sessionID,
+				ProjectPath:  meta.projectPath,
+				AppDataDir:   meta.appDataDir,
+				UseBotBroker: botBroker,
+				Config:       meta.config,
+				Commands:     cloneSlashCommands(meta.commands),
+				Running:      meta.activeTurn,
+				TurnID:       meta.turnID,
 			})
 		}
 	}
@@ -1798,9 +1884,7 @@ func (d *ACPDriver) AttachFromBroker(client *broker.Client, procs []broker.ProcS
 
 	for _, oldConn := range oldConns {
 		if oldConn.IsBrokerBacked() {
-			if unregisterFn != nil {
-				unregisterFn(oldConn.BrokerProcID(), oldConn)
-			}
+			unregisterBrokerConn(oldConn, humanUnreg, botUnreg)
 			oldConn.Detach()
 		} else {
 			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1826,10 +1910,11 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 		return nil
 	}
 	d.mu.Lock()
-	procs := d.attachedProcs
-	tombstones := d.attachedTombstones
-	d.attachedProcs = nil
-	d.attachedTombstones = nil
+	state := d.attachedByClient[client]
+	delete(d.attachedByClient, client)
+	procs := state.procs
+	tombstones := state.tombstones
+	botBroker := state.botBroker
 	cb := d.cb
 	d.mu.Unlock()
 
@@ -1844,7 +1929,7 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 		}
 		d.mu.Lock()
 		var conn *jsonrpcConn
-		if entry := d.conns[dirKey]; entry != nil && entry.conn != nil && entry.conn.BrokerProcID() == snap.ProcID {
+		if entry := d.conns[acpConnKey{dirKey: dirKey, botBroker: botBroker}]; entry != nil && entry.conn != nil && entry.conn.BrokerProcID() == snap.ProcID && entry.conn.BrokerClient() == client {
 			conn = entry.conn
 		}
 		d.mu.Unlock()
@@ -1947,7 +2032,7 @@ func (d *ACPDriver) Detach() {
 			conns = append(conns, entry.conn)
 		}
 	}
-	d.conns = make(map[string]*acpConnEntry)
+	d.conns = make(map[acpConnKey]*acpConnEntry)
 	var turnCancels []context.CancelFunc
 	for _, meta := range d.sessions {
 		if meta != nil && meta.turnCancel != nil {
@@ -1957,9 +2042,9 @@ func (d *ACPDriver) Detach() {
 	}
 	d.sessions = make(map[string]*acpSessionMeta)
 	d.sessionCommands = make(map[string][]protocol.SlashCommand)
-	d.attachedProcs = nil
-	d.attachedTombstones = nil
-	unregisterFn := d.brokerUnregisterFn
+	d.attachedByClient = make(map[*broker.Client]acpAttachedState)
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	d.mu.Unlock()
 	d.detachMu.Unlock()
 
@@ -1968,9 +2053,7 @@ func (d *ACPDriver) Detach() {
 	// processes must still be closed so they are never leaked on Detach.
 	for _, conn := range conns {
 		if conn.IsBrokerBacked() {
-			if unregisterFn != nil {
-				unregisterFn(conn.BrokerProcID(), conn)
-			}
+			unregisterBrokerConn(conn, humanUnreg, botUnreg)
 			conn.Detach()
 		} else {
 			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2416,56 +2499,50 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 	}
 
 	// Detect if this is an interactive user question (never auto-answered even in full-access).
-	isQuestion := isACPQuestionRequest(req.ToolCall.Title, req.ToolCall.Kind, req.ToolCall.RawInput)
+	isQuestion := clidesc.IsInteractiveQuestion(d.opts.AgentType, req.ToolCall.Title, req.ToolCall.Kind, req.ToolCall.RawInput)
+	sessionKey := SessionKey{AgentType: d.opts.AgentType, SessionID: req.SessionID}
+	toolTitle := strings.TrimSpace(req.ToolCall.Title)
+	toolKind := strings.TrimSpace(req.ToolCall.Kind)
+	emitDecision := func(cb DriverCallbacks, verdict, optionID, reason string) {
+		if cb.OnPermissionDecision != nil {
+			cb.OnPermissionDecision(sessionKey, PermissionDecision{
+				ToolTitle: toolTitle,
+				ToolKind:  toolKind,
+				Verdict:   verdict,
+				OptionID:  optionID,
+				Reason:    reason,
+			})
+		}
+	}
 
 	d.mu.Lock()
 	meta := d.sessions[req.SessionID]
+	cb := d.cb
 	if meta != nil && meta.cancelledTurnID != "" && meta.cancelledTurnID == meta.turnID {
 		d.mu.Unlock()
+		emitDecision(cb, "cancelled", "", "turn_cancelled")
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
-	autoApproveAll := !isQuestion && meta != nil && (meta.autoApproveTools || meta.toolApprovalMode == ToolApprovalAll || (meta.permissionMode == "full-access" && meta.allowFull))
-	autoApproveReadOnly := !isQuestion && !autoApproveAll && meta != nil && meta.toolApprovalMode == ToolApprovalReadOnly
-	cb := d.cb
+	isFullAccess := meta != nil && meta.permissionMode == "full-access" && meta.allowFull
+	autoApproveAll := !isQuestion && meta != nil && (meta.autoApproveTools || meta.toolApprovalMode == ToolApprovalAll || isFullAccess)
 	d.mu.Unlock()
 
 	if autoApproveAll {
-		if optID := pickAutoApproveOption(req.Options); optID != "" {
+		if optID := pickAutoApproveOption(d.opts.AgentType, req.Options); optID != "" {
 			if cb.OnAutoApproved != nil {
-				cb.OnAutoApproved(SessionKey{AgentType: d.opts.AgentType, SessionID: req.SessionID}, strings.TrimSpace(req.ToolCall.Title), optID)
+				cb.OnAutoApproved(sessionKey, toolTitle, optID)
 			}
+			reason := "auto_approve_tools"
+			if isFullAccess {
+				reason = "full_access"
+			}
+			emitDecision(cb, "auto_approved", optID, reason)
 			return map[string]any{
 				"outcome": map[string]any{
 					"outcome":  "selected",
 					"optionId": optID,
 				},
 			}, nil
-		}
-	}
-	if autoApproveReadOnly {
-		allowed, _ := EvaluateACPReadOnlyPermission(req.ToolCall.Title, req.ToolCall.Kind, req.ToolCall.RawInput)
-		if allowed {
-			if optID := pickAutoApproveOption(req.Options); optID != "" {
-				if cb.OnAutoApproved != nil {
-					cb.OnAutoApproved(SessionKey{AgentType: d.opts.AgentType, SessionID: req.SessionID}, strings.TrimSpace(req.ToolCall.Title), optID)
-				}
-				return map[string]any{
-					"outcome": map[string]any{
-						"outcome":  "selected",
-						"optionId": optID,
-					},
-				}, nil
-			}
-		} else {
-			if optID := pickAutoRejectOption(req.Options); optID != "" {
-				return map[string]any{
-					"outcome": map[string]any{
-						"outcome":  "selected",
-						"optionId": optID,
-					},
-				}, nil
-			}
-			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 		}
 	}
 
@@ -2475,6 +2552,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 	d.mu.Lock()
 	if cur := d.sessions[req.SessionID]; cur == nil || (cur.cancelledTurnID != "" && cur.cancelledTurnID == cur.turnID) || (!cur.activeTurn && cur.turnID != "") {
 		d.mu.Unlock()
+		emitDecision(cb, "cancelled", "", "session_inactive")
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
 	d.pending[interactionID] = &acpPendingReq{
@@ -2490,18 +2568,19 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 		d.mu.Unlock()
 	}()
 
-	title := strings.TrimSpace(req.ToolCall.Title)
+	title := toolTitle
 	if title == "" {
 		title = "Tool approval required"
 	}
 	summary := summarizeACPRawInput(req.ToolCall.RawInput)
 	opts := make([]protocol.InteractionOption, 0, len(req.Options))
 	for _, o := range req.Options {
+		scope := clidesc.ClassifyOptionScope(d.opts.AgentType, o.OptionID, o.Kind)
 		style := "secondary"
-		switch o.Kind {
-		case "allow_once", "allow_always":
+		switch scope {
+		case clidesc.OptionScopeOnce, clidesc.OptionScopeSession:
 			style = "primary"
-		case "reject_once", "reject_always":
+		case clidesc.OptionScopeReject:
 			style = "danger"
 		}
 		label := strings.TrimSpace(o.Name)
@@ -2512,6 +2591,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 			ID:    o.OptionID,
 			Label: label,
 			Style: style,
+			Scope: scope,
 		})
 	}
 
@@ -2543,8 +2623,16 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 		}
 	}
 
+	escalateReason := "user_approval_required"
+	if isQuestion {
+		escalateReason = "interactive_question"
+	} else if autoApproveAll {
+		escalateReason = "no_auto_approve_option"
+	}
+	emitDecision(cb, "escalated", "", escalateReason)
+
 	if cb.OnInteractionRequested != nil {
-		cb.OnInteractionRequested(SessionKey{AgentType: d.opts.AgentType, SessionID: req.SessionID}, pendingItem)
+		cb.OnInteractionRequested(sessionKey, pendingItem)
 	}
 
 	validOpts := make(map[string]bool, len(req.Options))
@@ -2555,6 +2643,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 	select {
 	case resp, ok := <-ch:
 		if !ok {
+			emitDecision(cb, "cancelled", "", "interaction_cancelled")
 			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 		}
 		chosen := strings.TrimSpace(resp.Decision)
@@ -2566,6 +2655,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 			}
 		}
 		if chosen == "" || (len(validOpts) > 0 && !validOpts[chosen]) {
+			emitDecision(cb, "cancelled", "", "invalid_option")
 			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 		}
 		return map[string]any{
@@ -2575,105 +2665,29 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 			},
 		}, nil
 	case <-ctx.Done():
+		emitDecision(cb, "cancelled", "", "context_cancelled")
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
 }
 
-func pickAutoApproveOption(opts []struct {
+func pickAutoApproveOption(agentType string, opts []struct {
 	OptionID string `json:"optionId"`
 	Name     string `json:"name"`
 	Kind     string `json:"kind"`
 }) string {
-	// Prefer allow_once so switching back from full-access to default never leaves
+	// Prefer single-use approval ("once") so switching back from full-access to default never leaves
 	// persistent CLI-side auto-allow rules behind.
 	for _, o := range opts {
-		if o.Kind == "allow_once" {
+		if clidesc.ClassifyOptionScope(agentType, o.OptionID, o.Kind) == clidesc.OptionScopeOnce {
 			return o.OptionID
 		}
 	}
 	for _, o := range opts {
-		if o.Kind == "allow_always" {
+		if clidesc.ClassifyOptionScope(agentType, o.OptionID, o.Kind) == clidesc.OptionScopeSession {
 			return o.OptionID
 		}
 	}
 	return ""
-}
-
-func pickAutoRejectOption(opts []struct {
-	OptionID string `json:"optionId"`
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-}) string {
-	for _, o := range opts {
-		if o.Kind == "reject_once" {
-			return o.OptionID
-		}
-	}
-	for _, o := range opts {
-		if o.Kind == "reject_always" {
-			return o.OptionID
-		}
-	}
-	return ""
-}
-
-func isACPQuestionRequest(title, kind string, rawInput json.RawMessage) bool {
-	normKind := normalizeToolIdentifier(kind)
-	switch normKind {
-	case "execute", "edit", "read", "delete", "move", "search", "think", "fetch":
-		return false
-	}
-
-	var rawObj map[string]any
-	if len(rawInput) > 0 && json.Unmarshal(rawInput, &rawObj) == nil && rawObj != nil {
-		if hasNonEmptyACPQuestions(rawObj["questions"]) {
-			return true
-		}
-		if _, hasCmd := extractCommandFromRawMap(rawObj); hasCmd || hasFilePathRawInput(rawObj) {
-			return false
-		}
-		if q, ok := rawObj["question"].(string); ok && strings.TrimSpace(q) != "" {
-			return true
-		}
-	}
-
-	switch normKind {
-	case "askquestion", "askuserquestion", "askuser", "requestuserinput", "question", "ask":
-		return true
-	}
-
-	if normKind == "" || normKind == "other" {
-		switch normalizeToolIdentifier(title) {
-		case "askquestion", "askuserquestion", "askuser", "requestuserinput":
-			return true
-		}
-	}
-
-	return false
-}
-
-func hasNonEmptyACPQuestions(v any) bool {
-	switch tv := v.(type) {
-	case []any:
-		return len(tv) > 0
-	case map[string]any:
-		return len(tv) > 0
-	case string:
-		return strings.TrimSpace(tv) != ""
-	default:
-		return false
-	}
-}
-
-func hasFilePathRawInput(obj map[string]any) bool {
-	for _, k := range []string{"path", "Path", "file_path", "TargetFile", "AbsolutePath"} {
-		if v, ok := obj[k]; ok {
-			if s, okStr := v.(string); okStr && strings.TrimSpace(s) != "" {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func summarizeACPQuestionPrompt(rawInput json.RawMessage, fallbackTitle string) string {

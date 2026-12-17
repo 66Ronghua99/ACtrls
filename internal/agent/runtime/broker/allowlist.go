@@ -63,6 +63,9 @@ func resolveSpawnSpec(configDir, geminiDir string, req EnsureProcRequest) (resol
 	if err != nil {
 		return resolvedSpawnSpec{}, fmt.Errorf("load broker config %s: %w", cfgPath, err)
 	}
+	if !isCLIEnabled(cfg.EnabledCLIs, agentType) {
+		return resolvedSpawnSpec{}, fmt.Errorf("agent_type %q is not enabled in enabled_clis", agentType)
+	}
 
 	policy := cfg.CLIPolicies[agentType]
 	if policy.DisableNativeRuntime {
@@ -100,6 +103,18 @@ func resolveSpawnSpec(configDir, geminiDir string, req EnsureProcRequest) (resol
 		Args:         args,
 		EnvOverrides: envOverrides,
 	}, nil
+}
+
+func isCLIEnabled(enabled []string, agentType string) bool {
+	if len(enabled) == 0 {
+		return false
+	}
+	for _, item := range enabled {
+		if strings.TrimSpace(item) == agentType {
+			return true
+		}
+	}
+	return false
 }
 
 func validateBinary(bin string) error {
@@ -162,7 +177,9 @@ func resolveAndValidateArgs(agentType string, baseArgs []string, rawAppDataDir, 
 	}
 
 	rel, err := filepath.Rel(cleanGemini, clean)
-	if err != nil || strings.TrimSpace(rel) == "" || rel == "." || strings.HasPrefix(rel, "-") || filepath.IsAbs(rel) || strings.ContainsRune(rel, 0) {
+	if err != nil || strings.TrimSpace(rel) == "" || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
+		strings.HasPrefix(rel, "-") || filepath.IsAbs(rel) || strings.ContainsRune(rel, 0) {
 		return "", nil, fmt.Errorf("invalid relative agy --app-data-dir for %q", clean)
 	}
 

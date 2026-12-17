@@ -134,10 +134,10 @@ func classifyACPRetryStderr(line string) (string, bool) {
 }
 
 func (d *ACPDriver) handleStderrLine(line string) {
-	d.handleStderrLineForDir("", line)
+	d.handleStderrLineForDir("", false, line)
 }
 
-func (d *ACPDriver) handleStderrLineForDir(dirKey, line string) {
+func (d *ACPDriver) handleStderrLineForDir(dirKey string, botBroker bool, line string) {
 	label, ok := classifyACPRetryStderr(line)
 	if !ok {
 		return
@@ -151,7 +151,7 @@ func (d *ACPDriver) handleStderrLineForDir(dirKey, line string) {
 	}
 	var active []*acpSessionMeta
 	for _, meta := range d.sessions {
-		if meta != nil && !meta.turnUpdateSuppressed() && meta.appDataDir == dirKey {
+		if meta != nil && !meta.turnUpdateSuppressed() && meta.appDataDir == dirKey && meta.botBroker == botBroker {
 			active = append(active, meta)
 		}
 	}

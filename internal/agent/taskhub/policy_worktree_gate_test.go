@@ -28,7 +28,7 @@ func TestPolicyIntersectionAndEscalationRejection(t *testing.T) {
 		Workspace: BotWorkspaceSpec{Mode: WorkspaceWorktree},
 		Permissions: BotPermissionsSpec{
 			CLIPermission: "workspace-write",
-			Actions:       BotActionsSpec{EmitTasks: true, Network: true, NotifyOwner: true},
+			Actions:       BotActionsSpec{EmitTasks: true, NotifyOwner: true},
 			Approval:      BotApprovalSpec{OnStart: false, OnComplete: false},
 		},
 	}
@@ -45,7 +45,7 @@ func TestPolicyIntersectionAndEscalationRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("narrowing failed: %v", err)
 	}
-	if eff.WorkspaceMode != WorkspaceReadOnly || eff.CLIPermission != "default" || !eff.ApprovalOnComplete || eff.Model != "gemini-4-flash" {
+	if eff.WorkspaceMode != WorkspaceReadOnly || eff.CLIPermission != CLIPermWorkspaceWrite || !eff.ApprovalOnComplete || eff.Model != "gemini-4-flash" {
 		t.Fatalf("unexpected effective policy: %+v", eff)
 	}
 
@@ -64,30 +64,34 @@ func TestPolicyIntersectionAndEscalationRejection(t *testing.T) {
 		t.Fatalf("expected disallowed model error")
 	}
 
-	// inherit_worktree + readonly-auto must be preserved (not forced down to default).
+	// inherit_worktree + workspace-write must be preserved (backed by post-run readonly-clean-tree).
 	reviewBot := BotSpec{
 		ID:        "review-bot",
 		Runtime:   BotRuntimeSpec{CLI: "agy", Model: "gemini-4-neon", Effort: "high"},
 		Workspace: BotWorkspaceSpec{Mode: WorkspaceInheritWorktree},
 		Permissions: BotPermissionsSpec{
-			CLIPermission: CLIPermReadOnlyAuto,
-			Actions:       BotActionsSpec{EmitTasks: true, Network: true, NotifyOwner: true},
+			CLIPermission: CLIPermWorkspaceWrite,
+			Actions:       BotActionsSpec{EmitTasks: true, NotifyOwner: true},
 		},
 	}
 	effRev, err := ResolveEffectivePolicy(cfg, reviewBot, nil, nil)
 	if err != nil {
 		t.Fatalf("resolve review-bot policy: %v", err)
 	}
-	if effRev.WorkspaceMode != WorkspaceInheritWorktree || effRev.CLIPermission != CLIPermReadOnlyAuto {
-		t.Fatalf("expected inherit_worktree + readonly-auto preserved, got %+v", effRev)
+	if effRev.WorkspaceMode != WorkspaceInheritWorktree || effRev.CLIPermission != CLIPermWorkspaceWrite {
+		t.Fatalf("expected inherit_worktree + workspace-write preserved, got %+v", effRev)
 	}
 	// Escalating inherit_worktree -> worktree must fail.
 	if _, err := ResolveEffectivePolicy(cfg, reviewBot, &protocol.TaskPermissionGrant{WorkspaceMode: WorkspaceWorktree}, nil); err == nil {
 		t.Fatalf("expected inherit_worktree -> worktree escalation error")
 	}
-	// Escalating readonly-auto -> workspace-write must fail.
-	if _, err := ResolveEffectivePolicy(cfg, reviewBot, &protocol.TaskPermissionGrant{CLIPermission: CLIPermWorkspaceWrite}, nil); err == nil {
-		t.Fatalf("expected readonly-auto -> workspace-write escalation error")
+	// Escalating workspace-write -> full-access must fail.
+	if _, err := ResolveEffectivePolicy(cfg, reviewBot, &protocol.TaskPermissionGrant{CLIPermission: CLIPermFullAccess}, nil); err == nil {
+		t.Fatalf("expected workspace-write -> full-access escalation error")
+	}
+	// Empty enabled_clis must fail closed.
+	if _, err := ResolveEffectivePolicy(&config.Config{}, reviewBot, nil, nil); err == nil {
+		t.Fatalf("expected empty enabled_clis to fail closed")
 	}
 }
 

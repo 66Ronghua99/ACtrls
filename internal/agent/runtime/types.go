@@ -53,9 +53,8 @@ func (k SessionKey) String() string {
 }
 
 const (
-	ToolApprovalNone     = ""
-	ToolApprovalReadOnly = "readonly"
-	ToolApprovalAll      = "all"
+	ToolApprovalNone = ""
+	ToolApprovalAll  = "all"
 )
 
 // ConfigPatch represents an incremental update to a session's runtime configuration.
@@ -66,14 +65,12 @@ type ConfigPatch struct {
 	AgentMode        *string `json:"agent_mode,omitempty"`
 	AutoApproveTools bool    `json:"-"`
 	ToolApprovalMode string  `json:"-"`
+	UseBotBroker     bool    `json:"-"`
 }
 
 func (p ConfigPatch) EffectiveToolApprovalMode() string {
-	switch strings.ToLower(strings.TrimSpace(p.ToolApprovalMode)) {
-	case ToolApprovalAll:
+	if strings.ToLower(strings.TrimSpace(p.ToolApprovalMode)) == ToolApprovalAll {
 		return ToolApprovalAll
-	case ToolApprovalReadOnly:
-		return ToolApprovalReadOnly
 	}
 	if p.AutoApproveTools {
 		return ToolApprovalAll
@@ -98,10 +95,11 @@ type OpenSessionRequest struct {
 	AgentType   string
 	SessionID   string // empty when CreateNew is true
 	ProjectPath string
-	AppDataDir  string // optional isolated CLI app-data dir (e.g. Orca agy-sessions/<hash>)
-	CreateNew   bool
-	Patch       ConfigPatch
-	Policy      config.CLIPolicy
+	AppDataDir   string // optional isolated CLI app-data dir (e.g. Orca agy-sessions/<hash>)
+	CreateNew    bool
+	UseBotBroker bool
+	Patch        ConfigPatch
+	Policy       config.CLIPolicy
 }
 
 // ActiveSessionSnapshot captures the driver's live view immediately after OpenSession.
@@ -110,6 +108,15 @@ type ActiveSessionSnapshot struct {
 	Config    protocol.SessionConfigState
 	Commands  []protocol.SlashCommand
 	Running   bool
+}
+
+// PermissionDecision captures a structured permission/approval decision made by a runtime driver.
+type PermissionDecision struct {
+	ToolTitle string `json:"tool_title,omitempty"`
+	ToolKind  string `json:"tool_kind,omitempty"`
+	Verdict   string `json:"verdict"` // "auto_approved" | "escalated" | "cancelled"
+	OptionID  string `json:"option_id,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 // DriverCallbacks receives asynchronous real-time events from a Driver.
@@ -124,6 +131,7 @@ type DriverCallbacks struct {
 	OnTurnFinished         func(key SessionKey, turnID string, err error)
 	OnProcessExited        func(agentType string, sessionIDs []string, err error)
 	OnAutoApproved         func(key SessionKey, title, optionID string)
+	OnPermissionDecision   func(key SessionKey, dec PermissionDecision)
 }
 
 // Driver abstracts a native bidirectional CLI protocol backend (ACP or Codex app-server).
@@ -157,13 +165,14 @@ type ForkableDriver interface {
 
 // ReattachedSession describes a live session reconstructed from the detached runtime broker.
 type ReattachedSession struct {
-	SessionID   string
-	ProjectPath string
-	AppDataDir  string
-	Config      protocol.SessionConfigState
-	Commands    []protocol.SlashCommand
-	Running     bool
-	TurnID      string
+	SessionID    string
+	ProjectPath  string
+	AppDataDir   string
+	UseBotBroker bool
+	Config       protocol.SessionConfigState
+	Commands     []protocol.SlashCommand
+	Running      bool
+	TurnID       string
 }
 
 // BrokerAttachableDriver is optionally implemented by Drivers that host CLI child processes
@@ -173,4 +182,15 @@ type BrokerAttachableDriver interface {
 	AttachFromBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession
 	ReplayFromBroker(ctx context.Context, client *broker.Client) error
 	Detach()
+}
+
+// BotBrokerAwareDriver is optionally implemented by BrokerAttachableDrivers that
+// route UseBotBroker sessions to a dedicated Bot runtime broker instance.
+type BotBrokerAwareDriver interface {
+	SetBotBrokerProvider(
+		ensureBotFn func(ctx context.Context) (*broker.Client, error),
+		registerBotConnFn func(procID string, conn *jsonrpcConn),
+		unregisterBotConnFn func(procID string, conn *jsonrpcConn),
+	)
+	AttachFromBotBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession
 }

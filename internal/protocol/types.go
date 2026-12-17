@@ -286,6 +286,7 @@ type InteractionOption struct {
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
 	Style       string `json:"style,omitempty"` // "primary" | "secondary" | "danger"
+	Scope       string `json:"scope,omitempty"` // "once" | "session" | "reject"
 }
 
 type InteractionQuestion struct {
@@ -501,12 +502,13 @@ type DirEntry struct {
 }
 
 type DirListResponse struct {
-	CurrentPath  string     `json:"current_path"`
-	ParentPath   string     `json:"parent_path"`
-	HomePath     string     `json:"home_path"`
-	AllowedRoots []string   `json:"allowed_roots"`
-	Entries      []DirEntry `json:"entries"`
-	Truncated    bool       `json:"truncated,omitempty"`
+	CurrentPath             string     `json:"current_path"`
+	ParentPath              string     `json:"parent_path"`
+	HomePath                string     `json:"home_path"`
+	AllowedRoots            []string   `json:"allowed_roots"`
+	Entries                 []DirEntry `json:"entries"`
+	Truncated               bool       `json:"truncated,omitempty"`
+	UnrestrictedRootWarning bool       `json:"unrestricted_root_warning,omitempty"`
 }
 
 type FileContentResponse struct {

@@ -47,10 +47,6 @@ func BotSchema() protocol.BotSchemaResponse {
 				Description: "Default interactive permission mode; safest baseline with no automatic write approval.",
 			},
 			{
-				Name:        CLIPermReadOnlyAuto,
-				Description: "Automatically approves read-only inspection tools while rejecting write tool calls.",
-			},
-			{
 				Name:        CLIPermWorkspaceWrite,
 				Description: "Automatically approves file edits and commands scoped to the assigned workspace.",
 			},

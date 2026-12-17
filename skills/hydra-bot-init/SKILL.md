@@ -28,9 +28,9 @@ Let the Owner describe their goal in plain language, then map it using this deci
 
 | Environment | Desired Outcome | Recommended Engine Primitives |
 | --- | --- | --- |
-| **Git Repo** | Parallel subtask dev + review + shared feature branch integration + final merge to `dev` | Starter pack **`feature-branch-flow`**: `dev-bot` (`worktree`), `review-bot` (`inherit_worktree` + `readonly-auto`), `branch-merge-bot` (`branch_worktree`, `branch_field: target_branch`, `create_from_field: base_branch`), `release-merge-bot` (`branch_worktree` + cross-bot `budget.locks` on `git-branch:{{fields.branch}}` and `git-branch:{{fields.target_branch}}`, `approval.on_complete: true`) |
+| **Git Repo** | Parallel subtask dev + review + shared feature branch integration + final merge to `dev` | Starter pack **`feature-branch-flow`**: `dev-bot` (`worktree`), `review-bot` (`inherit_worktree` + `workspace-write` backed by `readonly-clean-tree`), `branch-merge-bot` (`branch_worktree`, `branch_field: target_branch`, `create_from_field: base_branch`), `release-merge-bot` (`branch_worktree` + cross-bot `budget.locks` on `git-branch:{{fields.branch}}` and `git-branch:{{fields.target_branch}}`, `approval.on_complete: true`) |
 | **Git Repo** | One PR per task (`dev -> review -> PR merge`) | Starter pack **`dev-pr-flow`** (or **`pr-ci-hardened`** to add hourly `ci-watch-bot` in `readonly` mode) |
-| **Git Repo** | Independent read-only code review of a developer Bot's task worktree | `workspace.mode: "inherit_worktree"` + `permissions.cli_permission: "readonly-auto"` |
+| **Git Repo** | Independent read-only code review of a developer Bot's task worktree | `workspace.mode: "inherit_worktree"` + `permissions.cli_permission: "workspace-write"` (backed by `readonly-clean-tree` verification) |
 | **Git Repo** | Multiple Bots safely touching the same shared branch without stomping on each other | `workspace.mode: "branch_worktree"` (auto-locks `git-branch:<target_branch>`, releases cleanly on completion) + optional `budget.locks` for extra branches |
 | **Non-Git Dir / Global (`~/.hydra/`)** | Pure chat, synthesis, web/API research, or report drafting with no local repo access | `workspace.mode: "none"` (ephemeral empty directory) + starter pack **`solo`** |
 | **Non-Git Dir / Global (`~/.hydra/`)** | Read-only audits, log/doc inspection, or periodic health digests | `workspace.mode: "readonly"` (verified clean-tree) + starter pack **`solo`** or **`cron-ops`** |
@@ -67,7 +67,7 @@ Skip anything already specified by the Owner or obvious from the repo:
     - For `branch_worktree`, set `workspace.branch_field` (e.g. `target_branch`) and optional `workspace.create_from_field` (e.g. `base_branch`). Never use Git-only modes (`worktree`, `inherit_worktree`, `branch_worktree`) in non-Git directories.
     - Declare cross-bot resource locks under `budget.locks` using only allowlisted placeholders from `hydra bot schema` (invalid or empty resolutions fail closed).
     - Configure `gates.commands` with explicit `name`, `cmd`, and realistic `timeout_sec`.
-    - Keep `permissions.cli_permission` and `workspace.mode` minimal (`readonly-auto` for reviewers, `default` + `readonly`/`none` for watchers, `workspace-write` for builders/mergers).
+    - Keep `permissions.cli_permission` and `workspace.mode` minimal (`workspace-write` + `inherit_worktree`/`readonly` for reviewers backed by `readonly-clean-tree`, `default` + `readonly`/`none` for watchers, `workspace-write` for builders/mergers).
   - **`.hydra/bots/<bot-id>/SOUL.md` & `MEMORY.md`**:
     - Write concise role norms, quality bars, and handoff conventions.
     - Reference Bot control commands cleanly as `hydra task progress`, `hydra task emit`, `hydra task ask`, and `hydra task complete` (never hardcode `--token` or socket paths—`agent-server` injects the exact `--sock` and `--token-file` prefix automatically).

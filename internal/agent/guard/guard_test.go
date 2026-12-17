@@ -559,11 +559,13 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 	}
 
 	base := t.TempDir()
+	t.Setenv("HOME", base)
 	projDir := filepath.Join(base, "work", "repo")
+	repoHydraBots := filepath.Join(projDir, ".hydra", "bots")
 	sshDir := filepath.Join(base, ".ssh")
 	hydraDir := filepath.Join(base, ".hydra")
 	actrlDir := filepath.Join(base, ".actrl")
-	for _, d := range []string{projDir, sshDir, hydraDir, actrlDir} {
+	for _, d := range []string{projDir, repoHydraBots, sshDir, hydraDir, actrlDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -584,8 +586,18 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 		t.Fatalf("New guard: %v", err)
 	}
 
+	if g.FSPolicy() == nil {
+		t.Fatalf("expected Guard.FSPolicy() to be non-nil")
+	}
+	if !g.FSPolicy().HasUnrestrictedRoot() {
+		t.Fatalf("expected FSPolicy().HasUnrestrictedRoot() == true under '/'")
+	}
+
 	if !g.IsPathAllowed(projDir) {
 		t.Fatalf("expected normal directory %s allowed under '/'", projDir)
+	}
+	if !g.IsPathAllowed(repoHydraBots) {
+		t.Fatalf("expected repo .hydra/bots directory %s allowed under '/'", repoHydraBots)
 	}
 	if rpcErr := g.ValidateCLIAndPath("codex", projDir); rpcErr != nil {
 		t.Fatalf("expected ValidateCLIAndPath to allow %s, got %v", projDir, rpcErr)
@@ -593,7 +605,7 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 
 	for _, blocked := range []string{sshDir, hydraDir, actrlDir, linkToSSH, "/etc"} {
 		if g.IsPathAllowed(blocked) {
-			t.Fatalf("expected sensitive path %q to be blocked under '/'", blocked)
+			t.Fatalf("expected host sensitive path %q to be blocked under '/'", blocked)
 		}
 		if rpcErr := g.ValidateCLIAndPath("codex", blocked); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 			t.Fatalf("expected ERR_PATH_FORBIDDEN for %q, got %v", blocked, rpcErr)
@@ -642,8 +654,25 @@ func TestValidateModelPolicy(t *testing.T) {
 	if rpcErr := g.ValidateAgentMode("agy", "plan"); rpcErr != nil {
 		t.Fatalf("expected agent_mode=plan allowed, got %v", rpcErr)
 	}
+	if rpcErr := g.ValidateAgentMode("agy", "unknown_future_mode"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected clidesc fail-closed ERR_PATH_FORBIDDEN for unknown agent_mode when allow_full_access=false, got %v", rpcErr)
+	}
 	if rpcErr := g.ValidateAgentMode("codex", "auto"); rpcErr != nil {
 		t.Fatalf("expected agent_mode=auto allowed when allow_full_access=true, got %v", rpcErr)
+	}
+
+	// Empty enabled_clis must fail closed in ValidateCLIAndPath.
+	emptyGuard, err := New(&config.Config{
+		MachineID:   "m_empty_cli",
+		OwnerPubKey: crypto.EncodePublicKey(ownerPub),
+		Mode:        config.ModeControl,
+		EnabledCLIs: nil,
+	}, "")
+	if err != nil {
+		t.Fatalf("New emptyGuard: %v", err)
+	}
+	if rpcErr := emptyGuard.ValidateCLIAndPath("agy", ""); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected empty enabled_clis to fail closed with ERR_PATH_FORBIDDEN, got %v", rpcErr)
 	}
 }
 

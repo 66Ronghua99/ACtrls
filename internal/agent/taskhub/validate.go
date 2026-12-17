@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
-	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -85,14 +85,14 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 			}
 		}
 		switch bot.Permissions.CLIPermission {
-		case CLIPermDefault, CLIPermReadOnlyAuto, CLIPermWorkspaceWrite, CLIPermFullAccess:
+		case CLIPermDefault, CLIPermWorkspaceWrite, CLIPermFullAccess:
 		default:
 			addBotErr(id, fmt.Sprintf("invalid cli_permission %q", bot.Permissions.CLIPermission))
 		}
 		cli := strings.TrimSpace(bot.Runtime.CLI)
 		if cli == "" {
 			addBotErr(id, "runtime.cli is required")
-		} else if cfg != nil && len(enabledCLIs) > 0 && !enabledCLIs[cli] {
+		} else if cfg != nil && !enabledCLIs[cli] {
 			addBotErr(id, fmt.Sprintf("runtime.cli %q is not in agent-server enabled_clis", cli))
 		}
 		if cfg != nil && cli != "" {
@@ -100,7 +100,7 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 			if bot.Permissions.CLIPermission == "full-access" && !pol.AllowFullAccess {
 				addBotErr(id, fmt.Sprintf("cli_permission=full-access disallowed by cli_policies[%q]", cli))
 			}
-			if bot.Runtime.AgentMode != "" && guard.IsFullAccessAgentMode(bot.Runtime.AgentMode) && !pol.AllowFullAccess {
+			if bot.Runtime.AgentMode != "" && clidesc.IsPrivilegedAgentMode(cli, bot.Runtime.AgentMode) && !pol.AllowFullAccess {
 				addBotErr(id, fmt.Sprintf("runtime.agent_mode %q requires allow_full_access in cli_policies[%q]", bot.Runtime.AgentMode, cli))
 			}
 			if bot.Runtime.Model != "" && len(pol.AllowedModels) > 0 {

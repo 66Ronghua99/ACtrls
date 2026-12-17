@@ -246,7 +246,8 @@ func writeFakeCLIWrapper(t *testing.T, dir, name string) string {
 func writeTestBrokerConfig(t *testing.T, cfgDir, fakeBin string, mutate func(cfg *config.Config)) {
 	t.Helper()
 	cfg := &config.Config{
-		Mode: config.ModeControl,
+		Mode:        config.ModeControl,
+		EnabledCLIs: []string{"agy", "omp", "kimi-code", "codex"},
 		CLIPolicies: map[string]config.CLIPolicy{
 			"agy":       {DefaultPermission: "default", AllowFullAccess: true, BinaryPath: fakeBin},
 			"omp":       {DefaultPermission: "workspace-write", AllowFullAccess: true, BinaryPath: fakeBin},
@@ -458,14 +459,15 @@ func TestAllowlistValidation(t *testing.T) {
 	root := makeShortTempDir(t)
 	cfgDir := filepath.Join(root, "cfg")
 	geminiDir := filepath.Join(root, ".gemini")
-	orcaDir := filepath.Join(root, "Library", "Application Support", "orca", "hash-1")
+	orcaDir := filepath.Join(geminiDir, "orca", "hash-1")
+	outsideDir := filepath.Join(root, "Library", "Application Support", "orca", "hash-1")
 	flagLikeDir := filepath.Join(geminiDir, "-evil")
 	nestedReal := filepath.Join(root, "real-parent", "child")
 	symParent := filepath.Join(root, "sym-parent")
 	symLeaf := filepath.Join(root, "sym-leaf")
 	regularFile := filepath.Join(root, "not-a-dir")
 
-	for _, d := range []string{cfgDir, geminiDir, orcaDir, flagLikeDir, nestedReal} {
+	for _, d := range []string{cfgDir, geminiDir, orcaDir, outsideDir, flagLikeDir, nestedReal} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -514,7 +516,7 @@ func TestAllowlistValidation(t *testing.T) {
 		t.Fatalf("unexpected codex spec: %+v", codexSpec)
 	}
 
-	// Valid agy isolated app_data_dir (Orca-style sibling path relative to geminiDir).
+	// Valid agy isolated app_data_dir inside geminiDir.
 	isoSpec, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{
 		AgentType:  "agy",
 		AppDataDir: orcaDir,
@@ -535,6 +537,8 @@ func TestAllowlistValidation(t *testing.T) {
 		{"arbitrary_binary_agent", EnsureProcRequest{AgentType: "/bin/sh"}},
 		{"unknown_agent", EnsureProcRequest{AgentType: "bash"}},
 		{"disabled_runtime", EnsureProcRequest{AgentType: "omp"}},
+		{"outside_gemini_traversal", EnsureProcRequest{AgentType: "agy", AppDataDir: outsideDir}},
+		{"parent_gemini_traversal", EnsureProcRequest{AgentType: "agy", AppDataDir: root}},
 		{"disallowed_env_PATH", EnsureProcRequest{AgentType: "agy", EnvOverrides: []string{"PATH=/evil"}}},
 		{"disallowed_env_LD_PRELOAD", EnsureProcRequest{AgentType: "agy", EnvOverrides: []string{"LD_PRELOAD=/evil.so"}}},
 		{"disallowed_env_DYLD", EnsureProcRequest{AgentType: "agy", EnvOverrides: []string{"DYLD_INSERT_LIBRARIES=/evil.dylib"}}},
@@ -1981,4 +1985,27 @@ func TestKillAllResponseBeforeDisconnectRace(t *testing.T) {
 			_ = c.Close()
 		}
 	})
+}
+
+func TestNewServerDetectsBotModeFromEnvSocket(t *testing.T) {
+	root := makeShortTempDir(t)
+	cfgDir := filepath.Join(root, "cfg")
+	botSock := DefaultBotSocketPath(cfgDir)
+	t.Setenv(envBrokerRole, "")
+	t.Setenv(envBrokerSocket, botSock)
+	t.Setenv(envBrokerLock, "")
+
+	srv, err := NewServer(Options{ConfigDir: cfgDir})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if !srv.opts.BotMode {
+		t.Fatalf("expected BotMode=true when %s points to DefaultBotSocketPath (%s)", envBrokerSocket, botSock)
+	}
+	if srv.opts.SocketPath != botSock {
+		t.Fatalf("SocketPath = %q, want %q", srv.opts.SocketPath, botSock)
+	}
+	if wantLock := DefaultBotLockPath(cfgDir); srv.opts.LockPath != wantLock {
+		t.Fatalf("LockPath = %q, want %q", srv.opts.LockPath, wantLock)
+	}
 }

@@ -26,13 +26,18 @@ import {
   EventTaskAskOpened,
   EventTaskGroupUpdated,
   type ApproveTaskGroupRequest,
+  type BotCLIPermission,
+  type BotPermissionsSummary,
   type BotSchemaResponse,
   type BotSummary,
   type CreateTaskGroupRequest,
   type CreateTaskRequest,
+  type DirListResponse,
   type FleetUpdateRequest,
   type FleetUpdateSnapshot,
   type InitBotPackRequest,
+  type InteractionOption,
+  type InteractionOptionScope,
   type ListTasksRequest,
   type NetworkAccelConfigView,
   type QueuedPromptActionRequest,
@@ -51,6 +56,7 @@ import {
   type TaskAskOpenedEvent,
   type TaskGroupDetailResponse,
   type TaskGroupSummary,
+  type TaskPermissionGrant,
 } from "./index.js";
 
 // Cross-check vectors generated directly from Go internal/crypto/ed25519.go
@@ -1879,7 +1885,6 @@ describe("Task Groups, Resource Locks, Branch Worktree & Bot Schema contracts", 
       permissions: {
         cli_permission: "full-access",
         emit_tasks: true,
-        network: false,
         notify_owner: true,
         approval_on_start: false,
         approval_on_complete: false,
@@ -2170,5 +2175,64 @@ describe("Pending prompt queue contracts", () => {
       queue_pause_reason: "turn_aborted",
     };
     expect(JSON.parse(JSON.stringify(liveState))).toEqual(liveState);
+  });
+
+  it("supports permission refactor wire fields (InteractionOption.scope, BotSummary.soul_preview, DirListResponse.unrestricted_root_warning)", () => {
+    const scopes: InteractionOptionScope[] = ["once", "session", "reject"];
+    const options: InteractionOption[] = scopes.map((scope, idx) => ({
+      id: `opt-${idx}`,
+      label: `Option ${scope}`,
+      scope,
+    }));
+    expect(JSON.parse(JSON.stringify(options))).toEqual(options);
+
+    const cliPerms: BotCLIPermission[] = ["default", "workspace-write", "full-access"];
+    const perms: BotPermissionsSummary = {
+      cli_permission: cliPerms[1],
+      emit_tasks: true,
+      notify_owner: true,
+      approval_on_start: false,
+      approval_on_complete: true,
+    };
+    const grant: TaskPermissionGrant = {
+      workspace_mode: "worktree",
+      cli_permission: cliPerms[2],
+      emit_tasks: false,
+    };
+    expect("network" in perms).toBe(false);
+    expect("network" in grant).toBe(false);
+
+    const bot: BotSummary = {
+      id: "review-bot",
+      scope_root: "/repo/hydra",
+      name: "Review Bot",
+      enabled: true,
+      trust_status: "untrusted",
+      config_hash: "sha256:def",
+      accepts: ["code.review"],
+      emits: ["review.result"],
+      group_id: "grp-1",
+      runtime: { cli: "agy" },
+      workspace: { mode: "readonly" },
+      permissions: perms,
+      max_concurrency: 1,
+      max_retries: 0,
+      max_hops: 3,
+      active_runs: 0,
+      soul_preview: "# Review Bot\nInspect diffs carefully.",
+    };
+    expect(JSON.parse(JSON.stringify(bot)).soul_preview).toBe(
+      "# Review Bot\nInspect diffs carefully."
+    );
+
+    const dirResp: DirListResponse = {
+      current_path: "/repo",
+      parent_path: "/",
+      home_path: "/Users/dev",
+      allowed_roots: ["/"],
+      entries: [],
+      unrestricted_root_warning: true,
+    };
+    expect(JSON.parse(JSON.stringify(dirResp)).unrestricted_root_warning).toBe(true);
   });
 });

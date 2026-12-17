@@ -223,7 +223,7 @@ func TestInitStarterPack_FeatureBranchFlowValidatesCleanly(t *testing.T) {
 		t.Fatalf("unexpected dev-bot spec: workspace=%+v budget=%+v", devBot.Workspace, devBot.Budget)
 	}
 	revBot := reg.Bots["review-bot"]
-	if revBot.Workspace.Mode != WorkspaceInheritWorktree || revBot.Permissions.CLIPermission != CLIPermReadOnlyAuto || revBot.Budget.MaxConcurrency != 2 || revBot.Budget.MaxHops != 6 {
+	if revBot.Workspace.Mode != WorkspaceInheritWorktree || revBot.Permissions.CLIPermission != CLIPermWorkspaceWrite || revBot.Budget.MaxConcurrency != 2 || revBot.Budget.MaxHops != 6 {
 		t.Fatalf("unexpected review-bot spec: workspace=%+v perms=%+v budget=%+v", revBot.Workspace, revBot.Permissions, revBot.Budget)
 	}
 	bmBot := reg.Bots["branch-merge-bot"]

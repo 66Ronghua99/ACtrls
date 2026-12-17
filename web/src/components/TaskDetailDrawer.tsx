@@ -13,6 +13,7 @@ import {
   Play,
   RotateCcw,
   ShieldAlert,
+  ShieldCheck,
   Terminal,
   X,
   XCircle,
@@ -166,14 +167,106 @@ export function TaskGroupBadge({ taskGroupId }: { taskGroupId?: string }) {
   );
 }
 
-function eventIcon(kind: string) {
-  switch (kind) {
+export type GateEventStatus = "passed" | "failed" | "skipped";
+
+export function classifyGateEvent(g: TaskEventItem): GateEventStatus {
+  if (g.detail?.skipped === true) return "skipped";
+  if (typeof g.detail?.passed === "boolean") {
+    return g.detail.passed ? "passed" : "failed";
+  }
+  if (typeof g.detail?.exit_code === "number") {
+    return g.detail.exit_code === 0 ? "passed" : "failed";
+  }
+  return "failed";
+}
+
+export interface PermissionDecisionDetail {
+  toolTitle?: string;
+  toolKind?: string;
+  verdict?: string;
+  optionId?: string;
+  reason?: string;
+}
+
+function readDetailString(detail: Record<string, unknown> | undefined, key: string): string | undefined {
+  const val = detail?.[key];
+  if (typeof val !== "string") return undefined;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function extractPermissionDecision(ev: TaskEventItem): PermissionDecisionDetail | null {
+  if (ev.kind !== "permission.decision") return null;
+  const d = ev.detail;
+  const parsed: PermissionDecisionDetail = {
+    toolTitle: readDetailString(d, "tool_title"),
+    toolKind: readDetailString(d, "tool_kind"),
+    verdict: readDetailString(d, "verdict"),
+    optionId: readDetailString(d, "option_id"),
+    reason: readDetailString(d, "reason"),
+  };
+  if (
+    !parsed.toolTitle &&
+    !parsed.toolKind &&
+    !parsed.verdict &&
+    !parsed.optionId &&
+    !parsed.reason
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
+export function permissionVerdictTone(verdict?: string): "allow" | "deny" | "other" {
+  const v = (verdict ?? "").trim().toLowerCase();
+  if (
+    v === "allow" ||
+    v === "allowed" ||
+    v === "approve" ||
+    v === "approved" ||
+    v === "auto_approved" ||
+    v === "auto-approved"
+  ) {
+    return "allow";
+  }
+  if (
+    v === "deny" ||
+    v === "denied" ||
+    v === "reject" ||
+    v === "rejected" ||
+    v === "cancel" ||
+    v === "cancelled"
+  ) {
+    return "deny";
+  }
+  return "other";
+}
+
+function permissionVerdictBadgeClass(verdict?: string): string {
+  const tone = permissionVerdictTone(verdict);
+  if (tone === "allow") return "border-success-line bg-success-subtle text-success";
+  if (tone === "deny") return "border-danger-line bg-danger-subtle text-danger";
+  return "border-warning-line bg-warning-subtle text-warning";
+}
+
+function eventIcon(ev: TaskEventItem) {
+  switch (ev.kind) {
     case "command":
       return <Terminal className="h-3.5 w-3.5 text-info shrink-0" />;
     case "file":
       return <FileCode2 className="h-3.5 w-3.5 text-accent-text shrink-0" />;
-    case "gate":
-      return <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />;
+    case "gate": {
+      const status = classifyGateEvent(ev);
+      if (status === "skipped") return <Clock className="h-3.5 w-3.5 text-info shrink-0" />;
+      if (status === "passed") return <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />;
+      return <XCircle className="h-3.5 w-3.5 text-danger shrink-0" />;
+    }
+    case "permission.decision": {
+      const tone = permissionVerdictTone(readDetailString(ev.detail, "verdict"));
+      if (tone === "allow") return <ShieldCheck className="h-3.5 w-3.5 text-success shrink-0" />;
+      if (tone === "deny") return <ShieldAlert className="h-3.5 w-3.5 text-danger shrink-0" />;
+      return <ShieldCheck className="h-3.5 w-3.5 text-warning shrink-0" />;
+    }
     case "ask":
       return <AlertTriangle className="h-3.5 w-3.5 text-warning shrink-0" />;
     case "error":
@@ -636,17 +729,22 @@ export function TaskDetailDrawer({
                 {gateEvents.length > 0 && (
                   <div className="flex flex-wrap gap-1.5 pt-1 border-t border-line-subtle">
                     {gateEvents.map((g) => {
-                      const passed = g.summary.toLowerCase().includes("passed");
+                      const gateStatus = classifyGateEvent(g);
+                      const badgeClass =
+                        gateStatus === "skipped"
+                          ? "border-info-line bg-info-subtle text-info"
+                          : gateStatus === "passed"
+                            ? "border-success-line bg-success-subtle text-success"
+                            : "border-danger-line bg-danger-subtle text-danger";
                       return (
                         <span
                           key={g.id}
-                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${
-                            passed
-                              ? "border-success-line bg-success-subtle text-success"
-                              : "border-danger-line bg-danger-subtle text-danger"
-                          }`}
+                          data-gate-status={gateStatus}
+                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${badgeClass}`}
                         >
-                          {passed ? (
+                          {gateStatus === "skipped" ? (
+                            <Clock className="h-3 w-3" />
+                          ) : gateStatus === "passed" ? (
                             <CheckCircle2 className="h-3 w-3" />
                           ) : (
                             <XCircle className="h-3 w-3" />
@@ -720,6 +818,7 @@ export function TaskDetailDrawer({
                     {detail.events.map((ev: TaskEventItem) => {
                       const hasDetail = ev.detail && Object.keys(ev.detail).length > 0;
                       const isExpanded = Boolean(expandedEventIds[ev.id]);
+                      const permDecision = extractPermissionDecision(ev);
                       return (
                         <div
                           key={ev.id}
@@ -727,7 +826,7 @@ export function TaskDetailDrawer({
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="flex items-start gap-2 min-w-0">
-                              <span className="mt-0.5">{eventIcon(ev.kind)}</span>
+                              <span className="mt-0.5">{eventIcon(ev)}</span>
                               <div className="min-w-0">
                                 <span className="font-mono text-[10px] uppercase text-fg-muted mr-1.5">
                                   {ev.kind}
@@ -739,6 +838,42 @@ export function TaskDetailDrawer({
                               {formatTime(ev.created_at)}
                             </span>
                           </div>
+                          {permDecision && (
+                            <div
+                              data-testid={`permission-decision-${ev.id}`}
+                              className="mt-1.5 pl-5 flex flex-wrap items-center gap-1.5 text-[11px]"
+                            >
+                              {permDecision.verdict && (
+                                <span
+                                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium ${permissionVerdictBadgeClass(
+                                    permDecision.verdict
+                                  )}`}
+                                >
+                                  {permDecision.verdict}
+                                </span>
+                              )}
+                              {permDecision.toolKind && (
+                                <span className="rounded border border-line-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary">
+                                  {permDecision.toolKind}
+                                </span>
+                              )}
+                              {permDecision.toolTitle && (
+                                <span className="font-medium text-fg break-all">
+                                  {permDecision.toolTitle}
+                                </span>
+                              )}
+                              {permDecision.optionId && (
+                                <span className="rounded border border-line-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-fg-muted">
+                                  option: {permDecision.optionId}
+                                </span>
+                              )}
+                              {permDecision.reason && (
+                                <span className="text-fg-muted break-words">
+                                  — {permDecision.reason}
+                                </span>
+                              )}
+                            </div>
+                          )}
                           {hasDetail && (
                             <div className="mt-1 pl-5">
                               <button

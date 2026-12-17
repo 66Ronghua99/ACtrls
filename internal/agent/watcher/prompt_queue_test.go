@@ -1313,9 +1313,21 @@ func TestCancelQueuedPromptWhileDrainingPreservesPause(t *testing.T) {
 }
 
 func TestValidateQueuedPromptPolicyFallbackDefaultDeny(t *testing.T) {
-	cfg := &config.Config{
-		MachineID: "m-fallback",
+	// Empty EnabledCLIs must fail closed.
+	emptyCfg := &config.Config{
+		MachineID: "m-empty-cli",
 		Mode:      config.ModeControl,
+	}
+	emptyMgr := NewManager(emptyCfg, nil, &mockTmux{}, nil, nil)
+	safeModeCheck := "plan"
+	if rpcErr := emptyMgr.validateQueuedPromptPolicy("codex", "/tmp/proj", runtime.ConfigPatch{AgentMode: &safeModeCheck}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected empty enabled_clis to fail closed with ERR_PATH_FORBIDDEN, got %+v", rpcErr)
+	}
+
+	cfg := &config.Config{
+		MachineID:   "m-fallback",
+		Mode:        config.ModeControl,
+		EnabledCLIs: []string{"codex"},
 		// Deliberately omit CLIPolicies["codex"] to verify default-deny fallback when m.policy == nil.
 		CLIPolicies: map[string]config.CLIPolicy{},
 	}
