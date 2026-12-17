@@ -85,6 +85,7 @@ type jsonrpcConn struct {
 	detached          atomic.Bool
 	lastSeq           atomic.Uint64
 	ackedSeq          atomic.Uint64
+	dispatchingSeq    atomic.Uint64
 	lastDroppedFrames atomic.Uint64
 
 	ctx    context.Context
@@ -422,6 +423,12 @@ func (c *jsonrpcConn) AppendStderrLine(line string) {
 	}
 }
 
+// DispatchingSeq returns the broker sequence number of the frame currently being
+// synchronously dispatched on this connection, or 0 when idle.
+func (c *jsonrpcConn) DispatchingSeq() uint64 {
+	return c.dispatchingSeq.Load()
+}
+
 // InjectIncomingLine feeds a single JSON-RPC stdout line received from the broker into dispatch.
 func (c *jsonrpcConn) InjectIncomingLine(line []byte) {
 	c.injectIncomingLine(line, false)
@@ -462,6 +469,10 @@ func (c *jsonrpcConn) injectIncomingLineWithSeq(seq uint64, line []byte, waitRea
 	}
 	if seq > 0 && !c.noteSeq(seq) {
 		return false
+	}
+	if seq > 0 {
+		c.dispatchingSeq.Store(seq)
+		defer c.dispatchingSeq.Store(0)
 	}
 	if !c.injectIncomingLine(line, waitReady) {
 		return false

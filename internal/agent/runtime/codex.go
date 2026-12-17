@@ -106,6 +106,7 @@ type CodexDriver struct {
 
 	connStartMu           sync.Mutex
 	detachMu              sync.RWMutex
+	upsertMu              sync.Mutex
 	mu                    sync.Mutex
 	cb                    DriverCallbacks
 	conn                  *jsonrpcConn
@@ -292,28 +293,71 @@ func (d *CodexDriver) CurrentBrokerSeq(sessionID string) uint64 {
 	return seq
 }
 
+// CurrentDispatchBrokerSeq returns the broker sequence number of the frame currently
+// being synchronously dispatched for sessionID, or 0 when idle.
+func (d *CodexDriver) CurrentDispatchBrokerSeq(sessionID string) uint64 {
+	if strings.TrimSpace(sessionID) == "" {
+		return 0
+	}
+	d.mu.Lock()
+	var seq uint64
+	if !d.detached {
+		if meta, ok := d.threads[sessionID]; ok && meta != nil {
+			if conn := d.connForMetaLocked(meta); conn != nil && conn.IsBrokerBacked() {
+				seq = conn.DispatchingSeq()
+			}
+		}
+	}
+	d.mu.Unlock()
+	return seq
+}
+
+func (d *CodexDriver) syncLatestThreadMeta(threadID string) {
+	if strings.TrimSpace(threadID) == "" {
+		return
+	}
+	d.upsertMu.Lock()
+	defer d.upsertMu.Unlock()
+	var bClient *broker.Client
+	var bProcID, bTID string
+	var bMeta json.RawMessage
+	d.mu.Lock()
+	if !d.detached {
+		if meta, ok := d.threads[threadID]; ok && meta != nil {
+			bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(meta)
+		}
+	}
+	d.mu.Unlock()
+	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+}
+
 // SyncActiveTurnSnapshot persists an active turn's live projection and broker replay cursor
 // into the broker's in-memory session metadata for hot-reload recovery.
 func (d *CodexDriver) SyncActiveTurnSnapshot(sessionID string, snap *ActiveTurnSnapshot) {
 	if strings.TrimSpace(sessionID) == "" || snap == nil {
 		return
 	}
+	d.upsertMu.Lock()
+	defer d.upsertMu.Unlock()
 	var bClient *broker.Client
 	var bProcID, bTID string
 	var bMeta json.RawMessage
 	d.mu.Lock()
 	if !d.detached {
 		if meta, ok := d.threads[sessionID]; ok && meta != nil && (meta.turnActive || meta.activeTurnID != "") {
-			if meta.activeTurnSnapshot != nil && snap.LiveRevision < meta.activeTurnSnapshot.LiveRevision {
-				d.mu.Unlock()
-				return
+			if meta.activeTurnSnapshot != nil {
+				if snap.LiveRevision < meta.activeTurnSnapshot.LiveRevision {
+					d.mu.Unlock()
+					return
+				}
+				if snap.LiveRevision == meta.activeTurnSnapshot.LiveRevision && snap.LastAckedBrokerSeq < meta.activeTurnSnapshot.LastAckedBrokerSeq {
+					d.mu.Unlock()
+					return
+				}
 			}
 			conn := d.connForMetaLocked(meta)
 			if conn != nil && conn.IsBrokerBacked() && !conn.IsDetached() {
 				cloned := cloneActiveTurnSnapshot(snap)
-				if cloned.LastAckedBrokerSeq == 0 {
-					cloned.LastAckedBrokerSeq = conn.LastSeq()
-				}
 				cloned.SnapshotDroppedFrames = conn.LastDroppedFrames()
 				meta.activeTurnSnapshot = cloned
 				bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(meta)
@@ -1541,9 +1585,6 @@ func (d *CodexDriver) callTurnStart(ctx context.Context, conn *jsonrpcConn, sess
 }
 
 func (d *CodexDriver) markTurnStarting(threadID string, rpcID int64) bool {
-	var bClient *broker.Client
-	var bProcID, bTID string
-	var bMeta json.RawMessage
 	var prevCancel context.CancelFunc
 	ok := false
 	d.mu.Lock()
@@ -1557,7 +1598,6 @@ func (d *CodexDriver) markTurnStarting(threadID string, rpcID int64) bool {
 			cur.pendingCancel = false
 			cur.cancelledTurnID = ""
 			cur.activeTurnSnapshot = nil
-			bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
 			ok = true
 		}
 	}
@@ -1566,37 +1606,35 @@ func (d *CodexDriver) markTurnStarting(threadID string, rpcID int64) bool {
 		prevCancel()
 	}
 	if ok {
-		syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+		d.syncLatestThreadMeta(threadID)
 	}
 	return ok
 }
 
 func (d *CodexDriver) clearTurnStartRPCID(threadID string, rpcID int64) {
-	var bClient *broker.Client
-	var bProcID, bTID string
-	var bMeta json.RawMessage
 	var cancelFn context.CancelFunc
+	updated := false
 	d.mu.Lock()
 	if cur, exists := d.threads[threadID]; exists && cur.turnStartRPCID == rpcID {
 		cur.turnStartRPCID = 0
 		cancelFn = cur.turnStartCancel
 		cur.turnStartCancel = nil
-		bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+		updated = true
 	}
 	d.mu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
 	}
-	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	if updated {
+		d.syncLatestThreadMeta(threadID)
+	}
 }
 
 func (d *CodexDriver) clearTurnStartingOnError(threadID string, rpcID int64) {
 	var finishPending bool
 	var cb DriverCallbacks
-	var bClient *broker.Client
-	var bProcID, bTID string
-	var bMeta json.RawMessage
 	var cancelFn context.CancelFunc
+	updated := false
 	d.mu.Lock()
 	if cur, exists := d.threads[threadID]; exists && cur.activeTurnID == "" && (rpcID == 0 || cur.turnStartRPCID == rpcID) {
 		cur.turnActive = false
@@ -1609,13 +1647,15 @@ func (d *CodexDriver) clearTurnStartingOnError(threadID string, rpcID int64) {
 			finishPending = true
 			cb = d.cb
 		}
-		bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+		updated = true
 	}
 	d.mu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
 	}
-	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	if updated {
+		d.syncLatestThreadMeta(threadID)
+	}
 	if finishPending && cb.OnTurnFinished != nil {
 		cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, protocol.TurnOutcome{
 			State:      "cancelled",
@@ -1625,15 +1665,21 @@ func (d *CodexDriver) clearTurnStartingOnError(threadID string, rpcID int64) {
 }
 
 func (d *CodexDriver) setActiveTurnID(threadID, turnID string) {
+	d.setActiveTurnIDForRPC(threadID, turnID, 0)
+}
+
+func (d *CodexDriver) setActiveTurnIDForRPC(threadID, turnID string, expectedRPCID int64) {
 	var interruptConn *jsonrpcConn
 	var notifyStarted bool
 	var cb DriverCallbacks
-	var bClient *broker.Client
-	var bProcID, bTID string
-	var bMeta json.RawMessage
 	var cancelFn context.CancelFunc
+	updated := false
 	d.mu.Lock()
 	if cur, exists := d.threads[threadID]; exists {
+		if expectedRPCID > 0 && cur.turnStartRPCID != expectedRPCID {
+			d.mu.Unlock()
+			return
+		}
 		cur.turnStartRPCID = 0
 		cancelFn = cur.turnStartCancel
 		cur.turnStartCancel = nil
@@ -1651,13 +1697,15 @@ func (d *CodexDriver) setActiveTurnID(threadID, turnID string) {
 				cb = d.cb
 			}
 		}
-		bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+		updated = true
 	}
 	d.mu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
 	}
-	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	if updated {
+		d.syncLatestThreadMeta(threadID)
+	}
 	if notifyStarted && cb.OnTurnStarted != nil {
 		cb.OnTurnStarted(SessionKey{AgentType: "codex", SessionID: threadID}, turnID)
 	}
@@ -2266,11 +2314,9 @@ func (d *CodexDriver) waitReattachedTurnStartResponse(
 			return
 		}
 		if env.Error != nil {
-			var bClient *broker.Client
-			var bProcID, bTID string
-			var bMeta json.RawMessage
 			var cb DriverCallbacks
 			var emitError, emitCancelled bool
+			updated := false
 			d.mu.Lock()
 			if !d.detached {
 				if cur, exists := d.threads[threadID]; exists && cur.turnStartRPCID == rpcID && cur.activeTurnID == "" {
@@ -2284,7 +2330,7 @@ func (d *CodexDriver) waitReattachedTurnStartResponse(
 						cur.turnStartCancel()
 						cur.turnStartCancel = nil
 					}
-					bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+					updated = true
 					cb = d.cb
 					if wasPendingCancel {
 						emitCancelled = true
@@ -2294,7 +2340,9 @@ func (d *CodexDriver) waitReattachedTurnStartResponse(
 				}
 			}
 			d.mu.Unlock()
-			syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+			if updated {
+				d.syncLatestThreadMeta(threadID)
+			}
 			if cb.OnTurnFinished != nil {
 				if emitCancelled {
 					cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, protocol.TurnOutcome{
@@ -2317,7 +2365,7 @@ func (d *CodexDriver) waitReattachedTurnStartResponse(
 		}
 		_ = json.Unmarshal(env.Result, &res)
 		if tid := strings.TrimSpace(res.Turn.ID); tid != "" {
-			d.setActiveTurnID(threadID, tid)
+			d.setActiveTurnIDForRPC(threadID, tid, rpcID)
 		} else {
 			d.clearTurnStartRPCID(threadID, rpcID)
 		}
@@ -2403,6 +2451,17 @@ func (d *CodexDriver) ReplayFromBroker(ctx context.Context, client *broker.Clien
 					continue
 				}
 				seenReqIDs[key] = struct{}{}
+			}
+			if tid := notificationSessionIDFromLine(f.Line); tid != "" {
+				if floor := cursor.sessionReplayFloor[tid]; floor > 0 && f.Seq > 0 && f.Seq <= floor {
+					if !conn.IsDetached() && !d.isDetached() && !conn.isDone() && conn.noteSeq(f.Seq) {
+						conn.noteAckedSeq(f.Seq)
+						if f.Seq > ackedSeq {
+							ackedSeq = f.Seq
+						}
+					}
+					continue
+				}
 			}
 			if conn.InjectIncomingLineWithSeqWaitReady(f.Seq, f.Line) && !conn.IsDetached() && !d.isDetached() && !conn.isDone() {
 				if f.Seq > ackedSeq {
@@ -2752,10 +2811,8 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 		if json.Unmarshal(params, &p) == nil && p.ThreadID != "" {
 			var interruptConn *jsonrpcConn
 			var notifyStarted bool
-			var bClient *broker.Client
-			var bProcID, bTID string
-			var bMeta json.RawMessage
 			var turnStartCancelFn context.CancelFunc
+			updated := false
 			d.mu.Lock()
 			if cur, ok := d.threads[p.ThreadID]; ok && p.Turn.ID != "" {
 				cur.turnStartRPCID = 0
@@ -2775,13 +2832,15 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 					cur.cancelledTurnID = ""
 					notifyStarted = prevTurnID != p.Turn.ID
 				}
-				bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+				updated = true
 			}
 			d.mu.Unlock()
 			if turnStartCancelFn != nil {
 				turnStartCancelFn()
 			}
-			syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+			if updated {
+				d.syncLatestThreadMeta(p.ThreadID)
+			}
 			if notifyStarted && cb.OnTurnStarted != nil {
 				cb.OnTurnStarted(SessionKey{AgentType: "codex", SessionID: p.ThreadID}, p.Turn.ID)
 			}
@@ -2846,9 +2905,7 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				return
 			}
 			turnID := strings.TrimSpace(p.Turn.ID)
-			var bClient *broker.Client
-			var bProcID, bTID string
-			var bMeta json.RawMessage
+			updated := false
 			d.mu.Lock()
 			wasCancelled := false
 			isCurrent := false
@@ -2857,7 +2914,7 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				if !isCurrent {
 					if cur.cancelledTurnID != "" && cur.cancelledTurnID == turnID {
 						cur.cancelledTurnID = ""
-						bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+						updated = true
 					}
 				} else {
 					if cur.pendingCancel {
@@ -2876,11 +2933,13 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 						cur.turnStartCancel()
 						cur.turnStartCancel = nil
 					}
-					bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+					updated = true
 				}
 			}
 			d.mu.Unlock()
-			syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+			if updated {
+				d.syncLatestThreadMeta(tid)
+			}
 			if !isCurrent {
 				return
 			}
@@ -2910,9 +2969,7 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				return
 			}
 			turnID := strings.TrimSpace(firstNonEmpty(p.Turn.ID, p.TurnID, p.TurnIDSnake))
-			var bClient *broker.Client
-			var bProcID, bTID string
-			var bMeta json.RawMessage
+			updated := false
 			d.mu.Lock()
 			wasCancelled := false
 			isCurrent := false
@@ -2921,7 +2978,7 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				if !isCurrent {
 					if cur.cancelledTurnID != "" && cur.cancelledTurnID == turnID {
 						cur.cancelledTurnID = ""
-						bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+						updated = true
 					}
 				} else {
 					if cur.pendingCancel {
@@ -2940,11 +2997,13 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 						cur.turnStartCancel()
 						cur.turnStartCancel = nil
 					}
-					bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+					updated = true
 				}
 			}
 			d.mu.Unlock()
-			syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+			if updated {
+				d.syncLatestThreadMeta(tid)
+			}
 			if !isCurrent {
 				return
 			}

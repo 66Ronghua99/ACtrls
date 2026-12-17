@@ -194,6 +194,8 @@ type Manager struct {
 
 	brokerDialMu          sync.Mutex
 	brokerMu              sync.Mutex
+	brokerStopping        bool
+	brokerDispatchWG      sync.WaitGroup
 	brokerEnabled         bool
 	brokerOpts            broker.SpawnOptions
 	brokerClient          *broker.Client
@@ -323,6 +325,11 @@ func (m *Manager) Shutdown(ctx context.Context) {
 		drivers = append(drivers, d)
 	}
 	m.mu.Unlock()
+
+	m.brokerMu.Lock()
+	m.brokerStopping = true
+	m.brokerMu.Unlock()
+	m.brokerDispatchWG.Wait()
 
 	m.baseCancel()
 	m.bgWG.Wait()
@@ -535,7 +542,7 @@ func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 		OnStdout: func(procID string, seq uint64, line []byte, _ bool) {
 			lineCopy := append([]byte(nil), line...)
 			m.brokerMu.Lock()
-			if m.brokerClientGen != gen {
+			if m.brokerClientGen != gen || m.brokerStopping {
 				m.brokerMu.Unlock()
 				return
 			}
@@ -565,18 +572,24 @@ func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 				return
 			}
 			conn := m.brokerConns[procID]
+			if conn != nil {
+				m.brokerDispatchWG.Add(1)
+			}
 			m.brokerMu.Unlock()
-			if conn != nil && !m.isStopping() && conn.InjectIncomingLineWithSeq(seq, lineCopy) {
-				if !m.isStopping() {
-					if bc := conn.BrokerClient(); bc != nil {
-						bc.RecordAck(procID, seq)
+			if conn != nil {
+				defer m.brokerDispatchWG.Done()
+				if !m.isStopping() && conn.InjectIncomingLineWithSeq(seq, lineCopy) {
+					if !m.isStopping() {
+						if bc := conn.BrokerClient(); bc != nil {
+							bc.RecordAck(procID, seq)
+						}
 					}
 				}
 			}
 		},
 		OnStderr: func(procID, line string) {
 			m.brokerMu.Lock()
-			if m.brokerClientGen != gen {
+			if m.brokerClientGen != gen || m.brokerStopping {
 				m.brokerMu.Unlock()
 				return
 			}
@@ -601,7 +614,7 @@ func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 		},
 		OnProcExited: func(procID, agentType string, sessionIDs []string, exitErr string) {
 			m.brokerMu.Lock()
-			if m.brokerClientGen != gen {
+			if m.brokerClientGen != gen || m.brokerStopping {
 				m.brokerMu.Unlock()
 				return
 			}
@@ -633,7 +646,7 @@ func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 		},
 		OnDisconnected: func(err error) {
 			m.brokerMu.Lock()
-			if m.brokerClientGen != gen {
+			if m.brokerClientGen != gen || m.brokerStopping {
 				m.brokerMu.Unlock()
 				return
 			}
@@ -734,7 +747,7 @@ func (m *Manager) botBrokerClientHandlers(gen uint64) broker.ClientHandlers {
 		OnStdout: func(procID string, seq uint64, line []byte, _ bool) {
 			lineCopy := append([]byte(nil), line...)
 			m.brokerMu.Lock()
-			if m.botBroker.clientGen != gen {
+			if m.botBroker.clientGen != gen || m.brokerStopping {
 				m.brokerMu.Unlock()
 				return
 			}
@@ -762,18 +775,24 @@ func (m *Manager) botBrokerClientHandlers(gen uint64) broker.ClientHandlers {
 				return
 			}
 			conn := m.botBroker.conns[procID]
+			if conn != nil {
+				m.brokerDispatchWG.Add(1)
+			}
 			m.brokerMu.Unlock()
-			if conn != nil && !m.isStopping() && conn.InjectIncomingLineWithSeq(seq, lineCopy) {
-				if !m.isStopping() {
-					if bc := conn.BrokerClient(); bc != nil {
-						bc.RecordAck(procID, seq)
+			if conn != nil {
+				defer m.brokerDispatchWG.Done()
+				if !m.isStopping() && conn.InjectIncomingLineWithSeq(seq, lineCopy) {
+					if !m.isStopping() {
+						if bc := conn.BrokerClient(); bc != nil {
+							bc.RecordAck(procID, seq)
+						}
 					}
 				}
 			}
 		},
 		OnStderr: func(procID, line string) {
 			m.brokerMu.Lock()
-			if m.botBroker.clientGen != gen {
+			if m.botBroker.clientGen != gen || m.brokerStopping {
 				m.brokerMu.Unlock()
 				return
 			}
@@ -798,7 +817,7 @@ func (m *Manager) botBrokerClientHandlers(gen uint64) broker.ClientHandlers {
 		},
 		OnProcExited: func(procID, agentType string, sessionIDs []string, exitErr string) {
 			m.brokerMu.Lock()
-			if m.botBroker.clientGen != gen {
+			if m.botBroker.clientGen != gen || m.brokerStopping {
 				m.brokerMu.Unlock()
 				return
 			}
@@ -830,7 +849,7 @@ func (m *Manager) botBrokerClientHandlers(gen uint64) broker.ClientHandlers {
 		},
 		OnDisconnected: func(err error) {
 			m.brokerMu.Lock()
-			if m.botBroker.clientGen != gen {
+			if m.botBroker.clientGen != gen || m.brokerStopping {
 				m.brokerMu.Unlock()
 				return
 			}
@@ -1491,6 +1510,10 @@ func (m *Manager) ReplayBuffered(ctx context.Context) {
 
 func (m *Manager) dispatchQueuedBrokerEvent(ev queuedBrokerEvent, botBroker bool) {
 	m.brokerMu.Lock()
+	if m.brokerStopping {
+		m.brokerMu.Unlock()
+		return
+	}
 	var conn *jsonrpcConn
 	if botBroker {
 		conn = m.botBroker.conns[ev.procID]
@@ -1503,7 +1526,14 @@ func (m *Manager) dispatchQueuedBrokerEvent(ev queuedBrokerEvent, botBroker bool
 			delete(m.brokerConns, ev.procID)
 		}
 	}
+	trackDispatch := conn != nil && ev.kind == brokerEvStdout
+	if trackDispatch {
+		m.brokerDispatchWG.Add(1)
+	}
 	m.brokerMu.Unlock()
+	if trackDispatch {
+		defer m.brokerDispatchWG.Done()
+	}
 	if conn == nil {
 		return
 	}
@@ -1554,12 +1584,12 @@ func buildActiveTurnSnapshotLocked(ms *managedSession) *ActiveTurnSnapshot {
 	return snap
 }
 
-func (m *Manager) currentBrokerSeq(key SessionKey) uint64 {
+func (m *Manager) currentDispatchBrokerSeq(key SessionKey) uint64 {
 	m.mu.Lock()
 	d := m.drivers[key.AgentType]
 	m.mu.Unlock()
 	if syncer, ok := d.(ActiveTurnSnapshotSyncer); ok {
-		return syncer.CurrentBrokerSeq(key.SessionID)
+		return syncer.CurrentDispatchBrokerSeq(key.SessionID)
 	}
 	return 0
 }
@@ -1646,7 +1676,9 @@ func (m *Manager) syncActiveTurnSnapshotsForDetach() {
 	syncedBot := false
 	for _, it := range items {
 		if syncer, ok := drivers[it.key.AgentType].(ActiveTurnSnapshotSyncer); ok {
-			it.snap.LastAckedBrokerSeq = syncer.CurrentBrokerSeq(it.key.SessionID)
+			if ackedSeq := syncer.CurrentBrokerSeq(it.key.SessionID); ackedSeq > it.snap.LastAckedBrokerSeq {
+				it.snap.LastAckedBrokerSeq = ackedSeq
+			}
 			syncer.SyncActiveTurnSnapshot(it.key.SessionID, it.snap)
 			if it.useBotBroker {
 				syncedBot = true
@@ -1692,6 +1724,11 @@ func (m *Manager) Detach() {
 		drivers = append(drivers, d)
 	}
 	m.mu.Unlock()
+
+	m.brokerMu.Lock()
+	m.brokerStopping = true
+	m.brokerMu.Unlock()
+	m.brokerDispatchWG.Wait()
 
 	m.baseCancel()
 	m.bgWG.Wait()
@@ -3433,6 +3470,7 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 	if delta == "" {
 		return
 	}
+	dispatchSeq := m.currentDispatchBrokerSeq(key)
 	var emitNow bool
 	var ev protocol.SessionLiveUpdateEvent
 	var snap *ActiveTurnSnapshot
@@ -3468,6 +3506,9 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 
 	now := m.now()
 	nowUnix := now.Unix()
+	if dispatchSeq > ms.activeTurn.lastBrokerSeq {
+		ms.activeTurn.lastBrokerSeq = dispatchSeq
+	}
 	changed := ms.activeTurn.appendDelta(segmentID, delta, nowUnix)
 	if !changed {
 		m.mu.Unlock()
@@ -3517,6 +3558,7 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 }
 
 func (m *Manager) handleSegmentBoundary(key SessionKey, turnID, segmentID, _ string) {
+	dispatchSeq := m.currentDispatchBrokerSeq(key)
 	var emitNow bool
 	var ev protocol.SessionLiveUpdateEvent
 	var snap *ActiveTurnSnapshot
@@ -3532,6 +3574,9 @@ func (m *Manager) handleSegmentBoundary(key SessionKey, turnID, segmentID, _ str
 		return
 	}
 	now := m.now()
+	if dispatchSeq > ms.activeTurn.lastBrokerSeq {
+		ms.activeTurn.lastBrokerSeq = dispatchSeq
+	}
 	sealed := ms.activeTurn.sealActiveSegment(segmentID, now.Unix())
 	if sealed || ms.streamDirty {
 		if ms.streamTimer != nil {
@@ -3712,11 +3757,6 @@ func (m *Manager) handleInteractionResolved(key SessionKey, interactionID string
 }
 
 func (m *Manager) markInteractionResolved(ctx context.Context, key SessionKey, interactionID string) {
-	// Capture the completed-dispatch broker sequence BEFORE snapshotting m.sessions[key]
-	// so a concurrent read-loop frame arriving after m.mu.Unlock() cannot advance the
-	// snapshot cursor past what was actually projected.
-	seqBefore := m.currentBrokerSeq(key)
-
 	var existed bool
 	var emitLive bool
 	var liveEv protocol.SessionLiveUpdateEvent
@@ -3758,7 +3798,6 @@ func (m *Manager) markInteractionResolved(ctx context.Context, key SessionKey, i
 			if !m.stopping {
 				snap = buildActiveTurnSnapshotLocked(ms)
 				if snap != nil {
-					snap.LastAckedBrokerSeq = seqBefore
 					ms.lastSnapshotSync = now
 				}
 			}

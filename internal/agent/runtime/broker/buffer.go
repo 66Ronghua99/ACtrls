@@ -462,6 +462,7 @@ func (b *tieredBuffer) ReplaySince(afterSeq uint64) ReplayResult {
 		PendingServerRequests: b.copyPendingLocked(),
 		DroppedFrames:         b.droppedFrames,
 		BufferStartSeq:        startSeq,
+		BufferEndSeq:          b.nextSeq,
 	}
 }
 

@@ -4445,3 +4445,363 @@ func TestDeterministicInteractionIDAcrossRestartDualBroker(t *testing.T) {
 		})
 	}
 }
+
+func TestDetachDrainsInFlightStdoutBeforeSnapshotSync(t *testing.T) {
+	env := startBrokerTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Ensure a real broker process via a direct broker client so we can inspect persisted metadata.
+	bc, _, err := broker.Dial(ctx, env.sockPath, broker.ClientHandlers{})
+	if err != nil {
+		t.Fatalf("broker.Dial: %v", err)
+	}
+	defer bc.Close()
+
+	// Create a manager with an OnLiveUpdate hook that blocks while frame 2 is being dispatched,
+	// so Detach() races directly with the in-flight OnStdout dispatch.
+	inFlightStarted := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	var blockedOnce sync.Once
+
+	mgr := env.newManager(ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			if strings.Contains(ev.StreamingMarkdown, "INFLIGHT-DELTA") {
+				blockedOnce.Do(func() {
+					close(inFlightStarted)
+					<-releaseInFlight
+				})
+			}
+		},
+	})
+	mgr.streamThrottle = time.Nanosecond // emit immediately on every delta
+
+	// Wire a broker-backed Codex connection into mgr + its CodexDriver.
+	drv := mgr.drivers["codex"].(*CodexDriver)
+	mgr.brokerMu.Lock()
+	mgr.brokerClient = bc
+	mgr.brokerClientGen = 1
+	mgr.brokerMu.Unlock()
+
+	procSnap, err := bc.EnsureProc(ctx, broker.EnsureProcRequest{
+		AgentType: "codex",
+	})
+	if err != nil {
+		t.Fatalf("EnsureProc: %v", err)
+	}
+
+	conn := newBrokerJSONRPCConn(ctx, bc, procSnap.ProcID, "", 0, rpcHandlers{
+		OnNotification: drv.handleNotification,
+	})
+	drv.mu.Lock()
+	drv.conn = conn
+	drv.threads["th-detach-race"] = &codexThreadMeta{
+		threadID:     "th-detach-race",
+		projectPath:  env.projDir,
+		turnActive:   true,
+		activeTurnID: "turn-1",
+	}
+	drv.mu.Unlock()
+
+	key := SessionKey{AgentType: "codex", SessionID: "th-detach-race"}
+	mgr.mu.Lock()
+	mgr.sessions[key] = &managedSession{
+		key:         key,
+		projectPath: env.projDir,
+		status:      "running",
+		pending:     make(map[string]protocol.PendingInteraction),
+		activeTurn: &activeTurnState{
+			turnID: "turn-1",
+		},
+	}
+	mgr.mu.Unlock()
+
+	mgr.brokerMu.Lock()
+	mgr.brokerConns[procSnap.ProcID] = conn
+	mgr.brokerMu.Unlock()
+
+	handlers := mgr.brokerClientHandlers(1)
+	deltaLine := []byte(`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th-detach-race","turnId":"turn-1","itemId":"item-1","delta":"INFLIGHT-DELTA"}}`)
+
+	// Kick off an in-flight OnStdout dispatch on another goroutine.
+	stdoutDone := make(chan struct{})
+	go func() {
+		defer close(stdoutDone)
+		handlers.OnStdout(procSnap.ProcID, 7, deltaLine, false)
+	}()
+
+	select {
+	case <-inFlightStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for in-flight OnStdout dispatch to reach OnLiveUpdate")
+	}
+
+	// Start Detach() while OnStdout(seq=7) is still mid-dispatch.
+	detachDone := make(chan struct{})
+	go func() {
+		defer close(detachDone)
+		mgr.Detach()
+	}()
+
+	// Detach MUST NOT finish before the in-flight OnStdout dispatch completes.
+	select {
+	case <-detachDone:
+		t.Fatalf("Detach() completed while OnStdout(seq=7) was still in-flight")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Unblock OnStdout(seq=7) and wait for both OnStdout and Detach to finish.
+	close(releaseInFlight)
+	select {
+	case <-stdoutDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for OnStdout to finish")
+	}
+	select {
+	case <-detachDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for Detach() to finish")
+	}
+
+	// Inspect the broker's persisted session metadata via a fresh Status query.
+	st, err := broker.QueryStatus(ctx, broker.DefaultSocketPath(env.cfgDir))
+	if err != nil {
+		t.Fatalf("QueryStatus: %v", err)
+	}
+	var persisted *codexPersistedThread
+	for _, p := range st.Procs {
+		if p.ProcID != procSnap.ProcID {
+			continue
+		}
+		if raw, ok := p.Sessions["th-detach-race"]; ok {
+			var pt codexPersistedThread
+			if err := json.Unmarshal(raw, &pt); err != nil {
+				t.Fatalf("unmarshal persisted thread: %v", err)
+			}
+			persisted = &pt
+		}
+	}
+	if persisted == nil || persisted.ActiveTurnSnapshot == nil {
+		t.Fatalf("expected persisted ActiveTurnSnapshot after Detach, got %+v", persisted)
+	}
+	if persisted.ActiveTurnSnapshot.LastAckedBrokerSeq != 7 {
+		t.Fatalf("expected LastAckedBrokerSeq=7, got %d", persisted.ActiveTurnSnapshot.LastAckedBrokerSeq)
+	}
+	gotMD := joinLiveSegmentsMarkdown(persisted.ActiveTurnSnapshot.Segments)
+	if gotMD != "INFLIGHT-DELTA" {
+		t.Fatalf("expected persisted snapshot to contain INFLIGHT-DELTA matching seq=7, got %q", gotMD)
+	}
+}
+
+func TestMultiSessionSharedBrokerReplayDeduplicatesAlreadySnapshottedDeltas(t *testing.T) {
+	t.Run("codex_shared_proc", func(t *testing.T) {
+		env := startBrokerTestEnv(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		// Use a tiny fake script that emits 5 scripted Codex delta frames across thread A and thread B.
+		script := filepath.Join(env.cfgDir, "codex-multi-replay.sh")
+		scriptBody := `#!/bin/sh
+echo '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th-A","turnId":"turn-A","itemId":"iA","delta":"A1-"}}'
+echo '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th-B","turnId":"turn-B","itemId":"iB","delta":"B1-"}}'
+echo '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th-B","turnId":"turn-B","itemId":"iB","delta":"B2-"}}'
+echo '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th-B","turnId":"turn-B","itemId":"iB","delta":"B3"}}'
+echo '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th-A","turnId":"turn-A","itemId":"iA","delta":"A2"}}'
+sleep 30
+`
+		if err := os.WriteFile(script, []byte(scriptBody), 0o700); err != nil {
+			t.Fatalf("write script: %v", err)
+		}
+
+		// Update broker config to allow this script as codex binary.
+		env.cfg.CLIPolicies["codex"] = config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true, BinaryPath: script}
+		if err := config.Save(filepath.Join(env.cfgDir, "config.yaml"), env.cfg); err != nil {
+			t.Fatalf("config.Save: %v", err)
+		}
+
+		// Dial broker, spawn the process, wait until all 5 frames are buffered, and seed metadata:
+		//   th-A has LastAckedBrokerSeq=0 (no snapshot yet -> forces proc cursor.afterSeq=0)
+		//   th-B has LastAckedBrokerSeq=3 with snapshot already containing "B1-B2-"
+		bc, _, err := broker.Dial(ctx, env.sockPath, broker.ClientHandlers{ManualAck: true})
+		if err != nil {
+			t.Fatalf("broker.Dial: %v", err)
+		}
+		procSnap, err := bc.EnsureProc(ctx, broker.EnsureProcRequest{
+			AgentType: "codex",
+		})
+		if err != nil {
+			t.Fatalf("EnsureProc: %v", err)
+		}
+
+		// Wait until broker has buffered all 5 stdout lines from the script.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			st, stErr := bc.Status(ctx)
+			if stErr == nil && st != nil {
+				found := false
+				for _, p := range st.Procs {
+					if p.ProcID == procSnap.ProcID && p.BufferEndSeq >= 5 {
+						found = true
+						break
+					}
+				}
+				if found {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		metaA, _ := json.Marshal(codexPersistedThread{
+			ThreadID:     "th-A",
+			ProjectPath:  env.projDir,
+			TurnActive:   true,
+			ActiveTurnID: "turn-A",
+		})
+		metaB, _ := json.Marshal(codexPersistedThread{
+			ThreadID:     "th-B",
+			ProjectPath:  env.projDir,
+			TurnActive:   true,
+			ActiveTurnID: "turn-B",
+			ActiveTurnSnapshot: &ActiveTurnSnapshot{
+				LiveRevision: 4,
+				TurnID:       "turn-B",
+				Segments: []protocol.LiveSegment{
+					{SegmentID: "iB", Status: "streaming", Markdown: "B1-B2-"},
+				},
+				LastAckedBrokerSeq: 3,
+			},
+		})
+		_ = bc.UpsertSession(procSnap.ProcID, "th-A", metaA)
+		_ = bc.UpsertSession(procSnap.ProcID, "th-B", metaB)
+		_, _ = bc.Status(ctx) // barrier
+		_ = bc.Close()
+
+		// Attach + Replay with a fresh Manager.
+		mgr := env.newManager(ManagerCallbacks{})
+		defer mgr.Shutdown(context.Background())
+
+		if err := mgr.AttachExisting(ctx); err != nil {
+			t.Fatalf("AttachExisting: %v", err)
+		}
+		mgr.ReplayBuffered(ctx)
+
+		liveA, rpcErr := mgr.GetSessionLiveState(ctx, "codex", "th-A", env.projDir, false)
+		if rpcErr != nil {
+			t.Fatalf("GetSessionLiveState(th-A): %v", rpcErr)
+		}
+		if liveA.StreamingMarkdown != "A1-A2" {
+			t.Fatalf("expected th-A to receive full replayed text 'A1-A2', got %q", liveA.StreamingMarkdown)
+		}
+
+		liveB, rpcErr := mgr.GetSessionLiveState(ctx, "codex", "th-B", env.projDir, false)
+		if rpcErr != nil {
+			t.Fatalf("GetSessionLiveState(th-B): %v", rpcErr)
+		}
+		if liveB.StreamingMarkdown != "B1-B2-B3" {
+			t.Fatalf("expected th-B to deduplicate already-snapshotted seq<=3 and apply seq=4 ('B1-B2-B3'), got %q", liveB.StreamingMarkdown)
+		}
+	})
+
+	t.Run("acp_shared_proc", func(t *testing.T) {
+		env := startBrokerTestEnv(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		script := filepath.Join(env.cfgDir, "acp-multi-replay.sh")
+		scriptBody := `#!/bin/sh
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-A","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"A1-"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-B","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"B1-"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-B","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"B2-"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-B","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"B3"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-A","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"A2"}}}}'
+sleep 30
+`
+		if err := os.WriteFile(script, []byte(scriptBody), 0o700); err != nil {
+			t.Fatalf("write script: %v", err)
+		}
+
+		env.cfg.CLIPolicies["agy"] = config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true, BinaryPath: script}
+		if err := config.Save(filepath.Join(env.cfgDir, "config.yaml"), env.cfg); err != nil {
+			t.Fatalf("config.Save: %v", err)
+		}
+
+		bc, _, err := broker.Dial(ctx, env.sockPath, broker.ClientHandlers{ManualAck: true})
+		if err != nil {
+			t.Fatalf("broker.Dial: %v", err)
+		}
+		procSnap, err := bc.EnsureProc(ctx, broker.EnsureProcRequest{
+			AgentType: "agy",
+		})
+		if err != nil {
+			t.Fatalf("EnsureProc: %v", err)
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			st, stErr := bc.Status(ctx)
+			if stErr == nil && st != nil {
+				found := false
+				for _, p := range st.Procs {
+					if p.ProcID == procSnap.ProcID && p.BufferEndSeq >= 5 {
+						found = true
+						break
+					}
+				}
+				if found {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		metaA, _ := json.Marshal(acpPersistedSession{
+			SessionID:   "s-A",
+			ProjectPath: env.projDir,
+			ActiveTurn:  true,
+			TurnID:      "turn-A",
+		})
+		metaB, _ := json.Marshal(acpPersistedSession{
+			SessionID:   "s-B",
+			ProjectPath: env.projDir,
+			ActiveTurn:  true,
+			TurnID:      "turn-B",
+			ActiveTurnSnapshot: &ActiveTurnSnapshot{
+				LiveRevision: 4,
+				TurnID:       "turn-B",
+				Segments: []protocol.LiveSegment{
+					{SegmentID: "seg-1", Status: "streaming", Markdown: "B1-B2-"},
+				},
+				LastAckedBrokerSeq: 3,
+			},
+		})
+		_ = bc.UpsertSession(procSnap.ProcID, "s-A", metaA)
+		_ = bc.UpsertSession(procSnap.ProcID, "s-B", metaB)
+		_, _ = bc.Status(ctx)
+		_ = bc.Close()
+
+		mgr := env.newManager(ManagerCallbacks{})
+		defer mgr.Shutdown(context.Background())
+
+		if err := mgr.AttachExisting(ctx); err != nil {
+			t.Fatalf("AttachExisting: %v", err)
+		}
+		mgr.ReplayBuffered(ctx)
+
+		liveA, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "s-A", env.projDir, false)
+		if rpcErr != nil {
+			t.Fatalf("GetSessionLiveState(s-A): %v", rpcErr)
+		}
+		if liveA.StreamingMarkdown != "A1-A2" {
+			t.Fatalf("expected s-A to receive full replayed text 'A1-A2', got %q", liveA.StreamingMarkdown)
+		}
+
+		liveB, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "s-B", env.projDir, false)
+		if rpcErr != nil {
+			t.Fatalf("GetSessionLiveState(s-B): %v", rpcErr)
+		}
+		if liveB.StreamingMarkdown != "B1-B2-B3" {
+			t.Fatalf("expected s-B to deduplicate already-snapshotted seq<=3 and apply seq=4 ('B1-B2-B3'), got %q", liveB.StreamingMarkdown)
+		}
+	})
+}

@@ -242,6 +242,7 @@ type ReattachedSession struct {
 type ActiveTurnSnapshotSyncer interface {
 	SyncActiveTurnSnapshot(sessionID string, snap *ActiveTurnSnapshot)
 	CurrentBrokerSeq(sessionID string) uint64
+	CurrentDispatchBrokerSeq(sessionID string) uint64
 }
 
 // BrokerAttachableDriver is optionally implemented by Drivers that host CLI child processes

@@ -136,6 +136,7 @@ type ACPDriver struct {
 
 	connStartMu           sync.Mutex
 	detachMu              sync.RWMutex
+	upsertMu              sync.Mutex
 	mu                    sync.Mutex
 	cb                    DriverCallbacks
 	conns                 map[acpConnKey]*acpConnEntry // keyed by (clean app-data-dir, botBroker)
@@ -327,26 +328,67 @@ func (d *ACPDriver) CurrentBrokerSeq(sessionID string) uint64 {
 	return seq
 }
 
+// CurrentDispatchBrokerSeq returns the broker sequence number of the frame currently
+// being synchronously dispatched for sessionID, or 0 when idle.
+func (d *ACPDriver) CurrentDispatchBrokerSeq(sessionID string) uint64 {
+	if strings.TrimSpace(sessionID) == "" {
+		return 0
+	}
+	d.mu.Lock()
+	var seq uint64
+	if !d.detached {
+		if meta, ok := d.sessions[sessionID]; ok && meta != nil && meta.conn != nil && meta.conn.IsBrokerBacked() {
+			seq = meta.conn.DispatchingSeq()
+		}
+	}
+	d.mu.Unlock()
+	return seq
+}
+
+func (d *ACPDriver) syncLatestSessionMeta(sessionID string) {
+	if strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	d.upsertMu.Lock()
+	defer d.upsertMu.Unlock()
+	var bClient *broker.Client
+	var bProcID, bSID string
+	var bMeta json.RawMessage
+	d.mu.Lock()
+	if !d.detached {
+		if meta, ok := d.sessions[sessionID]; ok && meta != nil {
+			bClient, bProcID, bSID, bMeta = d.snapshotPersistedSessionLocked(meta)
+		}
+	}
+	d.mu.Unlock()
+	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
+}
+
 // SyncActiveTurnSnapshot persists an active turn's live projection and broker replay cursor
 // into the broker's in-memory session metadata for hot-reload recovery.
 func (d *ACPDriver) SyncActiveTurnSnapshot(sessionID string, snap *ActiveTurnSnapshot) {
 	if strings.TrimSpace(sessionID) == "" || snap == nil {
 		return
 	}
+	d.upsertMu.Lock()
+	defer d.upsertMu.Unlock()
 	var bClient *broker.Client
 	var bProcID, bSID string
 	var bMeta json.RawMessage
 	d.mu.Lock()
 	if !d.detached {
 		if meta, ok := d.sessions[sessionID]; ok && meta != nil && meta.activeTurn && meta.conn != nil && meta.conn.IsBrokerBacked() && !meta.conn.IsDetached() {
-			if meta.activeTurnSnapshot != nil && snap.LiveRevision < meta.activeTurnSnapshot.LiveRevision {
-				d.mu.Unlock()
-				return
+			if meta.activeTurnSnapshot != nil {
+				if snap.LiveRevision < meta.activeTurnSnapshot.LiveRevision {
+					d.mu.Unlock()
+					return
+				}
+				if snap.LiveRevision == meta.activeTurnSnapshot.LiveRevision && snap.LastAckedBrokerSeq < meta.activeTurnSnapshot.LastAckedBrokerSeq {
+					d.mu.Unlock()
+					return
+				}
 			}
 			cloned := cloneActiveTurnSnapshot(snap)
-			if cloned.LastAckedBrokerSeq == 0 {
-				cloned.LastAckedBrokerSeq = meta.conn.LastSeq()
-			}
 			cloned.SnapshotDroppedFrames = meta.conn.LastDroppedFrames()
 			meta.activeTurnSnapshot = cloned
 			bClient, bProcID, bSID, bMeta = d.snapshotPersistedSessionLocked(meta)
@@ -1546,12 +1588,11 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 	meta.lastRetryLabel = ""
 	meta.activeTurnSnapshot = nil
 	cb := d.cb
-	bClient, bProcID, bSID, bMeta := d.snapshotPersistedSessionLocked(meta)
 	d.mu.Unlock()
 
 	// Persist activeTurn + promptRPCID BEFORE writing session/prompt to broker stdin so
 	// a mid-turn restart can always re-register the pending JSON-RPC call.
-	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
+	d.syncLatestSessionMeta(sessionID)
 
 	promptBlocks := buildACPPromptBlocks(input, caps)
 	params := map[string]any{
@@ -1562,19 +1603,15 @@ func (d *ACPDriver) SendPrompt(ctx context.Context, sessionID string, input Prom
 	if err != nil {
 		turnCancel()
 		d.mu.Lock()
-		var rbClient *broker.Client
-		var rbProcID, rbSID string
-		var rbMeta json.RawMessage
 		if cur, exists := d.sessions[sessionID]; exists && cur.turnID == turnID {
 			cur.activeTurn = false
 			cur.promptRPCID = 0
 			cur.turnCancel = nil
 			cur.activeTurnSnapshot = nil
-			rbClient, rbProcID, rbSID, rbMeta = d.snapshotPersistedSessionLocked(cur)
 		}
 		d.mu.Unlock()
 		if !conn.IsDetached() && !d.isDetached() {
-			syncBrokerUpsert(rbClient, rbProcID, rbSID, rbMeta)
+			d.syncLatestSessionMeta(sessionID)
 		}
 		return err
 	}
@@ -1596,9 +1633,6 @@ func (d *ACPDriver) finishACPTurn(sessionID, turnID string, promptRes json.RawMe
 	}
 	isCurrent := false
 	wasCancelled := false
-	var bClient *broker.Client
-	var bProcID, bSID string
-	var bMeta json.RawMessage
 	if cur, exists := d.sessions[sessionID]; exists && cur.turnID == turnID {
 		cur.activeTurn = false
 		cur.promptRPCID = 0
@@ -1610,12 +1644,13 @@ func (d *ACPDriver) finishACPTurn(sessionID, turnID string, promptRes json.RawMe
 		}
 		isCurrent = true
 		wasCancelled = cur.cancelledTurnID == turnID
-		bClient, bProcID, bSID, bMeta = d.snapshotPersistedSessionLocked(cur)
 	}
 	cb := d.cb
 	d.mu.Unlock()
 
-	syncBrokerUpsert(bClient, bProcID, bSID, bMeta)
+	if isCurrent {
+		d.syncLatestSessionMeta(sessionID)
+	}
 
 	if isCurrent && cb.OnTurnFinished != nil {
 		outcome := classifyACPPromptOutcome(turnID, promptRes, callErr, wasCancelled)
@@ -2179,6 +2214,17 @@ func (d *ACPDriver) ReplayFromBroker(ctx context.Context, client *broker.Client)
 					continue
 				}
 				seenReqIDs[key] = struct{}{}
+			}
+			if sid := notificationSessionIDFromLine(f.Line); sid != "" {
+				if floor := cursor.sessionReplayFloor[sid]; floor > 0 && f.Seq > 0 && f.Seq <= floor {
+					if !conn.IsDetached() && !d.isDetached() && !conn.isDone() && conn.noteSeq(f.Seq) {
+						conn.noteAckedSeq(f.Seq)
+						if f.Seq > ackedSeq {
+							ackedSeq = f.Seq
+						}
+					}
+					continue
+				}
 			}
 			if conn.InjectIncomingLineWithSeqWaitReady(f.Seq, f.Line) && !conn.IsDetached() && !d.isDetached() && !conn.isDone() {
 				if f.Seq > ackedSeq {

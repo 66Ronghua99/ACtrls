@@ -2016,3 +2016,26 @@ func TestNewServerDetectsBotModeFromEnvSocket(t *testing.T) {
 		t.Fatalf("LockPath = %q, want %q", srv.opts.LockPath, wantLock)
 	}
 }
+
+func TestTieredBufferReplaySinceReportsBufferEndSeqAfterAckEviction(t *testing.T) {
+	b := newTieredBuffer(1024*1024, 64, 64*1024, 64, 16)
+	for i := 1; i <= 11; i++ {
+		b.AppendStdout([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk"}}}`))
+	}
+	// Ack(11) evicts all frames from both ring and critical queues.
+	b.Ack(11)
+
+	res := b.ReplaySince(10)
+	if len(res.Frames) != 0 {
+		t.Fatalf("expected 0 buffered frames after Ack(11), got %d", len(res.Frames))
+	}
+	if res.BufferStartSeq != 0 {
+		t.Fatalf("expected BufferStartSeq=0 when buffer is empty, got %d", res.BufferStartSeq)
+	}
+	if res.BufferEndSeq != 11 {
+		t.Fatalf("expected BufferEndSeq=11 (b.nextSeq) after Ack(11) eviction, got %d", res.BufferEndSeq)
+	}
+	if res.DroppedFrames != 0 {
+		t.Fatalf("expected DroppedFrames=0, got %d", res.DroppedFrames)
+	}
+}

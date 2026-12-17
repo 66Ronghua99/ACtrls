@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -20,6 +22,7 @@ type activeTurnState struct {
 	truncated      bool
 	degraded       bool
 	degradedReason string
+	lastBrokerSeq  uint64
 }
 
 // snapshot returns a deep copy of the active turn projection.
@@ -28,12 +31,13 @@ func (at *activeTurnState) snapshot() *ActiveTurnSnapshot {
 		return nil
 	}
 	return &ActiveTurnSnapshot{
-		TurnID:         at.turnID,
-		TurnBaseSeq:    at.turnBaseSeq,
-		Segments:       cloneLiveSegments(at.segments),
-		Truncated:      at.truncated,
-		Degraded:       at.degraded,
-		DegradedReason: at.degradedReason,
+		TurnID:             at.turnID,
+		TurnBaseSeq:        at.turnBaseSeq,
+		Segments:           cloneLiveSegments(at.segments),
+		Truncated:          at.truncated,
+		Degraded:           at.degraded,
+		DegradedReason:     at.degradedReason,
+		LastAckedBrokerSeq: at.lastBrokerSeq,
 	}
 }
 
@@ -70,6 +74,7 @@ func restoreActiveTurnState(snap *ActiveTurnSnapshot) *activeTurnState {
 		truncated:      snap.Truncated,
 		degraded:       snap.Degraded,
 		degradedReason: snap.DegradedReason,
+		lastBrokerSeq:  snap.LastAckedBrokerSeq,
 	}
 }
 
@@ -227,14 +232,17 @@ func isAbnormalOutcomeState(state string) bool {
 // procReplayCursor captures the replay starting sequence and dropped-frame baseline
 // derived from restored active-turn snapshots for a broker-managed process.
 type procReplayCursor struct {
-	afterSeq         uint64
-	baselineDropped  uint64
-	activeSessionIDs []string
+	afterSeq           uint64
+	baselineDropped    uint64
+	activeSessionIDs   []string
+	sessionReplayFloor map[string]uint64
 }
 
 // buildProcReplayCursor computes the conservative replay cursor across all active sessions
 // on a single broker-managed process. If any active session lacks a snapshot or has
 // LastAckedBrokerSeq == 0, afterSeq falls back to 0 so all buffered frames are replayed.
+// Per-session snapshot floors are preserved so ReplayFromBroker can skip already-projected
+// notifications for sessions whose individual watermark exceeds afterSeq.
 func buildProcReplayCursor(activeSessionIDs []string, snapshots []*ActiveTurnSnapshot) procReplayCursor {
 	cur := procReplayCursor{
 		activeSessionIDs: activeSessionIDs,
@@ -246,7 +254,7 @@ func buildProcReplayCursor(activeSessionIDs []string, snapshots []*ActiveTurnSna
 	var minAfterSeq uint64
 	hasBaselineDropped := false
 	var minBaselineDropped uint64
-	for _, snap := range snapshots {
+	for i, snap := range snapshots {
 		if snap == nil {
 			allHaveAfterSeq = false
 			continue
@@ -259,6 +267,12 @@ func buildProcReplayCursor(activeSessionIDs []string, snapshots []*ActiveTurnSna
 			allHaveAfterSeq = false
 			continue
 		}
+		if i < len(activeSessionIDs) && activeSessionIDs[i] != "" {
+			if cur.sessionReplayFloor == nil {
+				cur.sessionReplayFloor = make(map[string]uint64)
+			}
+			cur.sessionReplayFloor[activeSessionIDs[i]] = snap.LastAckedBrokerSeq
+		}
 		if minAfterSeq == 0 || snap.LastAckedBrokerSeq < minAfterSeq {
 			minAfterSeq = snap.LastAckedBrokerSeq
 		}
@@ -270,6 +284,38 @@ func buildProcReplayCursor(activeSessionIDs []string, snapshots []*ActiveTurnSna
 		cur.baselineDropped = minBaselineDropped
 	}
 	return cur
+}
+
+// notificationSessionIDFromLine extracts the session or thread ID from a JSON-RPC notification
+// line (non-empty method, absent/null id). Returns "" for responses, server requests,
+// malformed JSON, or notifications without a session/thread ID.
+func notificationSessionIDFromLine(line []byte) string {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var env struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params struct {
+			SessionID      string `json:"sessionId"`
+			SessionIDSnake string `json:"session_id"`
+			ThreadID       string `json:"threadId"`
+			ThreadIDSnake  string `json:"thread_id"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(trimmed, &env) != nil {
+		return ""
+	}
+	if strings.TrimSpace(env.Method) == "" || hasNonNullID(env.ID) {
+		return ""
+	}
+	return strings.TrimSpace(firstNonEmpty(
+		env.Params.SessionID,
+		env.Params.SessionIDSnake,
+		env.Params.ThreadID,
+		env.Params.ThreadIDSnake,
+	))
 }
 
 // detectReplayDegradation reports whether a broker replay lost frames via ring overflow
@@ -289,6 +335,10 @@ func detectReplayDegradation(cursor procReplayCursor, res *broker.ReplayResult) 
 		}
 		if res.BufferStartSeq > cursor.afterSeq+1 {
 			gap := res.BufferStartSeq - (cursor.afterSeq + 1)
+			return gap, fmt.Sprintf("broker replay sequence gap (%d missing frames)", gap)
+		}
+		if len(res.Frames) == 0 && res.BufferEndSeq > cursor.afterSeq {
+			gap := res.BufferEndSeq - cursor.afterSeq
 			return gap, fmt.Sprintf("broker replay sequence gap (%d missing frames)", gap)
 		}
 	}
