@@ -3,6 +3,8 @@ package files
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1132,5 +1134,255 @@ func TestListDirsUnrestrictedRootWarningAndAdditiveGlobs(t *testing.T) {
 	}
 	if _, rpcErr := nilSvc.ListDirs(root, false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected nil guard to fail closed on ListDirs, got %v", rpcErr)
+	}
+}
+
+func makeAVIFBox(major string, compat ...string) []byte {
+	boxSize := uint32(16 + len(compat)*4)
+	buf := make([]byte, boxSize)
+	binary.BigEndian.PutUint32(buf[0:4], boxSize)
+	copy(buf[4:8], "ftyp")
+	copy(buf[8:12], major)
+	// minor version = 0 at bytes 12..16
+	for i, c := range compat {
+		copy(buf[16+i*4:20+i*4], c)
+	}
+	// Append dummy binary mdat payload
+	return append(buf, 0x00, 0x00, 0x00, 0x08, 'm', 'd', 'a', 't', 0x00, 0xff)
+}
+
+func TestReadFileSafeBinaryMediaAndSVG(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "repo")
+	outside := t.TempDir()
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+
+	validMedia := []struct {
+		name     string
+		data     []byte
+		wantMIME string
+	}{
+		{
+			name:     "sample.png",
+			data:     append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R', 0xff),
+			wantMIME: "image/png",
+		},
+		{
+			name:     "photo.jpg",
+			data:     []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01},
+			wantMIME: "image/jpeg",
+		},
+		{
+			name:     "anim87.gif",
+			data:     []byte{'G', 'I', 'F', '8', '7', 'a', 0x01, 0x00, 0x01, 0x00, 0x00},
+			wantMIME: "image/gif",
+		},
+		{
+			name:     "anim89.gif",
+			data:     []byte{'G', 'I', 'F', '8', '9', 'a', 0x01, 0x00, 0x01, 0x00, 0x80},
+			wantMIME: "image/gif",
+		},
+		{
+			name:     "pic.webp",
+			data:     []byte{'R', 'I', 'F', 'F', 0x10, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ', 0x00},
+			wantMIME: "image/webp",
+		},
+		{
+			name:     "bitmap.bmp",
+			data:     []byte{'B', 'M', 0x1e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1a, 0x00},
+			wantMIME: "image/bmp",
+		},
+		{
+			name:     "UPPER.BMP",
+			data:     []byte{'B', 'M', 0x00, 0x00, 0x01, 0x02},
+			wantMIME: "image/bmp",
+		},
+		{
+			name:     "favicon.ico",
+			data:     []byte{0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10, 0x00, 0x00},
+			wantMIME: "image/x-icon",
+		},
+		{
+			name:     "major.avif",
+			data:     makeAVIFBox("avif", "mif1"),
+			wantMIME: "image/avif",
+		},
+		{
+			name:     "seq.avif",
+			data:     makeAVIFBox("avis", "mif1"),
+			wantMIME: "image/avif",
+		},
+		{
+			name:     "compat.avif",
+			data:     makeAVIFBox("mif1", "miaf", "avif"),
+			wantMIME: "image/avif",
+		},
+		{
+			name:     "doc.pdf",
+			data:     append([]byte("%PDF-1.7\n%"), 0xe2, 0xe3, 0xcf, 0xd3, '\n', 0x00, '%', '%', 'E', 'O', 'F'),
+			wantMIME: "application/pdf",
+		},
+		{
+			// > 1 MiB (text limit) but <= 10 MiB (binary media limit)
+			name:     "medium.png",
+			data:     append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, bytes.Repeat([]byte{0x00, 0xab}, (MaxFileReadBytes/2)+1024)...),
+			wantMIME: "image/png",
+		},
+	}
+
+	for _, tc := range validMedia {
+		if err := os.WriteFile(filepath.Join(proj, tc.name), tc.data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", tc.name, err)
+		}
+	}
+
+	svc := newTestService(t, root)
+
+	// 1. All allowlisted binary media formats decode cleanly with canonical MIME and base64 encoding.
+	for _, tc := range validMedia {
+		res, rpcErr := svc.ReadFile(proj, tc.name)
+		if rpcErr != nil {
+			t.Fatalf("ReadFile(%s) failed: %v", tc.name, rpcErr)
+		}
+		if res.Encoding != "base64" {
+			t.Fatalf("ReadFile(%s) encoding=%q, want base64", tc.name, res.Encoding)
+		}
+		if res.MIMEType != tc.wantMIME {
+			t.Fatalf("ReadFile(%s) mime_type=%q, want %q", tc.name, res.MIMEType, tc.wantMIME)
+		}
+		if res.Truncated {
+			t.Fatalf("ReadFile(%s) unexpectedly truncated", tc.name)
+		}
+		if res.Size != int64(len(tc.data)) {
+			t.Fatalf("ReadFile(%s) size=%d, want %d", tc.name, res.Size, len(tc.data))
+		}
+		decoded, err := base64.StdEncoding.DecodeString(res.Content)
+		if err != nil {
+			t.Fatalf("ReadFile(%s) invalid base64: %v", tc.name, err)
+		}
+		if !bytes.Equal(decoded, tc.data) {
+			t.Fatalf("ReadFile(%s) decoded bytes mismatch (got %d bytes, want %d bytes)", tc.name, len(decoded), len(tc.data))
+		}
+	}
+
+	// 2. Plain text starting with "BM" without .bmp extension is treated as UTF-8 text, not BMP.
+	bmText := "BM: Benchmark notes\nline 2\n"
+	if err := os.WriteFile(filepath.Join(proj, "bm_notes.txt"), []byte(bmText), 0o644); err != nil {
+		t.Fatalf("write bm_notes.txt: %v", err)
+	}
+	bmRes, rpcErr := svc.ReadFile(proj, "bm_notes.txt")
+	if rpcErr != nil {
+		t.Fatalf("ReadFile(bm_notes.txt): %v", rpcErr)
+	}
+	if bmRes.Encoding != "" || bmRes.MIMEType != "" || bmRes.Content != bmText || bmRes.Truncated {
+		t.Fatalf("expected bm_notes.txt as plain text, got %+v", bmRes)
+	}
+
+	// 3. Spoofed extensions and non-allowlisted binary files are rejected with ERR_BAD_REQUEST.
+	mp4WithAvifMdat := make([]byte, 20)
+	binary.BigEndian.PutUint32(mp4WithAvifMdat[0:4], 20)
+	copy(mp4WithAvifMdat[4:8], "ftyp")
+	copy(mp4WithAvifMdat[8:12], "isom")
+	copy(mp4WithAvifMdat[16:20], "mp41")
+	mp4WithAvifMdat = append(mp4WithAvifMdat, 0x00, 0x00, 0x00, 0x0c, 'm', 'd', 'a', 't', 'a', 'v', 'i', 'f', 0x00)
+
+	rejectedBinaries := map[string][]byte{
+		"fake.png":        {0x00, 0x01, 0x02, 0x03, 0xff, 0xfe},
+		"zip_as.png":      {'P', 'K', 0x03, 0x04, 0x14, 0x00, 0x00, 0x00},
+		"elf_as.png":      {0x7f, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00},
+		"fake.pdf":        {0x00, '%', 'P', 'D', 'F', '-', 0xff},
+		"fake.avif":       mp4WithAvifMdat,
+		"archive.zip":     {'P', 'K', 0x03, 0x04, 0x00, 0x00},
+		"state.db":        append([]byte("SQLite format 3"), 0x00, 0x10, 0x00),
+		"random.bin":      {0xde, 0xad, 0xbe, 0xef, 0x00, 0xff},
+		"invalid_utf8.md": []byte("hello \xff\xfe"),
+	}
+	for name, data := range rejectedBinaries {
+		if err := os.WriteFile(filepath.Join(proj, name), data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if res, rpcErr := svc.ReadFile(proj, name); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("expected %s rejected with ERR_BAD_REQUEST, got res=%+v err=%v", name, res, rpcErr)
+		}
+	}
+
+	// 4. Exact 10 MiB allowlisted binary succeeds, while > 10 MiB returns ERR_BAD_REQUEST without truncation.
+	exactPNG := make([]byte, MaxBinaryFileReadBytes)
+	copy(exactPNG, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	if err := os.WriteFile(filepath.Join(proj, "exact_10m.png"), exactPNG, 0o644); err != nil {
+		t.Fatalf("write exact_10m.png: %v", err)
+	}
+	exactRes, rpcErr := svc.ReadFile(proj, "exact_10m.png")
+	if rpcErr != nil {
+		t.Fatalf("ReadFile(exact_10m.png) failed: %v", rpcErr)
+	}
+	if exactRes.Encoding != "base64" || exactRes.MIMEType != "image/png" || exactRes.Truncated || exactRes.Size != MaxBinaryFileReadBytes {
+		t.Fatalf("unexpected exact 10 MiB response: encoding=%q mime=%q truncated=%v size=%d", exactRes.Encoding, exactRes.MIMEType, exactRes.Truncated, exactRes.Size)
+	}
+	if len(exactRes.Content) != base64.StdEncoding.EncodedLen(MaxBinaryFileReadBytes) {
+		t.Fatalf("unexpected exact 10 MiB base64 length: got %d, want %d", len(exactRes.Content), base64.StdEncoding.EncodedLen(MaxBinaryFileReadBytes))
+	}
+
+	oversizedPNG := make([]byte, MaxBinaryFileReadBytes+1)
+	copy(oversizedPNG, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	if err := os.WriteFile(filepath.Join(proj, "huge.png"), oversizedPNG, 0o644); err != nil {
+		t.Fatalf("write huge.png: %v", err)
+	}
+	if res, rpcErr := svc.ReadFile(proj, "huge.png"); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected huge.png (>10 MiB) rejected with ERR_BAD_REQUEST, got res=%+v err=%v", res, rpcErr)
+	}
+
+	// 5. SVG returns UTF-8 text with mime_type image/svg+xml (and binary .svg is still rejected).
+	svgBody := `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6"/></svg>`
+	if err := os.WriteFile(filepath.Join(proj, "icon.svg"), []byte(svgBody), 0o644); err != nil {
+		t.Fatalf("write icon.svg: %v", err)
+	}
+	svgRes, rpcErr := svc.ReadFile(proj, "icon.svg")
+	if rpcErr != nil {
+		t.Fatalf("ReadFile(icon.svg): %v", rpcErr)
+	}
+	if svgRes.Encoding != "" || svgRes.MIMEType != "image/svg+xml" || svgRes.Content != svgBody || svgRes.Truncated {
+		t.Fatalf("unexpected SVG response: %+v", svgRes)
+	}
+
+	if err := os.WriteFile(filepath.Join(proj, "not_really.svg"), []byte("just plain text"), 0o644); err != nil {
+		t.Fatalf("write not_really.svg: %v", err)
+	}
+	plainSvgRes, rpcErr := svc.ReadFile(proj, "not_really.svg")
+	if rpcErr != nil {
+		t.Fatalf("ReadFile(not_really.svg): %v", rpcErr)
+	}
+	if plainSvgRes.MIMEType != "" || plainSvgRes.Encoding != "" {
+		t.Fatalf("expected non-SVG .svg text file to omit image/svg+xml, got %+v", plainSvgRes)
+	}
+
+	// 6. Secret binary files and symlinks escaping project remain blocked with ERR_PATH_FORBIDDEN.
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x01}
+	for _, secretName := range []string{".env.png", "secret.key"} {
+		if err := os.WriteFile(filepath.Join(proj, secretName), pngBytes, 0o600); err != nil {
+			t.Fatalf("write %s: %v", secretName, err)
+		}
+		if _, rpcErr := svc.ReadFile(proj, secretName); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected secret binary %s blocked with ERR_PATH_FORBIDDEN, got %v", secretName, rpcErr)
+		}
+	}
+	outsidePNG := filepath.Join(outside, "leak.png")
+	if err := os.WriteFile(outsidePNG, pngBytes, 0o600); err != nil {
+		t.Fatalf("write outside leak.png: %v", err)
+	}
+	if err := os.Symlink(outsidePNG, filepath.Join(proj, "escape.png")); err != nil {
+		t.Fatalf("symlink escape.png: %v", err)
+	}
+	if _, rpcErr := svc.ReadFile(proj, "escape.png"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected symlink escape.png blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+	}
+
+	// 7. ResolveContextFile still rejects binary PNG and PDF files (unchanged behavior).
+	for _, mediaFile := range []string{"sample.png", "doc.pdf"} {
+		if _, rpcErr := svc.ResolveContextFile(proj, mediaFile, 0, 0, DefaultContextEmbedBytes); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("expected ResolveContextFile(%s) rejected with ERR_BAD_REQUEST, got %v", mediaFile, rpcErr)
+		}
 	}
 }

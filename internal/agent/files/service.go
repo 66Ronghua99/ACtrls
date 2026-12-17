@@ -3,6 +3,7 @@ package files
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -769,11 +770,53 @@ func (s *Service) ReadFile(projectPath, reqPath string) (*protocol.FileContentRe
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cannot read non-regular file"}
 	}
 
-	limited := io.LimitReader(f, MaxFileReadBytes+1)
-	raw, err := io.ReadAll(limited)
+	probe := make([]byte, mediaMagicProbeBytes)
+	n, err := io.ReadFull(f, probe)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+	probe = probe[:n]
+
+	if mimeType, ok := detectAllowedBinaryMIME(probe, rel); ok {
+		if finfo.Size() > MaxBinaryFileReadBytes {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "binary preview exceeds 10 MiB limit"}
+		}
+		initCap := int(finfo.Size())
+		if initCap < len(probe) {
+			initCap = len(probe)
+		}
+		if initCap > MaxBinaryFileReadBytes+1 {
+			initCap = MaxBinaryFileReadBytes + 1
+		}
+		buf := bytes.NewBuffer(make([]byte, 0, initCap))
+		buf.Write(probe)
+		restLimit := int64(MaxBinaryFileReadBytes) - int64(len(probe)) + 1
+		if _, err := buf.ReadFrom(io.LimitReader(f, restLimit)); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		}
+		if buf.Len() > MaxBinaryFileReadBytes {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "binary preview exceeds 10 MiB limit"}
+		}
+		allBytes := buf.Bytes()
+		return &protocol.FileContentResponse{
+			Path:      filepath.ToSlash(rel),
+			Content:   base64.StdEncoding.EncodeToString(allBytes),
+			Encoding:  "base64",
+			MIMEType:  mimeType,
+			Truncated: false,
+			Size:      int64(len(allBytes)),
+		}, nil
+	}
+
+	restLimit := int64(MaxFileReadBytes) - int64(len(probe)) + 1
+	rest, err := io.ReadAll(io.LimitReader(f, restLimit))
 	if err != nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 	}
+	raw := make([]byte, 0, len(probe)+len(rest))
+	raw = append(raw, probe...)
+	raw = append(raw, rest...)
+
 	truncated := len(raw) > MaxFileReadBytes
 	if truncated {
 		raw = trimIncompleteTrailingUTF8(raw[:MaxFileReadBytes])
@@ -783,9 +826,15 @@ func (s *Service) ReadFile(projectPath, reqPath string) (*protocol.FileContentRe
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "binary files are not supported in read-only viewer"}
 	}
 
+	var mimeType string
+	if isSVGContent(rel, raw) {
+		mimeType = "image/svg+xml"
+	}
+
 	return &protocol.FileContentResponse{
 		Path:      filepath.ToSlash(rel),
 		Content:   string(raw),
+		MIMEType:  mimeType,
 		Truncated: truncated,
 		Size:      finfo.Size(),
 	}, nil

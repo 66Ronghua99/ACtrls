@@ -514,6 +514,8 @@ type DirListResponse struct {
 type FileContentResponse struct {
 	Path      string `json:"path"`
 	Content   string `json:"content"`
+	Encoding  string `json:"encoding,omitempty"`  // "" / "utf-8" for text; "base64" for allowlisted binary media
+	MIMEType  string `json:"mime_type,omitempty"` // canonical MIME type (e.g. "image/png", "application/pdf", "image/svg+xml")
 	Truncated bool   `json:"truncated"`
 	Size      int64  `json:"size"`
 }
