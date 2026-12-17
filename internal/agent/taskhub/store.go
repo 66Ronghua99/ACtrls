@@ -2323,6 +2323,33 @@ func (s *Store) ListEvents(ctx context.Context, taskID string, limit int) ([]Tas
 	return out, rows.Err()
 }
 
+// GetLatestEventByKind returns the most recent event of the given kind for taskID
+// ordered by seq DESC, id DESC, or ErrNotFound if no matching event exists.
+func (s *Store) GetLatestEventByKind(ctx context.Context, taskID, kind string) (*TaskEvent, error) {
+	var (
+		ev         TaskEvent
+		detailJSON string
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, task_id, run_id, seq, kind, summary, detail_json, created_at
+		FROM task_events
+		WHERE task_id = ? AND kind = ?
+		ORDER BY seq DESC, id DESC
+		LIMIT 1`, taskID, kind).Scan(
+		&ev.ID, &ev.TaskID, &ev.RunID, &ev.Seq, &ev.Kind, &ev.Summary, &detailJSON, &ev.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if detailJSON != "" {
+		_ = json.Unmarshal([]byte(detailJSON), &ev.Detail)
+	}
+	return &ev, nil
+}
+
 func (s *Store) CreateAsk(ctx context.Context, ask TaskAsk) (*TaskAsk, error) {
 	now := time.Now().Unix()
 	if strings.TrimSpace(ask.ID) == "" {

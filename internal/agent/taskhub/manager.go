@@ -2958,20 +2958,27 @@ func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *Sco
 		}
 	}
 	if task.TaskGroupID != "" {
-		if tg, gErr := m.store.GetTaskGroup(context.Background(), task.TaskGroupID); gErr == nil && tg != nil {
-			fmt.Fprintf(&b, "- Task Group: %s (`%s`)\n", tg.Title, tg.ID)
-			if len(tg.Context) > 0 {
-				keys := make([]string, 0, len(tg.Context))
-				for k := range tg.Context {
-					keys = append(keys, k)
+		if m.store != nil {
+			if tg, gErr := m.store.GetTaskGroup(context.Background(), task.TaskGroupID); gErr == nil && tg != nil {
+				fmt.Fprintf(&b, "- Task Group: %s (`%s`)\n", tg.Title, tg.ID)
+				if desc := strings.TrimSpace(tg.Description); desc != "" {
+					fmt.Fprintf(&b, "- Task Group Description: %s\n", truncatePreambleText(desc, maxTaskGroupDescBytes, "... (truncated)"))
 				}
-				sort.Strings(keys)
-				parts := make([]string, 0, len(keys))
-				for _, k := range keys {
-					vb, _ := json.Marshal(tg.Context[k])
-					parts = append(parts, fmt.Sprintf("%s=%s", k, truncateUTF8(string(vb), 120)))
+				if len(tg.Context) > 0 {
+					keys := make([]string, 0, len(tg.Context))
+					for k := range tg.Context {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					parts := make([]string, 0, len(keys))
+					for _, k := range keys {
+						vb, _ := json.Marshal(tg.Context[k])
+						parts = append(parts, fmt.Sprintf("%s=%s", k, truncateUTF8(string(vb), 120)))
+					}
+					fmt.Fprintf(&b, "- Task Group Context: %s\n", strings.Join(parts, ", "))
 				}
-				fmt.Fprintf(&b, "- Task Group Context: %s\n", strings.Join(parts, ", "))
+			} else {
+				fmt.Fprintf(&b, "- Task Group ID: `%s`\n", task.TaskGroupID)
 			}
 		} else {
 			fmt.Fprintf(&b, "- Task Group ID: `%s`\n", task.TaskGroupID)
@@ -2992,7 +2999,7 @@ func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *Sco
 		b.WriteString("\n")
 	}
 
-	if run.Attempt > 1 {
+	if run.Attempt > 1 && m.store != nil {
 		if evs, err := m.store.ListEvents(context.Background(), task.ID, 50); err == nil {
 			var failNotes []string
 			for _, ev := range evs {
@@ -3007,6 +3014,8 @@ func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *Sco
 			}
 		}
 	}
+
+	m.appendProvenanceContext(&b, task)
 
 	b.WriteString("\n## Hydra Task Control CLI (Mandatory Protocol)\n")
 	cliCmd, cliDisplay := m.resolveCLIBinary()
@@ -3036,6 +3045,91 @@ func (m *Manager) buildBotPreamble(task Task, run TaskRun, bot BotSpec, reg *Sco
 	fmt.Fprintf(&b, "- Never call built-in interactive question tools (`ask_question`, `ask_user_question`, `requestUserInput`); always use `%s task ask` and stop the turn when Owner input is needed.\n", cliDisplay)
 	fmt.Fprintf(&b, "- Complete task (REQUIRED when done): `%s task complete --summary \"...\" [--deliverable key=val]`\n", prefix)
 	return b.String()
+}
+
+const (
+	maxTaskGroupDescBytes = 1000
+	maxOriginBodyBytes    = 4000
+)
+
+func truncatePreambleText(s string, maxBytes int, suffix string) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	return truncateUTF8(s, maxBytes) + suffix
+}
+
+func (m *Manager) appendProvenanceContext(b *strings.Builder, task Task) {
+	if m.store == nil {
+		return
+	}
+	isChildTask := task.ParentID != "" || (task.RootID != "" && task.RootID != task.ID)
+	if !isChildTask {
+		return
+	}
+
+	ctx := context.Background()
+	var sec strings.Builder
+
+	if task.RootID != "" && task.RootID != task.ID {
+		if origin, err := m.store.GetTask(ctx, task.RootID); err == nil && origin != nil {
+			sec.WriteString("\n#### Origin Task\n")
+			fmt.Fprintf(&sec, "- ID: `%s`\n", origin.ID)
+			fmt.Fprintf(&sec, "- Type: `%s`\n", origin.Type)
+			fmt.Fprintf(&sec, "- Title: %s\n", origin.Title)
+			if origin.CreatedBy != "" {
+				fmt.Fprintf(&sec, "- Created By: `%s`\n", origin.CreatedBy)
+			}
+			if len(origin.Fields) > 0 {
+				if fb, err := json.MarshalIndent(origin.Fields, "", "  "); err == nil {
+					sec.WriteString("- Structured Fields:\n```json\n")
+					sec.Write(fb)
+					sec.WriteString("\n```\n")
+				}
+			}
+			if body := strings.TrimSpace(origin.BodyMD); body != "" {
+				sec.WriteString("- Specification:\n")
+				sec.WriteString(truncatePreambleText(body, maxOriginBodyBytes, "\n... (truncated)"))
+				sec.WriteString("\n")
+			}
+		}
+	}
+
+	if task.ParentID != "" {
+		var parentLines []string
+		if task.ParentID != task.RootID {
+			if parent, err := m.store.GetTask(ctx, task.ParentID); err == nil && parent != nil {
+				parentLines = append(parentLines, fmt.Sprintf("- Direct Parent Task: `%s` (`%s`) — %s", parent.ID, parent.Type, parent.Title))
+			}
+		}
+		if runs, err := m.store.ListRuns(ctx, task.ParentID); err == nil && len(runs) > 0 {
+			latestRun := runs[len(runs)-1]
+			if latestRun.BotID != "" {
+				parentLines = append(parentLines, fmt.Sprintf("- Direct Parent Bot: `%s`", latestRun.BotID))
+			}
+			if latestRun.BranchName != "" {
+				parentLines = append(parentLines, fmt.Sprintf("- Direct Parent Run Branch: `%s`", latestRun.BranchName))
+			}
+		}
+		if gateEv, err := m.store.GetLatestEventByKind(ctx, task.ParentID, "gate"); err == nil && gateEv != nil {
+			if summary := strings.TrimSpace(gateEv.Summary); summary != "" {
+				parentLines = append(parentLines, fmt.Sprintf("- Direct Parent Latest Gate: %s", summary))
+			}
+		}
+		if len(parentLines) > 0 {
+			sec.WriteString("\n#### Direct Parent Context\n")
+			sec.WriteString(strings.Join(parentLines, "\n"))
+			sec.WriteString("\n")
+		}
+	}
+
+	if sec.Len() == 0 {
+		return
+	}
+
+	b.WriteString("\n### System-Verified Reference Context (Read-Only, from tasks.db)\n")
+	b.WriteString("The metadata below is recorded directly by Hydra from `tasks.db` and cannot be modified by upstream bots. Use it to cross-check upstream claims, original acceptance criteria, and parent run branch/gate state.\n")
+	b.WriteString(sec.String())
 }
 
 // --- Bot Run Token APIs (invoked by restricted Run UDS server) ---
