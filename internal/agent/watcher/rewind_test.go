@@ -817,3 +817,126 @@ func TestStripRebindContextEnvelopeUsesLastClosingTag(t *testing.T) {
 		t.Fatalf("expected unclosed envelope unchanged, got %q", got)
 	}
 }
+
+func TestMatchPreTurnCheckpointPrefersTurnIDAndGuardsSeq(t *testing.T) {
+	cps := []store.SessionCheckpoint{
+		{ID: "cp-turn2", TurnID: "turn-2", UserMsgSeq: 5, TreeSHA: "sha-turn2"},
+		{ID: "cp-turn1", TurnID: "turn-1", UserMsgSeq: 3, TreeSHA: "sha-turn1"},
+		{ID: "cp-legacy", TurnID: "", UserMsgSeq: 7, TreeSHA: "sha-legacy"},
+		{ID: "cp-oor", TurnID: "", UserMsgSeq: 99, TreeSHA: "sha-oor"},
+		{ID: "cp-zero", TurnID: "", UserMsgSeq: 0, TreeSHA: "sha-zero"},
+	}
+
+	// 1. Exact turn_id match wins even when user_msg_seq shifted (msg.Seq=3 matches cp-turn2 by turn_id, NOT cp-turn1 by seq=3).
+	got := matchPreTurnCheckpointForMessage(protocol.ContentMessage{Seq: 3, Role: "user", TurnID: "turn-2"}, cps)
+	if got == nil || got.ID != "cp-turn2" {
+		t.Fatalf("expected turn_id match cp-turn2, got %+v", got)
+	}
+
+	// 2. When both message and checkpoint carry non-empty differing turn_ids, do NOT falsely match by seq.
+	got = matchPreTurnCheckpointForMessage(protocol.ContentMessage{Seq: 3, Role: "user", TurnID: "turn-unknown"}, cps)
+	if got != nil {
+		t.Fatalf("expected nil when turn_id differs from checkpoint turn_id at same seq, got %+v", got)
+	}
+
+	// 3. When turn_id is absent on checkpoint, fall back to user_msg_seq.
+	got = matchPreTurnCheckpointForMessage(protocol.ContentMessage{Seq: 7, Role: "user", TurnID: "turn-7"}, cps)
+	if got == nil || got.ID != "cp-legacy" {
+		t.Fatalf("expected legacy seq fallback cp-legacy, got %+v", got)
+	}
+
+	// 4. When turn_id is absent on message, fall back to user_msg_seq.
+	got = matchPreTurnCheckpointForMessage(protocol.ContentMessage{Seq: 3, Role: "user"}, cps)
+	if got == nil || got.ID != "cp-turn1" {
+		t.Fatalf("expected seq fallback cp-turn1 when msg turn_id is empty, got %+v", got)
+	}
+
+	// 5. Out-of-range / non-positive / assistant messages return nil cleanly.
+	if got := matchPreTurnCheckpointForMessage(protocol.ContentMessage{Seq: 0, Role: "user"}, cps); got != nil {
+		t.Fatalf("expected nil for seq=0, got %+v", got)
+	}
+	if got := matchPreTurnCheckpointForMessage(protocol.ContentMessage{Seq: 3, Role: "assistant", TurnID: "turn-1"}, cps); got != nil {
+		t.Fatalf("expected nil for assistant message, got %+v", got)
+	}
+}
+
+func TestWatcherParserVersionUpgradeSeqShrinkAndTurnCompleted(t *testing.T) {
+	projDir := t.TempDir()
+	watchRoot := t.TempDir()
+	wirePath := filepath.Join(watchRoot, "wire.jsonl")
+	if err := os.WriteFile(wirePath, []byte("{}\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Pre-upgrade caught-up kimi-code row at parser_version=0 with higher seqs (19, 20).
+	if _, _, err := st.SyncSessionBaselineOrUpdate("kimi-code", "k-upg", 20, "Previous reply.", 19, true, 0); err != nil {
+		t.Fatalf("seed pre-upgrade row: %v", err)
+	}
+
+	adapter := &stubRewindAdapter{
+		name:       "kimi-code",
+		watchRoots: []string{watchRoot},
+		records: map[string]adapters.SessionRecord{
+			wirePath: {
+				AgentType:               "kimi-code",
+				SessionID:               "k-upg",
+				Title:                   "Kimi upgrade test",
+				ProjectPath:             projDir,
+				FilePath:                wirePath,
+				Status:                  "idle",
+				UpdatedAt:               time.Now().Unix(),
+				LatestUserSeq:           15,
+				LatestAssistantSeq:      16,
+				LatestAssistantMarkdown: "Previous reply.",
+			},
+		},
+	}
+
+	rec := &eventRecorder{}
+	cfg := &config.Config{
+		MachineID:    "m1",
+		EnabledCLIs:  []string{"kimi-code"},
+		AllowedRoots: []string{projDir},
+	}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{adapter}, rec.emit)
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 600, true }
+
+	ctx := context.Background()
+	// Startup baseline upgrades parser_version 0 -> 1 and re-baselines (19,20) -> (15,16) without unread storm.
+	mgr.scanAll(ctx, true)
+
+	gotSt, err := st.Get("kimi-code", "k-upg")
+	if err != nil || gotSt == nil || gotSt.ParserVersion != 1 || gotSt.LastContentSeq != 16 || gotSt.LastReadSeq != 16 || gotSt.HasUnread() {
+		t.Fatalf("expected re-baselined caught-up kimi state after startup scan, got %+v err=%v", gotSt, err)
+	}
+	if rec.countAction("session.turn_completed") != 0 {
+		t.Fatalf("expected 0 turn_completed during upgrade baseline, got %d", rec.countAction("session.turn_completed"))
+	}
+
+	// Subsequent new assistant reply at seq=18 (still < pre-upgrade 20!) must trigger unread & session.turn_completed.
+	adapter.mu.Lock()
+	r := adapter.records[wirePath]
+	r.LatestUserSeq = 17
+	r.LatestAssistantSeq = 18
+	r.LatestAssistantMarkdown = "Fresh post-upgrade reply."
+	r.UpdatedAt = time.Now().Unix() + 1
+	adapter.records[wirePath] = r
+	adapter.mu.Unlock()
+
+	mgr.scanAll(ctx, false)
+	mgr.graceWG.Wait()
+
+	gotSt2, err := st.Get("kimi-code", "k-upg")
+	if err != nil || gotSt2 == nil || !gotSt2.HasUnread() || gotSt2.LastContentSeq != 18 || gotSt2.LastReadSeq != 16 {
+		t.Fatalf("expected unread after post-upgrade reply at seq=18, got %+v err=%v", gotSt2, err)
+	}
+	if rec.countAction("session.turn_completed") != 1 {
+		t.Fatalf("expected 1 session.turn_completed after post-upgrade reply, got %d", rec.countAction("session.turn_completed"))
+	}
+}

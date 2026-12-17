@@ -17,6 +17,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
 	"github.com/66Ronghua99/Hydra/internal/agent/checkpoint"
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/files"
@@ -1365,6 +1366,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				rec.AgentType, rec.SessionID,
 				rec.LatestAssistantSeq, rec.LatestAssistantMarkdown,
 				rec.LatestUserSeq, suppressUnread,
+				clidesc.ParserVersion(rec.AgentType),
 			)
 			if err != nil {
 				continue
@@ -1413,7 +1415,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			prev, hadPrev := m.sessions[key]
 			evaluatedSeq := prev.evaluatedSeq
 			evaluatedHash := prev.evaluatedHash
-			if initialBaseline || effectiveAutomated {
+			if initialBaseline || effectiveAutomated || st.LastContentSeq < evaluatedSeq {
 				evaluatedSeq = st.LastContentSeq
 				evaluatedHash = st.LastContentHash
 			}

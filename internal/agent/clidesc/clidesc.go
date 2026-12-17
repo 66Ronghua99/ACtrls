@@ -132,7 +132,7 @@ var (
 			WritesMidTurnTranscript: true,
 			HasBackgroundRunState:   false,
 			HasNativeSegmentID:      false,
-			ParserVersion:           0,
+			ParserVersion:           1,
 		},
 	}
 )
