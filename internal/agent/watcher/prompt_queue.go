@@ -59,6 +59,7 @@ type sessionPromptQueue struct {
 	generation                uint64
 	turnFinishedWhileDraining bool
 	turnErrWhileDraining      error
+	waitingBackgroundIdle     bool
 }
 
 // SetPolicyChecker attaches a ControlGuard-backed policy validator that is
@@ -825,6 +826,15 @@ func (m *Manager) OnNativeTurnFinished(ctx context.Context, agentType, sessionID
 	}
 	key := m.runs.Key(agentType, sessionID)
 
+	m.mu.Lock()
+	if m.lastNativeTurnEndedAt == nil {
+		m.lastNativeTurnEndedAt = make(map[string]int64)
+	}
+	m.lastNativeTurnEndedAt[key] = m.now().Unix()
+	m.mu.Unlock()
+
+	bgRunning := m.IsAdapterBackgroundRunning(agentType, sessionID)
+
 	var nextItem *queuedPrompt
 	var gen uint64
 	var pausedNow bool
@@ -891,12 +901,18 @@ func (m *Manager) OnNativeTurnFinished(ctx context.Context, agentType, sessionID
 		pauseReason = sanitizeQueuePauseReason(turnErr.Error(), "Previous turn failed")
 		q.paused = true
 		q.pauseReason = pauseReason
+		q.waitingBackgroundIdle = false
 		for _, item := range q.items {
 			item.State = "paused"
 		}
 		pausedNow = true
 		m.queueMu.Unlock()
+	} else if bgRunning {
+		q.waitingBackgroundIdle = true
+		m.queueMu.Unlock()
+		return
 	} else {
+		q.waitingBackgroundIdle = false
 		nextItem = q.items[0]
 		q.items = q.items[1:]
 		q.draining = true

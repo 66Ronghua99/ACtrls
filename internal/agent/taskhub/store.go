@@ -2509,6 +2509,14 @@ func (s *Store) ResolveAsk(ctx context.Context, askID, resolvedBy string, resolu
 	return s.GetAsk(ctx, askID)
 }
 
+func (s *Store) ExpireAsk(ctx context.Context, askID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE task_asks SET status = ?, resolved_at = ? WHERE id = ? AND status = ?`,
+		AskStatusExpired, time.Now().Unix(), askID, AskStatusOpen,
+	)
+	return err
+}
+
 func (s *Store) ExpireOpenAsksForTask(ctx context.Context, taskID string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE task_asks SET status = ?, resolved_at = ? WHERE task_id = ? AND status = ?`,

@@ -13,6 +13,7 @@ interface Props {
   interactions: PendingInteraction[];
   submittingId: string | null;
   onRespond: (payload: InteractionAnswerPayload) => void;
+  onCancel?: (interactionId: string) => void;
 }
 
 export function shouldOfferPreviewToggle(summary?: string, detail?: string): boolean {
@@ -73,7 +74,7 @@ export function approvalOptionAppearance(opt: InteractionOption): ApprovalOption
   };
 }
 
-export function InteractionCard({ interactions, submittingId, onRespond }: Props) {
+export function InteractionCard({ interactions, submittingId, onRespond, onCancel }: Props) {
   const active = interactions[0];
   const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
   const [customByQ, setCustomByQ] = useState<Record<string, string>>({});
@@ -186,7 +187,23 @@ export function InteractionCard({ interactions, submittingId, onRespond }: Props
           })}
         </div>
 
-        <div className="flex justify-end">
+        <div className="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            data-testid="interaction-question-cancel"
+            disabled={busy}
+            onClick={() =>
+              onCancel
+                ? onCancel(active.interaction_id)
+                : onRespond({
+                    interaction_id: active.interaction_id,
+                    decision: "cancel",
+                  })
+            }
+            className="inline-flex items-center gap-1 rounded-lg border border-line bg-elevated hover:bg-active disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-fg-secondary transition"
+          >
+            Cancel
+          </button>
           <button
             type="button"
             disabled={busy || !canSubmit}

@@ -9,6 +9,7 @@ import type {
 } from "@hydra/protocol";
 import {
   TaskDetailDrawer,
+  buildRuntimeInteractionResolvePayload,
   classifyGateEvent,
   extractPermissionDecision,
   permissionVerdictTone,
@@ -242,5 +243,88 @@ describe("TaskDetailDrawer structured gate & permission.decision rendering", () 
     expect(cancelledBlock).toContain("execute");
     expect(cancelledBlock).toContain("option: reject-once");
     expect(cancelledBlock).toContain("outside workspace");
+  });
+
+  it("renders InteractionCard for runtime_interaction asks and builds structured resolve_task_ask payloads", () => {
+    expect(
+      buildRuntimeInteractionResolvePayload("ask-1", "approval", {
+        interaction_id: "int-1",
+        decision: "allow_once",
+      })
+    ).toEqual({
+      ask_id: "ask-1",
+      decision: "allow_once",
+      option_id: "allow_once",
+    });
+
+    expect(
+      buildRuntimeInteractionResolvePayload("ask-2", "question", {
+        interaction_id: "int-2",
+        answers: { env: ["staging"] },
+        custom_texts: { notes: "ship it" },
+      })
+    ).toEqual({
+      ask_id: "ask-2",
+      decision: "submit_answers",
+      answers: { env: ["staging"] },
+      custom_texts: { notes: "ship it" },
+    });
+
+    expect(
+      buildRuntimeInteractionResolvePayload("ask-3", "question", {
+        interaction_id: "int-3",
+        decision: "cancel",
+      })
+    ).toEqual({
+      ask_id: "ask-3",
+      decision: "cancel",
+    });
+
+    const detail = makeDetail([]);
+    detail.task.status = "needs_you";
+    detail.asks = [
+      {
+        id: "ask-rt-1",
+        task_id: "tsk-1",
+        run_id: "run-1",
+        kind: "runtime_interaction",
+        prompt: "Run shell command",
+        status: "open",
+        created_at: 1797414005,
+        interaction: {
+          interaction_id: "int-perm-1",
+          machine_id: "m-1",
+          agent_type: "agy",
+          session_id: "sess-1",
+          kind: "approval",
+          title: "Run go test",
+          summary: "go test ./...",
+          options: [
+            { id: "allow_once", label: "Allow Once", scope: "once", style: "primary" },
+            { id: "reject_once", label: "Reject", scope: "reject", style: "danger" },
+          ],
+          created_at: 1797414005,
+        },
+      },
+    ];
+    hookState.detail = detail;
+    const html = renderToStaticMarkup(
+      <TaskDetailDrawer
+        client={{} as HydraClient}
+        vault={{} as VaultKeyManager}
+        machineId="m-1"
+        taskId="tsk-1"
+        onClose={vi.fn()}
+        onSelectTask={vi.fn()}
+        onOpenBotSession={vi.fn()}
+        onRequestUnlock={vi.fn()}
+        onMutated={vi.fn()}
+      />
+    );
+    expect(html).toContain('data-testid="runtime-interaction-ask-ask-rt-1"');
+    expect(html).toContain("Run go test");
+    expect(html).toContain("go test ./...");
+    expect(html).toContain("Allow Once");
+    expect(html).toContain("Reject");
   });
 });
