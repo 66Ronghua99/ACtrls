@@ -49,6 +49,7 @@ type acpPendingReq struct {
 	kind      acpPendingReqKind
 	elicit    *acpParsedElicitation
 	ch        chan InteractionResponse
+	replaced  bool
 }
 
 type acpConnEntry struct {
@@ -1985,6 +1986,7 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 				})
 			}
 			if !(meta.forkUnowned && !meta.activeTurn) {
+				meta.forkUnowned = false
 				reattached = append(reattached, ReattachedSession{
 					SessionID:    meta.sessionID,
 					ProjectPath:  meta.projectPath,
@@ -2738,7 +2740,7 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 		}
 	}
 
-	interactionID := DeterministicInteractionID(d.opts.AgentType, req.SessionID, jsonRPCRequestIDFromContext(ctx))
+	interactionID := DeterministicInteractionID(d.opts.AgentType, req.SessionID, serverRequestIDFromContext(ctx))
 	ch := make(chan InteractionResponse, 1)
 
 	d.mu.Lock()
@@ -2747,21 +2749,30 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 		emitDecision(cb, "cancelled", "", "session_inactive")
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
-	d.pending[interactionID] = &acpPendingReq{
+	pendingReq := &acpPendingReq{
 		sessionID: req.SessionID,
 		kind:      acpPendingPermission,
 		ch:        ch,
 	}
+	if prev := d.pending[interactionID]; prev != nil {
+		prev.replaced = true
+		close(prev.ch)
+	}
+	d.pending[interactionID] = pendingReq
 	d.mu.Unlock()
 
 	answered := false
 	defer func() {
 		d.mu.Lock()
-		delete(d.pending, interactionID)
+		cur, stillPresent := d.pending[interactionID]
+		replaced := pendingReq.replaced || (stillPresent && cur != pendingReq)
+		if cur == pendingReq {
+			delete(d.pending, interactionID)
+		}
 		resolveCB := d.cb.OnInteractionResolved
 		detached := d.detached
 		d.mu.Unlock()
-		if !answered && !detached && resolveCB != nil {
+		if !answered && !detached && !replaced && resolveCB != nil {
 			resolveCB(sessionKey, interactionID)
 		}
 	}()
@@ -3226,7 +3237,7 @@ func (d *ACPDriver) handleElicitationRequest(ctx context.Context, params json.Ra
 	sessionID := strings.TrimSpace(firstNonEmpty(req.SessionID, req.SessionIDSnake))
 	parsed := parseACPElicitationForm(req.Message, req.RequestedSchema)
 
-	interactionID := DeterministicInteractionID(d.opts.AgentType, sessionID, jsonRPCRequestIDFromContext(ctx))
+	interactionID := DeterministicInteractionID(d.opts.AgentType, sessionID, serverRequestIDFromContext(ctx))
 	ch := make(chan InteractionResponse, 1)
 
 	// Never auto-answer elicitation/create under any permission or tool-approval mode.
@@ -3242,6 +3253,10 @@ func (d *ACPDriver) handleElicitationRequest(ctx context.Context, params json.Ra
 		elicit:    parsed,
 		ch:        ch,
 	}
+	if prev := d.pending[interactionID]; prev != nil {
+		prev.replaced = true
+		close(prev.ch)
+	}
 	d.pending[interactionID] = pendingReq
 	cb := d.cb
 	d.mu.Unlock()
@@ -3249,11 +3264,15 @@ func (d *ACPDriver) handleElicitationRequest(ctx context.Context, params json.Ra
 	answered := false
 	defer func() {
 		d.mu.Lock()
-		delete(d.pending, interactionID)
+		cur, stillPresent := d.pending[interactionID]
+		replaced := pendingReq.replaced || (stillPresent && cur != pendingReq)
+		if cur == pendingReq {
+			delete(d.pending, interactionID)
+		}
 		resolveCB := d.cb.OnInteractionResolved
 		detached := d.detached
 		d.mu.Unlock()
-		if !answered && !detached && resolveCB != nil {
+		if !answered && !detached && !replaced && resolveCB != nil {
 			resolveCB(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, interactionID)
 		}
 	}()

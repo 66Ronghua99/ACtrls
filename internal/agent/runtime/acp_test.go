@@ -652,7 +652,7 @@ func TestACPAvailableCommandsParsingAndLiveUpdates(t *testing.T) {
 		t.Fatalf("expected omp non-skill: command classified as command, got %+v", ompCmds[2])
 	}
 
-	// 2. Notification arriving before session registration is captured in sessionCommands & cachedCommands,
+	// 2. Notification arriving before session registration is captured in sessionCommands,
 	//    and mid-session update fires OnCommandsChanged callback.
 	drv := NewACPDriver(ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy"})
 	defer drv.Shutdown(context.Background())
@@ -2269,7 +2269,7 @@ func TestACPKimiToolCallContentFallbackAndFailClosed(t *testing.T) {
 			{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
 		]
 	}`)
-	reqCtx, cancel := context.WithCancel(withJSONRPCRequestID(context.Background(), json.RawMessage(`101`)))
+	reqCtx, cancel := context.WithCancel(withServerRequestID(context.Background(), json.RawMessage(`101`)))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -2304,7 +2304,7 @@ func TestACPKimiToolCallContentFallbackAndFailClosed(t *testing.T) {
 			{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
 		]
 	}`)
-	reqCtx2, cancel2 := context.WithCancel(withJSONRPCRequestID(context.Background(), json.RawMessage(`102`)))
+	reqCtx2, cancel2 := context.WithCancel(withServerRequestID(context.Background(), json.RawMessage(`102`)))
 	done2 := make(chan struct{})
 	go func() {
 		defer close(done2)
@@ -2553,7 +2553,7 @@ func TestACPDeterministicInteractionIDAndUnansweredResolution(t *testing.T) {
 	}`)
 
 	runCancelledPerm := func(rawID json.RawMessage) {
-		ctx, cancel := context.WithCancel(withJSONRPCRequestID(context.Background(), rawID))
+		ctx, cancel := context.WithCancel(withServerRequestID(context.Background(), rawID))
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -2903,23 +2903,35 @@ func TestACPAttachFromBrokerExcludesForkUnownedAndEvictsCleanly(t *testing.T) {
 	drv := mgr.drivers["agy"].(*ACPDriver)
 	drv.mu.Lock()
 	forkMeta, hasForkIdleInDrv := drv.sessions["fork-idle"]
+	forkActiveMeta, hasForkActiveInDrv := drv.sessions["fork-active"]
 	drv.mu.Unlock()
 	if !hasForkIdleInDrv || forkMeta == nil || !forkMeta.forkUnowned {
 		t.Fatalf("expected fork-idle kept in ACPDriver.sessions with forkUnowned=true, got %+v", forkMeta)
 	}
+	if !hasForkActiveInDrv || forkActiveMeta == nil || forkActiveMeta.forkUnowned {
+		t.Fatalf("expected reattached fork-active to clear forkUnowned=false, got %+v", forkActiveMeta)
+	}
 
-	// EvictIdleProcess reaps fork-idle cleanly from driver and broker while keeping owned-1 intact.
+	// EvictIdleProcess reaps fork-idle cleanly from driver and broker while keeping owned-1 and fork-active intact.
+	drv.EvictIdleProcess(ctx, time.Minute)
+
+	// Completing fork-active's turn must NOT allow EvictIdleProcess to evict it while Manager.sessions owns it.
+	drv.finishACPTurn("fork-active", "turn-active-1", json.RawMessage(`{"stopReason":"end_turn"}`), nil)
 	drv.EvictIdleProcess(ctx, time.Minute)
 
 	drv.mu.Lock()
 	_, forkStillInDrv := drv.sessions["fork-idle"]
 	_, ownedStillInDrv := drv.sessions["owned-1"]
+	forkActiveAfterFinish, forkActiveStillInDrv := drv.sessions["fork-active"]
 	drv.mu.Unlock()
 	if forkStillInDrv {
 		t.Fatalf("expected fork-idle evicted from ACPDriver.sessions")
 	}
 	if !ownedStillInDrv {
 		t.Fatalf("expected owned-1 preserved in ACPDriver.sessions")
+	}
+	if !forkActiveStillInDrv || forkActiveAfterFinish == nil || forkActiveAfterFinish.activeTurn || forkActiveAfterFinish.forkUnowned {
+		t.Fatalf("expected fork-active preserved in ACPDriver.sessions after finishACPTurn + EvictIdleProcess, got %+v", forkActiveAfterFinish)
 	}
 
 	// Verify broker deleted fork-idle metadata and Manager can cleanly open/adopt fork-idle later without zombie desync.
@@ -3127,4 +3139,268 @@ func TestSummarizeACPRawInputNULOnlyFallsThrough(t *testing.T) {
 	if got != "internal/agent/runtime/acp.go" {
 		t.Fatalf("summarizeACPRawInput(%s) = %q, want %q", string(raw), got, "internal/agent/runtime/acp.go")
 	}
+}
+
+func TestACPDeterministicInteractionSupersededPendingNoSpuriousResolve(t *testing.T) {
+	t.Run("permission_superseded", func(t *testing.T) {
+		drv := NewACPDriver(ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy"})
+		defer drv.Shutdown(context.Background())
+
+		var mu sync.Mutex
+		var requestedIDs []string
+		var resolvedIDs []string
+		reqCh := make(chan string, 4)
+		drv.SetCallbacks(DriverCallbacks{
+			OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
+				mu.Lock()
+				requestedIDs = append(requestedIDs, item.InteractionID)
+				mu.Unlock()
+				reqCh <- item.InteractionID
+			},
+			OnInteractionResolved: func(_ SessionKey, interactionID string) {
+				mu.Lock()
+				resolvedIDs = append(resolvedIDs, interactionID)
+				mu.Unlock()
+			},
+		})
+
+		drv.mu.Lock()
+		drv.sessions["s-perm"] = &acpSessionMeta{sessionID: "s-perm", permissionMode: "default", activeTurn: true, turnID: "t1"}
+		drv.mu.Unlock()
+
+		permParams := json.RawMessage(`{
+			"sessionId": "s-perm",
+			"toolCall": {"toolCallId": "tc-1", "title": "Edit file", "kind": "edit"},
+			"options": [{"optionId": "allow_once", "name": "Allow", "kind": "allow_once"}]
+		}`)
+
+		type permResult struct {
+			res any
+			err error
+		}
+		res1Ch := make(chan permResult, 1)
+		ctx1, cancel1 := context.WithCancel(withServerRequestID(context.Background(), json.RawMessage(`42`)))
+		defer cancel1()
+		go func() {
+			res, err := drv.handleServerRequest(ctx1, "session/request_permission", permParams)
+			res1Ch <- permResult{res: res, err: err}
+		}()
+
+		select {
+		case <-reqCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first permission request")
+		}
+
+		// Second request with canonically identical JSON-RPC ID supersedes the first.
+		res2Ch := make(chan permResult, 1)
+		ctx2, cancel2 := context.WithCancel(withServerRequestID(context.Background(), json.RawMessage(`42.0`)))
+		defer cancel2()
+		go func() {
+			res, err := drv.handleServerRequest(ctx2, "session/request_permission", permParams)
+			res2Ch <- permResult{res: res, err: err}
+		}()
+
+		// First goroutine must unblock and exit cleanly with cancelled outcome.
+		select {
+		case r1 := <-res1Ch:
+			if r1.err != nil {
+				t.Fatalf("first permission handler returned error: %v", r1.err)
+			}
+			m, _ := r1.res.(map[string]any)
+			out, _ := m["outcome"].(map[string]any)
+			if out["outcome"] != "cancelled" {
+				t.Fatalf("expected first superseded permission to return cancelled, got %+v", r1.res)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first superseded permission handler to exit")
+		}
+
+		select {
+		case <-reqCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for second permission request")
+		}
+
+		expectedID := DeterministicInteractionID("agy", "s-perm", json.RawMessage(`42`))
+
+		// Second entry must still be pending and no spurious OnInteractionResolved may have fired.
+		drv.mu.Lock()
+		_, stillPending := drv.pending[expectedID]
+		drv.mu.Unlock()
+		if !stillPending {
+			t.Fatalf("expected second permission interaction %q to remain pending after first exited", expectedID)
+		}
+
+		mu.Lock()
+		if len(resolvedIDs) != 0 {
+			mu.Unlock()
+			t.Fatalf("expected zero spurious OnInteractionResolved events, got %+v", resolvedIDs)
+		}
+		mu.Unlock()
+
+		// RespondInteraction must deliver the answer to the second handler.
+		if err := drv.RespondInteraction(context.Background(), "s-perm", InteractionResponse{
+			InteractionID: expectedID,
+			Decision:      "allow_once",
+		}); err != nil {
+			t.Fatalf("RespondInteraction for second permission failed: %v", err)
+		}
+
+		select {
+		case r2 := <-res2Ch:
+			if r2.err != nil {
+				t.Fatalf("second permission handler returned error: %v", r2.err)
+			}
+			m, _ := r2.res.(map[string]any)
+			out, _ := m["outcome"].(map[string]any)
+			if out["outcome"] != "selected" || out["optionId"] != "allow_once" {
+				t.Fatalf("expected second permission selected allow_once, got %+v", r2.res)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for second permission handler to complete")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(requestedIDs) != 2 || requestedIDs[0] != expectedID || requestedIDs[1] != expectedID {
+			t.Fatalf("expected both permission requests to use deterministic ID %q, got %+v", expectedID, requestedIDs)
+		}
+		if len(resolvedIDs) != 0 {
+			t.Fatalf("expected zero OnInteractionResolved events when superseded then answered, got %+v", resolvedIDs)
+		}
+	})
+
+	t.Run("elicitation_superseded", func(t *testing.T) {
+		drv := NewACPDriver(ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy"})
+		defer drv.Shutdown(context.Background())
+
+		var mu sync.Mutex
+		var requestedIDs []string
+		var resolvedIDs []string
+		reqCh := make(chan string, 4)
+		drv.SetCallbacks(DriverCallbacks{
+			OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
+				mu.Lock()
+				requestedIDs = append(requestedIDs, item.InteractionID)
+				mu.Unlock()
+				reqCh <- item.InteractionID
+			},
+			OnInteractionResolved: func(_ SessionKey, interactionID string) {
+				mu.Lock()
+				resolvedIDs = append(resolvedIDs, interactionID)
+				mu.Unlock()
+			},
+		})
+
+		drv.mu.Lock()
+		drv.sessions["s-elicit"] = &acpSessionMeta{sessionID: "s-elicit", permissionMode: "default", activeTurn: true, turnID: "t1"}
+		drv.mu.Unlock()
+
+		elicitParams := json.RawMessage(`{
+			"sessionId": "s-elicit",
+			"message": "Choose target",
+			"requestedSchema": {
+				"type": "object",
+				"properties": {
+					"env": {"type": "string", "title": "Environment", "enum": ["dev", "prod"]}
+				},
+				"required": ["env"]
+			}
+		}`)
+
+		type elicitResult struct {
+			res any
+			err error
+		}
+		res1Ch := make(chan elicitResult, 1)
+		ctx1, cancel1 := context.WithCancel(withServerRequestID(context.Background(), json.RawMessage(`77`)))
+		defer cancel1()
+		go func() {
+			res, err := drv.handleServerRequest(ctx1, "elicitation/create", elicitParams)
+			res1Ch <- elicitResult{res: res, err: err}
+		}()
+
+		select {
+		case <-reqCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first elicitation request")
+		}
+
+		// Second request with canonically identical JSON-RPC ID supersedes the first.
+		res2Ch := make(chan elicitResult, 1)
+		ctx2, cancel2 := context.WithCancel(withServerRequestID(context.Background(), json.RawMessage(`77.0`)))
+		defer cancel2()
+		go func() {
+			res, err := drv.handleServerRequest(ctx2, "elicitation/create", elicitParams)
+			res2Ch <- elicitResult{res: res, err: err}
+		}()
+
+		// First goroutine must exit cleanly with action=cancel.
+		select {
+		case r1 := <-res1Ch:
+			if r1.err != nil {
+				t.Fatalf("first elicitation handler returned error: %v", r1.err)
+			}
+			m, _ := r1.res.(map[string]any)
+			if m["action"] != "cancel" {
+				t.Fatalf("expected first superseded elicitation to return cancel, got %+v", r1.res)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first superseded elicitation handler to exit")
+		}
+
+		select {
+		case <-reqCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for second elicitation request")
+		}
+
+		expectedID := DeterministicInteractionID("agy", "s-elicit", json.RawMessage(`77`))
+
+		drv.mu.Lock()
+		_, stillPending := drv.pending[expectedID]
+		drv.mu.Unlock()
+		if !stillPending {
+			t.Fatalf("expected second elicitation interaction %q to remain pending after first exited", expectedID)
+		}
+
+		mu.Lock()
+		if len(resolvedIDs) != 0 {
+			mu.Unlock()
+			t.Fatalf("expected zero spurious OnInteractionResolved events, got %+v", resolvedIDs)
+		}
+		mu.Unlock()
+
+		if err := drv.RespondInteraction(context.Background(), "s-elicit", InteractionResponse{
+			InteractionID: expectedID,
+			Decision:      "accept",
+			Answers:       map[string][]string{"env": {"dev"}},
+		}); err != nil {
+			t.Fatalf("RespondInteraction for second elicitation failed: %v", err)
+		}
+
+		select {
+		case r2 := <-res2Ch:
+			if r2.err != nil {
+				t.Fatalf("second elicitation handler returned error: %v", r2.err)
+			}
+			m, _ := r2.res.(map[string]any)
+			content, _ := m["content"].(map[string]any)
+			if m["action"] != "accept" || content["env"] != "dev" {
+				t.Fatalf("expected second elicitation accepted with env=dev, got %+v", r2.res)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for second elicitation handler to complete")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(requestedIDs) != 2 || requestedIDs[0] != expectedID || requestedIDs[1] != expectedID {
+			t.Fatalf("expected both elicitation requests to use deterministic ID %q, got %+v", expectedID, requestedIDs)
+		}
+		if len(resolvedIDs) != 0 {
+			t.Fatalf("expected zero OnInteractionResolved events when superseded then answered, got %+v", resolvedIDs)
+		}
+	})
 }
