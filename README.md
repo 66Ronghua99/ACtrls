@@ -45,7 +45,59 @@ Stop wiring fragile pipelines or hand-editing boilerplate YAML. In Hydra, **ever
 
 ## Quick Start
 
-### Step 1 — Deploy the Hub on Your Server (One-Line Install)
+Hydra supports both **100% local single-machine use** (no VPS, domain, or HTTPS proxy required—browsers treat `http://127.0.0.1` and `http://localhost` as a Secure Context for Ed25519 Vault signing) and **remote self-hosted deployment** across multiple machines.
+
+---
+
+### Option A — Local-Only Setup (Single Mac or Linux Machine)
+
+Want to try Hydra or run autonomous Bot teams strictly on your own laptop/workstation without a server? Paste this prompt into your local coding agent (`codex`, `agy`, `omp`, or `kimi-code`) to set up both the local Hub (`http://127.0.0.1:8080`) and `agent-server` + `hydra` in one go:
+
+```text
+Please set up Hydra for local-only use on this machine (repo: https://github.com/66Ronghua99/Hydra.git), running both Hub and agent-server locally on http://127.0.0.1:8080 (no VPS, domain, or Caddy needed).
+1. Ask me for: (a) the allowed project root directories (allowed_roots), (b) whether to download prebuilt release binaries (hydra-hub-<os>-<arch>.tar.gz + hydra-agent-<os>-<arch>.tar.gz) or build from source, and (c) whether to configure boot-time auto-start for agent-server.
+2. Detect my OS/arch (macOS/Linux; note WSL2 is required on Windows) and installed coding CLIs (codex, agy, omp, kimi).
+3. Clone the repo (if not already present) and install `hub`, `agent-server`, and `hydra` (with SHA-256 verification from GitHub Releases, or by building from source if requested), ensuring `hydra` is in PATH (e.g. ~/.local/bin/hydra).
+4. Guide me to run `./scripts/init-hub.sh` interactively so I can set my Owner login password and Vault passphrase myself (never ask me to paste passwords into chat), and remind me to save the TOTP Secret, Owner Public Key Fingerprint, and 8 Recovery Codes.
+5. Start the local Hub with `./scripts/start-hub-dev.sh` (listens on 127.0.0.1:8080 with --secure-cookies=false) and verify `http://127.0.0.1:8080/healthz` responds.
+6. Ask me to open http://127.0.0.1:8080 in my browser, sign in, generate a one-time Pairing Token in Settings -> Machines, and provide the Pairing Token and Owner Public Key Fingerprint.
+7. Run `agent-server enroll --hub http://127.0.0.1:8080 --token <TOKEN> --owner-pubkey <FINGERPRINT> --name local --allowed-roots <ROOTS>`, then run `agent-server skills sync`.
+8. Start `agent-server` (via `./scripts/install-agent-service.sh` if I want auto-start, or `agent-server serve` otherwise) and verify this machine appears online in the local Hub.
+9. Never print, log, or commit ~/.hydra/machine.key or any sensitive credentials.
+```
+
+<details>
+<summary><strong>Manual Local-Only Setup Steps</strong></summary>
+
+1. Download `hydra-hub-<os>-<arch>.tar.gz` and `hydra-agent-<os>-<arch>.tar.gz` from GitHub Releases into `bin/` (or build from source—see *Building from Source* below).
+2. Initialize and start the local Hub (listens on `127.0.0.1:8080`, no Caddy needed):
+   ```bash
+   ./scripts/init-hub.sh
+   ./scripts/start-hub-dev.sh
+   ```
+3. Open `http://127.0.0.1:8080` (or `http://localhost:8080`), sign in with your password + TOTP, and generate a one-time **Pairing Token** in **Settings -> Machines**.
+4. Enroll and start `agent-server` on the same machine:
+   ```bash
+   ./bin/agent-server enroll \
+     --hub http://127.0.0.1:8080 \
+     --token <PAIRING_TOKEN> \
+     --owner-pubkey <OWNER_PUBKEY_FINGERPRINT> \
+     --name local \
+     --allowed-roots /path/to/your/projects
+
+   ./bin/agent-server skills sync
+   ./bin/agent-server serve
+   # Or install as a persistent background service:
+   # ./scripts/install-agent-service.sh
+   ```
+
+</details>
+
+---
+
+### Option B — Remote Deployment (VPS + Multiple Machines)
+
+#### Step 1 — Deploy the Hub on Your Server (One-Line Install)
 
 Run this on any Linux VPS (Ubuntu/Debian/RHEL/Fedora/Arch) with a domain pointed at it. The installer downloads the prebuilt Hub release tarball (`hydra-hub-<os>-<arch>.tar.gz`, with the Web UI embedded and SHA-256 checked—no Go or Node.js required on the server), initializes your Owner credentials & TOTP, automatically installs and configures **Caddy** for HTTPS/WSS, and registers a persistent **`systemd`** service ready for 1-click OTA updates:
 
@@ -63,7 +115,7 @@ Save the **TOTP Secret**, **Owner Public Key Fingerprint**, and **8 Recovery Cod
 
 ---
 
-### Step 2 — Connect Any Dev Machine (Copy-Paste to Your Coding Agent)
+#### Step 2 — Connect Any Dev Machine (Copy-Paste to Your Coding Agent)
 
 Already using `codex`, `agy`, `omp`, or `kimi-code` on your Mac or Linux machine? Just paste this prompt into your agent—it will install `agent-server` + `hydra`, enroll your machine, sync the bundled Bot skills, and configure boot-time auto-start (`launchd` / `systemd --user`):
 
