@@ -3360,6 +3360,18 @@ func TestDedicatedBotBrokerIsolationAndDualReattach(t *testing.T) {
 		t.Fatalf("SendPrompt(bot wait): %v", rpcErr)
 	}
 
+	// Wait until both in-flight wait: turns emit part1- (ensuring one-way UpsertSession(ActiveTurn=true)
+	// and SendStdin(session/prompt) frames have been processed by both brokers) and both newly opened
+	// Codex sessions are persisted in their respective broker snapshots before detaching mgr1.
+	waitCondition(t, 5*time.Second, func() bool {
+		humanLive, _ := mgr1.GetSessionLiveState(ctx, "agy", humanSID, env.projDir, false)
+		botLive, _ := mgr1.GetSessionLiveState(ctx, "agy", botSID, env.projDir, false)
+		return humanLive != nil && strings.Contains(humanLive.StreamingMarkdown, "part1-") &&
+			botLive != nil && strings.Contains(botLive.StreamingMarkdown, "part1-") &&
+			brokerHasSession(ctx, env.sockPath, broker.ProcID("codex", ""), humanCodexTID) &&
+			brokerHasSession(ctx, botSock, broker.ProcID("codex", ""), botCodexTID)
+	}, "human and bot wait: turns to emit part1- and Codex sessions persisted in brokers before detach")
+
 	// 5. Simulate agent-server restart: detach mgr1 without killing either broker's children.
 	mgr1.Detach()
 	if !processAlive(humanStatus.Procs[0].PID) || !processAlive(botStatus.Procs[0].PID) {
@@ -3408,6 +3420,22 @@ func TestDedicatedBotBrokerIsolationAndDualReattach(t *testing.T) {
 		defer turnDoneMu.Unlock()
 		return turnDone2["agy:"+humanSID] && turnDone2["agy:"+botSID]
 	}, "both human and bot reattached turns to finish")
+}
+
+func brokerHasSession(ctx context.Context, sockPath, procID, sessionID string) bool {
+	status, err := broker.QueryStatus(ctx, sockPath)
+	if err != nil {
+		return false
+	}
+	for _, p := range status.Procs {
+		if p.ProcID != procID {
+			continue
+		}
+		if _, ok := p.Sessions[sessionID]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 type hookBotAttachDriver struct {
@@ -3479,6 +3507,11 @@ func TestBotBrokerDisconnectBeforeRegisterPreservesLiveHumanSession(t *testing.T
 			if rpcErr != nil {
 				t.Fatalf("OpenNewEmptySession(bot %s): %v", agentType, rpcErr)
 			}
+			procID := broker.ProcID(agentType, "")
+			waitCondition(t, 5*time.Second, func() bool {
+				return brokerHasSession(ctx, env.sockPath, procID, humanSID) &&
+					brokerHasSession(ctx, botSock, procID, botSID)
+			}, "human and bot sessions persisted in brokers before detach")
 			mgr1.Detach()
 
 			var acpDrv *ACPDriver
@@ -3505,7 +3538,6 @@ func TestBotBrokerDisconnectBeforeRegisterPreservesLiveHumanSession(t *testing.T
 
 			var mgr2 *Manager
 			var humanConnBefore *jsonrpcConn
-			procID := broker.ProcID(agentType, "")
 			hook := &hookBotAttachDriver{
 				Driver:                 baseDrv,
 				BrokerAttachableDriver: badDrv,
