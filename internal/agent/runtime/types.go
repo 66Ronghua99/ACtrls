@@ -1,13 +1,19 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/google/uuid"
 )
 
 // ResolvedImage holds a locally validated image attachment ready for driver transmission.
@@ -119,16 +125,67 @@ type PermissionDecision struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
+// TurnOutcome aliases the wire-level structured turn outcome emitted by drivers.
+type TurnOutcome = protocol.TurnOutcome
+
+// LiveSegment aliases the wire-level segmented assistant streaming block.
+type LiveSegment = protocol.LiveSegment
+
+// ActiveTurnSnapshot captures a point-in-time view of an active turn's live projection.
+type ActiveTurnSnapshot struct {
+	TurnID         string
+	TurnBaseSeq    int64
+	Segments       []protocol.LiveSegment
+	Truncated      bool
+	Degraded       bool
+	DegradedReason string
+}
+
+// DeterministicInteractionID derives a stable interaction ID ("int-<16-hex>") from
+// (agentType, sessionID, canonicalized rawRPCID) so broker hot-reload replays yield
+// identical interaction IDs. Falls back to a random UUID-derived ID only when rawRPCID is empty.
+func DeterministicInteractionID(agentType, sessionID string, rawRPCID json.RawMessage) string {
+	trimmed := bytes.TrimSpace(rawRPCID)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "int-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	}
+	canon, err := protocol.CanonicalPayloadBytes(trimmed)
+	if err != nil {
+		canon = trimmed
+	}
+	payload := clidesc.NormalizeAgentType(agentType) + "\x00" + strings.TrimSpace(sessionID) + "\x00" + string(canon)
+	sum := sha256.Sum256([]byte(payload))
+	return "int-" + hex.EncodeToString(sum[:8])
+}
+
+// TurnOutcomeFromError constructs a structured TurnOutcome from a turn ID and optional error.
+func TurnOutcomeFromError(turnID string, err error) protocol.TurnOutcome {
+	if err == nil {
+		return protocol.TurnOutcome{
+			TurnID: turnID,
+			State:  "completed",
+		}
+	}
+	return protocol.TurnOutcome{
+		TurnID: turnID,
+		State:  "error",
+		Error:  err.Error(),
+	}
+}
+
 // DriverCallbacks receives asynchronous real-time events from a Driver.
 // All callbacks must be safe for concurrent invocation by drivers.
 type DriverCallbacks struct {
 	OnConfigChanged        func(key SessionKey, cfg protocol.SessionConfigState)
 	OnCommandsChanged      func(key SessionKey, commands []protocol.SlashCommand)
 	OnActivity             func(key SessionKey, act protocol.LiveActivity)
-	OnContentDelta         func(key SessionKey, turnID, deltaMarkdown string)
+	OnTurnStarted          func(key SessionKey, turnID string)
+	OnContentDelta         func(key SessionKey, turnID, segmentID, deltaMarkdown string)
+	OnSegmentBoundary      func(key SessionKey, turnID, segmentID, reason string)
 	OnInteractionRequested func(key SessionKey, item protocol.PendingInteraction)
 	OnInteractionResolved  func(key SessionKey, interactionID string)
-	OnTurnFinished         func(key SessionKey, turnID string, err error)
+	OnTurnFinished         func(key SessionKey, outcome protocol.TurnOutcome)
+	OnReplayDegraded       func(key SessionKey, droppedFrames uint64, reason string)
 	OnProcessExited        func(agentType string, sessionIDs []string, err error)
 	OnAutoApproved         func(key SessionKey, title, optionID string)
 	OnPermissionDecision   func(key SessionKey, dec PermissionDecision)

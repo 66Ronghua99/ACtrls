@@ -766,7 +766,7 @@ func TestPendingUserMessagesCleanupOnErrorAbortTurnFinishedAndPrune(t *testing.T
 	if msgs, _ := mgr.ReadMessages(ctx, "codex", "clean-1", 0, 50); len(msgs) != 3 {
 		t.Fatalf("expected 3 msgs while /compact running, got %d", len(msgs))
 	}
-	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "clean-1"}, "t-compact", nil)
+	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "clean-1"}, runtime.TurnOutcomeFromError("t-compact", nil))
 	if mgr.hasPendingUserMessages(key) {
 		t.Fatalf("expected OnTurnFinished to clear unreconciled /compact pending entry")
 	}
@@ -787,7 +787,7 @@ func TestPendingUserMessagesCleanupOnErrorAbortTurnFinishedAndPrune(t *testing.T
 	if mgr.hasPendingUserMessages(key) {
 		t.Fatalf("expected AbortSession to clear pending entry")
 	}
-	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "clean-1"}, "t-abort", nil)
+	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "clean-1"}, runtime.TurnOutcomeFromError("t-abort", nil))
 
 	// 4. Pruning disappeared session removes pendingUserMsgs[key].
 	mgr.enqueuePendingUserMessage(key, "before prune", 1, 2, false)
@@ -905,7 +905,7 @@ func TestPendingUserMessagesCreateSessionConcurrentProcessExitAndIdle(t *testing
 	t.Run("turn finishing idle before watcher registers pending entry", func(t *testing.T) {
 		drv.mu.Lock()
 		drv.afterSend = func(sessionID string) {
-			drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: sessionID}, "t-fast", nil)
+			drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: sessionID}, runtime.TurnOutcomeFromError("t-fast", nil))
 		}
 		drv.mu.Unlock()
 

@@ -20,6 +20,7 @@ import {
   ActionSetHubNetworkConfig,
   ActionSetMachineNetworkConfig,
   ActionUpdateTaskGroup,
+  AskKindRuntimeInteraction,
   ErrUpdateInProgress,
   EventFleetUpdateProgress,
   EventSessionQueueUpdated,
@@ -38,25 +39,32 @@ import {
   type InitBotPackRequest,
   type InteractionOption,
   type InteractionOptionScope,
+  type InteractionRequestedEvent,
+  type InteractionResolvedEvent,
   type ListTasksRequest,
+  type LiveSegment,
   type NetworkAccelConfigView,
   type QueuedPromptActionRequest,
   type QueuedPromptActionResponse,
   type QueuedPromptState,
   type QueuedPromptView,
+  type ResolveTaskAskRequest,
   type SelfUpdateRequest,
   type SendPromptResponse,
   type SessionLiveState,
+  type SessionLiveUpdateEvent,
   type SessionQueueUpdatedEvent,
   type SessionSummary,
   type SetHubNetworkConfigPayload,
   type SetMachineNetworkConfigPayload,
   type SystemUpdatesResponse,
   type SystemVersionResponse,
+  type TaskAskItem,
   type TaskAskOpenedEvent,
   type TaskGroupDetailResponse,
   type TaskGroupSummary,
   type TaskPermissionGrant,
+  type TurnOutcome,
 } from "./index.js";
 
 // Cross-check vectors generated directly from Go internal/crypto/ed25519.go
@@ -2234,5 +2242,109 @@ describe("Pending prompt queue contracts", () => {
       unrestricted_root_warning: true,
     };
     expect(JSON.parse(JSON.stringify(dirResp)).unrestricted_root_warning).toBe(true);
+  });
+
+  it("supports optional SessionLiveProjection, TurnOutcome, and runtime_interaction TaskAsk contracts", () => {
+    const seg: LiveSegment = {
+      segment_id: "seg-1",
+      status: "sealed",
+      markdown: "Part 1",
+      truncated: false,
+      updated_at: 1700000100,
+    };
+    const outcome: TurnOutcome = {
+      turn_id: "turn-1",
+      state: "completed",
+      stop_reason: "end_turn",
+      occurred_at: 1700000105,
+    };
+    const liveState: SessionLiveState = {
+      agent_type: "agy",
+      session_id: "s-1",
+      status: "idle",
+      config: {
+        permission_mode: "default",
+        allow_full_access: false,
+        available_models: [],
+        runtime_active: true,
+      },
+      pending_interactions: [],
+      live_revision: 7,
+      turn_id: "turn-1",
+      turn_base_seq: 4,
+      live_segments: [seg],
+      stream_truncated: false,
+      stream_degraded: false,
+      last_outcome: outcome,
+      unpersisted_partial_segments: [seg],
+    };
+    const liveEv: SessionLiveUpdateEvent = {
+      machine_id: "m-1",
+      agent_type: "agy",
+      session_id: "s-1",
+      live_revision: 8,
+      status: "waiting_input",
+      turn_id: "turn-1",
+      turn_base_seq: 4,
+      live_segments: [seg],
+      streaming_markdown: "Part 1",
+      outcome,
+      reset_stream: false,
+    };
+    const reqEv: InteractionRequestedEvent = {
+      interaction_id: "int-0123456789abcdef",
+      machine_id: "m-1",
+      agent_type: "agy",
+      session_id: "s-1",
+      kind: "approval",
+      title: "Run tests",
+      created_at: 1700000101,
+      live_revision: 8,
+      status: "waiting_input",
+    };
+    const resEv: InteractionResolvedEvent = {
+      machine_id: "m-1",
+      agent_type: "agy",
+      session_id: "s-1",
+      interaction_id: "int-0123456789abcdef",
+      live_revision: 9,
+      status: "running",
+    };
+    const ask: TaskAskItem = {
+      id: "ask-1",
+      task_id: "tsk-1",
+      kind: AskKindRuntimeInteraction,
+      prompt: "Approve tool",
+      status: "open",
+      created_at: 1700000101,
+      interaction: reqEv,
+    };
+    const resolveReq: ResolveTaskAskRequest = {
+      ask_id: "ask-1",
+      decision: "approve",
+      option_id: "allow_once",
+      answers: { q1: ["yes"] },
+      custom_texts: { q1: "looks good" },
+    };
+
+    expect(liveState.live_revision).toBe(7);
+    expect(liveEv.status).toBe("waiting_input");
+    expect(resEv.live_revision).toBe(9);
+    expect(ask.kind).toBe("runtime_interaction");
+    expect(ask.interaction?.interaction_id).toBe("int-0123456789abcdef");
+
+    const canon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-ask-1",
+        machine_id: "m-1",
+        action: "resolve_task_ask",
+        issued_at: 1700000102,
+        nonce: "n-1",
+        payload: resolveReq,
+      })
+    );
+    expect(canon).toContain(`"option_id":"allow_once"`);
+    expect(canon).toContain(`"answers":{"q1":["yes"]}`);
+    expect(canon).toContain(`"custom_texts":{"q1":"looks good"}`);
   });
 });

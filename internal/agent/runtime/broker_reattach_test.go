@@ -2681,7 +2681,7 @@ func TestBrokerReplayFromBrokerDetachDoesNotAckUndispatchedFrames(t *testing.T) 
 		var detachTriggered atomic.Bool
 		acpDrv2.mu.Lock()
 		origDelta := acpDrv2.cb.OnContentDelta
-		acpDrv2.cb.OnContentDelta = func(key SessionKey, turnID, delta string) {
+		acpDrv2.cb.OnContentDelta = func(key SessionKey, turnID, segmentID, delta string) {
 			if strings.Contains(delta, "part2") && detachTriggered.CompareAndSwap(false, true) {
 				// Detach driver & conn while mgr2.brokerClient is STILL OPEN!
 				// ReplayFromBroker must stop iterating and must NOT send client.Ack.
@@ -2689,7 +2689,7 @@ func TestBrokerReplayFromBrokerDetachDoesNotAckUndispatchedFrames(t *testing.T) 
 				return
 			}
 			if origDelta != nil {
-				origDelta(key, turnID, delta)
+				origDelta(key, turnID, segmentID, delta)
 			}
 		}
 		acpDrv2.mu.Unlock()
@@ -2792,14 +2792,14 @@ func TestBrokerReplayFromBrokerDetachDoesNotAckUndispatchedFrames(t *testing.T) 
 		var detachTriggered atomic.Bool
 		codexDrv2.mu.Lock()
 		origDelta := codexDrv2.cb.OnContentDelta
-		codexDrv2.cb.OnContentDelta = func(key SessionKey, turnID, delta string) {
+		codexDrv2.cb.OnContentDelta = func(key SessionKey, turnID, segmentID, delta string) {
 			if strings.Contains(delta, "codex-wait-part2") && detachTriggered.CompareAndSwap(false, true) {
 				// Detach driver & conn while mgr2.brokerClient is STILL OPEN!
 				codexDrv2.Detach()
 				return
 			}
 			if origDelta != nil {
-				origDelta(key, turnID, delta)
+				origDelta(key, turnID, segmentID, delta)
 			}
 		}
 		codexDrv2.mu.Unlock()

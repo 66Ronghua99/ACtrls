@@ -176,7 +176,7 @@ func (d *queueTestDriver) finishTurn(sessionID string, err error) {
 	cb := d.cb
 	d.mu.Unlock()
 	if cb.OnTurnFinished != nil {
-		cb.OnTurnFinished(runtime.SessionKey{AgentType: d.agent, SessionID: sessionID}, "turn-x", err)
+		cb.OnTurnFinished(runtime.SessionKey{AgentType: d.agent, SessionID: sessionID}, runtime.TurnOutcomeFromError("turn-x", err))
 	}
 }
 
@@ -579,7 +579,7 @@ func TestPromptQueueInsertWhileWaitingInputSyncIdleNoDoubleDispatch(t *testing.T
 		ctx := context.Background()
 		h.drv.onCancel = func(sessionID string, cb runtime.DriverCallbacks) error {
 			if cb.OnTurnFinished != nil {
-				cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: sessionID}, "turn-c", nil)
+				cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: sessionID}, runtime.TurnOutcomeFromError("turn-c", nil))
 			}
 			return nil
 		}

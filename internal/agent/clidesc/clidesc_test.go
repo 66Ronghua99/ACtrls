@@ -257,3 +257,34 @@ func TestClassifyOptionScope(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamingAndTranscriptTraits(t *testing.T) {
+	tests := []struct {
+		agent               string
+		writesMidTurn       bool
+		hasBackgroundRun    bool
+		hasNativeSegmentID  bool
+		parserVersion       int
+	}{
+		{"agy", true, true, false, 0},
+		{"kimi-code", true, false, false, 0},
+		{"kimi", true, false, false, 0},
+		{"codex", true, false, true, 0},
+		{"omp", false, false, false, 0},
+		{"unknown-cli", false, false, false, 0},
+	}
+	for _, tc := range tests {
+		if got := WritesMidTurnTranscript(tc.agent); got != tc.writesMidTurn {
+			t.Errorf("WritesMidTurnTranscript(%q) = %v, want %v", tc.agent, got, tc.writesMidTurn)
+		}
+		if got := HasBackgroundRunState(tc.agent); got != tc.hasBackgroundRun {
+			t.Errorf("HasBackgroundRunState(%q) = %v, want %v", tc.agent, got, tc.hasBackgroundRun)
+		}
+		if got := HasNativeSegmentID(tc.agent); got != tc.hasNativeSegmentID {
+			t.Errorf("HasNativeSegmentID(%q) = %v, want %v", tc.agent, got, tc.hasNativeSegmentID)
+		}
+		if got := ParserVersion(tc.agent); got != tc.parserVersion {
+			t.Errorf("ParserVersion(%q) = %d, want %d", tc.agent, got, tc.parserVersion)
+		}
+	}
+}

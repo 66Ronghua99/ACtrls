@@ -318,22 +318,47 @@ type LiveActivity struct {
 	UpdatedAt int64  `json:"updated_at"`
 }
 
+type LiveSegment struct {
+	SegmentID string `json:"segment_id"`
+	Status    string `json:"status"` // "streaming" | "sealed"
+	Markdown  string `json:"markdown"`
+	Truncated bool   `json:"truncated,omitempty"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+type TurnOutcome struct {
+	TurnID     string `json:"turn_id,omitempty"`
+	State      string `json:"state"` // "completed" | "cancelled" | "error" | "interrupted" | "truncated"
+	StopReason string `json:"stop_reason,omitempty"`
+	Error      string `json:"error,omitempty"`
+	OccurredAt int64  `json:"occurred_at"`
+}
+
 type SessionLiveState struct {
-	AgentType              string               `json:"agent_type"`
-	SessionID              string               `json:"session_id"`
-	Status                 string               `json:"status"`
-	Config                 SessionConfigState   `json:"config"`
-	Activity               *LiveActivity        `json:"activity,omitempty"`
-	StreamingMarkdown      string               `json:"streaming_markdown,omitempty"`
-	PendingInteractions    []PendingInteraction `json:"pending_interactions"`
-	AvailableCommands      []SlashCommand       `json:"available_commands,omitempty"`
-	PendingRewindBeforeSeq int64                `json:"pending_rewind_before_seq,omitempty"`
-	PendingRewindPrompt    string               `json:"pending_rewind_prompt,omitempty"`
-	QueuedPrompts          []QueuedPromptView   `json:"queued_prompts,omitempty"`
-	QueuePaused            bool                 `json:"queue_paused,omitempty"`
-	QueuePauseReason       string               `json:"queue_pause_reason,omitempty"`
-	LastError              string               `json:"last_error,omitempty"`
-	LastErrorAt            int64                `json:"last_error_at,omitempty"`
+	AgentType                  string               `json:"agent_type"`
+	SessionID                  string               `json:"session_id"`
+	Status                     string               `json:"status"`
+	Config                     SessionConfigState   `json:"config"`
+	Activity                   *LiveActivity        `json:"activity,omitempty"`
+	StreamingMarkdown          string               `json:"streaming_markdown,omitempty"`
+	PendingInteractions        []PendingInteraction `json:"pending_interactions"`
+	AvailableCommands          []SlashCommand       `json:"available_commands,omitempty"`
+	PendingRewindBeforeSeq     int64                `json:"pending_rewind_before_seq,omitempty"`
+	PendingRewindPrompt        string               `json:"pending_rewind_prompt,omitempty"`
+	QueuedPrompts              []QueuedPromptView   `json:"queued_prompts,omitempty"`
+	QueuePaused                bool                 `json:"queue_paused,omitempty"`
+	QueuePauseReason           string               `json:"queue_pause_reason,omitempty"`
+	LastError                  string               `json:"last_error,omitempty"`
+	LastErrorAt                int64                `json:"last_error_at,omitempty"`
+	LiveRevision               uint64               `json:"live_revision,omitempty"`
+	TurnID                     string               `json:"turn_id,omitempty"`
+	TurnBaseSeq                int64                `json:"turn_base_seq,omitempty"`
+	LiveSegments               []LiveSegment        `json:"live_segments,omitempty"`
+	StreamTruncated            bool                 `json:"stream_truncated,omitempty"`
+	StreamDegraded             bool                 `json:"stream_degraded,omitempty"`
+	StreamDegradedReason       string               `json:"stream_degraded_reason,omitempty"`
+	LastOutcome                *TurnOutcome         `json:"last_outcome,omitempty"`
+	UnpersistedPartialSegments []LiveSegment        `json:"unpersisted_partial_segments,omitempty"`
 }
 
 type InteractionRequestedEvent struct {
@@ -342,6 +367,8 @@ type InteractionRequestedEvent struct {
 	ProjectName  string `json:"project_name,omitempty"`
 	SessionTitle string `json:"session_title,omitempty"`
 	Notify       bool   `json:"notify,omitempty"`
+	LiveRevision uint64 `json:"live_revision,omitempty"`
+	Status       string `json:"status,omitempty"`
 }
 
 type InteractionResolvedEvent struct {
@@ -349,16 +376,28 @@ type InteractionResolvedEvent struct {
 	AgentType     string `json:"agent_type"`
 	SessionID     string `json:"session_id"`
 	InteractionID string `json:"interaction_id"`
+	LiveRevision  uint64 `json:"live_revision,omitempty"`
+	Status        string `json:"status,omitempty"`
 }
 
 type SessionLiveUpdateEvent struct {
-	MachineID         string        `json:"machine_id"`
-	AgentType         string        `json:"agent_type"`
-	SessionID         string        `json:"session_id"`
-	Activity          *LiveActivity `json:"activity,omitempty"`
-	StreamingMarkdown string         `json:"streaming_markdown,omitempty"`
-	ResetStream       bool           `json:"reset_stream,omitempty"`
-	AvailableCommands []SlashCommand `json:"available_commands,omitempty"`
+	MachineID                  string         `json:"machine_id"`
+	AgentType                  string         `json:"agent_type"`
+	SessionID                  string         `json:"session_id"`
+	Activity                   *LiveActivity  `json:"activity,omitempty"`
+	StreamingMarkdown          string         `json:"streaming_markdown,omitempty"`
+	ResetStream                bool           `json:"reset_stream,omitempty"`
+	AvailableCommands          []SlashCommand `json:"available_commands,omitempty"`
+	LiveRevision               uint64         `json:"live_revision,omitempty"`
+	Status                     string         `json:"status,omitempty"`
+	TurnID                     string         `json:"turn_id,omitempty"`
+	TurnBaseSeq                int64          `json:"turn_base_seq,omitempty"`
+	LiveSegments               []LiveSegment  `json:"live_segments,omitempty"`
+	StreamTruncated            bool           `json:"stream_truncated,omitempty"`
+	StreamDegraded             bool           `json:"stream_degraded,omitempty"`
+	StreamDegradedReason       string         `json:"stream_degraded_reason,omitempty"`
+	Outcome                    *TurnOutcome   `json:"outcome,omitempty"`
+	UnpersistedPartialSegments []LiveSegment  `json:"unpersisted_partial_segments,omitempty"`
 }
 
 type ContentMessage struct {

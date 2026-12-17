@@ -372,9 +372,11 @@ func runServe(args []string) {
 			}
 			mgr.OnNativeTurnFinished(evCtx, agentType, sessionID, turnErr)
 		},
-		Audit:                   g.RecordAudit,
-		LookupSessionMeta:       mgr.LookupSessionMeta,
-		LookupSessionAppDataDir: mgr.LookupSessionAppDataDir,
+		Audit:                     g.RecordAudit,
+		LookupSessionMeta:         mgr.LookupSessionMeta,
+		LookupSessionAppDataDir:   mgr.LookupSessionAppDataDir,
+		LookupSessionSeqWatermark: mgr.LookupSessionSeqWatermark,
+		ScanSessionNow:            mgr.ScanSessionNow,
 	})
 	rtMgr.SetBrokerConfig(broker.SpawnOptions{
 		ConfigDir:  *dir,
