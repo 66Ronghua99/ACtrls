@@ -99,6 +99,9 @@ func TestEnrollVerifiesPinnedOwnerFingerprintAndPermissions(t *testing.T) {
 	if reloaded.MachineName != "mac-mini" || reloaded.Mode != ModeControl {
 		t.Fatalf("unexpected reloaded config: %+v", reloaded)
 	}
+	if reloaded.HasUnrestrictedRoot() {
+		t.Fatalf("expected Enroll without AllowedRoots not to default to '/', got %v", reloaded.AllowedRoots)
+	}
 	if reloaded.IdleThresholdSec != 120 || reloaded.GraceWindowSec != 25 || len(reloaded.SecretDenyGlobs) == 0 {
 		t.Fatalf("expected defaults applied on reload: %+v", reloaded)
 	}
@@ -386,6 +389,7 @@ func TestLoadMachineKeyFailsOnMissingAndLoadsExisting(t *testing.T) {
 }
 
 func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
+	// 1. Omitted allowed_roots stays empty (fail-closed) rather than defaulting to "/".
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	if err := Save(cfgPath, &Config{
 		HubURL:      "https://hub.example.com",
@@ -398,12 +402,27 @@ func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	wantDefault := DefaultAllowedRoots()
-	if len(loaded.AllowedRoots) != len(wantDefault) || loaded.AllowedRoots[0] != wantDefault[0] {
-		t.Fatalf("expected default AllowedRoots %v, got %v", wantDefault, loaded.AllowedRoots)
+	if len(loaded.AllowedRoots) != 0 {
+		t.Fatalf("expected omitted AllowedRoots to stay empty (fail-closed), got %v", loaded.AllowedRoots)
+	}
+	if loaded.HasUnrestrictedRoot() {
+		t.Fatalf("expected HasUnrestrictedRoot() == false for empty AllowedRoots")
 	}
 
-	// Explicit AllowedRoots must be preserved.
+	// 2. Legacy explicit "/" config still boots with HasUnrestrictedRoot() == true.
+	legacyRootPath := filepath.Join(t.TempDir(), "legacy-root.yaml")
+	if err := os.WriteFile(legacyRootPath, []byte("hub_url: https://hub.example.com\nmachine_id: m_legacy_root\nallowed_roots:\n  - /\n"), 0o600); err != nil {
+		t.Fatalf("write legacy root yaml: %v", err)
+	}
+	legacyLoaded, err := Load(legacyRootPath)
+	if err != nil {
+		t.Fatalf("Load legacy root yaml: %v", err)
+	}
+	if !legacyLoaded.HasUnrestrictedRoot() {
+		t.Fatalf("expected HasUnrestrictedRoot() == true for explicit '/' config, got roots=%v", legacyLoaded.AllowedRoots)
+	}
+
+	// 3. Explicit AllowedRoots must be preserved.
 	customRoot := filepath.Join(t.TempDir(), "custom")
 	cfgCustomPath := filepath.Join(t.TempDir(), "custom.yaml")
 	if err := Save(cfgCustomPath, &Config{
@@ -420,6 +439,9 @@ func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
 	}
 	if len(loadedCustom.AllowedRoots) != 1 || loadedCustom.AllowedRoots[0] != customRoot {
 		t.Fatalf("expected explicit AllowedRoots [%s], got %v", customRoot, loadedCustom.AllowedRoots)
+	}
+	if loadedCustom.HasUnrestrictedRoot() {
+		t.Fatalf("expected HasUnrestrictedRoot() == false for custom root")
 	}
 
 	// Sensitive directory names and paths (including case-insensitivity and symlinks).
@@ -823,5 +845,48 @@ func TestBuildRuntimeProxyEnv(t *testing.T) {
 	wantNoProxy := "127.0.0.1,localhost,::1,hub.example.com,.corp.local,10.0.0.0/8"
 	if kv["NO_PROXY"] != wantNoProxy || kv["no_proxy"] != wantNoProxy {
 		t.Fatalf("NO_PROXY=%q no_proxy=%q, want %q", kv["NO_PROXY"], kv["no_proxy"], wantNoProxy)
+	}
+}
+
+func TestSecretDenyGlobsLoadWarnDropAndSaveEnrollReject(t *testing.T) {
+	// 1. Load with malformed glob warns and drops only the bad glob while merging defaults + valid user globs.
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	rawYAML := "hub_url: https://hub.example.com\nmachine_id: m_globs\nsecret_deny_globs:\n  - '*.custom'\n  - '[unclosed'\n"
+	if err := os.WriteFile(cfgPath, []byte(rawYAML), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load must not brick startup on malformed secret_deny_globs, got %v", err)
+	}
+	globSet := make(map[string]bool, len(loaded.SecretDenyGlobs))
+	for _, g := range loaded.SecretDenyGlobs {
+		globSet[g] = true
+	}
+	if !globSet["*.custom"] || !globSet[".env*"] || !globSet[".git/config"] {
+		t.Fatalf("expected additive merge of defaults + valid user globs, got %v", loaded.SecretDenyGlobs)
+	}
+	if globSet["[unclosed"] {
+		t.Fatalf("expected malformed glob '[unclosed' to be dropped on Load")
+	}
+
+	// 2. Save strictly rejects malformed secret_deny_globs.
+	if err := Save(filepath.Join(t.TempDir(), "bad.yaml"), &Config{
+		HubURL:          "https://hub.example.com",
+		MachineID:       "m_bad_glob",
+		SecretDenyGlobs: []string{"*.custom", "[unclosed"},
+	}); err == nil {
+		t.Fatalf("expected Save to reject malformed secret_deny_globs")
+	}
+
+	// 3. Enroll strictly rejects malformed secret_deny_globs before contacting hub.
+	if _, err := Enroll(context.Background(), EnrollOptions{
+		HubURL:                   "https://hub.example.com",
+		Token:                    "tok",
+		ExpectedOwnerFingerprint: "ed25519:00000000000000000000000000000000",
+		SecretDenyGlobs:          []string{"[unclosed"},
+		ConfigDir:                t.TempDir(),
+	}); err == nil {
+		t.Fatalf("expected Enroll to reject malformed secret_deny_globs")
 	}
 }

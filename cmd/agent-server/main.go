@@ -190,7 +190,10 @@ func runEnroll(args []string) {
 	if err != nil {
 		log.Fatalf("enroll failed: %v", err)
 	}
-	fmt.Printf("Enrolled successfully as machine_id=%s (%s)\nConfig saved to %s\n", cfg.MachineID, cfg.MachineName, filepath.Join(*dir, "config.yaml"))
+	fmt.Printf("Enrolled successfully as machine_id=%s (%s)\nAllowed roots: %v\nConfig saved to %s\n", cfg.MachineID, cfg.MachineName, cfg.AllowedRoots, filepath.Join(*dir, "config.yaml"))
+	if cfg.HasUnrestrictedRoot() {
+		fmt.Fprintf(os.Stderr, "WARNING: allowed_roots includes unrestricted filesystem root (%v); restrict allowed_roots to explicit workspace directories\n", cfg.AllowedRoots)
+	}
 }
 
 func runMode(args []string) {
@@ -233,6 +236,11 @@ func runServe(args []string) {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
+	}
+	if cfg.HasUnrestrictedRoot() {
+		log.Printf("WARNING: machine %s (%s) is running with an unrestricted filesystem root in allowed_roots (%v); update %s to explicit workspace roots", cfg.MachineID, cfg.MachineName, cfg.AllowedRoots, cfgPath)
+	} else if len(cfg.AllowedRoots) == 0 {
+		log.Printf("WARNING: machine %s (%s) has empty allowed_roots in %s; workspace and file access will fail closed until allowed_roots is configured", cfg.MachineID, cfg.MachineName, cfgPath)
 	}
 	var cliNetOverride *updater.NetworkConfig
 	if strings.TrimSpace(*updateMode) != "" ||

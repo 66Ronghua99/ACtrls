@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -30,7 +31,7 @@ type Guard struct {
 	onModeChange func(mode string) error
 	enabledCLIs  map[string]bool
 	cliPolicies  map[string]config.CLIPolicy
-	allowedRoots []string
+	fsPolicy     *fspolicy.Policy
 	nonces       map[string]int64
 	maxNonces    int
 	auditPath    string
@@ -71,66 +72,31 @@ func New(cfg *config.Config, auditPath string) (*Guard, error) {
 		}
 	}
 
-	roots := make([]string, 0, len(cfg.AllowedRoots))
-	seenRoots := make(map[string]struct{}, len(cfg.AllowedRoots))
-	for _, r := range cfg.AllowedRoots {
-		resolved, err := resolveRootPath(r)
-		if err != nil {
-			continue
-		}
-		if _, dup := seenRoots[resolved]; dup {
-			continue
-		}
-		seenRoots[resolved] = struct{}{}
-		roots = append(roots, resolved)
+	homeDir, _ := os.UserHomeDir()
+	var worktreeDir string
+	if strings.TrimSpace(auditPath) != "" {
+		worktreeDir = filepath.Join(filepath.Dir(auditPath), "worktrees")
+	} else {
+		worktreeDir = filepath.Join(config.DefaultConfigDir(), "worktrees")
 	}
+	policy := fspolicy.New(fspolicy.Options{
+		AllowedRoots:    cfg.AllowedRoots,
+		SecretDenyGlobs: cfg.SecretDenyGlobs,
+		HomeDir:         homeDir,
+		WorktreeDir:     worktreeDir,
+	})
 
 	return &Guard{
-		machineID:    machineID,
-		ownerPub:     pub,
-		mode:         mode,
-		enabledCLIs:  clis,
-		cliPolicies:  policies,
-		allowedRoots: roots,
-		nonces:       make(map[string]int64),
-		maxNonces:    MaxNonceEntries,
-		auditPath:    auditPath,
+		machineID:   machineID,
+		ownerPub:    pub,
+		mode:        mode,
+		enabledCLIs: clis,
+		cliPolicies: policies,
+		fsPolicy:    policy,
+		nonces:      make(map[string]int64),
+		maxNonces:   MaxNonceEntries,
+		auditPath:   auditPath,
 	}, nil
-}
-
-func resolveRootPath(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", fmt.Errorf("empty root path")
-	}
-	abs, err := filepath.Abs(trimmed)
-	if err != nil {
-		return "", err
-	}
-	abs = filepath.Clean(abs)
-	if eval, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(eval), nil
-	}
-	// Resolve deepest existing ancestor so symlinked prefixes (e.g. /var -> /private/var)
-	// still normalize cleanly if the root directory is created later.
-	cur := abs
-	var tail []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs, nil
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		if eval, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, eval)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Clean(filepath.Join(parts...)), nil
-		}
-	}
 }
 
 func (g *Guard) Mode() string {
@@ -165,11 +131,20 @@ func (g *Guard) SetMode(mode string) error {
 	return nil
 }
 
+// FSPolicy returns the unified filesystem policy constructed for this Guard.
+func (g *Guard) FSPolicy() *fspolicy.Policy {
+	if g == nil {
+		return nil
+	}
+	return g.fsPolicy
+}
+
 // AllowedRoots returns a defensive copy of the resolved workspace allowlist roots.
 func (g *Guard) AllowedRoots() []string {
-	out := make([]string, len(g.allowedRoots))
-	copy(out, g.allowedRoots)
-	return out
+	if g == nil || g.fsPolicy == nil {
+		return nil
+	}
+	return g.fsPolicy.AllowedRoots()
 }
 
 // AllowFullAccess reports whether the configured CLI policy explicitly permits
@@ -308,39 +283,10 @@ func (g *Guard) ValidateCLIAndPath(agentType, projectPath string) *protocol.RPCE
 }
 
 func (g *Guard) IsPathAllowed(target string) bool {
-	trimmed := strings.TrimSpace(target)
-	if len(g.allowedRoots) == 0 || trimmed == "" || !filepath.IsAbs(trimmed) {
+	if g == nil || g.fsPolicy == nil {
 		return false
 	}
-	abs := filepath.Clean(trimmed)
-	if config.IsSensitivePath(abs) {
-		return false
-	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return false
-	}
-	resolved = filepath.Clean(resolved)
-	if config.IsSensitivePath(resolved) {
-		return false
-	}
-	for _, root := range g.allowedRoots {
-		if isWithinRoot(resolved, root) {
-			return true
-		}
-	}
-	return false
-}
-
-func isWithinRoot(resolved, root string) bool {
-	if resolved == root {
-		return true
-	}
-	sep := string(filepath.Separator)
-	if root == sep {
-		return strings.HasPrefix(resolved, sep)
-	}
-	return strings.HasPrefix(resolved, root+sep)
+	return g.fsPolicy.IsPathAllowed(target)
 }
 
 func (g *Guard) RecordAudit(action, status, detail string) {
