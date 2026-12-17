@@ -414,6 +414,8 @@ export interface DirListResponse {
 export interface FileContentResponse {
   path: string;
   content: string;
+  encoding?: "utf-8" | "base64";
+  mime_type?: string;
   truncated: boolean;
   size: number;
 }
