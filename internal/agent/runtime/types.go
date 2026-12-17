@@ -98,9 +98,9 @@ type InteractionResponse struct {
 
 // OpenSessionRequest opens (creates or resumes) an interactive native session.
 type OpenSessionRequest struct {
-	AgentType   string
-	SessionID   string // empty when CreateNew is true
-	ProjectPath string
+	AgentType    string
+	SessionID    string // empty when CreateNew is true
+	ProjectPath  string
 	AppDataDir   string // optional isolated CLI app-data dir (e.g. Orca agy-sessions/<hash>)
 	CreateNew    bool
 	UseBotBroker bool
@@ -131,14 +131,18 @@ type TurnOutcome = protocol.TurnOutcome
 // LiveSegment aliases the wire-level segmented assistant streaming block.
 type LiveSegment = protocol.LiveSegment
 
-// ActiveTurnSnapshot captures a point-in-time view of an active turn's live projection.
+// ActiveTurnSnapshot captures a point-in-time view of an active turn's live projection
+// and broker replay cursor for hot-reload durability.
 type ActiveTurnSnapshot struct {
-	TurnID         string
-	TurnBaseSeq    int64
-	Segments       []protocol.LiveSegment
-	Truncated      bool
-	Degraded       bool
-	DegradedReason string
+	LiveRevision          uint64                 `json:"live_revision"`
+	TurnID                string                 `json:"turn_id,omitempty"`
+	TurnBaseSeq           int64                  `json:"turn_base_seq,omitempty"`
+	Segments              []protocol.LiveSegment `json:"segments,omitempty"`
+	Truncated             bool                   `json:"truncated,omitempty"`
+	Degraded              bool                   `json:"degraded,omitempty"`
+	DegradedReason        string                 `json:"degraded_reason,omitempty"`
+	LastAckedBrokerSeq    uint64                 `json:"last_acked_broker_seq,omitempty"`
+	SnapshotDroppedFrames uint64                 `json:"snapshot_dropped_frames,omitempty"`
 }
 
 // DeterministicInteractionID derives a stable interaction ID ("int-<16-hex>") from
@@ -230,6 +234,15 @@ type ReattachedSession struct {
 	Commands     []protocol.SlashCommand
 	Running      bool
 	TurnID       string
+	ActiveTurn   *ActiveTurnSnapshot
+}
+
+// ActiveTurnSnapshotSyncer is optionally implemented by broker-backed drivers to persist
+// an in-flight turn's live projection into broker session metadata for hot-reload recovery.
+type ActiveTurnSnapshotSyncer interface {
+	SyncActiveTurnSnapshot(sessionID string, snap *ActiveTurnSnapshot)
+	CurrentBrokerSeq(sessionID string) uint64
+	CurrentDispatchBrokerSeq(sessionID string) uint64
 }
 
 // BrokerAttachableDriver is optionally implemented by Drivers that host CLI child processes

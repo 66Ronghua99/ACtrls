@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -285,8 +286,11 @@ func TestSessionLiveProjectionDegradedAndUnpersistedPartialSegments(t *testing.T
 	}
 	drv.cb.OnContentDelta(key, "t1", "", "Partial answer before crash")
 
-	// Degraded replay releases mid-turn suppression immediately.
+	// Degraded replay releases mid-turn suppression immediately and triggers a targeted rescan.
 	drv.cb.OnReplayDegraded(key, 3, "ring buffer overflow")
+	if scanCalls.Load() != 1 {
+		t.Fatalf("expected ScanSessionNow called once on replay degradation, got %d", scanCalls.Load())
+	}
 	active, _, suppress := mgr.ActiveTurnOwnership("kimi-code", "s-deg")
 	if !active || suppress {
 		t.Fatalf("expected degraded turn to stop suppressing mid-turn echoes, got active=%v suppress=%v", active, suppress)
@@ -302,8 +306,8 @@ func TestSessionLiveProjectionDegradedAndUnpersistedPartialSegments(t *testing.T
 		State:  "error",
 		Error:  "upstream timeout",
 	})
-	if scanCalls.Load() != 1 {
-		t.Fatalf("expected ScanSessionNow called once on turn finish, got %d", scanCalls.Load())
+	if scanCalls.Load() != 2 {
+		t.Fatalf("expected ScanSessionNow called twice (degrade + turn finish), got %d", scanCalls.Load())
 	}
 	liveErr, _ := mgr.GetSessionLiveState(ctx, "kimi-code", "s-deg", "/proj", false)
 	if liveErr.Status != "error" || len(liveErr.UnpersistedPartialSegments) != 1 ||
@@ -833,5 +837,273 @@ func TestHandleTurnFinishedIgnoresLateCallbackInTerminalErrorState(t *testing.T)
 	}
 	if len(liveAfter.UnpersistedPartialSegments) != 1 || liveAfter.UnpersistedPartialSegments[0].Markdown != "Partial before boom" {
 		t.Fatalf("expected unpersisted partial segment preserved after late OnTurnFinished, got %+v", liveAfter.UnpersistedPartialSegments)
+	}
+}
+
+func TestDetectReplayDegradationEmptyBufferAfterAckEviction(t *testing.T) {
+	cursor := procReplayCursor{
+		afterSeq:         10,
+		baselineDropped:  0,
+		activeSessionIDs: []string{"s1"},
+	}
+
+	// Clean Detach: BufferEndSeq == cursor.afterSeq, no frames lost -> zero false positives.
+	if gap, reason := detectReplayDegradation(cursor, &broker.ReplayResult{
+		Frames:         nil,
+		BufferStartSeq: 0,
+		BufferEndSeq:   10,
+		DroppedFrames:  0,
+	}); gap != 0 || reason != "" {
+		t.Fatalf("clean detach should not report degradation, got gap=%d reason=%q", gap, reason)
+	}
+
+	// Crash after Ack(11) evicted all frames from empty ring+critical while snapshot stayed at 10.
+	gap, reason := detectReplayDegradation(cursor, &broker.ReplayResult{
+		Frames:         nil,
+		BufferStartSeq: 0,
+		BufferEndSeq:   11,
+		DroppedFrames:  0,
+	})
+	if gap != 1 || !strings.Contains(reason, "1 missing frames") {
+		t.Fatalf("expected gap=1 on empty-buffer Ack eviction past cursor.afterSeq, got gap=%d reason=%q", gap, reason)
+	}
+
+	// Multiple frames (11..14) evicted past snapshot cursor 10.
+	gap, reason = detectReplayDegradation(cursor, &broker.ReplayResult{
+		Frames:         nil,
+		BufferStartSeq: 0,
+		BufferEndSeq:   14,
+		DroppedFrames:  0,
+	})
+	if gap != 4 || !strings.Contains(reason, "4 missing frames") {
+		t.Fatalf("expected gap=4 on empty-buffer Ack eviction, got gap=%d reason=%q", gap, reason)
+	}
+}
+
+func TestSyncActiveTurnSnapshotNoLastSeqFallbackAndExactProjectionCursor(t *testing.T) {
+	env := startBrokerTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	bc, _, err := broker.Dial(ctx, env.sockPath, broker.ClientHandlers{})
+	if err != nil {
+		t.Fatalf("broker.Dial: %v", err)
+	}
+	defer bc.Close()
+
+	t.Run("acp_no_lastseq_fallback_when_zero", func(t *testing.T) {
+		drv := NewACPDriver(ACPDriverOptions{AgentType: "agy"})
+		conn := newBrokerJSONRPCConn(context.Background(), bc, "proc-1", "", 0, rpcHandlers{})
+		conn.noteSeq(5) // simulates frame 5 in-flight, ackedSeq still 0
+
+		drv.mu.Lock()
+		drv.sessions["s1"] = &acpSessionMeta{
+			sessionID:  "s1",
+			conn:       conn,
+			activeTurn: true,
+			turnID:     "t1",
+		}
+		drv.mu.Unlock()
+
+		drv.SyncActiveTurnSnapshot("s1", &ActiveTurnSnapshot{
+			LiveRevision:       1,
+			TurnID:             "t1",
+			LastAckedBrokerSeq: 0,
+		})
+
+		drv.mu.Lock()
+		got := drv.sessions["s1"].activeTurnSnapshot
+		drv.mu.Unlock()
+		if got == nil {
+			t.Fatalf("expected activeTurnSnapshot to be stored")
+		}
+		if got.LastAckedBrokerSeq != 0 {
+			t.Fatalf("expected LastAckedBrokerSeq=0 (no LastSeq fallback), got %d", got.LastAckedBrokerSeq)
+		}
+
+		// Equal LiveRevision with lower LastAckedBrokerSeq must not regress cursor.
+		drv.SyncActiveTurnSnapshot("s1", &ActiveTurnSnapshot{
+			LiveRevision:       1,
+			TurnID:             "t1",
+			LastAckedBrokerSeq: 5,
+		})
+		drv.SyncActiveTurnSnapshot("s1", &ActiveTurnSnapshot{
+			LiveRevision:       1,
+			TurnID:             "t1",
+			LastAckedBrokerSeq: 3,
+		})
+		drv.mu.Lock()
+		got = drv.sessions["s1"].activeTurnSnapshot
+		drv.mu.Unlock()
+		if got.LastAckedBrokerSeq != 5 {
+			t.Fatalf("expected LastAckedBrokerSeq to stay 5 on equal-rev stale write, got %d", got.LastAckedBrokerSeq)
+		}
+	})
+
+	t.Run("codex_no_lastseq_fallback_when_zero", func(t *testing.T) {
+		drv := NewCodexDriver(CodexDriverOptions{})
+		conn := newBrokerJSONRPCConn(context.Background(), bc, "proc-c1", "", 0, rpcHandlers{})
+		conn.noteSeq(9)
+
+		drv.mu.Lock()
+		drv.conn = conn
+		drv.threads["th-1"] = &codexThreadMeta{
+			threadID:     "th-1",
+			turnActive:   true,
+			activeTurnID: "turn-1",
+		}
+		drv.mu.Unlock()
+
+		drv.SyncActiveTurnSnapshot("th-1", &ActiveTurnSnapshot{
+			LiveRevision:       2,
+			TurnID:             "turn-1",
+			LastAckedBrokerSeq: 0,
+		})
+
+		drv.mu.Lock()
+		got := drv.threads["th-1"].activeTurnSnapshot
+		drv.mu.Unlock()
+		if got == nil {
+			t.Fatalf("expected activeTurnSnapshot to be stored")
+		}
+		if got.LastAckedBrokerSeq != 0 {
+			t.Fatalf("expected LastAckedBrokerSeq=0 (no LastSeq fallback), got %d", got.LastAckedBrokerSeq)
+		}
+	})
+
+	t.Run("manager_binds_exact_dispatch_seq_and_off_read_loop_preserves_it", func(t *testing.T) {
+		drv := NewCodexDriver(CodexDriverOptions{})
+		mgr := NewManager(&config.Config{MachineID: "m-cursor"}, nil, []Driver{drv}, ManagerCallbacks{})
+		defer mgr.Shutdown(context.Background())
+
+		conn := newBrokerJSONRPCConn(context.Background(), bc, "proc-c2", "", 0, rpcHandlers{
+			OnNotification: drv.handleNotification,
+		})
+		drv.mu.Lock()
+		drv.conn = conn
+		drv.threads["th-2"] = &codexThreadMeta{
+			threadID:     "th-2",
+			turnActive:   true,
+			activeTurnID: "turn-2",
+		}
+		drv.mu.Unlock()
+
+		key := SessionKey{AgentType: "codex", SessionID: "th-2"}
+		mgr.mu.Lock()
+		mgr.sessions[key] = &managedSession{
+			key:     key,
+			status:  "running",
+			pending: make(map[string]protocol.PendingInteraction),
+		}
+		mgr.mu.Unlock()
+
+		// Simulate frame 12 already seen on conn.lastSeq (in-flight), before any delta is projected.
+		conn.noteSeq(12)
+
+		// Off-read-loop handleTurnStarted must record LastAckedBrokerSeq=0, NOT 12.
+		mgr.handleTurnStarted(key, "turn-2")
+		drv.mu.Lock()
+		snap := drv.threads["th-2"].activeTurnSnapshot
+		drv.mu.Unlock()
+		if snap == nil || snap.LastAckedBrokerSeq != 0 {
+			t.Fatalf("handleTurnStarted should record LastAckedBrokerSeq=0, got %+v", snap)
+		}
+
+		// Now dispatch frame 13 synchronously via InjectIncomingLineWithSeq -> handleContentDelta.
+		deltaLine := []byte(`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th-2","turnId":"turn-2","itemId":"item-1","delta":"hello"}}`)
+		if !conn.InjectIncomingLineWithSeq(13, deltaLine) {
+			t.Fatalf("InjectIncomingLineWithSeq(13) returned false")
+		}
+
+		// Simulate frame 14 advancing conn.lastSeq without being projected into th-2.
+		conn.noteSeq(14)
+
+		// Off-read-loop handleInteractionRequested + markInteractionResolved must stamp exact projected seq=13 (NOT 14!).
+		mgr.handleInteractionRequested(key, protocol.PendingInteraction{
+			InteractionID: "int-1",
+			Kind:          "approval",
+			Title:         "Approve",
+		})
+		drv.mu.Lock()
+		snapAfterReq := drv.threads["th-2"].activeTurnSnapshot
+		drv.mu.Unlock()
+		if snapAfterReq == nil || snapAfterReq.LastAckedBrokerSeq != 13 {
+			t.Fatalf("handleInteractionRequested should stamp exact projected seq=13, got %+v", snapAfterReq)
+		}
+
+		mgr.markInteractionResolved(context.Background(), key, "int-1")
+		drv.mu.Lock()
+		snapAfterRes := drv.threads["th-2"].activeTurnSnapshot
+		drv.mu.Unlock()
+		if snapAfterRes == nil || snapAfterRes.LastAckedBrokerSeq != 13 {
+			t.Fatalf("markInteractionResolved should stamp exact projected seq=13, got %+v", snapAfterRes)
+		}
+	})
+}
+
+func TestCodexWaitReattachedTurnStartResponseGuardsByRPCID(t *testing.T) {
+	drv := NewCodexDriver(CodexDriverOptions{})
+	var startedTurns []string
+	var startedMu sync.Mutex
+	drv.SetCallbacks(DriverCallbacks{
+		OnTurnStarted: func(_ SessionKey, turnID string) {
+			startedMu.Lock()
+			startedTurns = append(startedTurns, turnID)
+			startedMu.Unlock()
+		},
+	})
+
+	conn := newBrokerJSONRPCConn(context.Background(), nil, "proc-race", "", 100, rpcHandlers{})
+	turn2Ctx, turn2Cancel := context.WithCancel(context.Background())
+	defer turn2Cancel()
+
+	// Thread has moved on to Turn 2 (turnStartRPCID=202, activeTurnID="").
+	drv.mu.Lock()
+	drv.conn = conn
+	drv.threads["th-race"] = &codexThreadMeta{
+		threadID:        "th-race",
+		turnActive:      true,
+		activeTurnID:    "",
+		turnStartRPCID:  202,
+		turnStartCancel: turn2Cancel,
+	}
+	drv.mu.Unlock()
+
+	// Start a stale Turn 1 reattached waiter with rpcID=101 and deliver Turn 1's response.
+	ch := make(chan rpcEnvelope, 1)
+	ch <- rpcEnvelope{
+		ID:     json.RawMessage(`101`),
+		Result: json.RawMessage(`{"turn":{"id":"turn-1-stale"}}`),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		drv.waitReattachedTurnStartResponse(context.Background(), conn, "th-race", 101, ch, func() {})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for waitReattachedTurnStartResponse to exit")
+	}
+
+	drv.mu.Lock()
+	cur := drv.threads["th-race"]
+	gotRPCID := cur.turnStartRPCID
+	gotActiveTurnID := cur.activeTurnID
+	gotTurnActive := cur.turnActive
+	gotCancelNil := cur.turnStartCancel == nil
+	drv.mu.Unlock()
+
+	if gotRPCID != 202 || gotActiveTurnID != "" || !gotTurnActive || gotCancelNil {
+		t.Fatalf("stale Turn 1 response clobbered Turn 2 state: rpcID=%d activeTurnID=%q turnActive=%v cancelNil=%v",
+			gotRPCID, gotActiveTurnID, gotTurnActive, gotCancelNil)
+	}
+	if turn2Ctx.Err() != nil {
+		t.Fatalf("stale Turn 1 response cancelled Turn 2 context: %v", turn2Ctx.Err())
+	}
+	startedMu.Lock()
+	defer startedMu.Unlock()
+	if len(startedTurns) != 0 {
+		t.Fatalf("expected no OnTurnStarted for stale Turn 1 response, got %+v", startedTurns)
 	}
 }

@@ -135,7 +135,7 @@ func parseInt64JSON(raw json.RawMessage) (int64, bool) {
 
 func isTurnLifecycleMethod(method string) bool {
 	switch method {
-	case "turn/completed", "turn/failed", "thread/status/changed":
+	case "turn/started", "turn/completed", "turn/failed", "thread/status/changed":
 		return true
 	default:
 		return false
@@ -449,10 +449,20 @@ func (b *tieredBuffer) ReplaySince(afterSeq uint64) ReplayResult {
 		return frames[i].Seq < frames[j].Seq
 	})
 
+	var startSeq uint64
+	if len(b.ring) > 0 {
+		startSeq = b.ring[0].Seq
+	}
+	if len(b.critical) > 0 && (startSeq == 0 || b.critical[0].Seq < startSeq) {
+		startSeq = b.critical[0].Seq
+	}
+
 	return ReplayResult{
 		Frames:                frames,
 		PendingServerRequests: b.copyPendingLocked(),
 		DroppedFrames:         b.droppedFrames,
+		BufferStartSeq:        startSeq,
+		BufferEndSeq:          b.nextSeq,
 	}
 }
 

@@ -36,42 +36,51 @@ type codexPendingReq struct {
 }
 
 type codexPersistedThread struct {
-	ThreadID         string                      `json:"thread_id"`
-	ProjectPath      string                      `json:"project_path"`
-	PermissionMode   string                      `json:"permission_mode,omitempty"`
-	AllowFull        bool                        `json:"allow_full,omitempty"`
-	AutoApproveTools bool                        `json:"auto_approve_tools,omitempty"`
-	ToolApprovalMode string                      `json:"tool_approval_mode,omitempty"`
-	Config           protocol.SessionConfigState `json:"config"`
-	ActiveTurn       bool                        `json:"active_turn"`
-	ActiveTurnID     string                      `json:"active_turn_id,omitempty"`
-	TurnActive       bool                        `json:"turn_active"`
-	PendingCancel    bool                        `json:"pending_cancel,omitempty"`
-	CancelledTurnID  string                      `json:"cancelled_turn_id,omitempty"`
+	ThreadID           string                      `json:"thread_id"`
+	ProjectPath        string                      `json:"project_path"`
+	PermissionMode     string                      `json:"permission_mode,omitempty"`
+	AllowFull          bool                        `json:"allow_full,omitempty"`
+	AutoApproveTools   bool                        `json:"auto_approve_tools,omitempty"`
+	ToolApprovalMode   string                      `json:"tool_approval_mode,omitempty"`
+	Config             protocol.SessionConfigState `json:"config"`
+	Commands           []protocol.SlashCommand     `json:"commands,omitempty"`
+	ActiveTurn         bool                        `json:"active_turn"`
+	ActiveTurnID       string                      `json:"active_turn_id,omitempty"`
+	TurnActive         bool                        `json:"turn_active"`
+	TurnStartRPCID     int64                       `json:"turn_start_rpc_id,omitempty"`
+	PendingCancel      bool                        `json:"pending_cancel,omitempty"`
+	CancelledTurnID    string                      `json:"cancelled_turn_id,omitempty"`
+	ActiveTurnSnapshot *ActiveTurnSnapshot         `json:"active_turn_snapshot,omitempty"`
 }
 
 type codexAttachedState struct {
 	procs      []broker.ProcSnapshot
 	tombstones []broker.ExitedTombstone
+	cursors    map[string]procReplayCursor
 	botBroker  bool
 }
 
 type codexThreadMeta struct {
-	threadID         string
-	projectPath      string
-	botBroker        bool
-	conn             *jsonrpcConn
-	permissionMode   string
-	allowFull        bool
-	autoApproveTools bool
-	toolApprovalMode string
-	config           protocol.SessionConfigState
-	activeTurnID     string
-	turnActive       bool
-	pendingCancel    bool
-	cancelledTurnID  string
-	lastRetryEmit    time.Time
-	lastRetryLabel   string
+	threadID           string
+	projectPath        string
+	botBroker          bool
+	conn               *jsonrpcConn
+	permissionMode     string
+	allowFull          bool
+	autoApproveTools   bool
+	toolApprovalMode   string
+	config             protocol.SessionConfigState
+	commands           []protocol.SlashCommand
+	activeTurnID       string
+	turnActive         bool
+	turnStartRPCID     int64
+	turnStartCancel    context.CancelFunc
+	pendingCancel      bool
+	cancelledTurnID    string
+	lastRetryEmit      time.Time
+	lastRetryLabel      string
+	activeTurnSnapshot  *ActiveTurnSnapshot
+	lastSnapshotLiveRev uint64
 }
 
 type codexSkillEntry struct {
@@ -96,31 +105,32 @@ const (
 type CodexDriver struct {
 	opts CodexDriverOptions
 
-	connStartMu sync.Mutex
-	detachMu    sync.RWMutex
-	mu          sync.Mutex
-	cb          DriverCallbacks
-	conn               *jsonrpcConn
-	botConn            *jsonrpcConn
-	connInUse          int
-	botConnInUse       int
-	lastUsedAt         time.Time
-	botLastUsedAt      time.Time
-	threads            map[string]*codexThreadMeta
-	pending            map[string]*codexPendingReq
-	catalog            *protocol.CLICatalog
-	catalogFetchedAt   time.Time
-	skillCache         map[string]codexSkillCacheEntry
+	connStartMu           sync.Mutex
+	detachMu              sync.RWMutex
+	upsertMu              sync.Mutex
+	mu                    sync.Mutex
+	cb                    DriverCallbacks
+	conn                  *jsonrpcConn
+	botConn               *jsonrpcConn
+	connInUse             int
+	botConnInUse          int
+	lastUsedAt            time.Time
+	botLastUsedAt         time.Time
+	threads               map[string]*codexThreadMeta
+	pending               map[string]*codexPendingReq
+	catalog               *protocol.CLICatalog
+	catalogFetchedAt      time.Time
+	skillCache            map[string]codexSkillCacheEntry
 	brokerEnsureFn        func(ctx context.Context) (*broker.Client, error)
 	brokerBotEnsureFn     func(ctx context.Context) (*broker.Client, error)
 	brokerRegisterFn      func(procID string, conn *jsonrpcConn)
 	brokerUnregisterFn    func(procID string, conn *jsonrpcConn)
 	brokerBotRegisterFn   func(procID string, conn *jsonrpcConn)
 	brokerBotUnregisterFn func(procID string, conn *jsonrpcConn)
-	attachedByClient   map[*broker.Client]codexAttachedState
-	detached           bool
-	baseCtx            context.Context
-	cancel             context.CancelFunc
+	attachedByClient      map[*broker.Client]codexAttachedState
+	detached              bool
+	baseCtx               context.Context
+	cancel                context.CancelFunc
 }
 
 func NewCodexDriver(opts CodexDriverOptions) *CodexDriver {
@@ -237,25 +247,148 @@ func (d *CodexDriver) snapshotPersistedThreadLocked(meta *codexThreadMeta) (*bro
 	if client == nil || procID == "" {
 		return nil, "", "", nil
 	}
+	activeTurn := meta.turnActive || meta.activeTurnID != ""
+	var turnSnap *ActiveTurnSnapshot
+	if activeTurn && meta.activeTurnSnapshot != nil {
+		turnSnap = cloneActiveTurnSnapshot(meta.activeTurnSnapshot)
+	}
 	persisted := codexPersistedThread{
-		ThreadID:         meta.threadID,
-		ProjectPath:      meta.projectPath,
-		PermissionMode:   meta.permissionMode,
-		AllowFull:        meta.allowFull,
-		AutoApproveTools: meta.autoApproveTools,
-		ToolApprovalMode: meta.toolApprovalMode,
-		Config:           meta.config,
-		ActiveTurn:       meta.turnActive || meta.activeTurnID != "",
-		ActiveTurnID:     meta.activeTurnID,
-		TurnActive:       meta.turnActive,
-		PendingCancel:    meta.pendingCancel,
-		CancelledTurnID:  meta.cancelledTurnID,
+		ThreadID:           meta.threadID,
+		ProjectPath:        meta.projectPath,
+		PermissionMode:     meta.permissionMode,
+		AllowFull:          meta.allowFull,
+		AutoApproveTools:   meta.autoApproveTools,
+		ToolApprovalMode:   meta.toolApprovalMode,
+		Config:             meta.config,
+		Commands:           cloneSlashCommands(meta.commands),
+		ActiveTurn:         activeTurn,
+		ActiveTurnID:       meta.activeTurnID,
+		TurnActive:         meta.turnActive,
+		TurnStartRPCID:     meta.turnStartRPCID,
+		PendingCancel:      meta.pendingCancel,
+		CancelledTurnID:    meta.cancelledTurnID,
+		ActiveTurnSnapshot: turnSnap,
 	}
 	raw, err := json.Marshal(persisted)
 	if err != nil {
 		return nil, "", "", nil
 	}
 	return client, procID, meta.threadID, raw
+}
+
+// CurrentBrokerSeq returns the completed-dispatch broker sequence number for sessionID.
+func (d *CodexDriver) CurrentBrokerSeq(sessionID string) uint64 {
+	if strings.TrimSpace(sessionID) == "" {
+		return 0
+	}
+	d.mu.Lock()
+	var seq uint64
+	if !d.detached {
+		if meta, ok := d.threads[sessionID]; ok && meta != nil {
+			if conn := d.connForMetaLocked(meta); conn != nil && conn.IsBrokerBacked() {
+				seq = conn.AckedSeq()
+			}
+		}
+	}
+	d.mu.Unlock()
+	return seq
+}
+
+// CurrentDispatchBrokerSeq returns the broker sequence number of the frame currently
+// being synchronously dispatched for sessionID, or 0 when idle.
+func (d *CodexDriver) CurrentDispatchBrokerSeq(sessionID string) uint64 {
+	if strings.TrimSpace(sessionID) == "" {
+		return 0
+	}
+	d.mu.Lock()
+	var seq uint64
+	if !d.detached {
+		if meta, ok := d.threads[sessionID]; ok && meta != nil {
+			if conn := d.connForMetaLocked(meta); conn != nil && conn.IsBrokerBacked() {
+				seq = conn.DispatchingSeq()
+			}
+		}
+	}
+	d.mu.Unlock()
+	return seq
+}
+
+func (d *CodexDriver) syncLatestThreadMeta(threadID string) {
+	if strings.TrimSpace(threadID) == "" {
+		return
+	}
+	d.upsertMu.Lock()
+	defer d.upsertMu.Unlock()
+	var bClient *broker.Client
+	var bProcID, bTID string
+	var bMeta json.RawMessage
+	d.mu.Lock()
+	if !d.detached {
+		if meta, ok := d.threads[threadID]; ok && meta != nil {
+			bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(meta)
+		}
+	}
+	d.mu.Unlock()
+	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+}
+
+// SyncActiveTurnSnapshot persists an active turn's live projection and broker replay cursor
+// into the broker's in-memory session metadata for hot-reload recovery.
+func (d *CodexDriver) SyncActiveTurnSnapshot(sessionID string, snap *ActiveTurnSnapshot) {
+	if strings.TrimSpace(sessionID) == "" || snap == nil {
+		return
+	}
+	d.upsertMu.Lock()
+	defer d.upsertMu.Unlock()
+	var bClient *broker.Client
+	var bProcID, bTID string
+	var bMeta json.RawMessage
+	d.mu.Lock()
+	if !d.detached {
+		if meta, ok := d.threads[sessionID]; ok && meta != nil && (meta.turnActive || meta.activeTurnID != "") {
+			if meta.pendingCancel || (meta.cancelledTurnID != "" && meta.activeTurnID != "" && meta.cancelledTurnID == meta.activeTurnID) {
+				d.mu.Unlock()
+				return
+			}
+			if snap.TurnID != "" {
+				if meta.cancelledTurnID != "" && snap.TurnID == meta.cancelledTurnID {
+					d.mu.Unlock()
+					return
+				}
+				if meta.activeTurnID != "" && snap.TurnID != meta.activeTurnID {
+					d.mu.Unlock()
+					return
+				}
+			}
+			if meta.activeTurnSnapshot == nil {
+				if meta.lastSnapshotLiveRev > 0 && snap.LiveRevision <= meta.lastSnapshotLiveRev {
+					d.mu.Unlock()
+					return
+				}
+			} else {
+				if snap.LiveRevision < meta.lastSnapshotLiveRev || snap.LiveRevision < meta.activeTurnSnapshot.LiveRevision {
+					d.mu.Unlock()
+					return
+				}
+				if snap.LiveRevision == meta.activeTurnSnapshot.LiveRevision && snap.LastAckedBrokerSeq < meta.activeTurnSnapshot.LastAckedBrokerSeq {
+					d.mu.Unlock()
+					return
+				}
+			}
+			conn := d.connForMetaLocked(meta)
+			if conn != nil && conn.IsBrokerBacked() && !conn.IsDetached() {
+				cloned := cloneActiveTurnSnapshot(snap)
+				cloned.SnapshotDroppedFrames = conn.LastDroppedFrames()
+				meta.activeTurnSnapshot = cloned
+				if cloned.LiveRevision > meta.lastSnapshotLiveRev {
+					meta.lastSnapshotLiveRev = cloned.LiveRevision
+				}
+				bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(meta)
+			}
+		}
+	}
+	d.mu.Unlock()
+	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
 }
 
 func (d *CodexDriver) isDetached() bool {
@@ -1077,19 +1210,30 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 		config:           cfg,
 	}
 	d.threads[tid] = meta
-	bClient, bProcID, bTID, bMeta := d.snapshotPersistedThreadLocked(meta)
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	d.syncLatestThreadMeta(tid)
 
 	if req.Patch.Effort != nil && strings.TrimSpace(*req.Patch.Effort) != "" {
 		_, _ = d.UpdateConfig(ctx, tid, ConfigPatch{Effort: req.Patch.Effort}, req.Policy)
 	}
 
 	_, skillCmds, _ := d.getProjectSkills(ctx, conn, req.ProjectPath)
+	cmds := combineCodexCommands(skillCmds)
+	d.mu.Lock()
+	updatedCmds := false
+	if cur, exists := d.threads[tid]; exists && cur == meta {
+		cur.commands = cloneSlashCommands(cmds)
+		updatedCmds = true
+	}
+	d.mu.Unlock()
+	if updatedCmds {
+		d.syncLatestThreadMeta(tid)
+	}
+
 	return &ActiveSessionSnapshot{
 		SessionID: tid,
 		Config:    cfg,
-		Commands:  combineCodexCommands(skillCmds),
+		Commands:  cmds,
 		Running:   false,
 	}, nil
 }
@@ -1296,9 +1440,8 @@ func (d *CodexDriver) UpdateConfig(ctx context.Context, sessionID string, patch 
 	meta.config.CurrentEffort = nextEffort
 	meta.config.AvailableEfforts = effortsForCodexModel(models, nextModel)
 	out := meta.config
-	bClient, bProcID, bTID, bMeta := d.snapshotPersistedThreadLocked(meta)
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	d.syncLatestThreadMeta(sessionID)
 	return &out, nil
 }
 
@@ -1437,14 +1580,15 @@ func (d *CodexDriver) callTurnStart(ctx context.Context, conn *jsonrpcConn, sess
 		d.detachMu.RUnlock()
 		return fmt.Errorf("codex %s: codex driver detached", method)
 	}
-	if !d.markTurnStarting(sessionID) {
+	rpcID := conn.NextID()
+	if !d.markTurnStarting(sessionID, rpcID) {
 		d.detachMu.RUnlock()
 		return fmt.Errorf("codex %s: codex thread %q not open", method, sessionID)
 	}
-	ch, cleanup, err := conn.sendRequestWithID(conn.NextID(), method, params)
+	ch, cleanup, err := conn.sendRequestWithID(rpcID, method, params)
 	if err != nil {
 		if !conn.IsDetached() && !d.isDetached() {
-			d.clearTurnStartingOnError(sessionID)
+			d.clearTurnStartingOnError(sessionID, rpcID)
 		}
 		d.detachMu.RUnlock()
 		return fmt.Errorf("codex %s: %w", method, err)
@@ -1453,54 +1597,86 @@ func (d *CodexDriver) callTurnStart(ctx context.Context, conn *jsonrpcConn, sess
 
 	if err := conn.waitResponse(ctx, method, ch, cleanup, out); err != nil {
 		if !conn.IsDetached() && !d.isDetached() {
-			d.clearTurnStartingOnError(sessionID)
+			d.clearTurnStartingOnError(sessionID, rpcID)
 		}
 		return fmt.Errorf("codex %s: %w", method, err)
 	}
+	d.clearTurnStartRPCID(sessionID, rpcID)
 	return nil
 }
 
-func (d *CodexDriver) markTurnStarting(threadID string) bool {
-	var bClient *broker.Client
-	var bProcID, bTID string
-	var bMeta json.RawMessage
+func (d *CodexDriver) markTurnStarting(threadID string, rpcID int64) bool {
+	var prevCancel context.CancelFunc
 	ok := false
 	d.mu.Lock()
 	if !d.detached {
 		if cur, exists := d.threads[threadID]; exists {
+			prevCancel = cur.turnStartCancel
+			cur.turnStartCancel = nil
 			cur.turnActive = true
 			cur.activeTurnID = ""
+			cur.turnStartRPCID = rpcID
 			cur.pendingCancel = false
 			cur.cancelledTurnID = ""
-			bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+			cur.activeTurnSnapshot = nil
 			ok = true
 		}
 	}
 	d.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 	if ok {
-		syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+		d.syncLatestThreadMeta(threadID)
 	}
 	return ok
 }
 
-func (d *CodexDriver) clearTurnStartingOnError(threadID string) {
+func (d *CodexDriver) clearTurnStartRPCID(threadID string, rpcID int64) {
+	var cancelFn context.CancelFunc
+	updated := false
+	d.mu.Lock()
+	if cur, exists := d.threads[threadID]; exists && cur.turnStartRPCID == rpcID {
+		cur.turnStartRPCID = 0
+		cancelFn = cur.turnStartCancel
+		cur.turnStartCancel = nil
+		updated = true
+	}
+	d.mu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if updated {
+		d.syncLatestThreadMeta(threadID)
+	}
+}
+
+func (d *CodexDriver) clearTurnStartingOnError(threadID string, rpcID int64) {
 	var finishPending bool
 	var cb DriverCallbacks
-	var bClient *broker.Client
-	var bProcID, bTID string
-	var bMeta json.RawMessage
+	var cancelFn context.CancelFunc
+	updated := false
 	d.mu.Lock()
-	if cur, exists := d.threads[threadID]; exists && cur.activeTurnID == "" {
+	if cur, exists := d.threads[threadID]; exists && cur.activeTurnID == "" && (rpcID == 0 || cur.turnStartRPCID == rpcID) {
 		cur.turnActive = false
+		cur.turnStartRPCID = 0
+		cur.activeTurnSnapshot = nil
+		cancelFn = cur.turnStartCancel
+		cur.turnStartCancel = nil
 		if cur.pendingCancel {
 			cur.pendingCancel = false
 			finishPending = true
 			cb = d.cb
 		}
-		bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+		updated = true
 	}
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if updated {
+		d.syncLatestThreadMeta(threadID)
+	}
 	if finishPending && cb.OnTurnFinished != nil {
 		cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, protocol.TurnOutcome{
 			State:      "cancelled",
@@ -1510,19 +1686,30 @@ func (d *CodexDriver) clearTurnStartingOnError(threadID string) {
 }
 
 func (d *CodexDriver) setActiveTurnID(threadID, turnID string) {
+	d.setActiveTurnIDForRPC(threadID, turnID, 0)
+}
+
+func (d *CodexDriver) setActiveTurnIDForRPC(threadID, turnID string, expectedRPCID int64) {
 	var interruptConn *jsonrpcConn
 	var notifyStarted bool
 	var cb DriverCallbacks
-	var bClient *broker.Client
-	var bProcID, bTID string
-	var bMeta json.RawMessage
+	var cancelFn context.CancelFunc
+	updated := false
 	d.mu.Lock()
 	if cur, exists := d.threads[threadID]; exists {
+		if expectedRPCID > 0 && cur.turnStartRPCID != expectedRPCID {
+			d.mu.Unlock()
+			return
+		}
+		cur.turnStartRPCID = 0
+		cancelFn = cur.turnStartCancel
+		cur.turnStartCancel = nil
 		if cur.pendingCancel {
 			cur.pendingCancel = false
 			cur.cancelledTurnID = turnID
 			cur.activeTurnID = ""
 			cur.turnActive = false
+			cur.activeTurnSnapshot = nil
 			interruptConn = d.connForMetaLocked(cur)
 		} else if cur.turnActive && (cur.cancelledTurnID == "" || cur.cancelledTurnID != turnID) {
 			if cur.activeTurnID != turnID {
@@ -1531,10 +1718,15 @@ func (d *CodexDriver) setActiveTurnID(threadID, turnID string) {
 				cb = d.cb
 			}
 		}
-		bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+		updated = true
 	}
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if updated {
+		d.syncLatestThreadMeta(threadID)
+	}
 	if notifyStarted && cb.OnTurnStarted != nil {
 		cb.OnTurnStarted(SessionKey{AgentType: "codex", SessionID: threadID}, turnID)
 	}
@@ -1550,19 +1742,17 @@ func (d *CodexDriver) sendTurnInterrupt(conn *jsonrpcConn, threadID, turnID stri
 		"threadId": threadID,
 		"turnId":   turnID,
 	}, nil); err != nil {
-		var bClient *broker.Client
-		var bProcID, bTID string
-		var bMeta json.RawMessage
 		d.mu.Lock()
 		cb := d.cb
 		stillCancelled := false
 		if cur, ok := d.threads[threadID]; ok && cur.cancelledTurnID == turnID && !cur.turnActive {
 			cur.cancelledTurnID = ""
 			stillCancelled = true
-			bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
 		}
 		d.mu.Unlock()
-		syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+		if stillCancelled {
+			d.syncLatestThreadMeta(threadID)
+		}
 		if stillCancelled && cb.OnTurnFinished != nil {
 			cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, protocol.TurnOutcome{
 				TurnID:     turnID,
@@ -1768,22 +1958,26 @@ func (d *CodexDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	var conn *jsonrpcConn
 	turnID := ""
 	pendingStartCancel := false
-	var bClient *broker.Client
-	var bProcID, bTID string
-	var bMeta json.RawMessage
+	hasThread := false
+	var turnStartCancelFn context.CancelFunc
 	if meta, ok := d.threads[sessionID]; ok {
+		hasThread = true
 		conn = d.connForMetaLocked(meta)
 		turnID = meta.activeTurnID
 		if turnID == "" && meta.turnActive && conn != nil {
 			meta.pendingCancel = true
 			pendingStartCancel = true
+		} else {
+			meta.turnStartRPCID = 0
+			turnStartCancelFn = meta.turnStartCancel
+			meta.turnStartCancel = nil
 		}
 		meta.activeTurnID = ""
 		meta.turnActive = false
+		meta.activeTurnSnapshot = nil
 		if turnID != "" {
 			meta.cancelledTurnID = turnID
 		}
-		bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(meta)
 	} else {
 		conn = d.conn
 	}
@@ -1795,7 +1989,12 @@ func (d *CodexDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	}
 	cb := d.cb
 	d.mu.Unlock()
-	syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+	if turnStartCancelFn != nil {
+		turnStartCancelFn()
+	}
+	if hasThread {
+		d.syncLatestThreadMeta(sessionID)
+	}
 	if conn == nil || (turnID == "" && !pendingStartCancel) {
 		if cb.OnTurnFinished != nil {
 			cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: sessionID}, protocol.TurnOutcome{
@@ -1822,6 +2021,11 @@ func (d *CodexDriver) CloseSession(ctx context.Context, sessionID string) error 
 	d.mu.Lock()
 	meta := d.threads[sessionID]
 	conn := d.connForMetaLocked(meta)
+	var turnStartCancelFn context.CancelFunc
+	if meta != nil && meta.turnStartCancel != nil {
+		turnStartCancelFn = meta.turnStartCancel
+		meta.turnStartCancel = nil
+	}
 	delete(d.threads, sessionID)
 	for id, pr := range d.pending {
 		if pr.threadID == sessionID {
@@ -1832,6 +2036,9 @@ func (d *CodexDriver) CloseSession(ctx context.Context, sessionID string) error 
 	humanUnreg := d.brokerUnregisterFn
 	botUnreg := d.brokerBotUnregisterFn
 	d.mu.Unlock()
+	if turnStartCancelFn != nil {
+		turnStartCancelFn()
+	}
 
 	if conn != nil {
 		if conn.IsBrokerBacked() {
@@ -1948,8 +2155,17 @@ func (d *CodexDriver) attachFromBroker(client *broker.Client, procs []broker.Pro
 		procID string
 		conn   *jsonrpcConn
 	}
+	type pendingTurnStartWait struct {
+		waitCtx  context.Context
+		conn     *jsonrpcConn
+		threadID string
+		rpcID    int64
+		ch       <-chan rpcEnvelope
+		cleanup  func()
+	}
 	var regs []connReg
 	var oldConns []*jsonrpcConn
+	var waits []pendingTurnStartWait
 	var reattached []ReattachedSession
 
 	d.mu.Lock()
@@ -1971,12 +2187,8 @@ func (d *CodexDriver) attachFromBroker(client *broker.Client, procs []broker.Pro
 			delete(d.attachedByClient, c)
 		}
 	}
-	d.attachedByClient[client] = codexAttachedState{
-		procs:      append([]broker.ProcSnapshot(nil), matchedProcs...),
-		tombstones: append([]broker.ExitedTombstone(nil), matchedTombstones...),
-		botBroker:  botBroker,
-	}
 
+	cursors := make(map[string]procReplayCursor, len(matchedProcs))
 	now := time.Now()
 	for _, snap := range matchedProcs {
 		conn := newBrokerJSONRPCConn(d.baseCtx, client, snap.ProcID, snap.StderrTail, snap.NextRPCIDFloor, rpcHandlers{
@@ -1988,12 +2200,15 @@ func (d *CodexDriver) attachFromBroker(client *broker.Client, procs []broker.Pro
 			OnExit: d.handleConnExit,
 		})
 		conn.brokerBot = botBroker
+		conn.SetLastDroppedFrames(snap.DroppedFrames)
 		if prev := d.slotConnLocked(botBroker); prev != nil {
 			oldConns = append(oldConns, prev)
 		}
 		d.setSlotConnLocked(botBroker, conn, now)
 		regs = append(regs, connReg{procID: snap.ProcID, conn: conn})
 
+		var procActiveThreadIDs []string
+		var procActiveSnapshots []*ActiveTurnSnapshot
 		for tid, rawMeta := range snap.Sessions {
 			var pt codexPersistedThread
 			if len(rawMeta) > 0 && json.Unmarshal(rawMeta, &pt) != nil {
@@ -2007,37 +2222,81 @@ func (d *CodexDriver) attachFromBroker(client *broker.Client, procs []broker.Pro
 			}
 			cfg := pt.Config
 			cfg.RuntimeActive = true
+			cmds := cloneSlashCommands(pt.Commands)
+			if len(cmds) == 0 {
+				cmds = combineCodexCommands(nil)
+			}
 			turnActive := pt.TurnActive || pt.ActiveTurn || pt.ActiveTurnID != ""
+			var restoredTurnSnap *ActiveTurnSnapshot
+			var restoredLiveRev uint64
+			if turnActive && pt.ActiveTurnSnapshot != nil {
+				restoredTurnSnap = cloneActiveTurnSnapshot(pt.ActiveTurnSnapshot)
+				restoredLiveRev = restoredTurnSnap.LiveRevision
+			}
 			meta := &codexThreadMeta{
-				threadID:         pt.ThreadID,
-				projectPath:      pt.ProjectPath,
-				botBroker:        botBroker,
-				conn:             conn,
-				permissionMode:   pt.PermissionMode,
-				allowFull:        pt.AllowFull,
-				autoApproveTools: pt.AutoApproveTools,
-				toolApprovalMode: pt.ToolApprovalMode,
-				config:           cfg,
-				activeTurnID:     pt.ActiveTurnID,
-				turnActive:       turnActive,
-				pendingCancel:    pt.PendingCancel,
-				cancelledTurnID:  pt.CancelledTurnID,
+				threadID:            pt.ThreadID,
+				projectPath:         pt.ProjectPath,
+				botBroker:           botBroker,
+				conn:                conn,
+				permissionMode:      pt.PermissionMode,
+				allowFull:           pt.AllowFull,
+				autoApproveTools:    pt.AutoApproveTools,
+				toolApprovalMode:    pt.ToolApprovalMode,
+				config:              cfg,
+				commands:            cmds,
+				activeTurnID:        pt.ActiveTurnID,
+				turnActive:          turnActive,
+				turnStartRPCID:      pt.TurnStartRPCID,
+				pendingCancel:       pt.PendingCancel,
+				cancelledTurnID:     pt.CancelledTurnID,
+				activeTurnSnapshot:  restoredTurnSnap,
+				lastSnapshotLiveRev: restoredLiveRev,
 			}
 			d.threads[meta.threadID] = meta
 			if len(cfg.AvailableModels) > 0 && d.catalog == nil {
 				d.catalog = catalogFromSessionConfig("codex", cfg)
 				d.catalogFetchedAt = now
 			}
+			if turnActive {
+				procActiveThreadIDs = append(procActiveThreadIDs, meta.threadID)
+				procActiveSnapshots = append(procActiveSnapshots, restoredTurnSnap)
+			}
+			if (meta.turnActive || meta.pendingCancel) && meta.turnStartRPCID > 0 && meta.activeTurnID == "" {
+				waitCtx, waitCancel := context.WithCancel(d.baseCtx)
+				meta.turnStartCancel = waitCancel
+				ch, cleanup := conn.RegisterPendingCall(meta.turnStartRPCID)
+				waits = append(waits, pendingTurnStartWait{
+					waitCtx:  waitCtx,
+					conn:     conn,
+					threadID: meta.threadID,
+					rpcID:    meta.turnStartRPCID,
+					ch:       ch,
+					cleanup:  cleanup,
+				})
+			}
 			reattached = append(reattached, ReattachedSession{
 				SessionID:    meta.threadID,
 				ProjectPath:  meta.projectPath,
 				UseBotBroker: botBroker,
 				Config:       meta.config,
-				Commands:     combineCodexCommands(nil),
+				Commands:     cloneSlashCommands(meta.commands),
 				Running:      turnActive,
 				TurnID:       meta.activeTurnID,
+				ActiveTurn:   cloneActiveTurnSnapshot(restoredTurnSnap),
 			})
 		}
+		cursor := buildProcReplayCursor(procActiveThreadIDs, procActiveSnapshots)
+		if cursor.afterSeq > 0 {
+			conn.noteSeq(cursor.afterSeq)
+			conn.noteAckedSeq(cursor.afterSeq)
+		}
+		cursors[snap.ProcID] = cursor
+	}
+	d.attachedByClient[client] = codexAttachedState{
+		procs:      append([]broker.ProcSnapshot(nil), matchedProcs...),
+		tombstones: append([]broker.ExitedTombstone(nil), matchedTombstones...),
+		cursors:    cursors,
+		botBroker:  botBroker,
 	}
 	d.mu.Unlock()
 
@@ -2051,12 +2310,91 @@ func (d *CodexDriver) attachFromBroker(client *broker.Client, procs []broker.Pro
 			cancel()
 		}
 	}
+	for _, w := range waits {
+		go d.waitReattachedTurnStartResponse(w.waitCtx, w.conn, w.threadID, w.rpcID, w.ch, w.cleanup)
+	}
 	if registerFn != nil {
 		for _, r := range regs {
 			registerFn(r.procID, r.conn)
 		}
 	}
 	return reattached
+}
+
+func (d *CodexDriver) waitReattachedTurnStartResponse(
+	waitCtx context.Context,
+	conn *jsonrpcConn,
+	threadID string,
+	rpcID int64,
+	ch <-chan rpcEnvelope,
+	cleanup func(),
+) {
+	defer cleanup()
+	select {
+	case env, ok := <-ch:
+		if !ok || conn.IsDetached() || d.isDetached() {
+			return
+		}
+		if env.Error != nil {
+			var cb DriverCallbacks
+			var emitError, emitCancelled bool
+			updated := false
+			d.mu.Lock()
+			if !d.detached {
+				if cur, exists := d.threads[threadID]; exists && cur.turnStartRPCID == rpcID && cur.activeTurnID == "" {
+					wasPendingCancel := cur.pendingCancel
+					wasActive := cur.turnActive
+					cur.turnActive = false
+					cur.turnStartRPCID = 0
+					cur.activeTurnSnapshot = nil
+					cur.pendingCancel = false
+					if cur.turnStartCancel != nil {
+						cur.turnStartCancel()
+						cur.turnStartCancel = nil
+					}
+					updated = true
+					cb = d.cb
+					if wasPendingCancel {
+						emitCancelled = true
+					} else if wasActive {
+						emitError = true
+					}
+				}
+			}
+			d.mu.Unlock()
+			if updated {
+				d.syncLatestThreadMeta(threadID)
+			}
+			if cb.OnTurnFinished != nil {
+				if emitCancelled {
+					cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, protocol.TurnOutcome{
+						State:      "cancelled",
+						StopReason: "cancelled",
+					})
+				} else if emitError {
+					cb.OnTurnFinished(SessionKey{AgentType: "codex", SessionID: threadID}, protocol.TurnOutcome{
+						State: "error",
+						Error: env.Error.Error(),
+					})
+				}
+			}
+			return
+		}
+		var res struct {
+			Turn struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
+		_ = json.Unmarshal(env.Result, &res)
+		if tid := strings.TrimSpace(res.Turn.ID); tid != "" {
+			d.setActiveTurnIDForRPC(threadID, tid, rpcID)
+		} else {
+			d.clearTurnStartRPCID(threadID, rpcID)
+		}
+	case <-conn.Done():
+	case <-waitCtx.Done():
+	case <-d.baseCtx.Done():
+	}
 }
 
 // ReplayFromBroker replays buffered Codex notifications, unanswered approval requests,
@@ -2089,7 +2427,8 @@ func (d *CodexDriver) ReplayFromBroker(ctx context.Context, client *broker.Clien
 			continue
 		}
 
-		res, err := client.Replay(ctx, snap.ProcID, 0)
+		cursor := state.cursors[snap.ProcID]
+		res, err := client.Replay(ctx, snap.ProcID, cursor.afterSeq)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -2098,6 +2437,16 @@ func (d *CodexDriver) ReplayFromBroker(ctx context.Context, client *broker.Clien
 		}
 		if conn.IsDetached() || d.isDetached() || conn.isDone() {
 			break
+		}
+		conn.SetLastDroppedFrames(res.DroppedFrames)
+
+		if deltaDropped, reason := detectReplayDegradation(cursor, res); deltaDropped > 0 && cb.OnReplayDegraded != nil {
+			for _, tid := range cursor.activeSessionIDs {
+				if conn.IsDetached() || d.isDetached() || conn.isDone() {
+					break
+				}
+				cb.OnReplayDegraded(SessionKey{AgentType: "codex", SessionID: tid}, deltaDropped, reason)
+			}
 		}
 
 		pendingReqIDs := make(map[string]struct{}, len(res.PendingServerRequests))
@@ -2116,6 +2465,7 @@ func (d *CodexDriver) ReplayFromBroker(ctx context.Context, client *broker.Clien
 			if key := serverRequestIDKeyFromLine(f.Line); key != "" {
 				if _, stillPending := pendingReqIDs[key]; !stillPending {
 					if !conn.IsDetached() && !d.isDetached() && !conn.isDone() && conn.noteSeq(f.Seq) {
+						conn.noteAckedSeq(f.Seq)
 						if f.Seq > ackedSeq {
 							ackedSeq = f.Seq
 						}
@@ -2124,7 +2474,18 @@ func (d *CodexDriver) ReplayFromBroker(ctx context.Context, client *broker.Clien
 				}
 				seenReqIDs[key] = struct{}{}
 			}
-			if conn.InjectIncomingLineWithSeq(f.Seq, f.Line) && !conn.IsDetached() && !d.isDetached() && !conn.isDone() {
+			if tid := notificationSessionIDFromLine(f.Line); tid != "" {
+				if floor := cursor.sessionReplayFloor[tid]; floor > 0 && f.Seq > 0 && f.Seq <= floor {
+					if !conn.IsDetached() && !d.isDetached() && !conn.isDone() && conn.noteSeq(f.Seq) {
+						conn.noteAckedSeq(f.Seq)
+						if f.Seq > ackedSeq {
+							ackedSeq = f.Seq
+						}
+					}
+					continue
+				}
+			}
+			if conn.InjectIncomingLineWithSeqWaitReady(f.Seq, f.Line) && !conn.IsDetached() && !d.isDetached() && !conn.isDone() {
 				if f.Seq > ackedSeq {
 					ackedSeq = f.Seq
 				}
@@ -2142,7 +2503,7 @@ func (d *CodexDriver) ReplayFromBroker(ctx context.Context, client *broker.Clien
 			}
 			rawLine := pendingServerRequestRawLine(req)
 			if len(rawLine) > 0 {
-				conn.InjectIncomingLine(rawLine)
+				conn.InjectIncomingLineWaitReady(rawLine)
 			}
 		}
 		if ackedSeq > 0 && !conn.IsDetached() && !d.isDetached() && !conn.isDone() {
@@ -2192,6 +2553,13 @@ func (d *CodexDriver) Detach() {
 		d.botConn = nil
 		d.botConnInUse = 0
 	}
+	var turnStartCancels []context.CancelFunc
+	for _, meta := range d.threads {
+		if meta != nil && meta.turnStartCancel != nil {
+			turnStartCancels = append(turnStartCancels, meta.turnStartCancel)
+			meta.turnStartCancel = nil
+		}
+	}
 	d.threads = make(map[string]*codexThreadMeta)
 	d.attachedByClient = make(map[*broker.Client]codexAttachedState)
 	humanUnreg := d.brokerUnregisterFn
@@ -2208,6 +2576,9 @@ func (d *CodexDriver) Detach() {
 			_ = conn.Close(closeCtx)
 			cancel()
 		}
+	}
+	for _, cancel := range turnStartCancels {
+		cancel()
 	}
 	d.cancel()
 
@@ -2462,16 +2833,19 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 		if json.Unmarshal(params, &p) == nil && p.ThreadID != "" {
 			var interruptConn *jsonrpcConn
 			var notifyStarted bool
-			var bClient *broker.Client
-			var bProcID, bTID string
-			var bMeta json.RawMessage
+			var turnStartCancelFn context.CancelFunc
+			updated := false
 			d.mu.Lock()
 			if cur, ok := d.threads[p.ThreadID]; ok && p.Turn.ID != "" {
+				cur.turnStartRPCID = 0
+				turnStartCancelFn = cur.turnStartCancel
+				cur.turnStartCancel = nil
 				if cur.pendingCancel {
 					cur.pendingCancel = false
 					cur.cancelledTurnID = p.Turn.ID
 					cur.activeTurnID = ""
 					cur.turnActive = false
+					cur.activeTurnSnapshot = nil
 					interruptConn = d.connForMetaLocked(cur)
 				} else if cur.cancelledTurnID != p.Turn.ID {
 					prevTurnID := cur.activeTurnID
@@ -2480,10 +2854,15 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 					cur.cancelledTurnID = ""
 					notifyStarted = prevTurnID != p.Turn.ID
 				}
-				bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+				updated = true
 			}
 			d.mu.Unlock()
-			syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+			if turnStartCancelFn != nil {
+				turnStartCancelFn()
+			}
+			if updated {
+				d.syncLatestThreadMeta(p.ThreadID)
+			}
 			if notifyStarted && cb.OnTurnStarted != nil {
 				cb.OnTurnStarted(SessionKey{AgentType: "codex", SessionID: p.ThreadID}, p.Turn.ID)
 			}
@@ -2548,9 +2927,7 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				return
 			}
 			turnID := strings.TrimSpace(p.Turn.ID)
-			var bClient *broker.Client
-			var bProcID, bTID string
-			var bMeta json.RawMessage
+			updated := false
 			d.mu.Lock()
 			wasCancelled := false
 			isCurrent := false
@@ -2559,7 +2936,7 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				if !isCurrent {
 					if cur.cancelledTurnID != "" && cur.cancelledTurnID == turnID {
 						cur.cancelledTurnID = ""
-						bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+						updated = true
 					}
 				} else {
 					if cur.pendingCancel {
@@ -2572,11 +2949,19 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 					}
 					cur.activeTurnID = ""
 					cur.turnActive = false
-					bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+					cur.turnStartRPCID = 0
+					cur.activeTurnSnapshot = nil
+					if cur.turnStartCancel != nil {
+						cur.turnStartCancel()
+						cur.turnStartCancel = nil
+					}
+					updated = true
 				}
 			}
 			d.mu.Unlock()
-			syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+			if updated {
+				d.syncLatestThreadMeta(tid)
+			}
 			if !isCurrent {
 				return
 			}
@@ -2606,9 +2991,7 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				return
 			}
 			turnID := strings.TrimSpace(firstNonEmpty(p.Turn.ID, p.TurnID, p.TurnIDSnake))
-			var bClient *broker.Client
-			var bProcID, bTID string
-			var bMeta json.RawMessage
+			updated := false
 			d.mu.Lock()
 			wasCancelled := false
 			isCurrent := false
@@ -2617,7 +3000,7 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				if !isCurrent {
 					if cur.cancelledTurnID != "" && cur.cancelledTurnID == turnID {
 						cur.cancelledTurnID = ""
-						bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+						updated = true
 					}
 				} else {
 					if cur.pendingCancel {
@@ -2630,11 +3013,19 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 					}
 					cur.activeTurnID = ""
 					cur.turnActive = false
-					bClient, bProcID, bTID, bMeta = d.snapshotPersistedThreadLocked(cur)
+					cur.turnStartRPCID = 0
+					cur.activeTurnSnapshot = nil
+					if cur.turnStartCancel != nil {
+						cur.turnStartCancel()
+						cur.turnStartCancel = nil
+					}
+					updated = true
 				}
 			}
 			d.mu.Unlock()
-			syncBrokerUpsert(bClient, bProcID, bTID, bMeta)
+			if updated {
+				d.syncLatestThreadMeta(tid)
+			}
 			if !isCurrent {
 				return
 			}
@@ -2714,6 +3105,7 @@ func (d *CodexDriver) waitInteraction(ctx context.Context, threadID string, item
 	if cb.OnInteractionRequested != nil {
 		cb.OnInteractionRequested(SessionKey{AgentType: "codex", SessionID: threadID}, item)
 	}
+	signalServerRequestReady(ctx)
 
 	select {
 	case resp, ok := <-ch:
