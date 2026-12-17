@@ -253,7 +253,7 @@ func (m *Manager) checkSessionIdle(agentType, sessionID string, cs cachedSession
 			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is waiting for interaction response; answer or abort first"}
 		}
 	}
-	if (!hasActiveRuntime && cs.rec.Status == "running") || m.isSessionRunning(agentType, sessionID) {
+	if (!hasActiveRuntime && cs.rec.Status == "running") || m.isSessionRunning(agentType, sessionID) || m.IsAdapterBackgroundRunning(agentType, sessionID) {
 		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
 	}
 	return nil

@@ -115,4 +115,30 @@ describe("InteractionCard", () => {
     expect(html).toContain('data-option-scope="once"');
     expect(html).toContain('data-option-scope="reject"');
   });
+
+  it("renders a secondary Cancel button in question mode alongside submit", () => {
+    const html = renderToStaticMarkup(
+      <InteractionCard
+        interactions={[
+          makeApprovalInteraction({
+            interaction_id: "int-q-1",
+            kind: "question",
+            title: "Select target",
+            questions: [
+              {
+                id: "q1",
+                prompt: "Which target?",
+                options: [{ id: "dev", label: "Dev" }],
+              },
+            ],
+          }),
+        ]}
+        submittingId={null}
+        onRespond={vi.fn()}
+      />
+    );
+    expect(html).toContain('data-testid="interaction-question-cancel"');
+    expect(html).toContain(">Cancel<");
+    expect(html).toContain("提交回答");
+  });
 });

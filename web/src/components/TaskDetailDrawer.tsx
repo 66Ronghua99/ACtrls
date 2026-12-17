@@ -31,8 +31,31 @@ import {
   waitingReasonBadgeClass,
   type WaitingReasonKind,
 } from "./tasks/tasksUtils.js";
+import { InteractionCard, type InteractionAnswerPayload } from "./InteractionCard.js";
 
 export { statusBadgeClass, taskGroupStatusBadgeClass, waitingReasonBadgeClass };
+
+export function buildRuntimeInteractionResolvePayload(
+  askId: string,
+  interactionKind: string,
+  payload: InteractionAnswerPayload
+): Record<string, unknown> {
+  const isQuestionCancel = interactionKind === "question" && payload.decision === "cancel";
+  const out: Record<string, unknown> = {
+    ask_id: askId,
+    decision: payload.decision ?? "submit_answers",
+  };
+  if (payload.decision && !isQuestionCancel) {
+    out.option_id = payload.decision;
+  }
+  if (payload.answers) {
+    out.answers = payload.answers;
+  }
+  if (payload.custom_texts) {
+    out.custom_texts = payload.custom_texts;
+  }
+  return out;
+}
 
 export function deriveBotSessionStatus(
   runStatus?: string,
@@ -459,6 +482,35 @@ export function TaskDetailDrawer({
               {openAsks.length > 0 && (
                 <div className="space-y-2">
                   {openAsks.map((ask) => {
+                    if (ask.kind === "runtime_interaction" && ask.interaction) {
+                      const interaction = ask.interaction;
+                      return (
+                        <div
+                          key={ask.id}
+                          data-testid={`runtime-interaction-ask-${ask.id}`}
+                          className="rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2.5"
+                        >
+                          <div className="flex items-center gap-2 text-xs font-semibold text-warning">
+                            <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
+                            <span>Needs You ({ask.kind})</span>
+                          </div>
+                          <InteractionCard
+                            interactions={[interaction]}
+                            submittingId={busy ? interaction.interaction_id : null}
+                            onRespond={(payload) =>
+                              void sendSigned(
+                                "resolve_task_ask",
+                                buildRuntimeInteractionResolvePayload(
+                                  ask.id,
+                                  interaction.kind,
+                                  payload
+                                )
+                              )
+                            }
+                          />
+                        </div>
+                      );
+                    }
                     const isRemoteFetchAsk =
                       ask.kind === "bot_question" && ask.context?.reason === "remote_fetch_failed";
                     return (

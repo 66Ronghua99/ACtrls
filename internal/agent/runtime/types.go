@@ -191,8 +191,9 @@ type DriverCallbacks struct {
 	OnTurnFinished         func(key SessionKey, outcome protocol.TurnOutcome)
 	OnReplayDegraded       func(key SessionKey, droppedFrames uint64, reason string)
 	OnProcessExited        func(agentType string, sessionIDs []string, err error)
-	OnAutoApproved         func(key SessionKey, title, optionID string)
-	OnPermissionDecision   func(key SessionKey, dec PermissionDecision)
+	OnAutoApproved           func(key SessionKey, title, optionID string)
+	OnPermissionDecision     func(key SessionKey, dec PermissionDecision)
+	CheckAdapterStillRunning func(key SessionKey) bool
 }
 
 // Driver abstracts a native bidirectional CLI protocol backend (ACP or Codex app-server).
