@@ -230,12 +230,14 @@ type Options struct {
 // Policy is the single source of truth for workspace allowlists, canonical host
 // hard-deny paths, secret file deny globs, and managed worktree path validation.
 type Policy struct {
-	allowedRoots    []string
-	secretDenyGlobs []string
-	hardDenyPaths   []string
-	worktreeDir     string
-	homeResolved    bool
-	caseInsensitive bool
+	allowedRoots           []string
+	secretDenyGlobs        []string
+	hardDenyPaths          []string
+	systemHardDenyPaths    []string
+	worktreeExemptPrefixes []string
+	worktreeDir            string
+	homeResolved           bool
+	caseInsensitive        bool
 }
 
 // New constructs a Policy from opts. User SecretDenyGlobs are always merged
@@ -271,7 +273,7 @@ func New(opts Options) *Policy {
 	}
 	homeResolved := homeDir != ""
 
-	hardDeny := buildHardDenyPaths(homeDir, caseInsensitive)
+	hardDeny, sysHardDeny, wtExempt := buildHardDenyPaths(homeDir, caseInsensitive)
 
 	var wtDir string
 	if rawWT := strings.TrimSpace(opts.WorktreeDir); rawWT != "" {
@@ -283,19 +285,27 @@ func New(opts Options) *Policy {
 	}
 
 	return &Policy{
-		allowedRoots:    roots,
-		secretDenyGlobs: mergedGlobs,
-		hardDenyPaths:   hardDeny,
-		worktreeDir:     wtDir,
-		homeResolved:    homeResolved,
-		caseInsensitive: caseInsensitive,
+		allowedRoots:           roots,
+		secretDenyGlobs:        mergedGlobs,
+		hardDenyPaths:          hardDeny,
+		systemHardDenyPaths:    sysHardDeny,
+		worktreeExemptPrefixes: wtExempt,
+		worktreeDir:            wtDir,
+		homeResolved:           homeResolved,
+		caseInsensitive:        caseInsensitive,
 	}
 }
 
-func buildHardDenyPaths(homeDir string, caseInsensitive bool) []string {
-	out := make([]string, 0, len(defaultHomeDeniedRelPaths)*2+len(defaultSystemDeniedPrefixes)*2)
-	seen := make(map[string]struct{}, len(defaultHomeDeniedRelPaths)*2+len(defaultSystemDeniedPrefixes)*2)
-	addPath := func(p string) {
+func buildHardDenyPaths(homeDir string, caseInsensitive bool) (all []string, system []string, wtExempt []string) {
+	all = make([]string, 0, len(defaultHomeDeniedRelPaths)*2+len(defaultSystemDeniedPrefixes)*2)
+	system = make([]string, 0, len(defaultSystemDeniedPrefixes)*2)
+	wtExempt = make([]string, 0, 4)
+
+	seenAll := make(map[string]struct{}, len(defaultHomeDeniedRelPaths)*2+len(defaultSystemDeniedPrefixes)*2)
+	seenSys := make(map[string]struct{}, len(defaultSystemDeniedPrefixes)*2)
+	seenExempt := make(map[string]struct{}, 4)
+
+	appendUnique := func(dst *[]string, seen map[string]struct{}, p string) {
 		p = filepath.Clean(p)
 		if p == "" || p == "." || filepath.Dir(p) == p {
 			return
@@ -305,29 +315,42 @@ func buildHardDenyPaths(homeDir string, caseInsensitive bool) []string {
 			return
 		}
 		seen[key] = struct{}{}
-		out = append(out, p)
+		*dst = append(*dst, p)
 	}
-	addWithCanonical := func(raw string) {
+	addWithCanonical := func(raw string, isSystem, isWTExempt bool) {
 		abs, err := filepath.Abs(raw)
 		if err != nil {
 			return
 		}
 		abs = filepath.Clean(abs)
-		addPath(abs)
+		appendUnique(&all, seenAll, abs)
+		if isSystem {
+			appendUnique(&system, seenSys, abs)
+		}
+		if isWTExempt {
+			appendUnique(&wtExempt, seenExempt, abs)
+		}
 		if resolved, err := resolveRootPath(abs); err == nil {
-			addPath(resolved)
+			appendUnique(&all, seenAll, resolved)
+			if isSystem {
+				appendUnique(&system, seenSys, resolved)
+			}
+			if isWTExempt {
+				appendUnique(&wtExempt, seenExempt, resolved)
+			}
 		}
 	}
 
 	if homeDir != "" {
 		for _, rel := range defaultHomeDeniedRelPaths {
-			addWithCanonical(filepath.Join(homeDir, filepath.FromSlash(rel)))
+			exempt := rel == ".hydra" || rel == ".actrl"
+			addWithCanonical(filepath.Join(homeDir, filepath.FromSlash(rel)), false, exempt)
 		}
 	}
 	for _, sysPrefix := range defaultSystemDeniedPrefixes {
-		addWithCanonical(sysPrefix)
+		addWithCanonical(sysPrefix, true, false)
 	}
-	return out
+	return all, system, wtExempt
 }
 
 // WithExtraSecretGlobs returns a copy of p with extra secret globs merged additively
@@ -584,17 +607,17 @@ func (p *Policy) IsSecretFile(absPath, root string) bool {
 			return true
 		}
 		underRoot := false
-		if cleanRoot != "" && isSameOrUnder(cand, cleanRoot, p.caseInsensitive) {
-			underRoot = true
-			if rel, err := filepath.Rel(cleanRoot, cand); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if cleanRoot != "" {
+			if rel, ok := relUnderRoot(cleanRoot, cand, p.caseInsensitive); ok && rel != "." {
+				underRoot = true
 				if p.IsSecretPath(rel) {
 					return true
 				}
 			}
 		}
-		if resolvedRoot != "" && resolvedRoot != cleanRoot && isSameOrUnder(cand, resolvedRoot, p.caseInsensitive) {
-			underRoot = true
-			if rel, err := filepath.Rel(resolvedRoot, cand); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if resolvedRoot != "" && resolvedRoot != cleanRoot {
+			if rel, ok := relUnderRoot(resolvedRoot, cand, p.caseInsensitive); ok && rel != "." {
+				underRoot = true
 				if p.IsSecretPath(rel) {
 					return true
 				}
@@ -876,4 +899,152 @@ func isSameOrUnder(candidate, root string, caseInsensitive bool) bool {
 		return strings.HasPrefix(c, r)
 	}
 	return strings.HasPrefix(c, r+sep)
+}
+
+// relUnderRoot computes the relative path from root to cand after cleaning both
+// paths and verifying isSameOrUnder. When caseInsensitive is true, both paths
+// are lowercased prior to filepath.Rel so differing prefix casing on macOS/Windows
+// does not produce "../" escapes. Any ".." escape returns ("", false).
+func relUnderRoot(root, cand string, caseInsensitive bool) (string, bool) {
+	if strings.TrimSpace(root) == "" || strings.TrimSpace(cand) == "" {
+		return "", false
+	}
+	r := filepath.Clean(root)
+	c := filepath.Clean(cand)
+	if !isSameOrUnder(c, r, caseInsensitive) {
+		return "", false
+	}
+	if caseInsensitive {
+		r = strings.ToLower(r)
+		c = strings.ToLower(c)
+	}
+	rel, err := filepath.Rel(r, c)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return rel, true
+}
+
+func (p *Policy) isSystemHardDenied(cleanAbs string) bool {
+	if p == nil {
+		return true
+	}
+	check := func(cand string) bool {
+		for _, sys := range p.systemHardDenyPaths {
+			if isSameOrUnder(cand, sys, p.caseInsensitive) {
+				return true
+			}
+		}
+		return false
+	}
+	if check(cleanAbs) {
+		return true
+	}
+	resolved, overflow := resolvePathWithHopCap(cleanAbs, maxSymlinkHops)
+	if overflow {
+		return true
+	}
+	if resolved != "" && resolved != cleanAbs && check(resolved) {
+		return true
+	}
+	return false
+}
+
+func (p *Policy) isExemptWorktreeHardDenyPrefix(deny, cleanWT string) bool {
+	for _, exempt := range p.worktreeExemptPrefixes {
+		if pathKey(deny, p.caseInsensitive) == pathKey(exempt, p.caseInsensitive) {
+			if rel, ok := relUnderRoot(exempt, cleanWT, p.caseInsensitive); ok && rel != "." {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isHardDeniedForWorktreeTarget reports whether resolved is host hard-denied,
+// granting the managed worktree exemption only when realWT is neither a
+// filesystem root nor under any system hard-deny prefix, and only exempting
+// $HOME/.hydra or $HOME/.actrl when realWT lives strictly beneath it.
+func (p *Policy) isHardDeniedForWorktreeTarget(resolved, realWT string) bool {
+	if p == nil {
+		return true
+	}
+	cleanResolved := filepath.Clean(resolved)
+	if strings.TrimSpace(realWT) == "" {
+		return p.IsHostHardDenied(cleanResolved)
+	}
+	cleanWT := filepath.Clean(realWT)
+	if IsFilesystemRoot(cleanWT) || p.isSystemHardDenied(cleanWT) {
+		return p.IsHostHardDenied(cleanResolved)
+	}
+	if !isSameOrUnder(cleanResolved, cleanWT, p.caseInsensitive) {
+		return p.IsHostHardDenied(cleanResolved)
+	}
+
+	rel, ok := relUnderRoot(cleanWT, cleanResolved, p.caseInsensitive)
+	if !ok {
+		return true
+	}
+	if rel != "." {
+		for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+			if IsSensitiveDirName(seg) {
+				return true
+			}
+		}
+		lowerRel := "/" + strings.ToLower(filepath.ToSlash(rel))
+		for _, sub := range defaultDeniedSubpathList {
+			needle := "/" + strings.ToLower(strings.TrimPrefix(sub, "/"))
+			if strings.HasSuffix(lowerRel, needle) || strings.Contains(lowerRel, needle+"/") {
+				return true
+			}
+		}
+	}
+
+	checkCand := func(cand string) bool {
+		for _, deny := range p.hardDenyPaths {
+			if !isSameOrUnder(cand, deny, p.caseInsensitive) {
+				continue
+			}
+			if p.isExemptWorktreeHardDenyPrefix(deny, cleanWT) {
+				continue
+			}
+			return true
+		}
+		if !p.homeResolved {
+			baseWT := strings.ToLower(strings.TrimSpace(filepath.Base(cleanWT)))
+			if baseWT == ".hydra" || baseWT == ".actrl" {
+				return true
+			}
+			slash := filepath.ToSlash(cleanWT)
+			lowerSlash := strings.ToLower(slash)
+			for _, sub := range defaultDeniedSubpathList {
+				needle := "/" + strings.ToLower(strings.TrimPrefix(sub, "/"))
+				if strings.HasSuffix(lowerSlash, needle) || strings.Contains(lowerSlash, needle+"/") {
+					return true
+				}
+			}
+			for _, seg := range strings.Split(slash, "/") {
+				if seg == "" || seg == "." || seg == ".." {
+					continue
+				}
+				lowerSeg := strings.ToLower(strings.TrimSpace(seg))
+				if IsSensitiveDirName(lowerSeg) && lowerSeg != ".hydra" && lowerSeg != ".actrl" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	if checkCand(cleanResolved) {
+		return true
+	}
+	next, overflow := resolvePathWithHopCap(cleanResolved, maxSymlinkHops)
+	if overflow {
+		return true
+	}
+	if next != "" && next != cleanResolved && checkCand(next) {
+		return true
+	}
+	return false
 }

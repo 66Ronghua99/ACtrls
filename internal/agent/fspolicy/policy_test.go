@@ -488,3 +488,95 @@ func TestIsSecretFileMultiSegmentWhenRootEmptyOrOutsideRoot(t *testing.T) {
 		t.Fatalf("expected cross-repo symlink to secrets/api.yaml to be secret under root=repoA")
 	}
 }
+
+func TestRelUnderRootCaseInsensitiveAndEscapeRejection(t *testing.T) {
+	if rel, ok := relUnderRoot("/tmp/MyRepo", "/tmp/myrepo/.git/config", true); !ok || rel != filepath.FromSlash(".git/config") {
+		t.Fatalf("expected case-insensitive relUnderRoot=.git/config, got (%q, %v)", rel, ok)
+	}
+	if rel, ok := relUnderRoot("/tmp/MyRepo", "/tmp/myrepo/.git/config", false); ok {
+		t.Fatalf("expected case-sensitive relUnderRoot to reject differing casing, got (%q, %v)", rel, ok)
+	}
+	if rel, ok := relUnderRoot("/tmp/MyRepo", "/tmp/myrepo", true); !ok || rel != "." {
+		t.Fatalf("expected equal path relUnderRoot=(\".\", true), got (%q, %v)", rel, ok)
+	}
+	if rel, ok := relUnderRoot("/tmp/MyRepo", "/tmp/myrepo2/file.txt", true); ok {
+		t.Fatalf("expected sibling prefix to be rejected, got (%q, %v)", rel, ok)
+	}
+	if rel, ok := relUnderRoot("/tmp/MyRepo", "/tmp/other/file.txt", true); ok {
+		t.Fatalf("expected outside path to be rejected, got (%q, %v)", rel, ok)
+	}
+	if rel, ok := relUnderRoot("", "/tmp/myrepo/a", true); ok {
+		t.Fatalf("expected empty root to be rejected, got (%q, %v)", rel, ok)
+	}
+}
+
+func TestIsSecretFileCaseInsensitiveRootPrefixMismatch(t *testing.T) {
+	base := t.TempDir()
+	repoUpper := filepath.Join(base, "MyRepo")
+	repoLower := filepath.Join(base, "myrepo")
+
+	if err := os.MkdirAll(filepath.Join(repoUpper, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoUpper, ".env.d"), 0o755); err != nil {
+		t.Fatalf("mkdir .env.d: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoUpper, "secrets"), 0o755); err != nil {
+		t.Fatalf("mkdir secrets: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoUpper, ".git", "config"), []byte("[core]\n"), 0o644); err != nil {
+		t.Fatalf("write .git/config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoUpper, ".env.d", "token.txt"), []byte("secret\n"), 0o600); err != nil {
+		t.Fatalf("write .env.d/token.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoUpper, "secrets", "api.yaml"), []byte("k: v\n"), 0o600); err != nil {
+		t.Fatalf("write secrets/api.yaml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoUpper, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	p := New(Options{
+		AllowedRoots:    []string{base},
+		SecretDenyGlobs: []string{"secrets/*.yaml"},
+		HomeDir:         t.TempDir(),
+	})
+	// Force caseInsensitive=true so this regression is also exercised on Linux CI,
+	// while native darwin/windows runs with caseInsensitive=true by default.
+	p.caseInsensitive = true
+
+	secretRelPaths := []string{
+		filepath.Join(".git", "config"),
+		filepath.Join(".env.d", "token.txt"),
+		filepath.Join("secrets", "api.yaml"),
+	}
+	for _, rel := range secretRelPaths {
+		if !p.IsSecretFile(filepath.Join(repoLower, rel), repoUpper) {
+			t.Fatalf("expected IsSecretFile(%q, %q) == true when root prefix casing differs", filepath.Join(repoLower, rel), repoUpper)
+		}
+		if !p.IsSecretFile(filepath.Join(repoUpper, rel), repoLower) {
+			t.Fatalf("expected IsSecretFile(%q, %q) == true when absPath prefix casing differs", filepath.Join(repoUpper, rel), repoLower)
+		}
+	}
+	if p.IsSecretFile(filepath.Join(repoLower, "main.go"), repoUpper) {
+		t.Fatalf("expected benign main.go not to be flagged as secret with differing root prefix casing")
+	}
+
+	// On case-insensitive platforms (macOS/Windows), verify with an unmodified default Policy.
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		pNative := New(Options{
+			AllowedRoots:    []string{base},
+			SecretDenyGlobs: []string{"secrets/*.yaml"},
+			HomeDir:         t.TempDir(),
+		})
+		for _, rel := range secretRelPaths {
+			if !pNative.IsSecretFile(filepath.Join(repoLower, rel), repoUpper) {
+				t.Fatalf("native %s: expected IsSecretFile(%q, %q) == true", runtime.GOOS, filepath.Join(repoLower, rel), repoUpper)
+			}
+		}
+		if pNative.IsSecretFile(filepath.Join(repoLower, "main.go"), repoUpper) {
+			t.Fatalf("native %s: expected main.go not to be secret", runtime.GOOS)
+		}
+	}
+}

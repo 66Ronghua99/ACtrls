@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -493,5 +494,200 @@ func TestSafeGitCommandCeilingPreventsParentGitTraversal(t *testing.T) {
 	}
 	if overrideEnv["GIT_CEILING_DIRECTORIES"] != customCeiling {
 		t.Fatalf("expected extraEnv GIT_CEILING_DIRECTORIES=%q, got %q", customCeiling, overrideEnv["GIT_CEILING_DIRECTORIES"])
+	}
+}
+
+func TestValidateGitDirCaseInsensitiveWorktreePrefixRejectsSensitiveTargets(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	wtUpper := filepath.Join(fakeHome, ".hydra", "Worktrees")
+	wtLower := filepath.Join(fakeHome, ".hydra", "worktrees")
+	repoDir := filepath.Join(wtUpper, "repo-a", "tsk-1")
+	sshDir := filepath.Join(repoDir, ".ssh")
+	ghDir := filepath.Join(repoDir, ".config", "gh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir .ssh: %v", err)
+	}
+	if err := os.MkdirAll(ghDir, 0o700); err != nil {
+		t.Fatalf("mkdir .config/gh: %v", err)
+	}
+
+	// Cross-platform unit verification of isHardDeniedForWorktreeTarget with caseInsensitive=true.
+	pCI := New(Options{HomeDir: fakeHome, WorktreeDir: wtUpper})
+	pCI.caseInsensitive = true
+	resolvedWTUpper, err := resolveRootPath(wtUpper)
+	if err != nil {
+		t.Fatalf("resolveRootPath wtUpper: %v", err)
+	}
+	resolvedWTLower := filepath.Join(filepath.Dir(resolvedWTUpper), "worktrees")
+	if !pCI.isHardDeniedForWorktreeTarget(filepath.Join(resolvedWTLower, "repo-a", "tsk-1", ".ssh"), resolvedWTUpper) {
+		t.Fatalf("expected mixed-case worktree prefix pointing to .ssh to be hard-denied")
+	}
+	if !pCI.isHardDeniedForWorktreeTarget(filepath.Join(resolvedWTLower, "repo-a", "tsk-1", ".config", "gh"), resolvedWTUpper) {
+		t.Fatalf("expected mixed-case worktree prefix pointing to .config/gh to be hard-denied")
+	}
+	if pCI.isHardDeniedForWorktreeTarget(filepath.Join(resolvedWTLower, "repo-a", "tsk-1"), resolvedWTUpper) {
+		t.Fatalf("expected legitimate mixed-case worktree path under ~/.hydra/Worktrees to be allowed")
+	}
+
+	// End-to-end ValidateGitDir regression on case-insensitive filesystems (macOS/Windows).
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		// 1. gitdir pointing to mixed-case worktrees/.../.ssh MUST be rejected.
+		repoGitdirSSH := filepath.Join(wtUpper, "repo-a", "tsk-gitdir-ssh")
+		if err := os.MkdirAll(repoGitdirSSH, 0o755); err != nil {
+			t.Fatalf("mkdir repoGitdirSSH: %v", err)
+		}
+		targetSSHLower := filepath.Join(wtLower, "repo-a", "tsk-1", ".ssh")
+		if err := os.WriteFile(filepath.Join(repoGitdirSSH, ".git"), []byte("gitdir: "+targetSSHLower+"\n"), 0o644); err != nil {
+			t.Fatalf("write .git: %v", err)
+		}
+		if err := ValidateGitDir(repoGitdirSSH, wtUpper); err == nil {
+			t.Fatalf("expected mixed-case gitdir pointing to .ssh inside worktree to be rejected")
+		}
+
+		// 2. gitdir pointing to mixed-case worktrees/.../.config/gh MUST be rejected.
+		repoGitdirGH := filepath.Join(wtUpper, "repo-a", "tsk-gitdir-gh")
+		if err := os.MkdirAll(repoGitdirGH, 0o755); err != nil {
+			t.Fatalf("mkdir repoGitdirGH: %v", err)
+		}
+		targetGHLower := filepath.Join(wtLower, "repo-a", "tsk-1", ".config", "gh")
+		if err := os.WriteFile(filepath.Join(repoGitdirGH, ".git"), []byte("gitdir: "+targetGHLower+"\n"), 0o644); err != nil {
+			t.Fatalf("write .git: %v", err)
+		}
+		if err := ValidateGitDir(repoGitdirGH, wtUpper); err == nil {
+			t.Fatalf("expected mixed-case gitdir pointing to .config/gh inside worktree to be rejected")
+		}
+
+		// 3. commondir pointing to mixed-case worktrees/.../.ssh and .config/gh MUST be rejected.
+		repoCommonSSH := filepath.Join(wtUpper, "repo-a", "tsk-common-ssh")
+		if err := os.MkdirAll(filepath.Join(repoCommonSSH, ".git"), 0o755); err != nil {
+			t.Fatalf("mkdir repoCommonSSH/.git: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repoCommonSSH, ".git", "commondir"), []byte(targetSSHLower+"\n"), 0o644); err != nil {
+			t.Fatalf("write commondir ssh: %v", err)
+		}
+		if err := ValidateGitDir(repoCommonSSH, wtUpper); err == nil {
+			t.Fatalf("expected mixed-case commondir pointing to .ssh inside worktree to be rejected")
+		}
+
+		repoCommonGH := filepath.Join(wtUpper, "repo-a", "tsk-common-gh")
+		if err := os.MkdirAll(filepath.Join(repoCommonGH, ".git"), 0o755); err != nil {
+			t.Fatalf("mkdir repoCommonGH/.git: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repoCommonGH, ".git", "commondir"), []byte(targetGHLower+"\n"), 0o644); err != nil {
+			t.Fatalf("write commondir gh: %v", err)
+		}
+		if err := ValidateGitDir(repoCommonGH, wtUpper); err == nil {
+			t.Fatalf("expected mixed-case commondir pointing to .config/gh inside worktree to be rejected")
+		}
+	}
+}
+
+func TestValidateGitDirNeverExemptsRootOrSystemOrNonWorktreeHardDeny(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	sshDir := filepath.Join(fakeHome, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir .ssh: %v", err)
+	}
+	hydraDir := filepath.Join(fakeHome, ".hydra")
+	if err := os.MkdirAll(hydraDir, 0o700); err != nil {
+		t.Fatalf("mkdir .hydra: %v", err)
+	}
+
+	repo := filepath.Join(fakeHome, "workspace", "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+
+	// 1. allowedWorktreeRoot="/" MUST NOT exempt ~/.ssh or /etc via gitdir.
+	if err := os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: "+sshDir+"\n"), 0o644); err != nil {
+		t.Fatalf("write .git -> .ssh: %v", err)
+	}
+	if err := ValidateGitDir(repo, string(filepath.Separator)); err == nil {
+		t.Fatalf("expected allowedWorktreeRoot='/' to still reject gitdir pointing to ~/.ssh")
+	}
+
+	if _, err := os.Stat("/etc"); err == nil {
+		if err := os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: /etc\n"), 0o644); err != nil {
+			t.Fatalf("write .git -> /etc: %v", err)
+		}
+		if err := ValidateGitDir(repo, string(filepath.Separator)); err == nil {
+			t.Fatalf("expected allowedWorktreeRoot='/' to still reject gitdir pointing to /etc")
+		}
+		if err := ValidateGitDir(repo, "/etc"); err == nil {
+			t.Fatalf("expected allowedWorktreeRoot='/etc' to still reject gitdir pointing to /etc")
+		}
+	}
+
+	// 2. allowedWorktreeRoot="/" MUST NOT exempt ~/.ssh or /etc via commondir.
+	repoCommon := filepath.Join(fakeHome, "workspace", "repo-common")
+	if err := os.MkdirAll(filepath.Join(repoCommon, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir repo-common/.git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoCommon, ".git", "commondir"), []byte(sshDir+"\n"), 0o644); err != nil {
+		t.Fatalf("write commondir -> .ssh: %v", err)
+	}
+	if err := ValidateGitDir(repoCommon, string(filepath.Separator)); err == nil {
+		t.Fatalf("expected allowedWorktreeRoot='/' to still reject commondir pointing to ~/.ssh")
+	}
+
+	// 3. allowedWorktreeRoot set to ~/.ssh or ~/.hydra itself (not a subdir) MUST NOT exempt them.
+	if err := ValidateGitDir(sshDir, sshDir); err == nil {
+		t.Fatalf("expected allowedWorktreeRoot=~/.ssh to still reject ~/.ssh")
+	}
+	if err := ValidateGitDir(hydraDir, hydraDir); err == nil {
+		t.Fatalf("expected allowedWorktreeRoot=~/.hydra to still reject ~/.hydra root itself")
+	}
+}
+
+func TestValidateGitDirAndSafeGitCommandRejectHardDeniedRepoRootWithoutDotGit(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	sshDir := filepath.Join(fakeHome, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir .ssh: %v", err)
+	}
+
+	// ~/.ssh has NO .git directory/file and MUST still be rejected by ValidateGitDir and SafeGitCommand.
+	if err := ValidateGitDir(sshDir, ""); err == nil {
+		t.Fatalf("expected ValidateGitDir(~/.ssh) without .git to be rejected")
+	}
+	if err := ValidateGitDir(sshDir, string(filepath.Separator)); err == nil {
+		t.Fatalf("expected ValidateGitDir(~/.ssh, '/') without .git to be rejected")
+	}
+	if _, err := SafeGitCommand(context.Background(), sshDir, "", nil, "status"); err == nil {
+		t.Fatalf("expected SafeGitCommand(~/.ssh) without .git to be rejected")
+	}
+
+	p := New(Options{
+		AllowedRoots: []string{string(filepath.Separator)},
+		HomeDir:      fakeHome,
+		WorktreeDir:  filepath.Join(fakeHome, ".hydra", "worktrees"),
+	})
+	if err := p.ValidateGitDir(sshDir); err == nil {
+		t.Fatalf("expected Policy.ValidateGitDir(~/.ssh) without .git to be rejected")
+	}
+	if _, err := p.SafeGitCommand(context.Background(), sshDir, nil, "status"); err == nil {
+		t.Fatalf("expected Policy.SafeGitCommand(~/.ssh) without .git to be rejected")
+	}
+
+	// /etc has NO .git and MUST be rejected even if allowedWorktreeRoot is "/" or "/etc".
+	if _, err := os.Stat("/etc"); err == nil {
+		if err := ValidateGitDir("/etc", ""); err == nil {
+			t.Fatalf("expected ValidateGitDir(/etc) without .git to be rejected")
+		}
+		if err := ValidateGitDir("/etc", string(filepath.Separator)); err == nil {
+			t.Fatalf("expected ValidateGitDir(/etc, '/') without .git to be rejected")
+		}
+		if err := ValidateGitDir("/etc", "/etc"); err == nil {
+			t.Fatalf("expected ValidateGitDir(/etc, '/etc') without .git to be rejected")
+		}
+		if _, err := SafeGitCommand(context.Background(), "/etc", "", nil, "status"); err == nil {
+			t.Fatalf("expected SafeGitCommand(/etc) without .git to be rejected")
+		}
 	}
 }

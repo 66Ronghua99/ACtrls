@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 )
 
@@ -128,28 +127,14 @@ func validateGitDir(repoRoot string, allowedWorktreeRoot string, p *Policy) (str
 		hardDenyPolicy = New(Options{WorktreeDir: realWT})
 	}
 
-	caseInsensitive := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+	caseInsensitive := hardDenyPolicy.caseInsensitive
 
 	isHardDeniedTarget := func(resolved string) bool {
-		if realWT != "" && isSameOrUnder(resolved, realWT, caseInsensitive) {
-			rel, err := filepath.Rel(realWT, resolved)
-			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
-					if IsSensitiveDirName(seg) {
-						return true
-					}
-				}
-				lowerRel := "/" + strings.ToLower(filepath.ToSlash(rel))
-				for _, sub := range defaultDeniedSubpathList {
-					needle := "/" + strings.ToLower(strings.TrimPrefix(sub, "/"))
-					if strings.HasSuffix(lowerRel, needle) || strings.Contains(lowerRel, needle+"/") {
-						return true
-					}
-				}
-			}
-			return false
-		}
-		return hardDenyPolicy.IsHostHardDenied(resolved)
+		return hardDenyPolicy.isHardDeniedForWorktreeTarget(resolved, realWT)
+	}
+
+	if isHardDeniedTarget(realRepo) {
+		return "", fmt.Errorf("rejected host hard-denied repoRoot: %s", realRepo)
 	}
 
 	isDirectAllowedTarget := func(resolved string) bool {
