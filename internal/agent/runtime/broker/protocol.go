@@ -29,6 +29,10 @@ const (
 	maxStderrTailBytes   = 4096
 	maxStderrLineBytes   = 2048
 	maxTombstones        = 128
+
+	envBrokerRole   = "HYDRA_RUNTIME_BROKER_ROLE"
+	envBrokerSocket = "HYDRA_RUNTIME_BROKER_SOCK"
+	envBrokerLock   = "HYDRA_RUNTIME_BROKER_LOCK"
 )
 
 // DefaultSocketPath returns the canonical Unix domain socket path for the runtime broker.
@@ -49,6 +53,33 @@ func DefaultLockPath(configDir string) string {
 	return filepath.Join(dir, "run", "runtime-broker-v1.lock")
 }
 
+// DefaultBotSocketPath returns the canonical Unix domain socket path for the dedicated Bot runtime broker.
+func DefaultBotSocketPath(configDir string) string {
+	dir := strings.TrimSpace(configDir)
+	if dir == "" {
+		dir = config.DefaultConfigDir()
+	}
+	return filepath.Join(dir, "run", "runtime-broker-bot-v1.sock")
+}
+
+// DefaultBotLockPath returns the canonical advisory lock file path for the dedicated Bot runtime broker.
+func DefaultBotLockPath(configDir string) string {
+	dir := strings.TrimSpace(configDir)
+	if dir == "" {
+		dir = config.DefaultConfigDir()
+	}
+	return filepath.Join(dir, "run", "runtime-broker-bot-v1.lock")
+}
+
+// DefaultRunSocketPath returns the canonical scoped Bot Task Hub run socket path.
+func DefaultRunSocketPath(configDir string) string {
+	dir := strings.TrimSpace(configDir)
+	if dir == "" {
+		dir = config.DefaultConfigDir()
+	}
+	return filepath.Join(dir, "run", "run.sock")
+}
+
 // ProcID returns the canonical broker process identifier `<agentType>:<cleanAppDataDir>`.
 func ProcID(agentType, appDataDir string) string {
 	agent := strings.TrimSpace(agentType)
@@ -65,6 +96,7 @@ type Options struct {
 	SocketPath     string
 	LockPath       string
 	GeminiDir      string
+	BotMode        bool
 	IdleExitTTL    time.Duration
 	OrphanEvictTTL time.Duration
 }
@@ -75,6 +107,7 @@ type SpawnOptions struct {
 	SocketPath string
 	LockPath   string
 	Executable string
+	BotMode    bool
 }
 
 // EnsureProcRequest asks the broker to ensure a managed CLI child process is running.
@@ -135,6 +168,8 @@ type WelcomePayload struct {
 	ProtocolVersion  int               `json:"protocol_version"`
 	BrokerPID        int               `json:"broker_pid"`
 	StartedAt        int64             `json:"started_at"`
+	BinaryVersion    string            `json:"binary_version,omitempty"`
+	BinaryCommit     string            `json:"binary_commit,omitempty"`
 	Procs            []ProcSnapshot    `json:"procs"`
 	ExitedTombstones []ExitedTombstone `json:"exited_tombstones,omitempty"`
 }

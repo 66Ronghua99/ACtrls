@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/updater"
@@ -910,8 +911,8 @@ func TestACPDriverIsolatedAppDataDirRoutingAndLifecycle(t *testing.T) {
 		t.Fatalf("CloseSession orca: %v", err)
 	}
 	drv.mu.Lock()
-	_, hasDefault := drv.conns[""]
-	_, hasOrca := drv.conns[orcaHashDir]
+	_, hasDefault := drv.conns[acpConnKey{}]
+	_, hasOrca := drv.conns[acpConnKey{dirKey: orcaHashDir}]
 	drv.mu.Unlock()
 	if !hasDefault || hasOrca {
 		t.Fatalf("expected default conn alive and orca conn closed, hasDefault=%v hasOrca=%v", hasDefault, hasOrca)
@@ -1265,9 +1266,9 @@ func TestIsACPQuestionRequestClassification(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := isACPQuestionRequest(tc.title, tc.kind, json.RawMessage(tc.rawInput))
+			got := clidesc.IsInteractiveQuestion("agy", tc.title, tc.kind, json.RawMessage(tc.rawInput))
 			if got != tc.want {
-				t.Fatalf("isACPQuestionRequest(%q, %q, %s) = %v, want %v", tc.title, tc.kind, tc.rawInput, got, tc.want)
+				t.Fatalf("IsInteractiveQuestion(agy, %q, %q, %s) = %v, want %v", tc.title, tc.kind, tc.rawInput, got, tc.want)
 			}
 		})
 	}

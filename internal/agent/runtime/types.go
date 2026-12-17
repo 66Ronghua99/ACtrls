@@ -66,6 +66,7 @@ type ConfigPatch struct {
 	AgentMode        *string `json:"agent_mode,omitempty"`
 	AutoApproveTools bool    `json:"-"`
 	ToolApprovalMode string  `json:"-"`
+	UseBotBroker     bool    `json:"-"`
 }
 
 func (p ConfigPatch) EffectiveToolApprovalMode() string {
@@ -98,10 +99,11 @@ type OpenSessionRequest struct {
 	AgentType   string
 	SessionID   string // empty when CreateNew is true
 	ProjectPath string
-	AppDataDir  string // optional isolated CLI app-data dir (e.g. Orca agy-sessions/<hash>)
-	CreateNew   bool
-	Patch       ConfigPatch
-	Policy      config.CLIPolicy
+	AppDataDir   string // optional isolated CLI app-data dir (e.g. Orca agy-sessions/<hash>)
+	CreateNew    bool
+	UseBotBroker bool
+	Patch        ConfigPatch
+	Policy       config.CLIPolicy
 }
 
 // ActiveSessionSnapshot captures the driver's live view immediately after OpenSession.
@@ -157,13 +159,14 @@ type ForkableDriver interface {
 
 // ReattachedSession describes a live session reconstructed from the detached runtime broker.
 type ReattachedSession struct {
-	SessionID   string
-	ProjectPath string
-	AppDataDir  string
-	Config      protocol.SessionConfigState
-	Commands    []protocol.SlashCommand
-	Running     bool
-	TurnID      string
+	SessionID    string
+	ProjectPath  string
+	AppDataDir   string
+	UseBotBroker bool
+	Config       protocol.SessionConfigState
+	Commands     []protocol.SlashCommand
+	Running      bool
+	TurnID       string
 }
 
 // BrokerAttachableDriver is optionally implemented by Drivers that host CLI child processes
@@ -173,4 +176,11 @@ type BrokerAttachableDriver interface {
 	AttachFromBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession
 	ReplayFromBroker(ctx context.Context, client *broker.Client) error
 	Detach()
+}
+
+// BotBrokerAwareDriver is optionally implemented by BrokerAttachableDrivers that
+// route UseBotBroker sessions to a dedicated Bot runtime broker instance.
+type BotBrokerAwareDriver interface {
+	SetBotBrokerProvider(ensureBotFn func(ctx context.Context) (*broker.Client, error))
+	AttachFromBotBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession
 }

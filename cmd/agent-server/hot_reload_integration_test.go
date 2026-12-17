@@ -290,6 +290,7 @@ func setupHotReloadEnv(t *testing.T) *hotReloadEnv {
 		Mode:           config.ModeControl,
 		OwnerPubKey:    base64.StdEncoding.EncodeToString(pub),
 		AllowedRoots:   []string{repoDir, cfgDir},
+		EnabledCLIs:    []string{"agy"},
 		CLIPolicies: map[string]config.CLIPolicy{
 			"agy": {
 				DefaultPermission: "default",
