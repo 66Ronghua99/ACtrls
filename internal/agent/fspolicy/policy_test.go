@@ -408,3 +408,83 @@ func TestIsSecretFileSymlinksAndDanglingHopOverflowFailsClosed(t *testing.T) {
 		t.Fatalf("expected symlink cycle to fail closed (IsSecretFile == true)")
 	}
 }
+
+func TestIsSecretFileMultiSegmentWhenRootEmptyOrOutsideRoot(t *testing.T) {
+	base := t.TempDir()
+	repoA := filepath.Join(base, "repoA")
+	repoB := filepath.Join(base, "repoB")
+	if err := os.MkdirAll(filepath.Join(repoA), 0o755); err != nil {
+		t.Fatalf("mkdir repoA: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoB, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir repoB/.git: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoB, ".env.d"), 0o755); err != nil {
+		t.Fatalf("mkdir repoB/.env.d: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "secrets"), 0o755); err != nil {
+		t.Fatalf("mkdir secrets: %v", err)
+	}
+
+	gitCfgB := filepath.Join(repoB, ".git", "config")
+	if err := os.WriteFile(gitCfgB, []byte("[core]\n"), 0o644); err != nil {
+		t.Fatalf("write repoB/.git/config: %v", err)
+	}
+	envDirToken := filepath.Join(repoB, ".env.d", "token.txt")
+	if err := os.WriteFile(envDirToken, []byte("tok\n"), 0o600); err != nil {
+		t.Fatalf("write repoB/.env.d/token.txt: %v", err)
+	}
+	secretAPIYaml := filepath.Join(base, "secrets", "api.yaml")
+	if err := os.WriteFile(secretAPIYaml, []byte("key: val\n"), 0o600); err != nil {
+		t.Fatalf("write secrets/api.yaml: %v", err)
+	}
+	normalFile := filepath.Join(repoB, "main.go")
+	if err := os.WriteFile(normalFile, []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	p := New(Options{
+		AllowedRoots:    []string{base},
+		SecretDenyGlobs: []string{"secrets/*.yaml"},
+		HomeDir:         t.TempDir(),
+	})
+
+	// 1. Empty root must still evaluate multi-segment globs and secret parent segments.
+	if !p.IsSecretFile(gitCfgB, "") {
+		t.Fatalf("expected IsSecretFile(%q, \"\") == true for .git/config", gitCfgB)
+	}
+	if !p.IsSecretFile(envDirToken, "") {
+		t.Fatalf("expected IsSecretFile(%q, \"\") == true for .env.d/token.txt", envDirToken)
+	}
+	if !p.IsSecretFile(secretAPIYaml, "") {
+		t.Fatalf("expected IsSecretFile(%q, \"\") == true for user glob secrets/*.yaml", secretAPIYaml)
+	}
+	if p.IsSecretFile(normalFile, "") {
+		t.Fatalf("expected IsSecretFile(%q, \"\") == false for normal file", normalFile)
+	}
+
+	// 2. Cross-repo symlinks resolving outside root=repoA must still match multi-segment globs.
+	linkToGitCfgB := filepath.Join(repoA, "link-git-cfg")
+	if err := os.Symlink(gitCfgB, linkToGitCfgB); err != nil {
+		t.Fatalf("symlink to repoB/.git/config: %v", err)
+	}
+	if !p.IsSecretFile(linkToGitCfgB, repoA) {
+		t.Fatalf("expected cross-repo symlink to repoB/.git/config to be secret under root=repoA")
+	}
+
+	linkToEnvDir := filepath.Join(repoA, "link-env-token")
+	if err := os.Symlink(envDirToken, linkToEnvDir); err != nil {
+		t.Fatalf("symlink to repoB/.env.d/token.txt: %v", err)
+	}
+	if !p.IsSecretFile(linkToEnvDir, repoA) {
+		t.Fatalf("expected cross-repo symlink to .env.d/token.txt to be secret under root=repoA")
+	}
+
+	linkToSecretYaml := filepath.Join(repoA, "link-api-yaml")
+	if err := os.Symlink(secretAPIYaml, linkToSecretYaml); err != nil {
+		t.Fatalf("symlink to secrets/api.yaml: %v", err)
+	}
+	if !p.IsSecretFile(linkToSecretYaml, repoA) {
+		t.Fatalf("expected cross-repo symlink to secrets/api.yaml to be secret under root=repoA")
+	}
+}

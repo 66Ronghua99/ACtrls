@@ -583,7 +583,9 @@ func (p *Policy) IsSecretFile(absPath, root string) bool {
 		if p.matchesHardDeny(cand) {
 			return true
 		}
+		underRoot := false
 		if cleanRoot != "" && isSameOrUnder(cand, cleanRoot, p.caseInsensitive) {
+			underRoot = true
 			if rel, err := filepath.Rel(cleanRoot, cand); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 				if p.IsSecretPath(rel) {
 					return true
@@ -591,11 +593,15 @@ func (p *Policy) IsSecretFile(absPath, root string) bool {
 			}
 		}
 		if resolvedRoot != "" && resolvedRoot != cleanRoot && isSameOrUnder(cand, resolvedRoot, p.caseInsensitive) {
+			underRoot = true
 			if rel, err := filepath.Rel(resolvedRoot, cand); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 				if p.IsSecretPath(rel) {
 					return true
 				}
 			}
+		}
+		if !underRoot {
+			return p.IsSecretPath(cand)
 		}
 		return p.IsSecretPath(filepath.Base(cand))
 	}

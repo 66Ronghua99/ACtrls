@@ -26,6 +26,7 @@ func TestSafeGitEnvStripsDangerousVarsAndEnforcesPromptGuards(t *testing.T) {
 		"GIT_CONFIG_SYSTEM=/tmp/evil-system",
 		"GIT_EXTERNAL_DIFF=/tmp/evil-diff",
 		"GIT_EXEC_PATH=/tmp/evil-exec",
+		"GIT_CEILING_DIRECTORIES=/tmp/evil-ceiling",
 		"GIT_TERMINAL_PROMPT=1",
 		"GIT_ASKPASS=/usr/bin/ssh-askpass",
 		"CUSTOM_KEEP=ok",
@@ -55,6 +56,7 @@ func TestSafeGitEnvStripsDangerousVarsAndEnforcesPromptGuards(t *testing.T) {
 		"GIT_CONFIG_SYSTEM",
 		"GIT_EXTERNAL_DIFF",
 		"GIT_EXEC_PATH",
+		"GIT_CEILING_DIRECTORIES",
 	} {
 		if _, exists := envMap[stripped]; exists {
 			t.Fatalf("expected %s to be stripped from SafeGitEnv", stripped)
@@ -248,5 +250,248 @@ func TestSafeGitCommandExecutionAndExtraEnv(t *testing.T) {
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("SafeGitCommand git status failed: %v (%s)", err, string(out))
+	}
+}
+
+func TestValidateGitDirRealGitWorktreeAndPolicy(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not in PATH")
+	}
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	workspace := filepath.Join(fakeHome, "workspace")
+	mainRepo := filepath.Join(workspace, "main-repo")
+	wtDir := filepath.Join(fakeHome, ".hydra", "worktrees")
+	wtPath := filepath.Join(wtDir, "repo-key", "tsk-1")
+
+	if err := os.MkdirAll(mainRepo, 0o755); err != nil {
+		t.Fatalf("mkdir mainRepo: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
+		t.Fatalf("mkdir wtPath parent: %v", err)
+	}
+
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		c := exec.Command("git", args...)
+		c.Dir = dir
+		c.Env = append(SafeGitEnv(os.Environ()),
+			"GIT_AUTHOR_NAME=Hydra Test",
+			"GIT_AUTHOR_EMAIL=test@hydra.local",
+			"GIT_COMMITTER_NAME=Hydra Test",
+			"GIT_COMMITTER_EMAIL=test@hydra.local",
+		)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s failed: %v (%s)", args, dir, err, string(out))
+		}
+	}
+
+	runGit(mainRepo, "init")
+	if err := os.WriteFile(filepath.Join(mainRepo, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGit(mainRepo, "add", "README.md")
+	runGit(mainRepo, "commit", "-m", "initial")
+	runGit(mainRepo, "worktree", "add", "-b", "wt-branch", wtPath)
+
+	// 1. Standalone ValidateGitDir and SafeGitCommand accept real git worktrees.
+	if err := ValidateGitDir(wtPath, wtDir); err != nil {
+		t.Fatalf("expected real git worktree to pass ValidateGitDir, got %v", err)
+	}
+	cmd, err := SafeGitCommand(context.Background(), wtPath, wtDir, nil, "status", "--porcelain")
+	if err != nil {
+		t.Fatalf("SafeGitCommand on real worktree: %v", err)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git status in real worktree failed: %v (%s)", err, string(out))
+	}
+
+	// 2. Policy with mainRepo in AllowedRoots and WorktreeDir under ~/.hydra/worktrees accepts real worktree.
+	allowedPolicy := New(Options{
+		AllowedRoots: []string{workspace},
+		HomeDir:      fakeHome,
+		WorktreeDir:  wtDir,
+	})
+	if err := allowedPolicy.ValidateGitDir(wtPath); err != nil {
+		t.Fatalf("expected Policy.ValidateGitDir to accept real worktree, got %v", err)
+	}
+	pCmd, err := allowedPolicy.SafeGitCommand(context.Background(), wtPath, nil, "status", "--porcelain")
+	if err != nil {
+		t.Fatalf("Policy.SafeGitCommand on real worktree: %v", err)
+	}
+	if out, err := pCmd.CombinedOutput(); err != nil {
+		t.Fatalf("Policy.SafeGitCommand git status failed: %v (%s)", err, string(out))
+	}
+
+	// 3. Policy whose AllowedRoots does NOT include mainRepo MUST reject the linked worktree.
+	otherWorkspace := filepath.Join(fakeHome, "other-workspace")
+	if err := os.MkdirAll(otherWorkspace, 0o755); err != nil {
+		t.Fatalf("mkdir otherWorkspace: %v", err)
+	}
+	restrictedPolicy := New(Options{
+		AllowedRoots: []string{otherWorkspace},
+		HomeDir:      fakeHome,
+		WorktreeDir:  wtDir,
+	})
+	if err := restrictedPolicy.ValidateGitDir(wtPath); err == nil {
+		t.Fatalf("expected Policy.ValidateGitDir to reject worktree pointing outside AllowedRoots")
+	}
+
+	// 4. Forged linked worktree pointing into host hard-denied path (~/.ssh/.git/worktrees/evil) MUST be rejected.
+	hardDeniedGitDir := filepath.Join(fakeHome, ".ssh", ".git", "worktrees", "evil")
+	forgedWT := filepath.Join(wtDir, "repo-key", "forged-ssh")
+	if err := os.MkdirAll(hardDeniedGitDir, 0o755); err != nil {
+		t.Fatalf("mkdir hardDeniedGitDir: %v", err)
+	}
+	if err := os.MkdirAll(forgedWT, 0o755); err != nil {
+		t.Fatalf("mkdir forgedWT: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(forgedWT, ".git"), []byte("gitdir: "+hardDeniedGitDir+"\n"), 0o644); err != nil {
+		t.Fatalf("write forged .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(hardDeniedGitDir, "gitdir"), []byte(filepath.Join(forgedWT, ".git")+"\n"), 0o644); err != nil {
+		t.Fatalf("write forged back-link: %v", err)
+	}
+	if err := ValidateGitDir(forgedWT, wtDir); err == nil {
+		t.Fatalf("expected host hard-denied linked worktree gitdir to be rejected")
+	}
+	if err := allowedPolicy.ValidateGitDir(forgedWT); err == nil {
+		t.Fatalf("expected Policy.ValidateGitDir to reject host hard-denied linked worktree gitdir")
+	}
+
+	// 5. External repo's .git/worktrees/<name> whose back-link does NOT point to this repo MUST be rejected.
+	spoofRepo := filepath.Join(workspace, "spoof")
+	if err := os.MkdirAll(spoofRepo, 0o755); err != nil {
+		t.Fatalf("mkdir spoofRepo: %v", err)
+	}
+	realWTGitDir := filepath.Join(mainRepo, ".git", "worktrees", "tsk-1")
+	if err := os.WriteFile(filepath.Join(spoofRepo, ".git"), []byte("gitdir: "+realWTGitDir+"\n"), 0o644); err != nil {
+		t.Fatalf("write spoof .git: %v", err)
+	}
+	if err := allowedPolicy.ValidateGitDir(spoofRepo); err == nil {
+		t.Fatalf("expected mismatched back-link gitdir to be rejected")
+	}
+}
+
+func TestValidateGitDirRejectsCommondirEscapes(t *testing.T) {
+	base := t.TempDir()
+	outsideCommon := filepath.Join(base, "evil-git-common")
+	if err := os.MkdirAll(outsideCommon, 0o755); err != nil {
+		t.Fatalf("mkdir outsideCommon: %v", err)
+	}
+
+	// 1. Internal gitdir file (.git-meta) with commondir pointing outside MUST be rejected.
+	repo1 := filepath.Join(base, "repo-internal-commondir")
+	meta1 := filepath.Join(repo1, ".git-meta")
+	if err := os.MkdirAll(meta1, 0o755); err != nil {
+		t.Fatalf("mkdir meta1: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo1, ".git"), []byte("gitdir: .git-meta\n"), 0o644); err != nil {
+		t.Fatalf("write repo1 .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(meta1, "commondir"), []byte("../../evil-git-common\n"), 0o644); err != nil {
+		t.Fatalf("write repo1 commondir: %v", err)
+	}
+	if err := ValidateGitDir(repo1, ""); err == nil {
+		t.Fatalf("expected external commondir escape from internal gitdir to be rejected")
+	}
+
+	// 2. Normal .git directory with commondir pointing outside MUST be rejected.
+	repo2 := filepath.Join(base, "repo-dir-commondir")
+	gitDir2 := filepath.Join(repo2, ".git")
+	if err := os.MkdirAll(gitDir2, 0o755); err != nil {
+		t.Fatalf("mkdir gitDir2: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir2, "commondir"), []byte("../../evil-git-common\n"), 0o644); err != nil {
+		t.Fatalf("write repo2 commondir: %v", err)
+	}
+	if err := ValidateGitDir(repo2, ""); err == nil {
+		t.Fatalf("expected external commondir escape from .git directory to be rejected")
+	}
+
+	// 3. Symlinked commondir file MUST be rejected.
+	repo3 := filepath.Join(base, "repo-symlink-commondir")
+	gitDir3 := filepath.Join(repo3, ".git")
+	if err := os.MkdirAll(gitDir3, 0o755); err != nil {
+		t.Fatalf("mkdir gitDir3: %v", err)
+	}
+	commondirTarget := filepath.Join(base, "commondir-file")
+	if err := os.WriteFile(commondirTarget, []byte(".\n"), 0o644); err != nil {
+		t.Fatalf("write commondirTarget: %v", err)
+	}
+	if err := os.Symlink(commondirTarget, filepath.Join(gitDir3, "commondir")); err != nil {
+		t.Fatalf("symlink commondir: %v", err)
+	}
+	if err := ValidateGitDir(repo3, ""); err == nil {
+		t.Fatalf("expected symlinked commondir file to be rejected")
+	}
+}
+
+func TestSafeGitCommandCeilingPreventsParentGitTraversal(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not in PATH")
+	}
+
+	base := t.TempDir()
+	parentRepo := filepath.Join(base, "parent")
+	subDir := filepath.Join(parentRepo, "untracked-sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir subDir: %v", err)
+	}
+
+	// Put a real .git in parentRepo.
+	initCmd := exec.Command("git", "init")
+	initCmd.Dir = parentRepo
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init parentRepo: %v (%s)", err, string(out))
+	}
+
+	// Ambient GIT_CEILING_DIRECTORIES must be stripped and replaced with filepath.Dir(realSub).
+	t.Setenv("GIT_CEILING_DIRECTORIES", "/nonexistent/ceiling")
+
+	cmd, err := SafeGitCommand(context.Background(), subDir, "", nil, "rev-parse", "--git-dir")
+	if err != nil {
+		t.Fatalf("SafeGitCommand on subDir: %v", err)
+	}
+
+	realSub, err := filepath.EvalSymlinks(subDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks subDir: %v", err)
+	}
+	if cmd.Dir != realSub {
+		t.Fatalf("expected cmd.Dir canonicalized to %q, got %q", realSub, cmd.Dir)
+	}
+
+	envMap := make(map[string]string, len(cmd.Env))
+	for _, kv := range cmd.Env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	wantCeiling := filepath.Dir(realSub)
+	if envMap["GIT_CEILING_DIRECTORIES"] != wantCeiling {
+		t.Fatalf("expected GIT_CEILING_DIRECTORIES=%q, got %q", wantCeiling, envMap["GIT_CEILING_DIRECTORIES"])
+	}
+
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("expected git rev-parse in subDir NOT to traverse parent .git, but succeeded with: %s", string(out))
+	}
+
+	// Explicit override via extraEnv must still be respected.
+	customCeiling := filepath.Dir(wantCeiling)
+	cmdOverride, err := SafeGitCommand(context.Background(), subDir, "", []string{"GIT_CEILING_DIRECTORIES=" + customCeiling}, "rev-parse", "--git-dir")
+	if err != nil {
+		t.Fatalf("SafeGitCommand with explicit ceiling override: %v", err)
+	}
+	overrideEnv := make(map[string]string, len(cmdOverride.Env))
+	for _, kv := range cmdOverride.Env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			overrideEnv[k] = v
+		}
+	}
+	if overrideEnv["GIT_CEILING_DIRECTORIES"] != customCeiling {
+		t.Fatalf("expected extraEnv GIT_CEILING_DIRECTORIES=%q, got %q", customCeiling, overrideEnv["GIT_CEILING_DIRECTORIES"])
 	}
 }

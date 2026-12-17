@@ -469,9 +469,6 @@ func Load(path string) (*Config, error) {
 	if err := validateAndApplyDefaults(&cfg, false, path); err != nil {
 		return nil, err
 	}
-	if cfg.HasUnrestrictedRoot() {
-		log.Printf("WARNING: %s configures an unrestricted filesystem root in allowed_roots (%v); restrict allowed_roots to explicit workspace directories", path, cfg.AllowedRoots)
-	}
 	return &cfg, nil
 }
 
