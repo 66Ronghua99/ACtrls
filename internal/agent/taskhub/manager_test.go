@@ -4553,3 +4553,92 @@ func TestManagerArchiveTasksArchivesCompletedTaskGroupsAtomicallyAndEmitsEvents(
 		t.Fatalf("expected 1 archived task_group.updated event for %s, got %+v", doneGrp.ID, archivedEvents)
 	}
 }
+
+func TestManagerArchiveTasksPreservesActiveStandaloneChains(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir:   globalDir,
+		WorktreeDir: filepath.Join(globalDir, "worktrees"),
+		TokenDir:    filepath.Join(globalDir, "tokens"),
+		RunSockPath: filepath.Join(globalDir, "run.sock"),
+	})
+
+	// Standalone root completed, with one completed child and one active (running) child.
+	rootTask, err := st.CreateTask(ctx, Task{
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Standalone chain root",
+		ProjectRoot: repo,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneChild, err := st.CreateTask(ctx, Task{
+		RootID:      rootTask.RootID,
+		ParentID:    rootTask.ID,
+		HopCount:    1,
+		Type:        DefaultTaskTypeFinish,
+		Title:       "Completed sibling notice",
+		ProjectRoot: repo,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runningChild, err := st.CreateTask(ctx, Task{
+		RootID:      rootTask.RootID,
+		ParentID:    rootTask.ID,
+		HopCount:    1,
+		Type:        DefaultTaskTypeGeneral,
+		Title:       "Running downstream repair",
+		ProjectRoot: repo,
+		Status:      TaskStatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp1, err := mgr.ArchiveTasks(ctx, protocol.ArchiveTasksRequest{ProjectRoot: repo})
+	if err != nil {
+		t.Fatalf("Manager.ArchiveTasks #1: %v", err)
+	}
+	if resp1.Archived != 0 || resp1.ArchivedGroups != 0 {
+		t.Fatalf("expected 0 archived while standalone chain has running child, got %+v", resp1)
+	}
+
+	// All 3 tasks must still appear in default ListTasks.
+	list1, err := mgr.ListTasks(ctx, protocol.ListTasksRequest{ProjectRoot: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list1.Tasks) != 3 {
+		t.Fatalf("expected 3 unarchived tasks in active standalone chain, got %d", len(list1.Tasks))
+	}
+
+	// Complete runningChild -> all 3 tasks archive together.
+	if err := st.UpdateTaskStatus(ctx, runningChild.ID, TaskStatusCompleted); err != nil {
+		t.Fatal(err)
+	}
+	resp2, err := mgr.ArchiveTasks(ctx, protocol.ArchiveTasksRequest{ProjectRoot: repo})
+	if err != nil {
+		t.Fatalf("Manager.ArchiveTasks #2: %v", err)
+	}
+	if resp2.Archived != 3 || resp2.ArchivedGroups != 0 {
+		t.Fatalf("expected 3 archived once standalone chain completes, got %+v", resp2)
+	}
+	for _, id := range []string{rootTask.ID, doneChild.ID, runningChild.ID} {
+		tk, err := st.GetTask(ctx, id)
+		if err != nil || !tk.Archived {
+			t.Fatalf("expected task %s archived=true, got %+v err=%v", id, tk, err)
+		}
+	}
+}

@@ -157,12 +157,26 @@ func TestStoreDependenciesConcurrencyStagedAndRecovery(t *testing.T) {
 	if m.CompletedTasks != 1 || m.FailedTasks != 1 || m.GateRuns != 1 {
 		t.Fatalf("unexpected metrics: %+v", m)
 	}
+	// A (completed) has ready child C, and B (failed, depends on A) -> D (cancelled) are all
+	// connected to C; ArchiveTasks must NOT archive any part of the chain while C is still ready.
+	archivedWhileActive, purgedWhileActive, err := st.ArchiveTasks(ctx, "/repo/a", 0, false)
+	if err != nil {
+		t.Fatalf("ArchiveTasks (active chain): %v", err)
+	}
+	if archivedWhileActive != 0 || purgedWhileActive != 0 {
+		t.Fatalf("expected 0 archived while linked child C is ready, got archived=%d purged=%d", archivedWhileActive, purgedWhileActive)
+	}
+
+	// Once child C completes, the entire connected workflow (A, B, C, D) archives atomically.
+	if err := st.UpdateTaskStatus(ctx, childC.ID, TaskStatusCompleted); err != nil {
+		t.Fatalf("UpdateTaskStatus C: %v", err)
+	}
 	archived, purged, err := st.ArchiveTasks(ctx, "/repo/a", 0, false)
 	if err != nil {
 		t.Fatalf("ArchiveTasks: %v", err)
 	}
-	if archived != 3 || purged != 0 {
-		t.Fatalf("expected 3 archived (A completed, B failed, D cancelled), got archived=%d purged=%d", archived, purged)
+	if archived != 4 || purged != 0 {
+		t.Fatalf("expected 4 archived (A, B, C, D), got archived=%d purged=%d", archived, purged)
 	}
 }
 
@@ -267,16 +281,23 @@ func TestStoreChainAwareDependenciesAndArchiveProtection(t *testing.T) {
 		t.Fatalf("expected wave2 blocked when merge1 failed, got %+v", c)
 	}
 
-	// Also verify ArchiveTasks(purgeArchived: true) protects the failed descendant merge1 from being purged!
-	_, purged, err := st.ArchiveTasks(ctx, "/repo/dag", 0, true)
+	// Also verify ArchiveTasks(purgeArchived: true) neither archives nor purges dev1/merge1 while wave2 is ready,
+	// and even a pre-archived legacy row (rev1Old) in the referenced chain subtree is protected from purge!
+	if _, err := st.db.ExecContext(ctx, `UPDATE tasks SET archived = 1 WHERE id = ?`, rev1Old.ID); err != nil {
+		t.Fatal(err)
+	}
+	archived, purged, err := st.ArchiveTasks(ctx, "/repo/dag", 0, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if purged != 0 {
-		t.Fatalf("expected 0 purged while wave2 holds chain dependency on dev1 subtree, got purged=%d", purged)
+	if archived != 0 || purged != 0 {
+		t.Fatalf("expected 0 archived and 0 purged while wave2 holds chain dependency on dev1 subtree, got archived=%d purged=%d", archived, purged)
 	}
 	if _, err := st.GetTask(ctx, merge1.ID); err != nil {
 		t.Fatalf("expected merge1 preserved by chain archive protection: %v", err)
+	}
+	if _, err := st.GetTask(ctx, rev1Old.ID); err != nil {
+		t.Fatalf("expected pre-archived rev1Old preserved by chain purge protection: %v", err)
 	}
 
 	// If merge1 is Owner-cancelled (superseded=0) -> wave2 MUST stay blocked!
@@ -1595,5 +1616,258 @@ func TestArchiveTasksOperatesAtTaskGroupUnitAndCleansPreGuttedGroups(t *testing.
 	stillActive, err := st.GetTaskGroup(ctx, otherProjGrp.ID)
 	if err != nil || stillActive.Status != TaskGroupStatusActive {
 		t.Fatalf("expected otherProjGrp to stay active under 24h cutoff, got %+v err=%v", stillActive, err)
+	}
+}
+
+func TestArchiveStandaloneTasksProtectsLinkedChainsAndDependencies(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	const proj = "/repo/standalone-chains"
+
+	// 1. Standalone causal chain: root (completed) -> finishChild (completed) + devChild (running).
+	// Neither root nor finishChild may be archived while devChild (or any later descendant) is active.
+	rootTask, err := st.CreateTask(ctx, Task{
+		Type:        "pr.check",
+		Title:       "PR check root",
+		ProjectRoot: proj,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishChild, err := st.CreateTask(ctx, Task{
+		RootID:      rootTask.RootID,
+		ParentID:    rootTask.ID,
+		HopCount:    1,
+		Type:        DefaultTaskTypeFinish,
+		Title:       "Dispatched repair notice",
+		ProjectRoot: proj,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	devChild, err := st.CreateTask(ctx, Task{
+		RootID:      rootTask.RootID,
+		ParentID:    rootTask.ID,
+		HopCount:    1,
+		Type:        "dev.code",
+		Title:       "Fix PR",
+		ProjectRoot: proj,
+		Status:      TaskStatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Legacy pre-split chain where root was already archived=1 earlier,
+	// child1 is completed, and child2 (grandchild) is still running.
+	legacyRoot, err := st.CreateTask(ctx, Task{
+		Type:        "pr.check",
+		Title:       "Legacy archived root",
+		ProjectRoot: proj,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, `UPDATE tasks SET archived = 1 WHERE id = ?`, legacyRoot.ID); err != nil {
+		t.Fatal(err)
+	}
+	legacyDone, err := st.CreateTask(ctx, Task{
+		RootID:      legacyRoot.ID,
+		ParentID:    legacyRoot.ID,
+		HopCount:    1,
+		Type:        "dev.code",
+		Title:       "Legacy completed child",
+		ProjectRoot: proj,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyRunning, err := st.CreateTask(ctx, Task{
+		RootID:      legacyRoot.ID,
+		ParentID:    legacyDone.ID,
+		HopCount:    2,
+		Type:        "code.review",
+		Title:       "Legacy running review",
+		ProjectRoot: proj,
+		Status:      TaskStatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Explicit depends_on link: depA (completed) <- depB (ready).
+	depA, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Dependency A",
+		ProjectRoot: proj,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	depB, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Dependent B",
+		ProjectRoot: proj,
+		DependsOn:   []string{depA.ID},
+		Status:      TaskStatusReady,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Standalone completed task referenced by a completed task in an active (in-progress) Task Group.
+	activeGrp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: proj,
+		Title:       "Active Group",
+		Status:      TaskGroupStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkedStandalone, err := st.CreateTask(ctx, Task{
+		Type:        "general.task",
+		Title:       "Standalone prerequisite for group",
+		ProjectRoot: proj,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Group completed task depending on standalone",
+		ProjectRoot: proj,
+		TaskGroupID: activeGrp.ID,
+		DependsOn:   []string{linkedStandalone.ID},
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpRunning, err := st.CreateTask(ctx, Task{
+		Type:        "code.review",
+		Title:       "Group still running",
+		ProjectRoot: proj,
+		TaskGroupID: activeGrp.ID,
+		Status:      TaskStatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Completely unrelated finished standalone chain (parent completed -> child cancelled).
+	doneRoot, err := st.CreateTask(ctx, Task{
+		Type:        "general.task",
+		Title:       "Finished standalone root",
+		ProjectRoot: proj,
+		Status:      TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneChild, err := st.CreateTask(ctx, Task{
+		RootID:      doneRoot.RootID,
+		ParentID:    doneRoot.ID,
+		HopCount:    1,
+		Type:        "general.task",
+		Title:       "Finished standalone child",
+		ProjectRoot: proj,
+		Status:      TaskStatusCancelled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First ArchiveTasks: ONLY doneRoot + doneChild (2 tasks) should be archived.
+	archived, purged, err := st.ArchiveTasks(ctx, proj, 0, false)
+	if err != nil {
+		t.Fatalf("ArchiveTasks #1: %v", err)
+	}
+	if archived != 2 || purged != 0 {
+		t.Fatalf("ArchiveTasks #1: got archived=%d purged=%d, want archived=2 purged=0", archived, purged)
+	}
+	for _, id := range []string{doneRoot.ID, doneChild.ID} {
+		tk, err := st.GetTask(ctx, id)
+		if err != nil || !tk.Archived {
+			t.Fatalf("expected finished standalone task %s archived=true, got %+v err=%v", id, tk, err)
+		}
+	}
+	for _, keepID := range []string{rootTask.ID, finishChild.ID, devChild.ID, legacyDone.ID, legacyRunning.ID, depA.ID, depB.ID, linkedStandalone.ID} {
+		tk, err := st.GetTask(ctx, keepID)
+		if err != nil || tk.Archived {
+			t.Fatalf("expected linked task %s to remain archived=false, got %+v err=%v", keepID, tk, err)
+		}
+	}
+
+	// Transition devChild -> completed and emit reviewChild (running): entire chain #1 must STAY unarchived.
+	if err := st.UpdateTaskStatus(ctx, devChild.ID, TaskStatusCompleted); err != nil {
+		t.Fatal(err)
+	}
+	reviewChild, err := st.CreateTask(ctx, Task{
+		RootID:      rootTask.RootID,
+		ParentID:    devChild.ID,
+		HopCount:    2,
+		Type:        "code.review",
+		Title:       "Review PR fix",
+		ProjectRoot: proj,
+		Status:      TaskStatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived, _, err = st.ArchiveTasks(ctx, proj, 0, false)
+	if err != nil {
+		t.Fatalf("ArchiveTasks #2: %v", err)
+	}
+	if archived != 0 {
+		t.Fatalf("ArchiveTasks #2: expected 0 archived while reviewChild is running, got %d", archived)
+	}
+
+	// Complete all remaining active tasks; verify cutoff protects a chain when child is newer than cutoff.
+	for _, id := range []string{reviewChild.ID, legacyRunning.ID, depB.ID, grpRunning.ID} {
+		if err := st.UpdateTaskStatus(ctx, id, TaskStatusCompleted); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Backdate rootTask/finishChild/devChild to >48h ago while keeping reviewChild fresh -> 24h cutoff must NOT split chain #1.
+	oldTS := rootTask.UpdatedAt - 48*3600
+	if _, err := st.db.ExecContext(ctx, `UPDATE tasks SET updated_at = ? WHERE id IN (?, ?, ?)`, oldTS, rootTask.ID, finishChild.ID, devChild.ID); err != nil {
+		t.Fatal(err)
+	}
+	archivedCutoff, _, err := st.ArchiveTasks(ctx, proj, 24, false)
+	if err != nil {
+		t.Fatalf("ArchiveTasks cutoff: %v", err)
+	}
+	if archivedCutoff != 0 {
+		t.Fatalf("expected 0 archived under 24h cutoff when reviewChild is fresh, got %d", archivedCutoff)
+	}
+	for _, id := range []string{rootTask.ID, finishChild.ID, devChild.ID, reviewChild.ID} {
+		tk, err := st.GetTask(ctx, id)
+		if err != nil || tk.Archived {
+			t.Fatalf("expected chain #1 task %s preserved under cutoff, got %+v err=%v", id, tk, err)
+		}
+	}
+
+	// Now run ArchiveTasks with olderThanHours=0 -> activeGrp (2 tasks) + chain #1 (4) + legacy (2) + deps (2) + linkedStandalone (1) = 11 tasks archive cleanly!
+	archivedAll, _, err := st.ArchiveTasks(ctx, proj, 0, false)
+	if err != nil {
+		t.Fatalf("ArchiveTasks #3: %v", err)
+	}
+	if archivedAll != 11 {
+		t.Fatalf("ArchiveTasks #3: expected 11 archived (2 group + 9 standalone), got %d", archivedAll)
+	}
+	rem, err := st.ListTasks(ctx, TaskFilter{ProjectRoot: proj})
+	if err != nil || len(rem) != 0 {
+		t.Fatalf("expected 0 unarchived tasks remaining, got %d err=%v", len(rem), err)
 	}
 }
