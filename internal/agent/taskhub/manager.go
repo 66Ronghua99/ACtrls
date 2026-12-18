@@ -1725,7 +1725,11 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 		var sessID, cli, workDir, tokenFile string
 		newMaxHops := 0
 		persistHopBump := false
-		if rc != nil && rc.State == runStateActive {
+		if rc != nil && (rc.State == runStateActive || (rc.State == runStateCompleting && task.Status == TaskStatusNeedsYou)) {
+			if rc.State == runStateCompleting {
+				rc.State = runStateActive
+				rc.GateCancel = nil
+			}
 			if isHop && req.Decision == "approve" {
 				// If this question was a hop-limit escalation, grant +2 extra hops.
 				rc.MaxHops += hopLimitGrantIncrement
@@ -1742,7 +1746,10 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 			m.persistRunCheckpointForContext(ctx, rc)
 		}
 
-		remainingOpen, _ := m.store.CountOpenAsksForTask(ctx, task.ID)
+		remainingOpen, remErr := m.store.CountOpenAsksForTask(ctx, task.ID)
+		if remErr != nil {
+			return nil, mapStoreErr(remErr)
+		}
 		if remainingOpen > 0 {
 			break
 		}
@@ -1762,13 +1769,18 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 					ask.Prompt, req.Decision, req.Note, m.runCLIPrefix(tokenFile))
 			}
 			if sendErr := m.rt.SendPrompt(ctx, cli, sessID, workDir, runtime.PromptInput{Text: replyText}, runtime.ConfigPatch{UseBotBroker: true}); sendErr != nil {
-				m.revokeRun(ask.RunID, false)
+				m.revokeRun(ask.RunID, true)
 				_ = m.store.FinishRun(ctx, ask.RunID, RunStatusInterrupted, fmt.Sprintf("failed to resume session after ask resolution: %s", sendErr.Message))
 				_ = m.store.CancelStagedChildren(ctx, task.ID)
 				_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
 				m.triggerSchedule()
 			}
 		} else {
+			if ask.RunID != "" {
+				if _, _, existed, _ := m.revokeRunInternal(ask.RunID, true, false); existed {
+					_ = m.store.FinishRun(ctx, ask.RunID, RunStatusInterrupted, "session unavailable after ask resolution; requeueing task")
+				}
+			}
 			_ = m.store.CancelStagedChildren(ctx, task.ID)
 			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
 			m.triggerSchedule()
@@ -3899,6 +3911,20 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 				Code:    protocol.ErrBadRequest,
 				Message: fmt.Sprintf("bot %q must emit a downstream task (%s) before completing, or escalate to Owner via task ask", rc.BotID, strings.Join(sortedEmits, ", ")),
 			}
+		}
+	}
+
+	m.mu.Lock()
+	shuttingDownPreGate := m.shuttingDown
+	stillCompletingPreGate := !shuttingDownPreGate && m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting
+	m.mu.Unlock()
+	if shuttingDownPreGate {
+		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}
+	}
+	if !stillCompletingPreGate {
+		return task, nil, &protocol.RPCError{
+			Code:    protocol.ErrSessionBusy,
+			Message: "cannot complete task while awaiting Owner resolution (needs_you / open ask); stop and wait for Owner response instead of calling task complete",
 		}
 	}
 
