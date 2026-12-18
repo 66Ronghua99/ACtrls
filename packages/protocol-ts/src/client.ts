@@ -45,6 +45,20 @@ import {
   type UpdateCLIAccountResponse,
   type WireFrame,
 } from "./types.js";
+import {
+  ActionGetCoworker,
+  ActionGetWorkroom,
+  ActionListCoworkers,
+  ActionListWorkrooms,
+  type GetCoworkerRequest,
+  type GetCoworkerResponse,
+  type GetWorkroomRequest,
+  type GetWorkroomResponse,
+  type ListCoworkersRequest,
+  type ListCoworkersResponse,
+  type ListWorkroomsRequest,
+  type ListWorkroomsResponse,
+} from "./coworkers.js";
 
 const CACHE_IDB_NAME = "hydra_cache_v1";
 const LEGACY_CACHE_IDB_NAME = "actrls_cache_v1";
@@ -505,6 +519,34 @@ export class HydraClient {
       ActionDeleteCLIAccount,
       envelope
     );
+  }
+
+  async listCoworkers(
+    machineId: string,
+    req: ListCoworkersRequest = {}
+  ): Promise<WireFrame<ListCoworkersResponse>> {
+    return this.rpc<ListCoworkersResponse>(machineId, ActionListCoworkers, req);
+  }
+
+  async getCoworker(
+    machineId: string,
+    req: GetCoworkerRequest
+  ): Promise<WireFrame<GetCoworkerResponse>> {
+    return this.rpc<GetCoworkerResponse>(machineId, ActionGetCoworker, req);
+  }
+
+  async listWorkrooms(
+    machineId: string,
+    req: ListWorkroomsRequest = {}
+  ): Promise<WireFrame<ListWorkroomsResponse>> {
+    return this.rpc<ListWorkroomsResponse>(machineId, ActionListWorkrooms, req);
+  }
+
+  async getWorkroom(
+    machineId: string,
+    req: GetWorkroomRequest
+  ): Promise<WireFrame<GetWorkroomResponse>> {
+    return this.rpc<GetWorkroomResponse>(machineId, ActionGetWorkroom, req);
   }
 
   async dismissError(
