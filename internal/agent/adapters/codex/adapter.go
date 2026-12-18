@@ -171,6 +171,7 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 
 	reader := bufio.NewReaderSize(f, readBufSize)
 	var seq int64
+	seenSessionMeta := false
 	hasOpenTask := false
 	hasUnrecoveredErr := false
 	var lastErr string
@@ -192,23 +193,51 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 					switch env.Type {
 					case "session_meta":
 						var meta struct {
-							ID         string          `json:"id"`
-							SessionID  string          `json:"session_id"`
-							CWD        string          `json:"cwd"`
-							Originator string          `json:"originator"`
-							Source     json.RawMessage `json:"source"`
+							ID             string          `json:"id"`
+							SessionID      string          `json:"session_id"`
+							ParentThreadID string          `json:"parent_thread_id"`
+							CWD            string          `json:"cwd"`
+							Originator     string          `json:"originator"`
+							Source         json.RawMessage `json:"source"`
 						}
 						if json.Unmarshal(env.Payload, &meta) == nil {
-							if s := strings.TrimSpace(meta.SessionID); s != "" {
-								rec.SessionID = s
-							} else if s := strings.TrimSpace(meta.ID); s != "" {
-								rec.SessionID = s
+							// Codex forked/subagent rollouts prepend the child's own session_meta
+							// first, followed by inherited ancestor session_meta headers. Only the
+							// first session_meta defines this rollout file's identity and origin;
+							// subsequent headers may only backfill missing SessionID/ProjectPath.
+							// Prefer payload.id (the rollout's own unique thread ID) over
+							// payload.session_id, which newer subagent/review rollouts populate
+							// with the parent thread ID.
+							metaSessionID := strings.TrimSpace(meta.ID)
+							if metaSessionID == "" {
+								metaSessionID = strings.TrimSpace(meta.SessionID)
 							}
-							if cwd := strings.TrimSpace(meta.CWD); cwd != "" {
-								rec.ProjectPath = cwd
-							}
-							if isAutomatedCodexMeta(meta.Originator, meta.Source) {
-								rec.IsAutomated = true
+							metaCWD := strings.TrimSpace(meta.CWD)
+							hasMetaFields := metaSessionID != "" ||
+								metaCWD != "" ||
+								strings.TrimSpace(meta.Originator) != "" ||
+								strings.TrimSpace(meta.ParentThreadID) != "" ||
+								(len(bytes.TrimSpace(meta.Source)) > 0 && !bytes.Equal(bytes.TrimSpace(meta.Source), []byte("null")))
+							if !seenSessionMeta {
+								if hasMetaFields {
+									seenSessionMeta = true
+									if metaSessionID != "" {
+										rec.SessionID = metaSessionID
+									}
+									if metaCWD != "" {
+										rec.ProjectPath = metaCWD
+									}
+									if isAutomatedCodexMeta(meta.Originator, meta.Source, meta.ParentThreadID) {
+										rec.IsAutomated = true
+									}
+								}
+							} else {
+								if rec.SessionID == "" && metaSessionID != "" {
+									rec.SessionID = metaSessionID
+								}
+								if rec.ProjectPath == "" && metaCWD != "" {
+									rec.ProjectPath = metaCWD
+								}
 							}
 						}
 					case "turn_context":
@@ -407,7 +436,10 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 	return rec, nil
 }
 
-func isAutomatedCodexMeta(originator string, rawSource json.RawMessage) bool {
+func isAutomatedCodexMeta(originator string, rawSource json.RawMessage, parentThreadID string) bool {
+	if strings.TrimSpace(parentThreadID) != "" {
+		return true
+	}
 	if strings.EqualFold(strings.TrimSpace(originator), "codex_exec") {
 		return true
 	}

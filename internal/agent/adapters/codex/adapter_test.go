@@ -801,3 +801,126 @@ func TestCodexAdapterFiltersInjectedSkillAndAttributedXMLBlocks(t *testing.T) {
 		t.Fatalf("unexpected filtered markdown:\ngot:  %q\nwant: %q", rec.Messages[0].Markdown, want)
 	}
 }
+
+func TestCodexSubagentForkedSessionMetaDoesNotCollideWithParent(t *testing.T) {
+	base := t.TempDir()
+	projDir := filepath.Join(base, "Sasiki")
+	sessionsDir := filepath.Join(base, "sessions", "2026", "03", "29")
+	for _, d := range []string{projDir, sessionsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	write := func(name string, lines ...string) {
+		t.Helper()
+		p := filepath.Join(sessionsDir, name)
+		if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	// Root human vscode session.
+	write("rollout-2026-03-29T10-26-05-root-1.jsonl",
+		`{"type":"session_meta","timestamp":"2026-03-29T10:26:05Z","payload":{"id":"root-1","cwd":"`+projDir+`","source":"vscode"}}`,
+		`{"type":"response_item","timestamp":"2026-03-29T10:26:06Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Root prompt"}]}}`,
+		`{"type":"response_item","timestamp":"2026-03-29T10:26:07Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Root answer"}]}}`,
+	)
+	// Depth-1 forked subagent carrying its own session_meta on line 1 and parent vscode session_meta on line 2.
+	write("rollout-2026-03-29T23-50-30-child-1.jsonl",
+		`{"type":"session_meta","timestamp":"2026-03-29T23:50:30Z","payload":{"id":"child-1","cwd":"`+projDir+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root-1","depth":1}}}}}`,
+		`{"type":"session_meta","timestamp":"2026-03-29T10:26:05Z","payload":{"id":"root-1","cwd":"`+projDir+`","source":"vscode"}}`,
+		`{"type":"response_item","timestamp":"2026-03-29T23:50:31Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Child answer"}]}}`,
+	)
+	// Depth-2 forked subagent carrying child + parent + root session_meta chain.
+	write("rollout-2026-03-29T23-51-03-grandchild-1.jsonl",
+		`{"type":"session_meta","timestamp":"2026-03-29T23:51:03Z","payload":{"id":"grandchild-1","cwd":"`+projDir+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"child-1","depth":2}}}}}`,
+		`{"type":"session_meta","timestamp":"2026-03-29T23:50:30Z","payload":{"id":"child-1","cwd":"`+projDir+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root-1","depth":1}}}}}`,
+		`{"type":"session_meta","timestamp":"2026-03-29T10:26:05Z","payload":{"id":"root-1","cwd":"`+projDir+`","source":"vscode"}}`,
+		`{"type":"response_item","timestamp":"2026-03-29T23:51:04Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Grandchild answer"}]}}`,
+	)
+	// Newer Codex exec parent + review subagent where child payload.session_id == parent_thread_id.
+	write("rollout-2026-12-11T11-34-40-parent-exec-1.jsonl",
+		`{"type":"session_meta","timestamp":"2026-12-11T11:34:40Z","payload":{"id":"parent-exec-1","session_id":"parent-exec-1","cwd":"`+projDir+`","source":"exec"}}`,
+		`{"type":"response_item","timestamp":"2026-12-11T11:34:41Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Exec answer"}]}}`,
+	)
+	write("rollout-2026-12-11T11-34-41-review-1.jsonl",
+		`{"type":"session_meta","timestamp":"2026-12-11T11:34:41Z","payload":{"id":"review-1","session_id":"parent-exec-1","parent_thread_id":"parent-exec-1","cwd":"`+projDir+`","source":{"subagent":"review"}}}`,
+		`{"type":"response_item","timestamp":"2026-12-11T11:34:42Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Review findings"}]}}`,
+	)
+	// Subagent identified solely via parent_thread_id even if source is a plain string.
+	write("rollout-2026-12-11T11-35-00-parent-ref-1.jsonl",
+		`{"type":"session_meta","timestamp":"2026-12-11T11:35:00Z","payload":{"id":"parent-ref-1","parent_thread_id":"root-1","cwd":"`+projDir+`","source":"cli"}}`,
+		`{"type":"response_item","timestamp":"2026-12-11T11:35:01Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Child via parent_thread_id"}]}}`,
+	)
+
+	a := New(filepath.Join(base, "sessions"), "codex")
+	recs, err := a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(recs) != 6 {
+		t.Fatalf("expected 6 distinct sessions, got %d: %+v", len(recs), recs)
+	}
+
+	byID := make(map[string]adapters.SessionRecord, len(recs))
+	for _, r := range recs {
+		if _, dup := byID[r.SessionID]; dup {
+			t.Fatalf("duplicate SessionID %q emitted by Discover", r.SessionID)
+		}
+		byID[r.SessionID] = r
+	}
+
+	wantExpected := map[string]struct {
+		auto bool
+		md   string
+	}{
+		"root-1":        {auto: false, md: "Root answer"},
+		"child-1":       {auto: true, md: "Child answer"},
+		"grandchild-1":  {auto: true, md: "Grandchild answer"},
+		"parent-exec-1": {auto: true, md: "Exec answer"},
+		"review-1":      {auto: true, md: "Review findings"},
+		"parent-ref-1":  {auto: true, md: "Child via parent_thread_id"},
+	}
+	for id, want := range wantExpected {
+		rec, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing expected session %q in discovered set", id)
+		}
+		if rec.IsAutomated != want.auto {
+			t.Fatalf("session %q: IsAutomated=%v, want %v", id, rec.IsAutomated, want.auto)
+		}
+		if rec.LatestAssistantMarkdown != want.md {
+			t.Fatalf("session %q: LatestAssistantMarkdown=%q, want %q", id, rec.LatestAssistantMarkdown, want.md)
+		}
+	}
+}
+
+func TestCodexSubsequentSessionMetaBackfillsMissingFieldsWithoutOverwriting(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "rollout-backfill.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-16T10:00:00Z","payload":null}`,
+		`{"type":"session_meta","timestamp":"2026-12-16T10:00:00Z","payload":{"id":"s-primary","cwd":"","source":"vscode"}}`,
+		`{"type":"session_meta","timestamp":"2026-12-16T10:00:01Z","payload":{"id":"s-ancestor","cwd":"/tmp/proj","source":"exec"}}`,
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(fpath, []byte(fixture), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	a := New(dir, "codex")
+	rec, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if rec.SessionID != "s-primary" {
+		t.Fatalf("SessionID = %q, want %q", rec.SessionID, "s-primary")
+	}
+	if rec.ProjectPath != "/tmp/proj" {
+		t.Fatalf("ProjectPath = %q, want %q", rec.ProjectPath, "/tmp/proj")
+	}
+	if rec.IsAutomated {
+		t.Fatalf("expected IsAutomated=false from primary vscode session_meta")
+	}
+}

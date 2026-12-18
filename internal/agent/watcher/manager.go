@@ -690,57 +690,66 @@ func (m *Manager) ScanSessionNow(ctx context.Context, agentType, sessionID strin
 	if err != nil {
 		return
 	}
+	var best adapters.SessionRecord
+	found := false
 	for _, rec := range recs {
 		if rec.SessionID != sessionID {
 			continue
 		}
 		if !m.isSessionPathAllowed(rec.AgentType, rec.SessionID, rec.ProjectPath) {
-			return
+			continue
 		}
-		bgSettled := false
-		m.mu.Lock()
-		if cur, exists := m.sessions[key]; exists {
-			prevRawStatus := cur.rawAdapterStatus
-			wasSynthetic := strings.TrimSpace(cur.rec.FilePath) == ""
-			if rec.FilePath != "" {
-				cur.rec.FilePath = rec.FilePath
-			}
-			cur.rawAdapterStatus = rec.Status
-			cur.rawAdapterUpdatedAt = rec.UpdatedAt
-			if clidesc.HasBackgroundRunState(agentType) && prevRawStatus == "running" && rec.Status != "running" {
-				bgSettled = true
-			}
-			if wasSynthetic && strings.TrimSpace(rec.FilePath) != "" {
-				cur.rec.LatestAssistantSeq = rec.LatestAssistantSeq
-				cur.rec.LatestUserSeq = rec.LatestUserSeq
-			} else {
-				if rec.LatestAssistantSeq > cur.rec.LatestAssistantSeq {
-					cur.rec.LatestAssistantSeq = rec.LatestAssistantSeq
-				}
-				if rec.LatestUserSeq > cur.rec.LatestUserSeq {
-					cur.rec.LatestUserSeq = rec.LatestUserSeq
-				}
-			}
-			if rec.LatestAssistantMarkdown != "" {
-				cur.rec.LatestAssistantMarkdown = rec.LatestAssistantMarkdown
-			}
-			if rec.UpdatedAt > cur.rec.UpdatedAt {
-				cur.rec.UpdatedAt = rec.UpdatedAt
-			}
-			m.sessions[key] = cur
-		} else {
-			m.sessions[key] = cachedSession{
-				rec:                 rec,
-				rawAdapterStatus:    rec.Status,
-				rawAdapterUpdatedAt: rec.UpdatedAt,
-				mode:                "native",
-			}
+		if !found || preferDiscoveredRecord(rec, best) {
+			best = rec
+			found = true
 		}
-		m.mu.Unlock()
-		if bgSettled {
-			m.onAdapterBackgroundIdle(ctx, agentType, sessionID)
-		}
+	}
+	if !found {
 		return
+	}
+	rec := best
+	bgSettled := false
+	m.mu.Lock()
+	if cur, exists := m.sessions[key]; exists {
+		prevRawStatus := cur.rawAdapterStatus
+		wasSynthetic := strings.TrimSpace(cur.rec.FilePath) == ""
+		if rec.FilePath != "" {
+			cur.rec.FilePath = rec.FilePath
+		}
+		cur.rawAdapterStatus = rec.Status
+		cur.rawAdapterUpdatedAt = rec.UpdatedAt
+		if clidesc.HasBackgroundRunState(agentType) && prevRawStatus == "running" && rec.Status != "running" {
+			bgSettled = true
+		}
+		if wasSynthetic && strings.TrimSpace(rec.FilePath) != "" {
+			cur.rec.LatestAssistantSeq = rec.LatestAssistantSeq
+			cur.rec.LatestUserSeq = rec.LatestUserSeq
+		} else {
+			if rec.LatestAssistantSeq > cur.rec.LatestAssistantSeq {
+				cur.rec.LatestAssistantSeq = rec.LatestAssistantSeq
+			}
+			if rec.LatestUserSeq > cur.rec.LatestUserSeq {
+				cur.rec.LatestUserSeq = rec.LatestUserSeq
+			}
+		}
+		if rec.LatestAssistantMarkdown != "" {
+			cur.rec.LatestAssistantMarkdown = rec.LatestAssistantMarkdown
+		}
+		if rec.UpdatedAt > cur.rec.UpdatedAt {
+			cur.rec.UpdatedAt = rec.UpdatedAt
+		}
+		m.sessions[key] = cur
+	} else {
+		m.sessions[key] = cachedSession{
+			rec:                 rec,
+			rawAdapterStatus:    rec.Status,
+			rawAdapterUpdatedAt: rec.UpdatedAt,
+			mode:                "native",
+		}
+	}
+	m.mu.Unlock()
+	if bgSettled {
+		m.onAdapterBackgroundIdle(ctx, agentType, sessionID)
 	}
 }
 
@@ -1180,6 +1189,52 @@ func (m *Manager) scanAllOrBaseline(ctx context.Context) {
 	}
 }
 
+func preferDiscoveredRecord(candidate, existing adapters.SessionRecord) bool {
+	if candidate.IsAutomated != existing.IsAutomated {
+		return !candidate.IsAutomated
+	}
+	candPrimary := strings.TrimSpace(candidate.AppDataDir) == ""
+	existPrimary := strings.TrimSpace(existing.AppDataDir) == ""
+	if candPrimary != existPrimary {
+		return candPrimary
+	}
+	if candidate.UpdatedAt != existing.UpdatedAt {
+		return candidate.UpdatedAt > existing.UpdatedAt
+	}
+	if candidate.LatestAssistantSeq != existing.LatestAssistantSeq {
+		return candidate.LatestAssistantSeq > existing.LatestAssistantSeq
+	}
+	if candidate.LatestUserSeq != existing.LatestUserSeq {
+		return candidate.LatestUserSeq > existing.LatestUserSeq
+	}
+	candHasPath := strings.TrimSpace(candidate.FilePath) != ""
+	existHasPath := strings.TrimSpace(existing.FilePath) != ""
+	if candHasPath != existHasPath {
+		return candHasPath
+	}
+	return candidate.FilePath < existing.FilePath
+}
+
+func (m *Manager) dedupeDiscoveredRecords(recs []adapters.SessionRecord) []adapters.SessionRecord {
+	if len(recs) <= 1 {
+		return recs
+	}
+	indexByKey := make(map[string]int, len(recs))
+	out := make([]adapters.SessionRecord, 0, len(recs))
+	for _, rec := range recs {
+		key := m.runs.Key(rec.AgentType, rec.SessionID)
+		if idx, exists := indexByKey[key]; exists {
+			if preferDiscoveredRecord(rec, out[idx]) {
+				out[idx] = rec
+			}
+			continue
+		}
+		indexByKey[key] = len(out)
+		out = append(out, rec)
+	}
+	return out
+}
+
 func (m *Manager) scanAll(ctx context.Context, initialBaseline bool) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1237,13 +1292,24 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 			effectiveAutomated   bool
 		}
 
-		prepared := make([]preparedRec, 0, len(recs))
+		// Deduplicate allowed records per (agentType, sessionID) before mutating state.db
+		// or emitting events so colliding files from any adapter cannot thrash unread cursors.
+		allowedRecs := make([]adapters.SessionRecord, 0, len(recs))
 		for _, rec := range recs {
 			if ctx.Err() != nil {
 				return
 			}
 			if !m.isSessionPathAllowed(rec.AgentType, rec.SessionID, rec.ProjectPath) {
 				continue
+			}
+			allowedRecs = append(allowedRecs, rec)
+		}
+		dedupedRecs := m.dedupeDiscoveredRecords(allowedRecs)
+
+		prepared := make([]preparedRec, 0, len(dedupedRecs))
+		for _, rec := range dedupedRecs {
+			if ctx.Err() != nil {
+				return
 			}
 			rawAdapterStatus := rec.Status
 			rawAdapterUpdatedAt := rec.UpdatedAt
