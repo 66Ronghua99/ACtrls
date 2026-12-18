@@ -65,13 +65,15 @@ const (
 
 // ConfigPatch represents an incremental update to a session's runtime configuration.
 type ConfigPatch struct {
-	PermissionMode   *string `json:"permission_mode,omitempty"`
-	Model            *string `json:"model,omitempty"`
-	Effort           *string `json:"effort,omitempty"`
-	AgentMode        *string `json:"agent_mode,omitempty"`
-	AutoApproveTools bool    `json:"-"`
-	ToolApprovalMode string  `json:"-"`
-	UseBotBroker     bool    `json:"-"`
+	PermissionMode   *string  `json:"permission_mode,omitempty"`
+	Model            *string  `json:"model,omitempty"`
+	Effort           *string  `json:"effort,omitempty"`
+	AgentMode        *string  `json:"agent_mode,omitempty"`
+	AutoApproveTools bool     `json:"-"`
+	ToolApprovalMode string   `json:"-"`
+	UseBotBroker     bool     `json:"-"`
+	AdditionalDirs   []string `json:"-"`
+	ExtraEnv         []string `json:"-"`
 }
 
 func (p ConfigPatch) EffectiveToolApprovalMode() string {
