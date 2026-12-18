@@ -1044,3 +1044,275 @@ func TestSyncActiveToVaultPreservesEmailLessAccountOnExternalSwitch(t *testing.T
 		t.Fatalf("expected email-less A backfilled with tokARotated, got %q err=%v", string(savedA3.Data), err)
 	}
 }
+
+func TestManagerListDisabledAndReadOnlyAndMidLoginReadOnly(t *testing.T) {
+	t.Run("ListWhenDisabledPerformsZeroDriverReadsOrVaultWrites", func(t *testing.T) {
+		vaultDir := filepath.Join(t.TempDir(), "accounts-disabled")
+		codexDrv := &fakeSharedDriver{
+			cli:    CLICodex,
+			shared: false,
+			active: &CredentialPayload{Format: StorageFormatFile, Data: []byte(`{"email":"codex@example.com"}`)},
+		}
+		agyDrv := &fakeSharedDriver{
+			cli:    CLIAgy,
+			shared: true,
+			active: &CredentialPayload{Format: StorageFormatUnified, Data: []byte(`{"email":"agy@example.com"}`)},
+		}
+
+		mgr := NewManager(ManagerOptions{
+			MachineID: "mach-disabled",
+			VaultDir:  vaultDir,
+			Config: config.EffectiveAccountsConfig{
+				Enabled:              false,
+				AllowRemoteLogin:     false,
+				KeepAliveIntervalSec: 3600,
+				DefaultKeepAlive:     true,
+			},
+			Drivers: map[string]CLIDriver{
+				CLICodex: codexDrv,
+				CLIAgy:   agyDrv,
+			},
+			IsCLIAllowed: func(cli string) bool {
+				return cli == CLICodex
+			},
+		})
+
+		ctx := context.Background()
+
+		// List("") returns Enabled=false and empty CLIs without touching drivers or vault.
+		resp, err := mgr.List(ctx, "")
+		if err != nil {
+			t.Fatalf("List('') failed: %v", err)
+		}
+		if resp.Enabled {
+			t.Fatalf("expected Enabled=false")
+		}
+		if len(resp.CLIs) != 0 {
+			t.Fatalf("expected empty CLIs when disabled, got %+v", resp.CLIs)
+		}
+
+		// List("codex") succeeds (allowed CLI) and still returns Enabled=false, empty CLIs.
+		respCodex, err := mgr.List(ctx, CLICodex)
+		if err != nil {
+			t.Fatalf("List('codex') failed: %v", err)
+		}
+		if respCodex.Enabled || len(respCodex.CLIs) != 0 {
+			t.Fatalf("expected Enabled=false and empty CLIs for allowed filter, got %+v", respCodex)
+		}
+
+		// List("agy") still validates CLI allowlist.
+		if _, err := mgr.List(ctx, CLIAgy); !errors.Is(err, ErrUnsupportedCLI) {
+			t.Fatalf("expected ErrUnsupportedCLI for disallowed cliFilter when disabled, got %v", err)
+		}
+		// List("unknown") still validates CLI name.
+		if _, err := mgr.List(ctx, "unknown"); !errors.Is(err, ErrUnsupportedCLI) {
+			t.Fatalf("expected ErrUnsupportedCLI for unknown cliFilter when disabled, got %v", err)
+		}
+
+		if codexDrv.readCalls.Load() != 0 || agyDrv.readCalls.Load() != 0 {
+			t.Fatalf("expected zero driver ReadActive calls when disabled, got codex=%d agy=%d",
+				codexDrv.readCalls.Load(), agyDrv.readCalls.Load())
+		}
+		if _, err := os.Stat(vaultDir); !os.IsNotExist(err) {
+			t.Fatalf("expected no vault directory created when disabled, stat err=%v", err)
+		}
+	})
+
+	t.Run("ListWhenReadOnlySkipsSyncAndReturnsExistingVaultReadOnly", func(t *testing.T) {
+		vaultDir := filepath.Join(t.TempDir(), "accounts-ro")
+		codexDrv := &fakeSharedDriver{
+			cli:    CLICodex,
+			shared: false,
+			active: &CredentialPayload{Format: StorageFormatFile, Data: []byte(`{"email":"external-unimported@example.com"}`)},
+		}
+		agyDrv := &fakeSharedDriver{
+			cli:    CLIAgy,
+			shared: true,
+			active: &CredentialPayload{Format: StorageFormatUnified, Data: []byte(`{"email":"keychain-secret@example.com"}`)},
+		}
+
+		var readOnly atomic.Bool
+		readOnly.Store(true)
+
+		mgr := NewManager(ManagerOptions{
+			MachineID: "mach-ro",
+			VaultDir:  vaultDir,
+			Config: config.EffectiveAccountsConfig{
+				Enabled:              true,
+				AllowRemoteLogin:     true,
+				KeepAliveIntervalSec: 3600,
+				DefaultKeepAlive:     true,
+			},
+			Drivers: map[string]CLIDriver{
+				CLICodex: codexDrv,
+				CLIAgy:   agyDrv,
+			},
+			IsReadOnly: func() bool {
+				return readOnly.Load()
+			},
+		})
+
+		ctx := context.Background()
+
+		// 1. With empty vault in ModeReadOnly, List must perform zero driver reads and create no vault files.
+		respEmpty, err := mgr.List(ctx, "")
+		if err != nil {
+			t.Fatalf("List('') in ModeReadOnly failed: %v", err)
+		}
+		if !respEmpty.Enabled || len(respEmpty.CLIs) != 2 {
+			t.Fatalf("expected Enabled=true and 2 CLIs, got %+v", respEmpty)
+		}
+		if codexDrv.readCalls.Load() != 0 || agyDrv.readCalls.Load() != 0 {
+			t.Fatalf("expected zero ReadActive calls in ModeReadOnly, got codex=%d agy=%d",
+				codexDrv.readCalls.Load(), agyDrv.readCalls.Load())
+		}
+		if _, err := os.Stat(vaultDir); !os.IsNotExist(err) {
+			t.Fatalf("expected no vault directory created in ModeReadOnly, stat err=%v", err)
+		}
+
+		// 2. Seed an existing vault account directly, then verify List returns it read-only without syncing/backfilling.
+		now := time.Now().Unix()
+		if err := mgr.vault.SaveAccount(CLICodex, AccountMetadata{
+			AccountID:        "acc-stored",
+			CLI:              CLICodex,
+			Label:            "Stored Account",
+			Email:            "stored@example.com",
+			StorageFormat:    StorageFormatFile,
+			KeepAliveEnabled: true,
+			Status:           StatusValid,
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		}, &CredentialPayload{Format: StorageFormatFile, Data: []byte(`{"email":"stored@example.com","token":"old"}`)}); err != nil {
+			t.Fatalf("seed vault account: %v", err)
+		}
+		if err := mgr.vault.SaveState(CLICodex, CLIState{ActiveAccountID: "acc-stored", UpdatedAt: now}); err != nil {
+			t.Fatalf("seed vault state: %v", err)
+		}
+
+		respSeeded, err := mgr.List(ctx, CLICodex)
+		if err != nil {
+			t.Fatalf("List('codex') in ModeReadOnly failed: %v", err)
+		}
+		if len(respSeeded.CLIs) != 1 || respSeeded.CLIs[0].ActiveAccountID != "acc-stored" || len(respSeeded.CLIs[0].Accounts) != 1 {
+			t.Fatalf("expected existing vault summary returned read-only, got %+v", respSeeded.CLIs)
+		}
+		if respSeeded.CLIs[0].Accounts[0].Email != "stored@example.com" || !respSeeded.CLIs[0].Accounts[0].Active {
+			t.Fatalf("unexpected account summary: %+v", respSeeded.CLIs[0].Accounts[0])
+		}
+		if codexDrv.readCalls.Load() != 0 {
+			t.Fatalf("expected zero driver ReadActive calls in ModeReadOnly, got %d", codexDrv.readCalls.Load())
+		}
+		// Ensure stored credential was NOT overwritten/backfilled with external-unimported@example.com.
+		_, credAfter, err := mgr.vault.LoadAccount(CLICodex, "acc-stored")
+		if err != nil || !strings.Contains(string(credAfter.Data), "stored@example.com") {
+			t.Fatalf("stored vault credential must not be mutated in ModeReadOnly: err=%v data=%q", err, string(credAfter.Data))
+		}
+	})
+
+	t.Run("AwaitLoginCompletionAbortsWhenReadOnlyEngagedMidLogin", func(t *testing.T) {
+		vaultDir := filepath.Join(t.TempDir(), "accounts-login-ro")
+		tokA := []byte(`{"email":"a@example.com","token":"tok-A"}`)
+		tokNew := []byte(`{"email":"new@example.com","token":"tok-NEW"}`)
+
+		var readOnly atomic.Bool
+		var recycleCalls atomic.Int32
+		doneCh := make(chan LoginResult, 1)
+
+		drv := &fakeSharedDriver{
+			cli:    CLIAgy,
+			shared: true,
+			active: &CredentialPayload{Format: StorageFormatUnified, Data: tokA},
+			startLoginFn: func(_ context.Context, _ LoginStartOptions) (*RunningLogin, error) {
+				return &RunningLogin{
+					Mode:           LoginModeURLCode,
+					NeedsCodeInput: true,
+					Cancel:         func() {},
+					Done:           doneCh,
+				}, nil
+			},
+		}
+
+		mgr := NewManager(ManagerOptions{
+			MachineID: "mac-login-ro",
+			VaultDir:  vaultDir,
+			Config: config.EffectiveAccountsConfig{
+				Enabled:          true,
+				AllowRemoteLogin: true,
+			},
+			Drivers: map[string]CLIDriver{CLIAgy: drv},
+			IsReadOnly: func() bool {
+				return readOnly.Load()
+			},
+			RecycleIdle: func(_ context.Context, _ string) (bool, int) {
+				recycleCalls.Add(1)
+				return true, 0
+			},
+		})
+		defer mgr.Stop()
+
+		ctx := context.Background()
+		listBefore, err := mgr.List(ctx, CLIAgy)
+		if err != nil || len(listBefore.CLIs[0].Accounts) != 1 {
+			t.Fatalf("initial List failed: %+v err=%v", listBefore, err)
+		}
+		origActiveID := listBefore.CLIs[0].ActiveAccountID
+
+		startResp, err := mgr.StartLogin(ctx, protocol.StartCLILoginRequest{
+			CLI:               CLIAgy,
+			Label:             "New Account",
+			ActivateOnSuccess: true,
+		})
+		if err != nil {
+			t.Fatalf("StartLogin failed: %v", err)
+		}
+
+		// Engage ModeReadOnly kill switch while login subprocess is still in flight.
+		readOnly.Store(true)
+
+		// Simulate subprocess overwriting shared macOS Keychain and exiting with LoginStateSucceeded.
+		_ = drv.WriteActive(ctx, CredentialPayload{Format: StorageFormatUnified, Data: tokNew})
+		doneCh <- LoginResult{
+			State:   LoginStateSucceeded,
+			Payload: &CredentialPayload{Format: StorageFormatUnified, Data: tokNew},
+			Message: "succeeded",
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !mgr.hasActiveLoginForCLI(CLIAgy) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		st, err := mgr.GetLoginStatus(ctx, protocol.GetCLILoginStatusRequest{FlowID: startResp.Flow.FlowID})
+		if err != nil {
+			t.Fatalf("GetLoginStatus failed: %v", err)
+		}
+		if st.Flow.State != LoginStateCancelled {
+			t.Fatalf("expected flow cancelled when ModeReadOnly engaged mid-login, got %+v", st.Flow)
+		}
+		if !strings.Contains(strings.ToLower(st.Flow.Message), "read-only") {
+			t.Fatalf("expected clear read-only message on cancelled flow, got %q", st.Flow.Message)
+		}
+		if recycleCalls.Load() != 0 {
+			t.Fatalf("expected zero RecycleIdle calls when ModeReadOnly engaged mid-login, got %d", recycleCalls.Load())
+		}
+
+		// Verify vault was NOT modified (no new account saved, active account unchanged).
+		vaultAccounts, err := mgr.vault.ListAccounts(CLIAgy)
+		if err != nil || len(vaultAccounts) != 1 || vaultAccounts[0].AccountID != origActiveID {
+			t.Fatalf("expected vault untouched with only original account %q, got %+v err=%v", origActiveID, vaultAccounts, err)
+		}
+		state, err := mgr.vault.LoadState(CLIAgy)
+		if err != nil || state.ActiveAccountID != origActiveID {
+			t.Fatalf("expected ActiveAccountID unchanged (%q), got %q err=%v", origActiveID, state.ActiveAccountID, err)
+		}
+
+		// Verify shared macOS Keychain was restored to previous active payload tokA.
+		active, err := drv.ReadActive(ctx)
+		if err != nil || active == nil || string(active.Data) != string(tokA) {
+			t.Fatalf("expected shared macOS Keychain restored to tokA, got %+v err=%v", active, err)
+		}
+	})
+}

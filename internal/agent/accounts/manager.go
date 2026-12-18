@@ -321,7 +321,7 @@ func (m *Manager) List(ctx context.Context, cliFilter string) (*protocol.ListCLI
 	cliFilter = strings.TrimSpace(cliFilter)
 	var targetCLIs []string
 	if cliFilter != "" {
-		if err := ValidateCLI(cliFilter); err != nil {
+		if _, _, err := m.driverFor(cliFilter); err != nil {
 			return nil, err
 		}
 		targetCLIs = []string{cliFilter}
@@ -334,9 +334,13 @@ func (m *Manager) List(ctx context.Context, cliFilter string) (*protocol.ListCLI
 		Enabled:              m.cfg.Enabled,
 		AllowRemoteLogin:     m.cfg.AllowRemoteLogin,
 		KeepAliveIntervalSec: m.cfg.KeepAliveIntervalSec,
-		CLIs:                 make([]protocol.CLIAccountCLIStatus, 0, len(targetCLIs)),
+		CLIs:                 []protocol.CLIAccountCLIStatus{},
+	}
+	if !m.cfg.Enabled {
+		return resp, nil
 	}
 
+	resp.CLIs = make([]protocol.CLIAccountCLIStatus, 0, len(targetCLIs))
 	for _, cli := range targetCLIs {
 		drv, mu, err := m.driverFor(cli)
 		if err != nil {
@@ -347,8 +351,9 @@ func (m *Manager) List(ctx context.Context, cliFilter string) (*protocol.ListCLI
 		}
 		mu.Lock()
 		var state CLIState
-		// Do not sync from a shared Keychain while a login flow is mid-flight.
-		if !drv.SharedActiveStore() || !m.hasActiveLoginForCLI(cli) {
+		// Do not mutate the vault or read credentials/Keychain in read-only mode,
+		// and do not sync from a shared Keychain while a login flow is mid-flight.
+		if !m.readOnly() && (!drv.SharedActiveStore() || !m.hasActiveLoginForCLI(cli)) {
 			st, syncErr := m.vault.SyncActiveToVault(ctx, drv, m.cfg.DefaultKeepAlive, m.now())
 			if syncErr == nil {
 				state = st
@@ -612,16 +617,20 @@ func (m *Manager) awaitLoginCompletion(flowID, cli string, drv CLIDriver, mu *sy
 	if res.State == LoginStateSucceeded && res.Payload != nil {
 		mu.Lock()
 		// Re-check under flowMu (strict mu -> flowMu order) so a concurrent CancelLogin
-		// cannot race with credential save/activation.
+		// or ModeReadOnly transition cannot race with credential save/activation.
 		m.flowMu.Lock()
 		sCheck, existsCheck := m.flows[flowID]
 		cancelledNow := !existsCheck || isTerminalLoginState(sCheck.view.State)
 		m.flowMu.Unlock()
-		if cancelledNow {
+		readOnlyNow := m.readOnly()
+		if cancelledNow || readOnlyNow {
 			restoreSharedActive(drv, prevPayload)
 			restored = true
 			mu.Unlock()
 			res.State = LoginStateCancelled
+			if readOnlyNow && !cancelledNow {
+				res.Message = "Login aborted: machine switched to read-only mode"
+			}
 			res.Payload = nil
 		}
 	}
