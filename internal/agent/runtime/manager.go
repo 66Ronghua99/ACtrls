@@ -3357,6 +3357,102 @@ func (m *Manager) EvictIdleSessions(ctx context.Context) int {
 	return len(victims)
 }
 
+type catalogInvalidatorDriver interface {
+	invalidateCatalogCache()
+}
+
+// HasActiveTurns reports whether agentType currently has any running/waiting
+// managed sessions or in-flight session open handoffs.
+func (m *Manager) HasActiveTurns(agentType string) bool {
+	agentType = strings.TrimSpace(agentType)
+	if agentType == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, ms := range m.sessions {
+		if key.AgentType != agentType || ms == nil {
+			continue
+		}
+		if ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0 {
+			return true
+		}
+	}
+	for key := range m.opening {
+		if key.AgentType == agentType {
+			return true
+		}
+	}
+	return false
+}
+
+// RecycleIdleDriver invalidates cached catalog entries for agentType and, if the
+// registered driver implements IdleRecyclableDriver and has no active turns,
+// gracefully recycles its idle CLI processes and clears idle managed session state.
+func (m *Manager) RecycleIdleDriver(ctx context.Context, agentType string) (bool, int) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	agentType = strings.TrimSpace(agentType)
+	if agentType == "" {
+		return false, 0
+	}
+
+	m.mu.Lock()
+	for k := range m.catalogCache {
+		if k.agentType == agentType {
+			delete(m.catalogCache, k)
+		}
+	}
+	drv := m.drivers[agentType]
+	busyManaged := 0
+	for key, ms := range m.sessions {
+		if key.AgentType != agentType || ms == nil {
+			continue
+		}
+		if ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0 {
+			busyManaged++
+		}
+	}
+	openingCount := 0
+	for key := range m.opening {
+		if key.AgentType == agentType {
+			openingCount++
+		}
+	}
+	m.mu.Unlock()
+
+	if drv == nil {
+		return false, 0
+	}
+	if busyManaged > 0 || openingCount > 0 {
+		if inv, ok := drv.(catalogInvalidatorDriver); ok {
+			inv.invalidateCatalogCache()
+		}
+		return false, busyManaged
+	}
+	recyclable, ok := drv.(IdleRecyclableDriver)
+	if !ok {
+		return false, 0
+	}
+	recycled, activeTurns := recyclable.RecycleIdle(ctx)
+	if recycled {
+		m.mu.Lock()
+		for key, ms := range m.sessions {
+			if key.AgentType != agentType {
+				continue
+			}
+			if ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0 {
+				continue
+			}
+			ms.stopTimersLocked()
+			delete(m.sessions, key)
+		}
+		m.mu.Unlock()
+	}
+	return recycled, activeTurns
+}
+
 func (m *Manager) handleAutoApproved(key SessionKey, title, optionID string) {
 	if m.callbacks.Audit != nil {
 		m.callbacks.Audit("runtime_auto_approve", "ok", fmt.Sprintf("agent=%s session=%s option=%s tool=%q", key.AgentType, key.SessionID, optionID, title))

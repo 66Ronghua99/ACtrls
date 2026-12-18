@@ -1386,3 +1386,42 @@ func TestReadFileSafeBinaryMediaAndSVG(t *testing.T) {
 		}
 	}
 }
+
+func TestFileServiceBlocksAccountsVault(t *testing.T) {
+	home := t.TempDir()
+	proj := filepath.Join(home, "repo")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	svc := newTestService(t, home)
+
+	for _, dirName := range []string{".hydra", ".actrl"} {
+		credDir := filepath.Join(home, dirName, "accounts", "codex", "acc-1")
+		if err := os.MkdirAll(credDir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", credDir, err)
+		}
+		credPath := filepath.Join(credDir, "credential.dat")
+		if err := os.WriteFile(credPath, []byte(`{"tokens":{"refresh_token":"super-secret"}}`), 0o600); err != nil {
+			t.Fatalf("write %s: %v", credPath, err)
+		}
+
+		// Direct read via home root must be rejected with ERR_PATH_FORBIDDEN.
+		if _, rpcErr := svc.ReadFile(home, filepath.Join(dirName, "accounts", "codex", "acc-1", "credential.dat")); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected direct read of %s/accounts blocked with ERR_PATH_FORBIDDEN, got %v", dirName, rpcErr)
+		}
+
+		// Direct read treating the vault dir itself as project root must also be rejected.
+		if _, rpcErr := svc.ReadFile(filepath.Join(home, dirName, "accounts"), filepath.Join("codex", "acc-1", "credential.dat")); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected vault-rooted read of %s/accounts blocked with ERR_PATH_FORBIDDEN, got %v", dirName, rpcErr)
+		}
+
+		// Symlink from inside allowed project pointing into vault must be rejected.
+		linkName := "leak_" + strings.TrimPrefix(dirName, ".") + ".json"
+		if err := os.Symlink(credPath, filepath.Join(proj, linkName)); err != nil {
+			t.Fatalf("symlink %s: %v", linkName, err)
+		}
+		if _, rpcErr := svc.ReadFile(proj, linkName); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected symlink read of %s/accounts blocked with ERR_PATH_FORBIDDEN, got %v", dirName, rpcErr)
+		}
+	}
+}

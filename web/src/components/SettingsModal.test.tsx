@@ -237,10 +237,57 @@ describe("SettingsModal — Machine & Skills section", () => {
     );
     expect(html).toContain("Settings");
     expect(html).toContain("Machine &amp; Skills");
+    expect(html).toContain("Accounts");
     expect(html).toContain("System Updates");
     expect(html).toContain("MacBook Pro");
     expect(html).toContain("Control Enabled");
     expect(html).toContain("Install / Update Skills");
+  });
+
+  it("renders Accounts section when initialSection is accounts", () => {
+    const html = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={[mockMachine]}
+        activeMachine={mockMachine}
+        sessions={[]}
+        initialSection="accounts"
+        initialAccountsData={{
+          machine_id: "m-mac",
+          enabled: true,
+          allow_remote_login: true,
+          keepalive_interval_sec: 1800,
+          clis: [
+            {
+              cli: "codex",
+              supported: true,
+              storage_backend: "macos_keychain",
+              active_account_id: "acc-1",
+              accounts: [
+                {
+                  account_id: "acc-1",
+                  cli: "codex",
+                  label: "Work Codex",
+                  email: "work@example.com",
+                  tier: "plus",
+                  storage_format: "keychain",
+                  active: true,
+                  keepalive_enabled: true,
+                  status: "valid",
+                },
+              ],
+            },
+          ],
+        }}
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(html).toContain("CLI Accounts — MacBook Pro");
+    expect(html).toContain("Work Codex");
+    expect(html).toContain("Storage: macOS Keychain");
   });
 
   it("renders offline machine state and empty-machine state cleanly", () => {

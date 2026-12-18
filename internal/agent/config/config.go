@@ -35,6 +35,8 @@ const (
 	DefaultCheckpointTimeoutSec    = 10
 	DefaultCheckpointMaxPerSession = 50
 
+	DefaultAccountsKeepAliveIntervalSec = 14400 // 4 hours
+
 	DefaultUpdateRepo   = "66Ronghua99/Hydra"
 	legacyUpdateRepo    = "66Ronghua99/ACtrls"
 	DefaultServiceLabel = "com.hydra.agent"
@@ -59,6 +61,20 @@ type EffectiveCheckpointConfig struct {
 	MaxPerSession int
 }
 
+type AccountsConfig struct {
+	Enabled              *bool `yaml:"enabled,omitempty"`
+	AllowRemoteLogin     *bool `yaml:"allow_remote_login,omitempty"`
+	KeepAliveIntervalSec int   `yaml:"keepalive_interval_sec,omitempty"`
+	DefaultKeepAlive     *bool `yaml:"default_keepalive,omitempty"`
+}
+
+type EffectiveAccountsConfig struct {
+	Enabled              bool
+	AllowRemoteLogin     bool
+	KeepAliveIntervalSec int
+	DefaultKeepAlive     bool
+}
+
 type CLIPolicy struct {
 	DefaultPermission    string   `yaml:"default_permission"` // "default" | "workspace-write" | "full-access"
 	AllowFullAccess      bool     `yaml:"allow_full_access"`
@@ -81,6 +97,7 @@ type Config struct {
 	SecretDenyGlobs     []string             `yaml:"secret_deny_globs"`
 	RuntimeIdleEvictSec int                  `yaml:"runtime_idle_evict_sec,omitempty"`
 	Checkpoints         CheckpointConfig     `yaml:"checkpoints,omitempty"`
+	Accounts            AccountsConfig       `yaml:"accounts,omitempty"`
 	UpdateRepo          string                `yaml:"update_repo,omitempty"`
 	ServiceLabel        string                `yaml:"service_label,omitempty"`
 	ServiceName         string                `yaml:"service_name,omitempty"`
@@ -113,6 +130,32 @@ func (c *Config) EffectiveCheckpoints() EffectiveCheckpointConfig {
 	}
 	if c.Checkpoints.MaxPerSession > 0 {
 		eff.MaxPerSession = c.Checkpoints.MaxPerSession
+	}
+	return eff
+}
+
+// EffectiveAccounts returns CLI account management settings with safe defaults applied.
+func (c *Config) EffectiveAccounts() EffectiveAccountsConfig {
+	eff := EffectiveAccountsConfig{
+		Enabled:              true,
+		AllowRemoteLogin:     true,
+		KeepAliveIntervalSec: DefaultAccountsKeepAliveIntervalSec,
+		DefaultKeepAlive:     true,
+	}
+	if c == nil {
+		return eff
+	}
+	if c.Accounts.Enabled != nil {
+		eff.Enabled = *c.Accounts.Enabled
+	}
+	if c.Accounts.AllowRemoteLogin != nil {
+		eff.AllowRemoteLogin = *c.Accounts.AllowRemoteLogin
+	}
+	if c.Accounts.KeepAliveIntervalSec > 0 {
+		eff.KeepAliveIntervalSec = c.Accounts.KeepAliveIntervalSec
+	}
+	if c.Accounts.DefaultKeepAlive != nil {
+		eff.DefaultKeepAlive = *c.Accounts.DefaultKeepAlive
 	}
 	return eff
 }

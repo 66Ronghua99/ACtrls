@@ -890,3 +890,44 @@ func TestSecretDenyGlobsLoadWarnDropAndSaveEnrollReject(t *testing.T) {
 		t.Fatalf("expected Enroll to reject malformed secret_deny_globs")
 	}
 }
+
+func TestEffectiveAccountsDefaultsAndYAMLOverrides(t *testing.T) {
+	// 1. Nil and zero configs return safe defaults.
+	var nilCfg *Config
+	def := nilCfg.EffectiveAccounts()
+	if !def.Enabled || !def.AllowRemoteLogin || def.KeepAliveIntervalSec != DefaultAccountsKeepAliveIntervalSec || !def.DefaultKeepAlive {
+		t.Fatalf("unexpected nil EffectiveAccounts defaults: %+v", def)
+	}
+	zeroDef := (&Config{}).EffectiveAccounts()
+	if zeroDef != def {
+		t.Fatalf("expected zero Config EffectiveAccounts %+v to match nil defaults %+v", zeroDef, def)
+	}
+
+	// 2. Non-positive keepalive_interval_sec falls back to default 14400s.
+	negCfg := &Config{Accounts: AccountsConfig{KeepAliveIntervalSec: -60}}
+	if got := negCfg.EffectiveAccounts().KeepAliveIntervalSec; got != DefaultAccountsKeepAliveIntervalSec {
+		t.Fatalf("expected fallback to %d, got %d", DefaultAccountsKeepAliveIntervalSec, got)
+	}
+
+	// 3. Explicit YAML overrides round-trip cleanly.
+	cfgPath := filepath.Join(t.TempDir(), "accounts-config.yaml")
+	rawYAML := `hub_url: https://hub.example.com
+machine_id: m_acc
+accounts:
+  enabled: false
+  allow_remote_login: false
+  keepalive_interval_sec: 3600
+  default_keepalive: false
+`
+	if err := os.WriteFile(cfgPath, []byte(rawYAML), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	eff := loaded.EffectiveAccounts()
+	if eff.Enabled || eff.AllowRemoteLogin || eff.KeepAliveIntervalSec != 3600 || eff.DefaultKeepAlive {
+		t.Fatalf("unexpected overridden EffectiveAccounts: %+v", eff)
+	}
+}

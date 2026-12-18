@@ -11,6 +11,7 @@ import type {
 } from "@hydra/protocol";
 import { groupProjectsForMachine, splitProjectsByActivity } from "../views/sorting.js";
 import { DirectoryPicker } from "./DirectoryPicker.js";
+import { NewSessionAccountBar } from "./accounts/NewSessionAccountBar.js";
 import { ComposerAttachmentBar } from "./ComposerAttachmentBar.js";
 import {
   FileMentionPopover,
@@ -88,6 +89,7 @@ export function NewSessionModal({
   const [effort, setEffort] = useState("");
   const [catalog, setCatalog] = useState<CLICatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogRefreshNonce, setCatalogRefreshNonce] = useState(0);
   const [prompt, setPrompt] = useState("");
   const [attachedImages, setAttachedImages] = useState<ComposerImageDraft[]>([]);
   const [attachedFiles, setAttachedFiles] = useState<ComposerFileDraft[]>([]);
@@ -179,7 +181,7 @@ export function NewSessionModal({
     return () => {
       cancelled = true;
     };
-  }, [client, machineId, agent]);
+  }, [client, machineId, agent, catalogRefreshNonce]);
 
   // Refresh project-scoped commands/skills (e.g. Codex repo skills) without resetting selected model/effort.
   useEffect(() => {
@@ -212,7 +214,7 @@ export function NewSessionModal({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [client, machineId, agent, projectPath]);
+  }, [client, machineId, agent, projectPath, catalogRefreshNonce]);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -507,6 +509,15 @@ export function NewSessionModal({
                 </select>
               </label>
             </div>
+
+            <NewSessionAccountBar
+              client={client}
+              vault={vault}
+              machine={targetMachine}
+              agent={agent}
+              onRequestUnlock={onRequestUnlock}
+              onAccountSwitched={() => setCatalogRefreshNonce((n) => n + 1)}
+            />
 
             <div className="grid grid-cols-2 gap-3">
               <label className="block space-y-1.5">

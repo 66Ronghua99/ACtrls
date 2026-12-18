@@ -1276,3 +1276,166 @@ func TestPendingPromptQueueProtocolContracts(t *testing.T) {
 		t.Fatalf("SessionLiveState round-trip mismatch: %+v", decodedLiveState)
 	}
 }
+
+func TestCLIAccountActionsAndCanonicalization(t *testing.T) {
+	writeActions := []string{
+		ActionStartCLILogin,
+		ActionSubmitCLILoginCode,
+		ActionCancelCLILogin,
+		ActionSwitchCLIAccount,
+		ActionRefreshCLIAccount,
+		ActionUpdateCLIAccount,
+		ActionDeleteCLIAccount,
+	}
+	for _, act := range writeActions {
+		if !IsControlWriteAction(act) {
+			t.Fatalf("expected %q to be a control write action", act)
+		}
+	}
+
+	nonWriteActions := []string{
+		ActionListCLIAccounts,
+		ActionGetCLILoginStatus,
+		EventCLIAccountUpdated,
+		EventCLILoginUpdated,
+	}
+	for _, act := range nonWriteActions {
+		if IsControlWriteAction(act) {
+			t.Fatalf("expected %q NOT to be a control write action", act)
+		}
+	}
+
+	// Verify deterministic canonicalization across account write payloads.
+	label := "work-account"
+	keepAlive := false
+	updateRaw, err := json.Marshal(UpdateCLIAccountRequest{
+		CLI:              "codex",
+		AccountID:        "acc-1",
+		Label:            &label,
+		KeepAliveEnabled: &keepAlive,
+	})
+	if err != nil {
+		t.Fatalf("marshal UpdateCLIAccountRequest: %v", err)
+	}
+	canon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-acc-1",
+		MachineID: "m-01",
+		Action:    ActionUpdateCLIAccount,
+		IssuedAt:  1796220100,
+		Nonce:     "nonce-acc-1",
+		Payload:   updateRaw,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes: %v", err)
+	}
+	wantCanon := `{"action":"update_cli_account","issued_at":1796220100,"machine_id":"m-01","nonce":"nonce-acc-1","payload":{"account_id":"acc-1","cli":"codex","keepalive_enabled":false,"label":"work-account"},"req_id":"req-acc-1"}`
+	if string(canon) != wantCanon {
+		t.Fatalf("canonical mismatch:\ngot:  %s\nwant: %s", string(canon), wantCanon)
+	}
+
+	// Verify JSON round-trip of account list response and ephemeral events.
+	resp := ListCLIAccountsResponse{
+		MachineID:            "m-01",
+		Enabled:              true,
+		AllowRemoteLogin:     true,
+		KeepAliveIntervalSec: 14400,
+		CLIs: []CLIAccountCLIStatus{
+			{
+				CLI:             "codex",
+				Supported:       true,
+				StorageBackend:  "linux_file",
+				ActiveAccountID: "acc-1",
+				Accounts: []CLIAccountSummary{
+					{
+						AccountID:        "acc-1",
+						CLI:              "codex",
+						Label:            "Personal",
+						Email:            "owner@example.com",
+						Tier:             "plus",
+						StorageFormat:    "file",
+						Active:           true,
+						KeepAliveEnabled: true,
+						Status:           "valid",
+						Quota: &CLIAccountQuota{
+							UpdatedAt: 1796220000,
+							Groups: []CLIAccountQuotaGroup{
+								{
+									Name: "Codex",
+									Buckets: []CLIAccountQuotaBucket{
+										{
+											ID:                "5h",
+											Name:              "5-hour",
+											Window:            "5h",
+											RemainingFraction: 0.75,
+											ResetTime:         "2026-12-18T12:00:00Z",
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				ActiveLoginFlow: &CLILoginFlowView{
+					FlowID:         "flow-1",
+					CLI:            "codex",
+					Label:          "Work",
+					Mode:           "device_auth",
+					State:          "awaiting_user",
+					AuthURL:        "https://auth.openai.com/codex/device",
+					UserCode:       "ABCD-1234",
+					NeedsCodeInput: false,
+					CreatedAt:      1796220000,
+					ExpiresAt:      1796220600,
+					UpdatedAt:      1796220005,
+				},
+			},
+		},
+	}
+	b, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal ListCLIAccountsResponse: %v", err)
+	}
+	var decoded ListCLIAccountsResponse
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatalf("unmarshal ListCLIAccountsResponse: %v", err)
+	}
+	if decoded.MachineID != "m-01" || !decoded.Enabled || decoded.KeepAliveIntervalSec != 14400 ||
+		len(decoded.CLIs) != 1 || len(decoded.CLIs[0].Accounts) != 1 ||
+		decoded.CLIs[0].Accounts[0].Quota == nil ||
+		decoded.CLIs[0].Accounts[0].Quota.Groups[0].Buckets[0].RemainingFraction != 0.75 ||
+		decoded.CLIs[0].ActiveLoginFlow == nil || decoded.CLIs[0].ActiveLoginFlow.UserCode != "ABCD-1234" {
+		t.Fatalf("ListCLIAccountsResponse round-trip mismatch: %+v", decoded)
+	}
+
+	accEvBytes, err := json.Marshal(CLIAccountUpdatedEvent{
+		MachineID:       "m-01",
+		CLI:             "agy",
+		ActiveAccountID: "acc-2",
+		Accounts:        resp.CLIs[0].Accounts,
+	})
+	if err != nil {
+		t.Fatalf("marshal CLIAccountUpdatedEvent: %v", err)
+	}
+	var decodedAccEv CLIAccountUpdatedEvent
+	if err := json.Unmarshal(accEvBytes, &decodedAccEv); err != nil {
+		t.Fatalf("unmarshal CLIAccountUpdatedEvent: %v", err)
+	}
+	if decodedAccEv.MachineID != "m-01" || decodedAccEv.CLI != "agy" || decodedAccEv.ActiveAccountID != "acc-2" {
+		t.Fatalf("CLIAccountUpdatedEvent mismatch: %+v", decodedAccEv)
+	}
+
+	loginEvBytes, err := json.Marshal(CLILoginUpdatedEvent{
+		MachineID: "m-01",
+		Flow:      *resp.CLIs[0].ActiveLoginFlow,
+	})
+	if err != nil {
+		t.Fatalf("marshal CLILoginUpdatedEvent: %v", err)
+	}
+	var decodedLoginEv CLILoginUpdatedEvent
+	if err := json.Unmarshal(loginEvBytes, &decodedLoginEv); err != nil {
+		t.Fatalf("unmarshal CLILoginUpdatedEvent: %v", err)
+	}
+	if decodedLoginEv.MachineID != "m-01" || decodedLoginEv.Flow.FlowID != "flow-1" {
+		t.Fatalf("CLILoginUpdatedEvent mismatch: %+v", decodedLoginEv)
+	}
+}

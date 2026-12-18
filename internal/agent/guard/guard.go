@@ -242,6 +242,8 @@ func (g *Guard) VerifyWrite(env protocol.SignedWriteEnvelope, now time.Time) *pr
 		g.RecordAudit(env.Action, "rejected", "machine_readonly")
 		return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
 	}
+	// Keep audit detail strictly redacted by default (especially for sensitive
+	// write actions such as submit_cli_login_code — never log raw payloads or codes).
 	detail := "req_id=" + env.ReqID
 	if env.Action == protocol.ActionSelfUpdate {
 		var req protocol.SelfUpdateRequest

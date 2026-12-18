@@ -2472,3 +2472,34 @@ func TestRouterOfflinePushForTaskGroupPendingApproval(t *testing.T) {
 		t.Fatalf("expected offline push suppressed while client online, got %d hits", got)
 	}
 }
+
+func TestIsKnownActionCoversCLIAccountRPCs(t *testing.T) {
+	allowed := []string{
+		protocol.ActionListCLIAccounts,
+		protocol.ActionGetCLILoginStatus,
+		protocol.ActionStartCLILogin,
+		protocol.ActionSubmitCLILoginCode,
+		protocol.ActionCancelCLILogin,
+		protocol.ActionSwitchCLIAccount,
+		protocol.ActionRefreshCLIAccount,
+		protocol.ActionUpdateCLIAccount,
+		protocol.ActionDeleteCLIAccount,
+	}
+	for _, action := range allowed {
+		if !isKnownAction(action) {
+			t.Fatalf("expected Hub relay isKnownAction(%q) == true", action)
+		}
+	}
+
+	// Events and unknown actions must not be accepted as RPC actions.
+	disallowed := []string{
+		protocol.EventCLIAccountUpdated,
+		protocol.EventCLILoginUpdated,
+		"unknown_cli_account_action",
+	}
+	for _, action := range disallowed {
+		if isKnownAction(action) {
+			t.Fatalf("expected Hub relay isKnownAction(%q) == false", action)
+		}
+	}
+}

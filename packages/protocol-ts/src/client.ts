@@ -1,21 +1,48 @@
 import {
+  ActionCancelCLILogin,
+  ActionDeleteCLIAccount,
   ActionDismissError,
+  ActionGetCLILoginStatus,
   ActionGetMachineNetworkConfig,
+  ActionListCLIAccounts,
+  ActionRefreshCLIAccount,
   ActionSetMachineNetworkConfig,
+  ActionStartCLILogin,
+  ActionSubmitCLILoginCode,
+  ActionSwitchCLIAccount,
+  ActionUpdateCLIAccount,
   type CachedSnapshot,
+  type CancelCLILoginRequest,
+  type CancelCLILoginResponse,
+  type DeleteCLIAccountRequest,
+  type DeleteCLIAccountResponse,
   type DismissErrorPayload,
   type DismissErrorResponse,
   type ErrorCode,
   type FleetUpdateRequest,
   type FleetUpdateSnapshot,
+  type GetCLILoginStatusRequest,
+  type GetCLILoginStatusResponse,
+  type ListCLIAccountsRequest,
+  type ListCLIAccountsResponse,
   type MachineInfo,
   type NetworkAccelConfigView,
+  type RefreshCLIAccountRequest,
+  type RefreshCLIAccountResponse,
   type SessionSummary,
   type SetHubNetworkConfigPayload,
   type SetMachineNetworkConfigPayload,
   type SignedWriteEnvelope,
+  type StartCLILoginRequest,
+  type StartCLILoginResponse,
+  type SubmitCLILoginCodeRequest,
+  type SubmitCLILoginCodeResponse,
+  type SwitchCLIAccountRequest,
+  type SwitchCLIAccountResponse,
   type SystemUpdatesResponse,
   type SystemVersionResponse,
+  type UpdateCLIAccountRequest,
+  type UpdateCLIAccountResponse,
   type WireFrame,
 } from "./types.js";
 
@@ -374,7 +401,110 @@ export class HydraClient {
     machineId: string,
     envelope: SignedWriteEnvelope<SetMachineNetworkConfigPayload>
   ): Promise<WireFrame<NetworkAccelConfigView>> {
-    return this.rpc<NetworkAccelConfigView>(machineId, ActionSetMachineNetworkConfig, envelope);
+    return this.signedWriteRPC<NetworkAccelConfigView, SetMachineNetworkConfigPayload>(
+      machineId,
+      ActionSetMachineNetworkConfig,
+      envelope
+    );
+  }
+
+  private signedWriteRPC<T, P>(
+    machineId: string,
+    action: string,
+    envelope: SignedWriteEnvelope<P>
+  ): Promise<WireFrame<T>> {
+    return this.rpc<T>(machineId, action, envelope);
+  }
+
+  async listCLIAccounts(
+    machineId: string,
+    req: ListCLIAccountsRequest = {}
+  ): Promise<WireFrame<ListCLIAccountsResponse>> {
+    return this.rpc<ListCLIAccountsResponse>(machineId, ActionListCLIAccounts, req);
+  }
+
+  async getCLILoginStatus(
+    machineId: string,
+    req: GetCLILoginStatusRequest
+  ): Promise<WireFrame<GetCLILoginStatusResponse>> {
+    return this.rpc<GetCLILoginStatusResponse>(machineId, ActionGetCLILoginStatus, req);
+  }
+
+  async startCLILogin(
+    machineId: string,
+    envelope: SignedWriteEnvelope<StartCLILoginRequest>
+  ): Promise<WireFrame<StartCLILoginResponse>> {
+    return this.signedWriteRPC<StartCLILoginResponse, StartCLILoginRequest>(
+      machineId,
+      ActionStartCLILogin,
+      envelope
+    );
+  }
+
+  async submitCLILoginCode(
+    machineId: string,
+    envelope: SignedWriteEnvelope<SubmitCLILoginCodeRequest>
+  ): Promise<WireFrame<SubmitCLILoginCodeResponse>> {
+    return this.signedWriteRPC<SubmitCLILoginCodeResponse, SubmitCLILoginCodeRequest>(
+      machineId,
+      ActionSubmitCLILoginCode,
+      envelope
+    );
+  }
+
+  async cancelCLILogin(
+    machineId: string,
+    envelope: SignedWriteEnvelope<CancelCLILoginRequest>
+  ): Promise<WireFrame<CancelCLILoginResponse>> {
+    return this.signedWriteRPC<CancelCLILoginResponse, CancelCLILoginRequest>(
+      machineId,
+      ActionCancelCLILogin,
+      envelope
+    );
+  }
+
+  async switchCLIAccount(
+    machineId: string,
+    envelope: SignedWriteEnvelope<SwitchCLIAccountRequest>
+  ): Promise<WireFrame<SwitchCLIAccountResponse>> {
+    return this.signedWriteRPC<SwitchCLIAccountResponse, SwitchCLIAccountRequest>(
+      machineId,
+      ActionSwitchCLIAccount,
+      envelope
+    );
+  }
+
+  async refreshCLIAccount(
+    machineId: string,
+    envelope: SignedWriteEnvelope<RefreshCLIAccountRequest>
+  ): Promise<WireFrame<RefreshCLIAccountResponse>> {
+    return this.signedWriteRPC<RefreshCLIAccountResponse, RefreshCLIAccountRequest>(
+      machineId,
+      ActionRefreshCLIAccount,
+      envelope
+    );
+  }
+
+  async updateCLIAccount(
+    machineId: string,
+    envelope: SignedWriteEnvelope<UpdateCLIAccountRequest>
+  ): Promise<WireFrame<UpdateCLIAccountResponse>> {
+    return this.signedWriteRPC<UpdateCLIAccountResponse, UpdateCLIAccountRequest>(
+      machineId,
+      ActionUpdateCLIAccount,
+      envelope
+    );
+  }
+
+  async deleteCLIAccount(
+    machineId: string,
+    envelope: SignedWriteEnvelope<DeleteCLIAccountRequest>
+  ): Promise<WireFrame<DeleteCLIAccountResponse>> {
+    return this.signedWriteRPC<DeleteCLIAccountResponse, DeleteCLIAccountRequest>(
+      machineId,
+      ActionDeleteCLIAccount,
+      envelope
+    );
   }
 
   async dismissError(
