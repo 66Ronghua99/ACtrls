@@ -60,7 +60,7 @@ type LiveSessionChecker interface {
 }
 
 // RunTokenContext binds an in-memory short-lived HYDRA_RUN_TOKEN to a live Bot execution.
-// Mutable fields (State, SessionID, MaxHops, ReminderSent, ReminderInFlight, ReminderRetryPending, LastActivityKey, GateCancel)
+// Mutable fields (State, CompleteSeq, SessionID, MaxHops, ReminderSent, ReminderInFlight, ReminderRetryPending, LastActivityKey, GateCancel)
 // are strictly guarded by Manager.mu.
 type RunTokenContext struct {
 	Token              string
@@ -89,6 +89,7 @@ type RunTokenContext struct {
 	CLI                string
 	SessionID          string
 	State              string // active | completing | closed
+	CompleteSeq        uint64
 	GateCommands       []CommandGateSpec
 	ApprovalOnComplete bool
 	MaxRetries         int
@@ -179,6 +180,9 @@ type Manager struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 	wg         sync.WaitGroup
+
+	// testCompleteRunHook is an optional test-only synchronization point inside CompleteRun.
+	testCompleteRunHook func(stage, runID string, completeSeq uint64)
 }
 
 func NewManager(
@@ -1671,6 +1675,8 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 		Detail:  map[string]any{"decision": req.Decision, "note": req.Note},
 	})
 
+	reloadCtx := ctx
+
 	switch ask.Kind {
 	case AskKindApprovalStart:
 		if req.Decision == "approve" {
@@ -1727,7 +1733,11 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 		persistHopBump := false
 		if rc != nil && (rc.State == runStateActive || (rc.State == runStateCompleting && task.Status == TaskStatusNeedsYou)) {
 			if rc.State == runStateCompleting {
+				if rc.GateCancel != nil {
+					rc.GateCancel()
+				}
 				rc.State = runStateActive
+				rc.CompleteSeq++
 				rc.GateCancel = nil
 			}
 			if isHop && req.Decision == "approve" {
@@ -1769,21 +1779,27 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 					ask.Prompt, req.Decision, req.Note, m.runCLIPrefix(tokenFile))
 			}
 			if sendErr := m.rt.SendPrompt(ctx, cli, sessID, workDir, runtime.PromptInput{Text: replyText}, runtime.ConfigPatch{UseBotBroker: true}); sendErr != nil {
+				cleanupCtx := context.WithoutCancel(ctx)
 				m.revokeRun(ask.RunID, true)
-				_ = m.store.FinishRun(ctx, ask.RunID, RunStatusInterrupted, fmt.Sprintf("failed to resume session after ask resolution: %s", sendErr.Message))
-				_ = m.store.CancelStagedChildren(ctx, task.ID)
-				_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
+				m.releaseBranchWorktreeIfClean(cleanupCtx, task.ID, ask.RunID)
+				_ = m.store.FinishRun(cleanupCtx, ask.RunID, RunStatusInterrupted, fmt.Sprintf("failed to resume session after ask resolution: %s", sendErr.Message))
+				_ = m.store.CancelStagedChildren(cleanupCtx, task.ID)
+				_ = m.store.UpdateTaskStatus(cleanupCtx, task.ID, TaskStatusReady)
 				m.triggerSchedule()
+				reloadCtx = cleanupCtx
 			}
 		} else {
+			cleanupCtx := context.WithoutCancel(ctx)
 			if ask.RunID != "" {
 				if _, _, existed, _ := m.revokeRunInternal(ask.RunID, true, false); existed {
-					_ = m.store.FinishRun(ctx, ask.RunID, RunStatusInterrupted, "session unavailable after ask resolution; requeueing task")
+					m.releaseBranchWorktreeIfClean(cleanupCtx, task.ID, ask.RunID)
+					_ = m.store.FinishRun(cleanupCtx, ask.RunID, RunStatusInterrupted, "session unavailable after ask resolution; requeueing task")
 				}
 			}
-			_ = m.store.CancelStagedChildren(ctx, task.ID)
-			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
+			_ = m.store.CancelStagedChildren(cleanupCtx, task.ID)
+			_ = m.store.UpdateTaskStatus(cleanupCtx, task.ID, TaskStatusReady)
 			m.triggerSchedule()
+			reloadCtx = cleanupCtx
 		}
 	case AskKindGateExhausted:
 		if req.Decision == "approve" || req.Decision == "retry" {
@@ -1814,7 +1830,7 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 		}
 	}
 
-	updated, _ := m.store.GetTask(ctx, task.ID)
+	updated, _ := m.store.GetTask(reloadCtx, task.ID)
 	if updated != nil {
 		m.emitTaskUpdated(*updated)
 	}
@@ -3838,6 +3854,8 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task completion already in progress or closed"}
 	}
 	rc.State = runStateCompleting
+	rc.CompleteSeq++
+	completeSeq := rc.CompleteSeq
 	rc.GateCancel = gateCancel
 	workDir := rc.WorkDir
 	wsMode := rc.WorkspaceMode
@@ -3845,10 +3863,15 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	baseHEAD := rc.BaselineGitHEAD
 	baseStatus := rc.BaselineGitStatus
 	gates := append([]CommandGateSpec(nil), rc.GateCommands...)
+	hook := m.testCompleteRunHook
 	m.wg.Add(1)
 	m.mu.Unlock()
 	defer m.wg.Done()
 	defer gateCancel()
+
+	if hook != nil {
+		hook("after_claim", rc.RunID, completeSeq)
+	}
 
 	task, err := m.store.GetTask(m.baseCtx, rc.TaskID)
 	if err != nil {
@@ -3867,8 +3890,11 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	}
 
 	restoreActive := func() {
+		if hook != nil {
+			hook("before_restore", rc.RunID, completeSeq)
+		}
 		m.mu.Lock()
-		if m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting {
+		if m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting && rc.CompleteSeq == completeSeq {
 			rc.State = runStateActive
 			rc.GateCancel = nil
 		}
@@ -3916,7 +3942,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 
 	m.mu.Lock()
 	shuttingDownPreGate := m.shuttingDown
-	stillCompletingPreGate := !shuttingDownPreGate && m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting
+	stillCompletingPreGate := !shuttingDownPreGate && m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting && rc.CompleteSeq == completeSeq
 	m.mu.Unlock()
 	if shuttingDownPreGate {
 		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}
@@ -3999,7 +4025,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	// Re-check run state after gates finish: if cancelled/aborted/detaching mid-gate, do NOT overwrite status or revoke surviving run!
 	m.mu.Lock()
 	shuttingDown := m.shuttingDown
-	stillCompleting := !shuttingDown && m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting
+	stillCompleting := !shuttingDown && m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting && rc.CompleteSeq == completeSeq
 	m.mu.Unlock()
 	if shuttingDown {
 		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}

@@ -6287,3 +6287,549 @@ func TestDependsModeChainStaysBlockedOnMaxHopsOpenAskUntilChainCompletes(t *test
 		t.Fatal(err)
 	}
 }
+
+func TestCompleteRunResolveAskABAGenerationGuard(t *testing.T) {
+	ctx := context.Background()
+
+	waitFile := func(t *testing.T, path string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for marker file %s", path)
+	}
+
+	// Failure Mode A: CompleteRun #1 reads needs_you and pauses right before restoreActive().
+	// ResolveAsk resets runStateCompleting -> runStateActive (bumping CompleteSeq), bot emits
+	// and starts CompleteRun #2 (now in gate_checking). CompleteRun #1 resumes restoreActive()
+	// and MUST NOT clobber CompleteRun #2's state or GateCancel.
+	t.Run("FailureModeA_StaleRestoreActiveCannotClobberSecondComplete", func(t *testing.T) {
+		repo := setupIssue45TestRepo(t, 1, 1)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		rt := &fakeRuntime{}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+
+		pausedBeforeRestore := make(chan struct{})
+		releaseRestore := make(chan struct{})
+		var pauseOnce sync.Once
+		mgr.mu.Lock()
+		mgr.testCompleteRunHook = func(stage, _ string, completeSeq uint64) {
+			if stage == "before_restore" && completeSeq == 1 {
+				pauseOnce.Do(func() { close(pausedBeforeRestore) })
+				<-releaseRestore
+			}
+		}
+		mgr.mu.Unlock()
+
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		devTask, err := st.CreateTask(ctx, Task{
+			Type:        "dev.code",
+			Title:       "ABA Failure Mode A",
+			ProjectRoot: repo,
+			HopCount:    1,
+			Status:      TaskStatusReady,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.triggerSchedule()
+		rc1, _ := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 1)
+
+		counterFile := filepath.Join(globalDir, "gate-a-count.txt")
+		startedFile := filepath.Join(globalDir, "gate-a-started")
+		releaseFile := filepath.Join(globalDir, "gate-a-release")
+		mgr.mu.Lock()
+		rc1.GateCommands = []CommandGateSpec{{
+			Name:       "sync-gate-a",
+			Cmd:        fmt.Sprintf("echo run >> %q; touch %q; while [ ! -f %q ]; do sleep 0.01; done", counterFile, startedFile, releaseFile),
+			TimeoutSec: 15,
+		}}
+		mgr.mu.Unlock()
+
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Hits max_hops",
+		}); err == nil {
+			t.Fatalf("expected max_hops error")
+		}
+		asks, err := st.ListAsksByTask(ctx, devTask.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("expected 1 ask, got %d err=%v", len(asks), err)
+		}
+
+		// Start CompleteRun #1; it reads needs_you and pauses right before restoreActive().
+		c1Done := make(chan error, 1)
+		go func() {
+			_, _, cErr := mgr.CompleteRun(ctx, rc1, "stale summary from #1", nil)
+			c1Done <- cErr
+		}()
+		select {
+		case <-pausedBeforeRestore:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for CompleteRun #1 to pause before restoreActive")
+		}
+
+		// ResolveAsk resets rc1.State -> runStateActive and increments CompleteSeq.
+		if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+			AskID:    asks[0].ID,
+			Decision: "approve",
+		}, "owner"); err != nil {
+			t.Fatalf("ResolveAsk(approve): %v", err)
+		}
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Valid child after ResolveAsk",
+		}); err != nil {
+			t.Fatalf("StageEmit after ResolveAsk: %v", err)
+		}
+
+		// Start CompleteRun #2 and wait until its command gate is actively running.
+		c2Done := make(chan error, 1)
+		go func() {
+			_, _, cErr := mgr.CompleteRun(ctx, rc1, "fresh summary from #2", nil)
+			c2Done <- cErr
+		}()
+		waitFile(t, startedFile)
+
+		// Now release CompleteRun #1 so it executes restoreActive() while #2 is in gate_checking.
+		close(releaseRestore)
+		select {
+		case c1Err := <-c1Done:
+			if c1Err == nil {
+				t.Fatalf("expected CompleteRun #1 to fail with ERR_SESSION_BUSY, got nil")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for CompleteRun #1 to return")
+		}
+
+		// Verify CompleteRun #2 still owns runStateCompleting and non-nil GateCancel.
+		mgr.mu.Lock()
+		gotState := rc1.State
+		gotGateCancel := rc1.GateCancel
+		mgr.mu.Unlock()
+		if gotState != runStateCompleting || gotGateCancel == nil {
+			t.Fatalf("CompleteRun #1 clobbered CompleteRun #2: state=%q gateCancelNil=%v", gotState, gotGateCancel == nil)
+		}
+
+		// Allow CompleteRun #2's gate to finish and verify clean completion.
+		if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case c2Err := <-c2Done:
+			if c2Err != nil {
+				t.Fatalf("expected CompleteRun #2 to succeed, got %v", c2Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for CompleteRun #2 to complete")
+		}
+
+		finalTask, err := st.GetTask(ctx, devTask.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalTask.Status != TaskStatusCompleted || finalTask.ResultSummary != "fresh summary from #2" {
+			t.Fatalf("expected task completed with #2 summary, got status=%q summary=%q", finalTask.Status, finalTask.ResultSummary)
+		}
+		rawCount, err := os.ReadFile(counterFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lines := strings.Split(strings.TrimSpace(string(rawCount)), "\n"); len(lines) != 1 {
+			t.Fatalf("expected command gate to execute exactly once, got %d (%q)", len(lines), string(rawCount))
+		}
+	})
+
+	// Failure Mode B: CompleteRun #1 claims runStateCompleting and pauses BEFORE GetTask.
+	// ResolveAsk resets runStateCompleting -> runStateActive (bumping CompleteSeq), bot emits
+	// and starts CompleteRun #2 (now in gate_checking). CompleteRun #1 resumes, sees
+	// TaskStatusGateChecking + 0 open asks + 1 staged child, and MUST be rejected at
+	// stillCompletingPreGate without double-running gates or committing stale summary.
+	t.Run("FailureModeB_StalePreGateCannotDoubleRunGates", func(t *testing.T) {
+		repo := setupIssue45TestRepo(t, 1, 1)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		rt := &fakeRuntime{}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+
+		pausedAfterClaim := make(chan struct{})
+		releaseClaim := make(chan struct{})
+		var pauseOnce sync.Once
+		mgr.mu.Lock()
+		mgr.testCompleteRunHook = func(stage, _ string, completeSeq uint64) {
+			if stage == "after_claim" && completeSeq == 1 {
+				pauseOnce.Do(func() { close(pausedAfterClaim) })
+				<-releaseClaim
+			}
+		}
+		mgr.mu.Unlock()
+
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		devTask, err := st.CreateTask(ctx, Task{
+			Type:        "dev.code",
+			Title:       "ABA Failure Mode B",
+			ProjectRoot: repo,
+			HopCount:    1,
+			Status:      TaskStatusReady,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.triggerSchedule()
+		rc1, _ := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 1)
+
+		counterFile := filepath.Join(globalDir, "gate-b-count.txt")
+		startedFile := filepath.Join(globalDir, "gate-b-started")
+		releaseFile := filepath.Join(globalDir, "gate-b-release")
+		mgr.mu.Lock()
+		rc1.GateCommands = []CommandGateSpec{{
+			Name:       "sync-gate-b",
+			Cmd:        fmt.Sprintf("echo run >> %q; touch %q; while [ ! -f %q ]; do sleep 0.01; done", counterFile, startedFile, releaseFile),
+			TimeoutSec: 15,
+		}}
+		mgr.mu.Unlock()
+
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Hits max_hops",
+		}); err == nil {
+			t.Fatalf("expected max_hops error")
+		}
+		asks, err := st.ListAsksByTask(ctx, devTask.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("expected 1 ask, got %d err=%v", len(asks), err)
+		}
+
+		// Start CompleteRun #1; it claims runStateCompleting and pauses before GetTask.
+		c1Done := make(chan error, 1)
+		go func() {
+			_, _, cErr := mgr.CompleteRun(ctx, rc1, "stale summary from #1", nil)
+			c1Done <- cErr
+		}()
+		select {
+		case <-pausedAfterClaim:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for CompleteRun #1 to pause after claim")
+		}
+
+		// ResolveAsk resets rc1.State -> runStateActive and increments CompleteSeq.
+		if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+			AskID:    asks[0].ID,
+			Decision: "approve",
+		}, "owner"); err != nil {
+			t.Fatalf("ResolveAsk(approve): %v", err)
+		}
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Valid child after ResolveAsk",
+		}); err != nil {
+			t.Fatalf("StageEmit after ResolveAsk: %v", err)
+		}
+
+		// Start CompleteRun #2 and wait until it enters gate execution.
+		c2Done := make(chan error, 1)
+		go func() {
+			_, _, cErr := mgr.CompleteRun(ctx, rc1, "fresh summary from #2", nil)
+			c2Done <- cErr
+		}()
+		waitFile(t, startedFile)
+
+		// Release CompleteRun #1 while #2 is in gate_checking; #1 must fail at stillCompletingPreGate.
+		close(releaseClaim)
+		select {
+		case c1Err := <-c1Done:
+			if c1Err == nil {
+				t.Fatalf("expected stale CompleteRun #1 to be rejected at stillCompletingPreGate, got nil")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for stale CompleteRun #1 to return")
+		}
+
+		// Allow CompleteRun #2's gate to finish.
+		if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case c2Err := <-c2Done:
+			if c2Err != nil {
+				t.Fatalf("expected CompleteRun #2 to succeed, got %v", c2Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for CompleteRun #2 to complete")
+		}
+
+		finalTask, err := st.GetTask(ctx, devTask.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalTask.Status != TaskStatusCompleted || finalTask.ResultSummary != "fresh summary from #2" {
+			t.Fatalf("expected task completed with #2 summary, got status=%q summary=%q", finalTask.Status, finalTask.ResultSummary)
+		}
+		rawCount, err := os.ReadFile(counterFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lines := strings.Split(strings.TrimSpace(string(rawCount)), "\n"); len(lines) != 1 {
+			t.Fatalf("expected command gate to execute exactly once (no duplicate run), got %d (%q)", len(lines), string(rawCount))
+		}
+	})
+}
+
+func TestResolveAskFallbackCancelledCtxAndBranchWorktreeCleanup(t *testing.T) {
+	ctx := context.Background()
+
+	setupBranchBotRepo := func(t *testing.T) string {
+		t.Helper()
+		repo := initTempGitRepo(t)
+		actrlDir := filepath.Join(repo, ".actrl")
+		if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "branch-bot"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(actrlDir, "task-types.yaml"), []byte(`version: 1
+types:
+  branch.merge:
+    description: "Integrate work onto a shared branch"
+    fields:
+      target_branch:
+        type: string
+        required: true
+      create_from:
+        type: string
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(actrlDir, "bots", "branch-bot", "bot.yaml"), []byte(`id: branch-bot
+name: "Branch Integrator"
+enabled: true
+accepts: ["branch.merge"]
+emits: ["finish"]
+runtime: { cli: "agy", timeout_sec: 120 }
+workspace:
+  mode: "branch_worktree"
+  branch_field: "target_branch"
+  create_from_field: "create_from"
+permissions:
+  cli_permission: "workspace-write"
+  actions: { emit_tasks: true, notify_owner: true }
+budget:
+  max_concurrency: 2
+  max_retries: 2
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return repo
+	}
+
+	t.Run("SendPromptCancelledCtxReleasesBranchWorktreeAndRequeues", func(t *testing.T) {
+		repo := setupBranchBotRepo(t)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		resolveCtx, resolveCancel := context.WithCancel(ctx)
+		defer resolveCancel()
+
+		rt := &fakeRuntime{
+			onSendPrompt: func(_, _, _, _ string, _ runtime.ConfigPatch) *protocol.RPCError {
+				// Simulate caller cancellation during SendPrompt.
+				resolveCancel()
+				return &protocol.RPCError{Code: protocol.ErrInternal, Message: "context canceled"}
+			},
+		}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "branch-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "branch.merge",
+			Title:       "Cancelled SendPrompt branch_worktree cleanup",
+			ProjectRoot: repo,
+			Fields: map[string]any{
+				"target_branch": "feat/resolve-ask-cancel-cleanup",
+				"create_from":   "main",
+			},
+		}, "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rc1, run1 := waitActiveRunTokenForTask(t, mgr, st, task.ID, 1)
+		if run1.WorktreePath == "" {
+			t.Fatalf("expected attempt 1 worktree path to be set")
+		}
+		if _, statErr := os.Stat(run1.WorktreePath); statErr != nil {
+			t.Fatalf("expected attempt 1 worktree to exist on disk: %v", statErr)
+		}
+
+		ask, err := mgr.RaiseAsk(ctx, rc1, "Proceed with branch merge?", []string{"Approve", "Cancel"})
+		if err != nil {
+			t.Fatalf("RaiseAsk: %v", err)
+		}
+
+		updated, err := mgr.ResolveAsk(resolveCtx, protocol.ResolveTaskAskRequest{
+			AskID:    ask.ID,
+			Decision: "approve",
+		}, "owner")
+		if err != nil {
+			t.Fatalf("ResolveAsk: %v", err)
+		}
+		if updated == nil {
+			t.Fatalf("expected non-nil updated task even when caller ctx was cancelled during SendPrompt")
+		}
+
+		gotRun1, err := st.GetRun(ctx, run1.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotRun1.Status != RunStatusInterrupted {
+			t.Fatalf("expected run1 marked interrupted despite cancelled ctx, got %q", gotRun1.Status)
+		}
+		if _, statErr := os.Stat(run1.WorktreePath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected clean branch_worktree %s to be released before FinishRun, stat err=%v", run1.WorktreePath, statErr)
+		}
+
+		// Attempt 2 must launch cleanly on the same target_branch without ErrBranchCheckedOut.
+		rc2, run2 := waitActiveRunTokenForTask(t, mgr, st, task.ID, 2)
+		if run2.BranchName != "feat/resolve-ask-cancel-cleanup" {
+			t.Fatalf("expected attempt 2 on feat/resolve-ask-cancel-cleanup, got %q", run2.BranchName)
+		}
+		if _, _, err := mgr.CompleteRun(ctx, rc2, "attempt 2 merged cleanly", nil); err != nil {
+			t.Fatalf("CompleteRun attempt 2: %v", err)
+		}
+	})
+
+	t.Run("ElseFallbackReleasesBranchWorktreeAndRequeues", func(t *testing.T) {
+		repo := setupBranchBotRepo(t)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		rt := &fakeRuntime{}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "branch-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "branch.merge",
+			Title:       "Else fallback branch_worktree cleanup",
+			ProjectRoot: repo,
+			Fields: map[string]any{
+				"target_branch": "feat/resolve-ask-else-cleanup",
+				"create_from":   "main",
+			},
+		}, "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rc1, run1 := waitActiveRunTokenForTask(t, mgr, st, task.ID, 1)
+		if run1.WorktreePath == "" {
+			t.Fatalf("expected attempt 1 worktree path to be set")
+		}
+		if _, statErr := os.Stat(run1.WorktreePath); statErr != nil {
+			t.Fatalf("expected attempt 1 worktree to exist on disk: %v", statErr)
+		}
+
+		ask, err := mgr.RaiseAsk(ctx, rc1, "Proceed with branch merge?", []string{"Approve", "Cancel"})
+		if err != nil {
+			t.Fatalf("RaiseAsk: %v", err)
+		}
+
+		// Force ResolveAsk into the else-fallback branch while rc1 is still registered.
+		mgr.mu.Lock()
+		rc1.SessionID = ""
+		mgr.mu.Unlock()
+
+		if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+			AskID:    ask.ID,
+			Decision: "approve",
+		}, "owner"); err != nil {
+			t.Fatalf("ResolveAsk: %v", err)
+		}
+
+		gotRun1, err := st.GetRun(ctx, run1.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotRun1.Status != RunStatusInterrupted {
+			t.Fatalf("expected run1 marked interrupted in else fallback, got %q", gotRun1.Status)
+		}
+		if _, statErr := os.Stat(run1.WorktreePath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected clean branch_worktree %s to be released before FinishRun in else fallback, stat err=%v", run1.WorktreePath, statErr)
+		}
+
+		// Attempt 2 must launch cleanly on the same target_branch without ErrBranchCheckedOut.
+		rc2, run2 := waitActiveRunTokenForTask(t, mgr, st, task.ID, 2)
+		if run2.BranchName != "feat/resolve-ask-else-cleanup" {
+			t.Fatalf("expected attempt 2 on feat/resolve-ask-else-cleanup, got %q", run2.BranchName)
+		}
+		if _, _, err := mgr.CompleteRun(ctx, rc2, "attempt 2 merged cleanly", nil); err != nil {
+			t.Fatalf("CompleteRun attempt 2: %v", err)
+		}
+	})
+}
