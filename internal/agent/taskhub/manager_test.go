@@ -23,6 +23,8 @@ import (
 
 var tokenFileExtractRe = regexp.MustCompile(`--token-file\s+"([^"]+)"`)
 
+func boolPtr(v bool) *bool { return &v }
+
 type fakeRuntime struct {
 	mu            sync.Mutex
 	nextSeq       int
@@ -787,10 +789,11 @@ func TestManagerResumeTaskInPlacePreservesSessionAndWorktree(t *testing.T) {
 	defer mgr.Shutdown()
 
 	task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
-		Type:        "dev.code",
-		Title:       "Implement resumable feature",
-		ProjectRoot: repo,
-		Fields:      map[string]any{"acceptance": []string{"wip preserved"}},
+		Type:            "dev.code",
+		Title:           "Implement resumable feature",
+		ProjectRoot:     repo,
+		Fields:          map[string]any{"acceptance": []string{"wip preserved"}},
+		PermissionGrant: &protocol.TaskPermissionGrant{EmitTasks: boolPtr(false)},
 	}, "owner")
 	if err != nil {
 		t.Fatal(err)
@@ -897,10 +900,11 @@ func TestWorkspaceWriteAutoApproveLookupAndInteractionEvent(t *testing.T) {
 	defer mgr.Shutdown()
 
 	task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
-		Type:        "dev.code",
-		Title:       "Verify workspace-write auto-approve",
-		ProjectRoot: repo,
-		Fields:      map[string]any{"acceptance": []string{"auto approve set"}},
+		Type:            "dev.code",
+		Title:           "Verify workspace-write auto-approve",
+		ProjectRoot:     repo,
+		Fields:          map[string]any{"acceptance": []string{"auto approve set"}},
+		PermissionGrant: &protocol.TaskPermissionGrant{EmitTasks: boolPtr(false)},
 	}, "owner")
 	if err != nil {
 		t.Fatal(err)
@@ -937,6 +941,15 @@ func TestWorkspaceWriteAutoApproveLookupAndInteractionEvent(t *testing.T) {
 	wd, pr, ok := mgr.LookupBotSession("agy", sid)
 	if !ok || wd != wt || pr != repo {
 		t.Fatalf("active LookupBotSession mismatch: ok=%v wd=%q (want %q) pr=%q (want %q)", ok, wd, wt, pr, repo)
+	}
+	// Resolve the pending runtime interaction before completing the run.
+	rt.emitInteractionResolved("agy", sid, "acp-1")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur, gErr := st.GetTask(ctx, task.ID); gErr == nil && cur.Status == TaskStatusRunning {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	// Complete run and verify historical lookup via SQLite still resolves.
 	if rc, ok := mgr.LookupRunToken(tok); ok {
@@ -1006,11 +1019,12 @@ func TestCompleteRunGracefulSessionDrain(t *testing.T) {
 	defer mgr.Shutdown()
 
 	task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
-		ProjectRoot: repo,
-		Type:        "dev.code",
-		Title:       "Verify graceful drain",
-		BodyMD:      "Finish cleanly",
-		Fields:      map[string]any{"acceptance": "tests pass"},
+		ProjectRoot:     repo,
+		Type:            "dev.code",
+		Title:           "Verify graceful drain",
+		BodyMD:          "Finish cleanly",
+		Fields:          map[string]any{"acceptance": "tests pass"},
+		PermissionGrant: &protocol.TaskPermissionGrant{EmitTasks: boolPtr(false)},
 	}, "owner")
 	if err != nil {
 		t.Fatalf("CreateTask: %v", err)
@@ -1158,10 +1172,11 @@ func TestResumeFirstAutoRetryTimeoutRestartFallbacksAndManualRetry(t *testing.T)
 		defer mgr.Shutdown()
 
 		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
-			Type:        "dev.code",
-			Title:       "Timeout resume fallback test",
-			ProjectRoot: repo,
-			Fields:      map[string]any{"acceptance": []string{"preserve worktree"}},
+			Type:            "dev.code",
+			Title:           "Timeout resume fallback test",
+			ProjectRoot:     repo,
+			Fields:          map[string]any{"acceptance": []string{"preserve worktree"}},
+			PermissionGrant: &protocol.TaskPermissionGrant{EmitTasks: boolPtr(false)},
 		}, "owner")
 		if err != nil {
 			t.Fatal(err)
@@ -1214,11 +1229,12 @@ func TestResumeFirstAutoRetryTimeoutRestartFallbacksAndManualRetry(t *testing.T)
 
 		// Pre-populate a task + running run as if agent-server crashed mid-run.
 		task, err := st.CreateTask(ctx, Task{
-			Type:        "dev.code",
-			Title:       "Interrupted by restart",
-			ProjectRoot: repo,
-			Status:      TaskStatusReady,
-			Fields:      map[string]any{"acceptance": []string{"resume on restart"}},
+			Type:            "dev.code",
+			Title:           "Interrupted by restart",
+			ProjectRoot:     repo,
+			Status:          TaskStatusReady,
+			Fields:          map[string]any{"acceptance": []string{"resume on restart"}},
+			PermissionGrant: &protocol.TaskPermissionGrant{EmitTasks: boolPtr(false)},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1492,9 +1508,10 @@ func TestInheritWorktreeReadOnlyAutoGCProtectionAndCleanTreeCheck(t *testing.T) 
 			devBranch = rc.BranchName
 			mu.Unlock()
 			_, _ = mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
-				Type:   "code.review",
-				Title:  "Review inherited worktree",
-				Fields: map[string]any{"branch": rc.BranchName},
+				Type:            "code.review",
+				Title:           "Review inherited worktree",
+				Fields:          map[string]any{"branch": rc.BranchName},
+				PermissionGrant: &protocol.TaskPermissionGrant{EmitTasks: boolPtr(false)},
 			})
 			_, _, _ = mgr.CompleteRun(ctx, rc, "dev done", map[string]string{"branch": rc.BranchName})
 		case "review-bot":
@@ -1648,10 +1665,11 @@ func TestInheritWorktreeReadOnlyAutoGCProtectionAndCleanTreeCheck(t *testing.T) 
 
 	// Standalone code.review task (no parent) must fall back cleanly to detached worktree!
 	standaloneRev, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
-		Type:        "code.review",
-		Title:       "Standalone review fallback",
-		ProjectRoot: repo,
-		Fields:      map[string]any{"branch": dBranch},
+		Type:            "code.review",
+		Title:           "Standalone review fallback",
+		ProjectRoot:     repo,
+		Fields:          map[string]any{"branch": dBranch},
+		PermissionGrant: &protocol.TaskPermissionGrant{EmitTasks: boolPtr(false)},
 	}, "owner")
 	if err != nil {
 		t.Fatal(err)
@@ -5168,6 +5186,1650 @@ func TestBuildBotPreambleProvenanceAndTaskGroupDescription(t *testing.T) {
 		)
 		if strings.Contains(emptyPreamble, "- Task Group Description:") {
 			t.Fatalf("expected empty TaskGroup.Description to be omitted, got:\n%s", emptyPreamble)
+		}
+	})
+}
+
+func setupIssue45TestRepo(t *testing.T, devMaxHops, reviewMaxHops int) string {
+	t.Helper()
+	repo := initTempGitRepo(t)
+	actrlDir := filepath.Join(repo, ".actrl")
+	for _, botID := range []string{"dev-bot", "review-bot", "merge-bot", "pr-bot", "solo-bot"} {
+		if err := os.MkdirAll(filepath.Join(actrlDir, "bots", botID), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(actrlDir, "bots", botID, "SOUL.md"), []byte("# "+botID+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(actrlDir, "bots", botID, "MEMORY.md"), []byte("# mem\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	taskTypesYAML := `version: 1
+types:
+  dev.code:
+    description: "Dev task"
+    fields: {}
+  code.review:
+    description: "Review task"
+    fields: {}
+  branch.merge:
+    description: "Merge task"
+    fields: {}
+  feature.pr:
+    description: "PR task"
+    fields: {}
+  solo.work:
+    description: "Solo task"
+    fields: {}
+  finish:
+    description: "Finish"
+    fields: {}
+`
+	if err := os.WriteFile(filepath.Join(actrlDir, "task-types.yaml"), []byte(taskTypesYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeBot := func(id, yaml string) {
+		if err := os.WriteFile(filepath.Join(actrlDir, "bots", id, "bot.yaml"), []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeBot("dev-bot", fmt.Sprintf(`id: dev-bot
+name: "Dev Bot"
+accepts: [dev.code]
+emits: [code.review]
+runtime:
+  cli: agy
+  timeout_sec: 300
+workspace:
+  mode: none
+permissions:
+  cli_permission: workspace-write
+  actions:
+    emit_tasks: true
+    notify_owner: true
+budget:
+  max_concurrency: 2
+  max_retries: 0
+  max_hops: %d
+`, devMaxHops))
+	writeBot("review-bot", fmt.Sprintf(`id: review-bot
+name: "Review Bot"
+accepts: [code.review]
+emits: [branch.merge, dev.code]
+runtime:
+  cli: agy
+  timeout_sec: 300
+workspace:
+  mode: none
+permissions:
+  cli_permission: workspace-write
+  actions:
+    emit_tasks: true
+    notify_owner: true
+budget:
+  max_concurrency: 2
+  max_retries: 0
+  max_hops: %d
+`, reviewMaxHops))
+	writeBot("merge-bot", `id: merge-bot
+name: "Merge Bot"
+accepts: [branch.merge]
+emits: [finish]
+runtime:
+  cli: agy
+  timeout_sec: 300
+workspace:
+  mode: none
+permissions:
+  cli_permission: workspace-write
+  actions:
+    emit_tasks: true
+    notify_owner: true
+budget:
+  max_concurrency: 2
+  max_retries: 0
+  max_hops: 10
+`)
+	writeBot("pr-bot", `id: pr-bot
+name: "PR Bot"
+accepts: [feature.pr]
+emits: [finish]
+runtime:
+  cli: agy
+  timeout_sec: 300
+workspace:
+  mode: none
+permissions:
+  cli_permission: workspace-write
+  actions:
+    emit_tasks: true
+    notify_owner: true
+budget:
+  max_concurrency: 2
+  max_retries: 0
+  max_hops: 10
+`)
+	writeBot("solo-bot", `id: solo-bot
+name: "Solo Bot"
+accepts: [solo.work]
+runtime:
+  cli: agy
+  timeout_sec: 300
+workspace:
+  mode: none
+permissions:
+  cli_permission: workspace-write
+  actions:
+    emit_tasks: false
+    notify_owner: true
+budget:
+  max_concurrency: 2
+  max_retries: 0
+  max_hops: 10
+`)
+	return repo
+}
+
+func waitActiveRunTokenForTask(t *testing.T, mgr *Manager, st *Store, taskID string, minAttempt int) (*RunTokenContext, TaskRun) {
+	t.Helper()
+	ctx := context.Background()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, err := st.ListRuns(ctx, taskID)
+		if err == nil {
+			for i := len(runs) - 1; i >= 0; i-- {
+				r := runs[i]
+				if r.Attempt >= minAttempt && r.Status == RunStatusRunning && r.SessionID != "" {
+					mgr.mu.Lock()
+					rc := mgr.runsByID[r.ID]
+					mgr.mu.Unlock()
+					if rc != nil && rc.SessionID != "" {
+						return rc, r
+					}
+				}
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for active run (attempt>=%d) on task %s", minAttempt, taskID)
+	return nil, TaskRun{}
+}
+
+func TestCompleteRunGuardsNeedsYouOpenAsksAndIntermediateRelayBots(t *testing.T) {
+	ctx := context.Background()
+	repo := setupIssue45TestRepo(t, 4, 4)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	rt := &fakeRuntime{}
+	mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+		GlobalDir:           globalDir,
+		WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+		TokenDir:            filepath.Join(globalDir, "tokens"),
+		SchedTick:           25 * time.Millisecond,
+		SessionDrainTimeout: -1,
+	})
+	for _, botID := range []string{"dev-bot", "merge-bot", "solo-bot"} {
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: botID}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	// 1. Pure intermediate relay bot (dev-bot: emits=[code.review], emit_tasks=true):
+	//    - Rejects 0-child CompleteRun with ERR_BAD_REQUEST while keeping rc active.
+	//    - Rejects CompleteRun with ERR_SESSION_BUSY when bot_question or runtime_interaction ask is open, keeping rc active.
+	//    - Succeeds once asks are resolved AND downstream code.review is staged.
+	devTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Guard test dev task",
+		ProjectRoot: repo,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, run := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 1)
+
+	// 1a. Zero-child completion rejected with ERR_BAD_REQUEST and rc remains active.
+	if _, _, compErr := mgr.CompleteRun(ctx, rc, "premature done", nil); compErr == nil {
+		t.Fatalf("expected CompleteRun with 0 staged children to be rejected for dev-bot")
+	} else {
+		var rpcErr *protocol.RPCError
+		if !errors.As(compErr, &rpcErr) || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("expected ERR_BAD_REQUEST, got %v", compErr)
+		}
+	}
+	if gotRC, ok := mgr.LookupRunToken(rc.Token); !ok || gotRC != rc || gotRC.State != runStateActive {
+		t.Fatalf("expected rc to remain active after ERR_BAD_REQUEST rejection, ok=%v rc=%+v", ok, gotRC)
+	}
+
+	// 1b. Open bot_question ask -> CompleteRun rejected with ERR_SESSION_BUSY and rc remains active.
+	qAsk, err := mgr.RaiseAsk(ctx, rc, "Need clarification?", []string{"Approve", "Cancel"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, compErr := mgr.CompleteRun(ctx, rc, "try complete during ask", nil); compErr == nil {
+		t.Fatalf("expected CompleteRun during bot_question ask to be rejected")
+	} else {
+		var rpcErr *protocol.RPCError
+		if !errors.As(compErr, &rpcErr) || rpcErr.Code != protocol.ErrSessionBusy {
+			t.Fatalf("expected ERR_SESSION_BUSY during bot_question ask, got %v", compErr)
+		}
+	}
+	if gotRC, ok := mgr.LookupRunToken(rc.Token); !ok || gotRC.State != runStateActive {
+		t.Fatalf("expected rc active after ERR_SESSION_BUSY rejection")
+	}
+	if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{AskID: qAsk.ID, Decision: "approve"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1c. Open runtime_interaction ask -> CompleteRun rejected with ERR_SESSION_BUSY and rc remains active.
+	rt.emitInteractionRequested(run.AgentType, run.SessionID, protocol.PendingInteraction{
+		InteractionID: "int-guard-1",
+		Kind:          "approval",
+		Title:         "Approve command",
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cnt, _ := st.CountOpenAsksForTask(ctx, devTask.ID); cnt > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, _, compErr := mgr.CompleteRun(ctx, rc, "try complete during runtime interaction", nil); compErr == nil {
+		t.Fatalf("expected CompleteRun during runtime_interaction ask to be rejected")
+	} else {
+		var rpcErr *protocol.RPCError
+		if !errors.As(compErr, &rpcErr) || rpcErr.Code != protocol.ErrSessionBusy {
+			t.Fatalf("expected ERR_SESSION_BUSY during runtime_interaction ask, got %v", compErr)
+		}
+	}
+	rt.emitInteractionResolved(run.AgentType, run.SessionID, "int-guard-1")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur, _ := st.GetTask(ctx, devTask.ID); cur != nil && cur.Status == TaskStatusRunning {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 1d. Now StageEmit code.review + CompleteRun succeeds!
+	if _, err := mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
+		Type:  "code.review",
+		Title: "Review guard test",
+	}); err != nil {
+		t.Fatalf("StageEmit after rejected CompleteRun: %v", err)
+	}
+	completed, _, err := mgr.CompleteRun(ctx, rc, "dev done with review staged", nil)
+	if err != nil {
+		t.Fatalf("CompleteRun after StageEmit: %v", err)
+	}
+	if completed.Status != TaskStatusCompleted {
+		t.Fatalf("expected completed, got %q", completed.Status)
+	}
+
+	// 2. Bots with "finish" in emits (merge-bot), empty emits (solo-bot), or emit_tasks=false override
+	//    must still complete cleanly with 0 staged children.
+	mergeTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "branch.merge",
+		Title:       "Merge bot zero-child ok",
+		ProjectRoot: repo,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeRC, _ := waitActiveRunTokenForTask(t, mgr, st, mergeTask.ID, 1)
+	if res, _, err := mgr.CompleteRun(ctx, mergeRC, "merged without child", nil); err != nil || res.Status != TaskStatusCompleted {
+		t.Fatalf("expected merge-bot (emits=[finish]) to complete with 0 children, got res=%+v err=%v", res, err)
+	}
+
+	soloTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "solo.work",
+		Title:       "Solo bot zero-child ok",
+		ProjectRoot: repo,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	soloRC, _ := waitActiveRunTokenForTask(t, mgr, st, soloTask.ID, 1)
+	if res, _, err := mgr.CompleteRun(ctx, soloRC, "solo done", nil); err != nil || res.Status != TaskStatusCompleted {
+		t.Fatalf("expected solo-bot (empty emits, emit_tasks=false) to complete with 0 children, got res=%+v err=%v", res, err)
+	}
+
+	noEmitDevTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:            "dev.code",
+		Title:           "Dev bot emit_tasks=false override ok",
+		ProjectRoot:     repo,
+		PermissionGrant: &protocol.TaskPermissionGrant{EmitTasks: boolPtr(false)},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	noEmitRC, _ := waitActiveRunTokenForTask(t, mgr, st, noEmitDevTask.ID, 1)
+	if res, _, err := mgr.CompleteRun(ctx, noEmitRC, "done with emit_tasks=false", nil); err != nil || res.Status != TaskStatusCompleted {
+		t.Fatalf("expected dev-bot with emit_tasks=false override to complete with 0 children, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestMaxHopsApprovalLoopPersistenceActiveClosedAndSendPromptFailure(t *testing.T) {
+	ctx := context.Background()
+
+	// Case A: Active session hits max_hops -> deduped ask -> CompleteRun rejected with ERR_SESSION_BUSY ->
+	// ResolveAsk(approve) persists extra_hops+=2 and bumps rc.MaxHops -> retry StageEmit succeeds &
+	// propagates extra_hops to child -> child inherits extra_hops within new limit, then stops when exceeding it.
+	t.Run("CaseA_ActiveSessionAndDownstreamPropagation", func(t *testing.T) {
+		repo := setupIssue45TestRepo(t, 1, 1)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		var (
+			mu          sync.Mutex
+			sentPrompts []string
+		)
+		rt := &fakeRuntime{
+			onSendPrompt: func(_, _, _, prompt string, _ runtime.ConfigPatch) *protocol.RPCError {
+				mu.Lock()
+				sentPrompts = append(sentPrompts, prompt)
+				mu.Unlock()
+				return nil
+			},
+		}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		for _, botID := range []string{"dev-bot", "review-bot", "merge-bot"} {
+			if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: botID}, "owner"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		// Seed dev.code already at hop_count=1 so nextHop=2 exceeds dev-bot max_hops=1.
+		devTask, err := st.CreateTask(ctx, Task{
+			Type:        "dev.code",
+			Title:       "Hop limit active session",
+			ProjectRoot: repo,
+			HopCount:    1,
+			Status:      TaskStatusReady,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.triggerSchedule()
+		rc, _ := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 1)
+
+		// First StageEmit hits max_hops=1 -> creates 1 open hop_limit ask.
+		if _, err := mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Review hop 2",
+		}); err == nil {
+			t.Fatalf("expected StageEmit to fail with max_hops exceeded")
+		}
+		// Second StageEmit must dedupe (still only 1 open ask).
+		if _, err := mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Review hop 2 duplicate",
+		}); err == nil {
+			t.Fatalf("expected duplicate StageEmit to still fail with max_hops exceeded")
+		}
+		asks, err := st.ListAsksByTask(ctx, devTask.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("expected exactly 1 deduped hop_limit ask, got %d err=%v", len(asks), err)
+		}
+
+		// CompleteRun while hop_limit ask is open must fail with ERR_SESSION_BUSY and keep rc active.
+		if _, _, compErr := mgr.CompleteRun(ctx, rc, "cannot complete yet", nil); compErr == nil {
+			t.Fatalf("expected CompleteRun to be rejected while hop_limit ask is open")
+		} else {
+			var rpcErr *protocol.RPCError
+			if !errors.As(compErr, &rpcErr) || rpcErr.Code != protocol.ErrSessionBusy {
+				t.Fatalf("expected ERR_SESSION_BUSY, got %v", compErr)
+			}
+		}
+		if gotRC, ok := mgr.LookupRunToken(rc.Token); !ok || gotRC.State != runStateActive {
+			t.Fatalf("expected rc to remain active after ERR_SESSION_BUSY")
+		}
+
+		// Owner approves hop_limit ask -> persists extra_hops=2, bumps rc.MaxHops=3, sends guidance prompt.
+		if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+			AskID:    asks[0].ID,
+			Decision: "approve",
+			Note:     "go ahead",
+		}, "owner"); err != nil {
+			t.Fatalf("ResolveAsk(approve): %v", err)
+		}
+		reloadedDev, err := st.GetTask(ctx, devTask.ID)
+		if err != nil || reloadedDev.ExtraHops != 2 || reloadedDev.Status != TaskStatusRunning {
+			t.Fatalf("expected devTask ExtraHops=2 Status=running, got %+v err=%v", reloadedDev, err)
+		}
+		mu.Lock()
+		promptCount := len(sentPrompts)
+		lastPrompt := ""
+		if promptCount > 0 {
+			lastPrompt = sentPrompts[promptCount-1]
+		}
+		mu.Unlock()
+		if promptCount == 0 || !strings.Contains(lastPrompt, "max_hops=3") || !strings.Contains(lastPrompt, "task emit") {
+			t.Fatalf("expected hop approval prompt with max_hops=3 and task emit guidance, got %q", lastPrompt)
+		}
+
+		// Retry StageEmit now succeeds (nextHop=2 <= 3) and propagates ExtraHops=2 to child!
+		reviewChild, err := mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Review hop 2 approved",
+		})
+		if err != nil {
+			t.Fatalf("StageEmit after approval: %v", err)
+		}
+		if reviewChild.HopCount != 2 || reviewChild.ExtraHops != 2 {
+			t.Fatalf("expected reviewChild HopCount=2 ExtraHops=2, got hop=%d extra=%d", reviewChild.HopCount, reviewChild.ExtraHops)
+		}
+		if _, _, err := mgr.CompleteRun(ctx, rc, "dev done", nil); err != nil {
+			t.Fatalf("CompleteRun after approved StageEmit: %v", err)
+		}
+
+		// Downstream review-bot inherits ExtraHops=2 (effective max_hops = 1 + 2 = 3):
+		// emitting hop 3 (branch.merge) succeeds!
+		revRC, _ := waitActiveRunTokenForTask(t, mgr, st, reviewChild.ID, 1)
+		if revRC.MaxHops != 3 {
+			t.Fatalf("expected review-bot MaxHops=3 (1+2), got %d", revRC.MaxHops)
+		}
+		mergeChild, err := mgr.StageEmit(ctx, revRC, protocol.CreateTaskRequest{
+			Type:  "branch.merge",
+			Title: "Merge hop 3",
+		})
+		if err != nil {
+			t.Fatalf("review-bot StageEmit hop 3 should succeed under inherited ExtraHops=2: %v", err)
+		}
+		if mergeChild.HopCount != 3 || mergeChild.ExtraHops != 2 {
+			t.Fatalf("expected mergeChild HopCount=3 ExtraHops=2, got hop=%d extra=%d", mergeChild.HopCount, mergeChild.ExtraHops)
+		}
+		if _, _, err := mgr.CompleteRun(ctx, revRC, "review done", nil); err != nil {
+			t.Fatalf("review-bot CompleteRun: %v", err)
+		}
+
+		// Verify a hop 3 review task still enforces the new limit (nextHop=4 > 1+2=3)!
+		revHop3, err := st.CreateTask(ctx, Task{
+			Type:        "code.review",
+			Title:       "Review at hop 3 with extra_hops=2",
+			ProjectRoot: repo,
+			HopCount:    3,
+			ExtraHops:   2,
+			Status:      TaskStatusReady,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.triggerSchedule()
+		revHop3RC, _ := waitActiveRunTokenForTask(t, mgr, st, revHop3.ID, 1)
+		if _, err := mgr.StageEmit(ctx, revHop3RC, protocol.CreateTaskRequest{
+			Type:  "branch.merge",
+			Title: "Exceeds 3",
+		}); err == nil {
+			t.Fatalf("expected hop 4 emission to stop at new effective limit 3")
+		}
+	})
+
+	// Case B: Closed run (rc == nil) when Owner approves hop_limit -> persists extra_hops+=2 and
+	// re-queues task; relaunched launchRun honors bot.Budget.MaxHops + task.ExtraHops.
+	t.Run("CaseB_ClosedRunRequeuesWithPersistedExtraHops", func(t *testing.T) {
+		repo := setupIssue45TestRepo(t, 1, 1)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		rt := &fakeRuntime{}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		devTask, err := st.CreateTask(ctx, Task{
+			Type:        "dev.code",
+			Title:       "Closed run hop approval",
+			ProjectRoot: repo,
+			HopCount:    1,
+			Status:      TaskStatusReady,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.triggerSchedule()
+		rc1, run1 := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 1)
+
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Hits max_hops",
+		}); err == nil {
+			t.Fatalf("expected max_hops error")
+		}
+		asks, err := st.ListAsksByTask(ctx, devTask.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("expected 1 ask, got %d", len(asks))
+		}
+
+		// Simulate run closing/crashing before Owner approves the hop_limit ask (rc == nil).
+		mgr.revokeRun(run1.ID, false)
+		_ = st.FinishRun(ctx, run1.ID, RunStatusInterrupted, "simulated disconnect")
+
+		if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+			AskID:    asks[0].ID,
+			Decision: "approve",
+		}, "owner"); err != nil {
+			t.Fatalf("ResolveAsk(approve) with rc==nil: %v", err)
+		}
+
+		// Relaunched attempt 2 must honor MaxHops = 1 + 2 = 3 and succeed on StageEmit!
+		rc2, _ := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 2)
+		if rc2.MaxHops != 3 {
+			t.Fatalf("expected relaunched run MaxHops=3, got %d", rc2.MaxHops)
+		}
+		if _, err := mgr.StageEmit(ctx, rc2, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Succeeds on attempt 2",
+		}); err != nil {
+			t.Fatalf("StageEmit on attempt 2 failed: %v", err)
+		}
+		if _, _, err := mgr.CompleteRun(ctx, rc2, "completed on attempt 2", nil); err != nil {
+			t.Fatalf("CompleteRun on attempt 2: %v", err)
+		}
+	})
+
+	// Case C: SendPrompt fails in ResolveAsk -> cleanly revokes dead run, resets to ready,
+	// and relaunches with persisted extra_hops.
+	t.Run("CaseC_SendPromptFailureFallsBackToReadyWithExtraHops", func(t *testing.T) {
+		repo := setupIssue45TestRepo(t, 1, 1)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		var closeMu sync.Mutex
+		var closedSessions []string
+		rt := &fakeRuntime{
+			onSendPrompt: func(_, _, _, _ string, _ runtime.ConfigPatch) *protocol.RPCError {
+				return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "session exited while waiting"}
+			},
+			onCloseSession: func(_, sid string) {
+				closeMu.Lock()
+				closedSessions = append(closedSessions, sid)
+				closeMu.Unlock()
+			},
+		}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		devTask, err := st.CreateTask(ctx, Task{
+			Type:        "dev.code",
+			Title:       "SendPrompt failure fallback",
+			ProjectRoot: repo,
+			HopCount:    1,
+			Status:      TaskStatusReady,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.triggerSchedule()
+		rc1, run1 := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 1)
+
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Hits max_hops",
+		}); err == nil {
+			t.Fatalf("expected max_hops error")
+		}
+		asks, err := st.ListAsksByTask(ctx, devTask.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("expected 1 ask, got %d", len(asks))
+		}
+
+		// Approve -> SendPrompt fails -> run1 marked interrupted, task re-queued, attempt 2 gets MaxHops=3.
+		if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+			AskID:    asks[0].ID,
+			Decision: "approve",
+		}, "owner"); err != nil {
+			t.Fatalf("ResolveAsk(approve): %v", err)
+		}
+
+		gotRun1, err := st.GetRun(ctx, run1.ID)
+		if err != nil || gotRun1.Status != RunStatusInterrupted {
+			t.Fatalf("expected run1 interrupted after SendPrompt failure, got %+v err=%v", gotRun1, err)
+		}
+		closeMu.Lock()
+		closedRun1 := false
+		for _, sid := range closedSessions {
+			if sid == run1.SessionID {
+				closedRun1 = true
+				break
+			}
+		}
+		closeMu.Unlock()
+		if !closedRun1 {
+			t.Fatalf("expected CloseSession to be called for run1 session %q on SendPrompt failure, got %v", run1.SessionID, closedSessions)
+		}
+		rc2, _ := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 2)
+		if rc2.MaxHops != 3 {
+			t.Fatalf("expected fallback attempt 2 MaxHops=3, got %d", rc2.MaxHops)
+		}
+		if _, err := mgr.StageEmit(ctx, rc2, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Succeeds after SendPrompt fallback",
+		}); err != nil {
+			t.Fatalf("StageEmit on fallback attempt 2: %v", err)
+		}
+		if _, _, err := mgr.CompleteRun(ctx, rc2, "completed after fallback", nil); err != nil {
+			t.Fatalf("CompleteRun on fallback attempt 2: %v", err)
+		}
+	})
+
+	// Case D: ResolveAsk while rc.State == runStateCompleting on a needs_you task
+	// (deterministic reproduction of CompleteRun vs ResolveAsk race).
+	t.Run("CaseD_ResolveAskWhileRunStateCompletingOnNeedsYou", func(t *testing.T) {
+		repo := setupIssue45TestRepo(t, 1, 1)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		var promptMu sync.Mutex
+		var promptedSessions []string
+		rt := &fakeRuntime{
+			onSendPrompt: func(_, sid, _, _ string, _ runtime.ConfigPatch) *protocol.RPCError {
+				promptMu.Lock()
+				promptedSessions = append(promptedSessions, sid)
+				promptMu.Unlock()
+				return nil
+			},
+		}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		devTask, err := st.CreateTask(ctx, Task{
+			Type:        "dev.code",
+			Title:       "CompleteRun vs ResolveAsk race (deterministic)",
+			ProjectRoot: repo,
+			HopCount:    1,
+			Status:      TaskStatusReady,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.triggerSchedule()
+		rc1, run1 := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 1)
+
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Hits max_hops",
+		}); err == nil {
+			t.Fatalf("expected max_hops error")
+		}
+		asks, err := st.ListAsksByTask(ctx, devTask.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("expected 1 ask, got %d err=%v", len(asks), err)
+		}
+
+		// Simulate CompleteRun having just transitioned rc1.State = runStateCompleting
+		// before querying SQLite while task.Status == TaskStatusNeedsYou.
+		mgr.mu.Lock()
+		rc1.State = runStateCompleting
+		mgr.mu.Unlock()
+
+		if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+			AskID:    asks[0].ID,
+			Decision: "approve",
+		}, "owner"); err != nil {
+			t.Fatalf("ResolveAsk(approve): %v", err)
+		}
+
+		mgr.mu.Lock()
+		gotState := rc1.State
+		gotMaxHops := rc1.MaxHops
+		stillTracked := mgr.runsByID[run1.ID] == rc1
+		mgr.mu.Unlock()
+		if !stillTracked || gotState != runStateActive {
+			t.Fatalf("expected rc1 still tracked and active after ResolveAsk, tracked=%v state=%q", stillTracked, gotState)
+		}
+		if gotMaxHops != 3 {
+			t.Fatalf("expected rc1.MaxHops bumped to 3, got %d", gotMaxHops)
+		}
+
+		promptMu.Lock()
+		gotPrompts := append([]string(nil), promptedSessions...)
+		promptMu.Unlock()
+		if len(gotPrompts) != 1 || gotPrompts[0] != run1.SessionID {
+			t.Fatalf("expected SendPrompt on run1 session %q, got %v", run1.SessionID, gotPrompts)
+		}
+
+		// Wait briefly for scheduler tick and confirm no duplicate run was spawned.
+		time.Sleep(80 * time.Millisecond)
+		runs, err := st.ListRuns(ctx, devTask.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) != 1 {
+			t.Fatalf("expected exactly 1 run (no duplicate concurrent run), got %d", len(runs))
+		}
+
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Succeeds after completing-state ResolveAsk",
+		}); err != nil {
+			t.Fatalf("StageEmit after ResolveAsk: %v", err)
+		}
+		if _, _, err := mgr.CompleteRun(ctx, rc1, "completed cleanly", nil); err != nil {
+			t.Fatalf("CompleteRun after ResolveAsk: %v", err)
+		}
+	})
+
+	// Case E: Concurrent CompleteRun + ResolveAsk under -race never spawns duplicate runs
+	// and preserves rc.MaxHops bump.
+	t.Run("CaseE_ConcurrentCompleteRunAndResolveAskRace", func(t *testing.T) {
+		repo := setupIssue45TestRepo(t, 1, 1)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		rt := &fakeRuntime{}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		devTask, err := st.CreateTask(ctx, Task{
+			Type:        "dev.code",
+			Title:       "Concurrent CompleteRun + ResolveAsk",
+			ProjectRoot: repo,
+			HopCount:    1,
+			Status:      TaskStatusReady,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.triggerSchedule()
+		rc1, run1 := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 1)
+
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Hits max_hops",
+		}); err == nil {
+			t.Fatalf("expected max_hops error")
+		}
+		asks, err := st.ListAsksByTask(ctx, devTask.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("expected 1 ask, got %d err=%v", len(asks), err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		var completeErr, resolveErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			_, _, completeErr = mgr.CompleteRun(ctx, rc1, "premature concurrent complete", nil)
+		}()
+		go func() {
+			defer wg.Done()
+			<-startCh
+			_, resolveErr = mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+				AskID:    asks[0].ID,
+				Decision: "approve",
+			}, "owner")
+		}()
+		close(startCh)
+		wg.Wait()
+
+		if resolveErr != nil {
+			t.Fatalf("ResolveAsk failed: %v", resolveErr)
+		}
+		if completeErr == nil {
+			t.Fatalf("expected concurrent CompleteRun to be rejected, got nil")
+		}
+
+		mgr.mu.Lock()
+		stillTracked := mgr.runsByID[run1.ID] == rc1
+		gotState := rc1.State
+		gotMaxHops := rc1.MaxHops
+		mgr.mu.Unlock()
+		if !stillTracked || gotState != runStateActive {
+			t.Fatalf("expected rc1 still tracked and active, tracked=%v state=%q", stillTracked, gotState)
+		}
+		if gotMaxHops != 3 {
+			t.Fatalf("expected rc1.MaxHops=3, got %d", gotMaxHops)
+		}
+
+		time.Sleep(80 * time.Millisecond)
+		runs, err := st.ListRuns(ctx, devTask.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) != 1 {
+			t.Fatalf("expected exactly 1 run after concurrent race, got %d", len(runs))
+		}
+
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Emit after concurrent race",
+		}); err != nil {
+			t.Fatalf("StageEmit after concurrent race: %v", err)
+		}
+		if _, _, err := mgr.CompleteRun(ctx, rc1, "completed cleanly", nil); err != nil {
+			t.Fatalf("CompleteRun after concurrent race: %v", err)
+		}
+	})
+
+	// Case F: ResolveAsk else-fallback branch (empty SessionID) revokes & finishes active run
+	// before re-queuing to ready so no two active runs can coexist.
+	t.Run("CaseF_ResolveAskElseFallbackRevokesActiveRun", func(t *testing.T) {
+		repo := setupIssue45TestRepo(t, 1, 1)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		rt := &fakeRuntime{}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		devTask, err := st.CreateTask(ctx, Task{
+			Type:        "dev.code",
+			Title:       "Else fallback revokes active run",
+			ProjectRoot: repo,
+			HopCount:    1,
+			Status:      TaskStatusReady,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.triggerSchedule()
+		rc1, run1 := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 1)
+
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Hits max_hops",
+		}); err == nil {
+			t.Fatalf("expected max_hops error")
+		}
+		asks, err := st.ListAsksByTask(ctx, devTask.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("expected 1 ask, got %d err=%v", len(asks), err)
+		}
+
+		// Clear SessionID on rc1 to force ResolveAsk into the else fallback branch while rc1 is still registered.
+		mgr.mu.Lock()
+		rc1.SessionID = ""
+		mgr.mu.Unlock()
+
+		if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+			AskID:    asks[0].ID,
+			Decision: "approve",
+		}, "owner"); err != nil {
+			t.Fatalf("ResolveAsk(approve): %v", err)
+		}
+
+		mgr.mu.Lock()
+		run1StillTracked := mgr.runsByID[run1.ID] != nil
+		mgr.mu.Unlock()
+		if run1StillTracked {
+			t.Fatalf("expected run1 to be revoked before re-queueing in else fallback branch")
+		}
+		gotRun1, err := st.GetRun(ctx, run1.ID)
+		if err != nil || gotRun1.Status != RunStatusInterrupted {
+			t.Fatalf("expected run1 interrupted in else fallback branch, got %+v err=%v", gotRun1, err)
+		}
+
+		rc2, _ := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 2)
+		if rc2.MaxHops != 3 {
+			t.Fatalf("expected attempt 2 MaxHops=3, got %d", rc2.MaxHops)
+		}
+	})
+}
+
+func TestDependsModeChainStaysBlockedOnMaxHopsOpenAskUntilChainCompletes(t *testing.T) {
+	ctx := context.Background()
+	repo := setupIssue45TestRepo(t, 1, 1)
+	globalDir := t.TempDir()
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	rt := &fakeRuntime{}
+	mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+		GlobalDir:           globalDir,
+		WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+		TokenDir:            filepath.Join(globalDir, "tokens"),
+		SchedTick:           25 * time.Millisecond,
+		SessionDrainTimeout: -1,
+	})
+	for _, botID := range []string{"dev-bot", "review-bot", "merge-bot", "pr-bot"} {
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: botID}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	// Upstream dev.code at hop_count=1 (hits max_hops=1 when emitting code.review).
+	devTask, err := st.CreateTask(ctx, Task{
+		Type:        "dev.code",
+		Title:       "Upstream dev chain",
+		ProjectRoot: repo,
+		HopCount:    1,
+		Status:      TaskStatusReady,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Downstream feature.pr depends on devTask with depends_mode=chain.
+	prTask, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "feature.pr",
+		Title:       "Downstream PR after full chain",
+		ProjectRoot: repo,
+		DependsOn:   []string{devTask.ID},
+		DependsMode: DependsModeChain,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	devRC, _ := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 1)
+
+	// Hit max_hops -> creates open ask, sets needs_you, and CompleteRun is blocked.
+	if _, err := mgr.StageEmit(ctx, devRC, protocol.CreateTaskRequest{
+		Type:  "code.review",
+		Title: "Review upstream",
+	}); err == nil {
+		t.Fatalf("expected max_hops error")
+	}
+	if _, _, err := mgr.CompleteRun(ctx, devRC, "try premature complete", nil); err == nil {
+		t.Fatalf("expected CompleteRun blocked during open hop_limit ask")
+	}
+
+	// Verify downstream feature.pr stays ready (unclaimed).
+	time.Sleep(100 * time.Millisecond)
+	curPR, err := st.GetTask(ctx, prTask.ID)
+	if err != nil || curPR.Status != TaskStatusReady || curPR.ActiveRunID != "" {
+		t.Fatalf("expected feature.pr to stay blocked while devTask has open ask, got %+v err=%v", curPR, err)
+	}
+
+	// Approve hop_limit -> dev emits code.review & completes -> feature.pr MUST STILL stay blocked while review runs!
+	asks, _ := st.ListAsksByTask(ctx, devTask.ID)
+	if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{AskID: asks[0].ID, Decision: "approve"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	revTask, err := mgr.StageEmit(ctx, devRC, protocol.CreateTaskRequest{
+		Type:  "code.review",
+		Title: "Review upstream",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := mgr.CompleteRun(ctx, devRC, "dev done", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	revRC, _ := waitActiveRunTokenForTask(t, mgr, st, revTask.ID, 1)
+	curPR, _ = st.GetTask(ctx, prTask.ID)
+	if curPR.Status != TaskStatusReady || curPR.ActiveRunID != "" {
+		t.Fatalf("expected feature.pr to stay blocked while review child is running, got %+v", curPR)
+	}
+
+	// Review emits branch.merge & completes -> feature.pr stays blocked until merge completes.
+	mergeTask, err := mgr.StageEmit(ctx, revRC, protocol.CreateTaskRequest{
+		Type:  "branch.merge",
+		Title: "Merge upstream",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := mgr.CompleteRun(ctx, revRC, "review approved", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	mergeRC, _ := waitActiveRunTokenForTask(t, mgr, st, mergeTask.ID, 1)
+	curPR, _ = st.GetTask(ctx, prTask.ID)
+	if curPR.Status != TaskStatusReady || curPR.ActiveRunID != "" {
+		t.Fatalf("expected feature.pr to stay blocked while merge grandchild is running, got %+v", curPR)
+	}
+
+	// Merge completes cleanly -> feature.pr now unlocks and gets claimed by pr-bot!
+	if _, _, err := mgr.CompleteRun(ctx, mergeRC, "merged cleanly", nil); err != nil {
+		t.Fatal(err)
+	}
+	prRC, _ := waitActiveRunTokenForTask(t, mgr, st, prTask.ID, 1)
+	if prRC.BotID != "pr-bot" {
+		t.Fatalf("expected pr-bot to claim unlocked feature.pr, got %q", prRC.BotID)
+	}
+	if _, _, err := mgr.CompleteRun(ctx, prRC, "PR opened", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCompleteRunResolveAskABAGenerationGuard(t *testing.T) {
+	ctx := context.Background()
+
+	waitFile := func(t *testing.T, path string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for marker file %s", path)
+	}
+
+	// Failure Mode A: CompleteRun #1 reads needs_you and pauses right before restoreActive().
+	// ResolveAsk resets runStateCompleting -> runStateActive (bumping CompleteSeq), bot emits
+	// and starts CompleteRun #2 (now in gate_checking). CompleteRun #1 resumes restoreActive()
+	// and MUST NOT clobber CompleteRun #2's state or GateCancel.
+	t.Run("FailureModeA_StaleRestoreActiveCannotClobberSecondComplete", func(t *testing.T) {
+		repo := setupIssue45TestRepo(t, 1, 1)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		rt := &fakeRuntime{}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+
+		pausedBeforeRestore := make(chan struct{})
+		releaseRestore := make(chan struct{})
+		var pauseOnce sync.Once
+		mgr.mu.Lock()
+		mgr.testCompleteRunHook = func(stage, _ string, completeSeq uint64) {
+			if stage == "before_restore" && completeSeq == 1 {
+				pauseOnce.Do(func() { close(pausedBeforeRestore) })
+				<-releaseRestore
+			}
+		}
+		mgr.mu.Unlock()
+
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		devTask, err := st.CreateTask(ctx, Task{
+			Type:        "dev.code",
+			Title:       "ABA Failure Mode A",
+			ProjectRoot: repo,
+			HopCount:    1,
+			Status:      TaskStatusReady,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.triggerSchedule()
+		rc1, _ := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 1)
+
+		counterFile := filepath.Join(globalDir, "gate-a-count.txt")
+		startedFile := filepath.Join(globalDir, "gate-a-started")
+		releaseFile := filepath.Join(globalDir, "gate-a-release")
+		mgr.mu.Lock()
+		rc1.GateCommands = []CommandGateSpec{{
+			Name:       "sync-gate-a",
+			Cmd:        fmt.Sprintf("echo run >> %q; touch %q; while [ ! -f %q ]; do sleep 0.01; done", counterFile, startedFile, releaseFile),
+			TimeoutSec: 15,
+		}}
+		mgr.mu.Unlock()
+
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Hits max_hops",
+		}); err == nil {
+			t.Fatalf("expected max_hops error")
+		}
+		asks, err := st.ListAsksByTask(ctx, devTask.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("expected 1 ask, got %d err=%v", len(asks), err)
+		}
+
+		// Start CompleteRun #1; it reads needs_you and pauses right before restoreActive().
+		c1Done := make(chan error, 1)
+		go func() {
+			_, _, cErr := mgr.CompleteRun(ctx, rc1, "stale summary from #1", nil)
+			c1Done <- cErr
+		}()
+		select {
+		case <-pausedBeforeRestore:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for CompleteRun #1 to pause before restoreActive")
+		}
+
+		// ResolveAsk resets rc1.State -> runStateActive and increments CompleteSeq.
+		if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+			AskID:    asks[0].ID,
+			Decision: "approve",
+		}, "owner"); err != nil {
+			t.Fatalf("ResolveAsk(approve): %v", err)
+		}
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Valid child after ResolveAsk",
+		}); err != nil {
+			t.Fatalf("StageEmit after ResolveAsk: %v", err)
+		}
+
+		// Start CompleteRun #2 and wait until its command gate is actively running.
+		c2Done := make(chan error, 1)
+		go func() {
+			_, _, cErr := mgr.CompleteRun(ctx, rc1, "fresh summary from #2", nil)
+			c2Done <- cErr
+		}()
+		waitFile(t, startedFile)
+
+		// Now release CompleteRun #1 so it executes restoreActive() while #2 is in gate_checking.
+		close(releaseRestore)
+		select {
+		case c1Err := <-c1Done:
+			if c1Err == nil {
+				t.Fatalf("expected CompleteRun #1 to fail with ERR_SESSION_BUSY, got nil")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for CompleteRun #1 to return")
+		}
+
+		// Verify CompleteRun #2 still owns runStateCompleting and non-nil GateCancel.
+		mgr.mu.Lock()
+		gotState := rc1.State
+		gotGateCancel := rc1.GateCancel
+		mgr.mu.Unlock()
+		if gotState != runStateCompleting || gotGateCancel == nil {
+			t.Fatalf("CompleteRun #1 clobbered CompleteRun #2: state=%q gateCancelNil=%v", gotState, gotGateCancel == nil)
+		}
+
+		// Allow CompleteRun #2's gate to finish and verify clean completion.
+		if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case c2Err := <-c2Done:
+			if c2Err != nil {
+				t.Fatalf("expected CompleteRun #2 to succeed, got %v", c2Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for CompleteRun #2 to complete")
+		}
+
+		finalTask, err := st.GetTask(ctx, devTask.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalTask.Status != TaskStatusCompleted || finalTask.ResultSummary != "fresh summary from #2" {
+			t.Fatalf("expected task completed with #2 summary, got status=%q summary=%q", finalTask.Status, finalTask.ResultSummary)
+		}
+		rawCount, err := os.ReadFile(counterFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lines := strings.Split(strings.TrimSpace(string(rawCount)), "\n"); len(lines) != 1 {
+			t.Fatalf("expected command gate to execute exactly once, got %d (%q)", len(lines), string(rawCount))
+		}
+	})
+
+	// Failure Mode B: CompleteRun #1 claims runStateCompleting and pauses BEFORE GetTask.
+	// ResolveAsk resets runStateCompleting -> runStateActive (bumping CompleteSeq), bot emits
+	// and starts CompleteRun #2 (now in gate_checking). CompleteRun #1 resumes, sees
+	// TaskStatusGateChecking + 0 open asks + 1 staged child, and MUST be rejected at
+	// stillCompletingPreGate without double-running gates or committing stale summary.
+	t.Run("FailureModeB_StalePreGateCannotDoubleRunGates", func(t *testing.T) {
+		repo := setupIssue45TestRepo(t, 1, 1)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		rt := &fakeRuntime{}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "dev-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+
+		pausedAfterClaim := make(chan struct{})
+		releaseClaim := make(chan struct{})
+		var pauseOnce sync.Once
+		mgr.mu.Lock()
+		mgr.testCompleteRunHook = func(stage, _ string, completeSeq uint64) {
+			if stage == "after_claim" && completeSeq == 1 {
+				pauseOnce.Do(func() { close(pausedAfterClaim) })
+				<-releaseClaim
+			}
+		}
+		mgr.mu.Unlock()
+
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		devTask, err := st.CreateTask(ctx, Task{
+			Type:        "dev.code",
+			Title:       "ABA Failure Mode B",
+			ProjectRoot: repo,
+			HopCount:    1,
+			Status:      TaskStatusReady,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.triggerSchedule()
+		rc1, _ := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 1)
+
+		counterFile := filepath.Join(globalDir, "gate-b-count.txt")
+		startedFile := filepath.Join(globalDir, "gate-b-started")
+		releaseFile := filepath.Join(globalDir, "gate-b-release")
+		mgr.mu.Lock()
+		rc1.GateCommands = []CommandGateSpec{{
+			Name:       "sync-gate-b",
+			Cmd:        fmt.Sprintf("echo run >> %q; touch %q; while [ ! -f %q ]; do sleep 0.01; done", counterFile, startedFile, releaseFile),
+			TimeoutSec: 15,
+		}}
+		mgr.mu.Unlock()
+
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Hits max_hops",
+		}); err == nil {
+			t.Fatalf("expected max_hops error")
+		}
+		asks, err := st.ListAsksByTask(ctx, devTask.ID)
+		if err != nil || len(asks) != 1 {
+			t.Fatalf("expected 1 ask, got %d err=%v", len(asks), err)
+		}
+
+		// Start CompleteRun #1; it claims runStateCompleting and pauses before GetTask.
+		c1Done := make(chan error, 1)
+		go func() {
+			_, _, cErr := mgr.CompleteRun(ctx, rc1, "stale summary from #1", nil)
+			c1Done <- cErr
+		}()
+		select {
+		case <-pausedAfterClaim:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for CompleteRun #1 to pause after claim")
+		}
+
+		// ResolveAsk resets rc1.State -> runStateActive and increments CompleteSeq.
+		if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+			AskID:    asks[0].ID,
+			Decision: "approve",
+		}, "owner"); err != nil {
+			t.Fatalf("ResolveAsk(approve): %v", err)
+		}
+		if _, err := mgr.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+			Type:  "code.review",
+			Title: "Valid child after ResolveAsk",
+		}); err != nil {
+			t.Fatalf("StageEmit after ResolveAsk: %v", err)
+		}
+
+		// Start CompleteRun #2 and wait until it enters gate execution.
+		c2Done := make(chan error, 1)
+		go func() {
+			_, _, cErr := mgr.CompleteRun(ctx, rc1, "fresh summary from #2", nil)
+			c2Done <- cErr
+		}()
+		waitFile(t, startedFile)
+
+		// Release CompleteRun #1 while #2 is in gate_checking; #1 must fail at stillCompletingPreGate.
+		close(releaseClaim)
+		select {
+		case c1Err := <-c1Done:
+			if c1Err == nil {
+				t.Fatalf("expected stale CompleteRun #1 to be rejected at stillCompletingPreGate, got nil")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for stale CompleteRun #1 to return")
+		}
+
+		// Allow CompleteRun #2's gate to finish.
+		if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case c2Err := <-c2Done:
+			if c2Err != nil {
+				t.Fatalf("expected CompleteRun #2 to succeed, got %v", c2Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for CompleteRun #2 to complete")
+		}
+
+		finalTask, err := st.GetTask(ctx, devTask.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalTask.Status != TaskStatusCompleted || finalTask.ResultSummary != "fresh summary from #2" {
+			t.Fatalf("expected task completed with #2 summary, got status=%q summary=%q", finalTask.Status, finalTask.ResultSummary)
+		}
+		rawCount, err := os.ReadFile(counterFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lines := strings.Split(strings.TrimSpace(string(rawCount)), "\n"); len(lines) != 1 {
+			t.Fatalf("expected command gate to execute exactly once (no duplicate run), got %d (%q)", len(lines), string(rawCount))
+		}
+	})
+}
+
+func TestResolveAskFallbackCancelledCtxAndBranchWorktreeCleanup(t *testing.T) {
+	ctx := context.Background()
+
+	setupBranchBotRepo := func(t *testing.T) string {
+		t.Helper()
+		repo := initTempGitRepo(t)
+		actrlDir := filepath.Join(repo, ".actrl")
+		if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "branch-bot"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(actrlDir, "task-types.yaml"), []byte(`version: 1
+types:
+  branch.merge:
+    description: "Integrate work onto a shared branch"
+    fields:
+      target_branch:
+        type: string
+        required: true
+      create_from:
+        type: string
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(actrlDir, "bots", "branch-bot", "bot.yaml"), []byte(`id: branch-bot
+name: "Branch Integrator"
+enabled: true
+accepts: ["branch.merge"]
+emits: ["finish"]
+runtime: { cli: "agy", timeout_sec: 120 }
+workspace:
+  mode: "branch_worktree"
+  branch_field: "target_branch"
+  create_from_field: "create_from"
+permissions:
+  cli_permission: "workspace-write"
+  actions: { emit_tasks: true, notify_owner: true }
+budget:
+  max_concurrency: 2
+  max_retries: 2
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return repo
+	}
+
+	t.Run("SendPromptCancelledCtxReleasesBranchWorktreeAndRequeues", func(t *testing.T) {
+		repo := setupBranchBotRepo(t)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		resolveCtx, resolveCancel := context.WithCancel(ctx)
+		defer resolveCancel()
+
+		rt := &fakeRuntime{
+			onSendPrompt: func(_, _, _, _ string, _ runtime.ConfigPatch) *protocol.RPCError {
+				// Simulate caller cancellation during SendPrompt.
+				resolveCancel()
+				return &protocol.RPCError{Code: protocol.ErrInternal, Message: "context canceled"}
+			},
+		}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "branch-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "branch.merge",
+			Title:       "Cancelled SendPrompt branch_worktree cleanup",
+			ProjectRoot: repo,
+			Fields: map[string]any{
+				"target_branch": "feat/resolve-ask-cancel-cleanup",
+				"create_from":   "main",
+			},
+		}, "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rc1, run1 := waitActiveRunTokenForTask(t, mgr, st, task.ID, 1)
+		if run1.WorktreePath == "" {
+			t.Fatalf("expected attempt 1 worktree path to be set")
+		}
+		if _, statErr := os.Stat(run1.WorktreePath); statErr != nil {
+			t.Fatalf("expected attempt 1 worktree to exist on disk: %v", statErr)
+		}
+
+		ask, err := mgr.RaiseAsk(ctx, rc1, "Proceed with branch merge?", []string{"Approve", "Cancel"})
+		if err != nil {
+			t.Fatalf("RaiseAsk: %v", err)
+		}
+
+		updated, err := mgr.ResolveAsk(resolveCtx, protocol.ResolveTaskAskRequest{
+			AskID:    ask.ID,
+			Decision: "approve",
+		}, "owner")
+		if err != nil {
+			t.Fatalf("ResolveAsk: %v", err)
+		}
+		if updated == nil {
+			t.Fatalf("expected non-nil updated task even when caller ctx was cancelled during SendPrompt")
+		}
+
+		gotRun1, err := st.GetRun(ctx, run1.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotRun1.Status != RunStatusInterrupted {
+			t.Fatalf("expected run1 marked interrupted despite cancelled ctx, got %q", gotRun1.Status)
+		}
+		if _, statErr := os.Stat(run1.WorktreePath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected clean branch_worktree %s to be released before FinishRun, stat err=%v", run1.WorktreePath, statErr)
+		}
+
+		// Attempt 2 must launch cleanly on the same target_branch without ErrBranchCheckedOut.
+		rc2, run2 := waitActiveRunTokenForTask(t, mgr, st, task.ID, 2)
+		if run2.BranchName != "feat/resolve-ask-cancel-cleanup" {
+			t.Fatalf("expected attempt 2 on feat/resolve-ask-cancel-cleanup, got %q", run2.BranchName)
+		}
+		if _, _, err := mgr.CompleteRun(ctx, rc2, "attempt 2 merged cleanly", nil); err != nil {
+			t.Fatalf("CompleteRun attempt 2: %v", err)
+		}
+	})
+
+	t.Run("ElseFallbackReleasesBranchWorktreeAndRequeues", func(t *testing.T) {
+		repo := setupBranchBotRepo(t)
+		globalDir := t.TempDir()
+		cfg, g := newTestGuard(t, []string{repo, globalDir})
+		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		rt := &fakeRuntime{}
+		mgr := NewManager(cfg, g, st, rt, ManagerOptions{
+			GlobalDir:           globalDir,
+			WorktreeDir:         filepath.Join(globalDir, "worktrees"),
+			TokenDir:            filepath.Join(globalDir, "tokens"),
+			SchedTick:           25 * time.Millisecond,
+			SessionDrainTimeout: -1,
+		})
+		if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "branch-bot"}, "owner"); err != nil {
+			t.Fatal(err)
+		}
+		mgr.Start(ctx)
+		defer mgr.Shutdown()
+
+		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "branch.merge",
+			Title:       "Else fallback branch_worktree cleanup",
+			ProjectRoot: repo,
+			Fields: map[string]any{
+				"target_branch": "feat/resolve-ask-else-cleanup",
+				"create_from":   "main",
+			},
+		}, "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rc1, run1 := waitActiveRunTokenForTask(t, mgr, st, task.ID, 1)
+		if run1.WorktreePath == "" {
+			t.Fatalf("expected attempt 1 worktree path to be set")
+		}
+		if _, statErr := os.Stat(run1.WorktreePath); statErr != nil {
+			t.Fatalf("expected attempt 1 worktree to exist on disk: %v", statErr)
+		}
+
+		ask, err := mgr.RaiseAsk(ctx, rc1, "Proceed with branch merge?", []string{"Approve", "Cancel"})
+		if err != nil {
+			t.Fatalf("RaiseAsk: %v", err)
+		}
+
+		// Force ResolveAsk into the else-fallback branch while rc1 is still registered.
+		mgr.mu.Lock()
+		rc1.SessionID = ""
+		mgr.mu.Unlock()
+
+		if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+			AskID:    ask.ID,
+			Decision: "approve",
+		}, "owner"); err != nil {
+			t.Fatalf("ResolveAsk: %v", err)
+		}
+
+		gotRun1, err := st.GetRun(ctx, run1.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotRun1.Status != RunStatusInterrupted {
+			t.Fatalf("expected run1 marked interrupted in else fallback, got %q", gotRun1.Status)
+		}
+		if _, statErr := os.Stat(run1.WorktreePath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected clean branch_worktree %s to be released before FinishRun in else fallback, stat err=%v", run1.WorktreePath, statErr)
+		}
+
+		// Attempt 2 must launch cleanly on the same target_branch without ErrBranchCheckedOut.
+		rc2, run2 := waitActiveRunTokenForTask(t, mgr, st, task.ID, 2)
+		if run2.BranchName != "feat/resolve-ask-else-cleanup" {
+			t.Fatalf("expected attempt 2 on feat/resolve-ask-else-cleanup, got %q", run2.BranchName)
+		}
+		if _, _, err := mgr.CompleteRun(ctx, rc2, "attempt 2 merged cleanly", nil); err != nil {
+			t.Fatalf("CompleteRun attempt 2: %v", err)
 		}
 	})
 }
