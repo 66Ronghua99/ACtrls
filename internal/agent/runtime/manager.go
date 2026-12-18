@@ -1970,6 +1970,8 @@ func normalizePermissionMode(raw string, policy config.CLIPolicy) string {
 			return "full-access"
 		}
 		return "default"
+	case "read-only":
+		return "read-only"
 	case "default", "workspace-write", "":
 		if v == "" && strings.EqualFold(strings.TrimSpace(policy.DefaultPermission), "full-access") && policy.AllowFullAccess {
 			return "full-access"
@@ -1984,7 +1986,7 @@ func (m *Manager) validatePatch(agentType string, patch ConfigPatch) *protocol.R
 	policy := m.policyFor(agentType)
 	if patch.PermissionMode != nil {
 		pm := strings.ToLower(strings.TrimSpace(*patch.PermissionMode))
-		if pm != "" && pm != "default" && pm != "full-access" {
+		if pm != "" && pm != "default" && pm != "read-only" && pm != "full-access" {
 			return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid permission_mode: " + pm}
 		}
 		if pm == "full-access" && !policy.AllowFullAccess {
@@ -2181,6 +2183,9 @@ func mergePatches(base, override ConfigPatch) ConfigPatch {
 	}
 	if override.UseBotBroker {
 		out.UseBotBroker = true
+	}
+	if len(override.AdditionalDirs) > 0 {
+		out.AdditionalDirs = append([]string(nil), override.AdditionalDirs...)
 	}
 	return out
 }

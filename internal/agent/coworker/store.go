@@ -169,9 +169,11 @@ CREATE TABLE IF NOT EXISTS workrooms (
 	pause_reason TEXT NOT NULL DEFAULT '',
 	lead_coworker_id TEXT NOT NULL DEFAULT '',
 	workspaces_json TEXT NOT NULL DEFAULT '[]',
-	max_autonomous_turns INTEGER NOT NULL DEFAULT 12,
-	soft_escalate_turns INTEGER NOT NULL DEFAULT 6,
+	max_autonomous_turns INTEGER NOT NULL DEFAULT 40,
+	soft_escalate_turns INTEGER NOT NULL DEFAULT 10,
 	autonomous_turns_since_owner INTEGER NOT NULL DEFAULT 0,
+	soft_escalated_at_turn INTEGER NOT NULL DEFAULT 0,
+	watchdog_nudged INTEGER NOT NULL DEFAULT 0,
 	needs_owner_attention INTEGER NOT NULL DEFAULT 0,
 	completion_summary TEXT NOT NULL DEFAULT '',
 	room_token TEXT NOT NULL,
@@ -195,7 +197,9 @@ CREATE TABLE IF NOT EXISTS workroom_members (
 	last_error TEXT NOT NULL DEFAULT '',
 	consecutive_failures INTEGER NOT NULL DEFAULT 0,
 	last_read_msg_id INTEGER NOT NULL DEFAULT 0,
+	bootstrap_sent INTEGER NOT NULL DEFAULT 0,
 	pending_refresh_summary TEXT NOT NULL DEFAULT '',
+	pending_refresh_continue TEXT NOT NULL DEFAULT '',
 	joined_at INTEGER NOT NULL,
 	last_active_at INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (room_id, coworker_id)
@@ -234,6 +238,50 @@ CREATE INDEX IF NOT EXISTS idx_workroom_messages_room_id
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("init coworker schema: %w", err)
+	}
+	if err := s.ensureColumnExists("workrooms", "soft_escalated_at_turn", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workrooms", "watchdog_nudged", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workroom_members", "bootstrap_sent", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workroom_members", "pending_refresh_continue", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ensureColumnExists(table, column, colDef string) error {
+	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return fmt.Errorf("scan %s column: %w", table, err)
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate %s columns: %w", table, err)
+	}
+	rows.Close()
+	if _, err := s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, colDef)); err != nil {
+		return fmt.Errorf("alter table %s add %s: %w", table, column, err)
 	}
 	return nil
 }
@@ -575,15 +623,15 @@ func (s *Store) UpdateWorkroom(roomID string, patch WorkroomPatch) (protocol.Wor
 		args = append(args, string(b))
 	}
 	if patch.MaxAutonomousTurns != nil {
-		if *patch.MaxAutonomousTurns <= 0 {
-			return protocol.WorkroomSummary{}, fmt.Errorf("%w: max_autonomous_turns must be > 0", ErrInvalidInput)
+		if *patch.MaxAutonomousTurns < 0 {
+			return protocol.WorkroomSummary{}, fmt.Errorf("%w: max_autonomous_turns must be >= 0", ErrInvalidInput)
 		}
 		setClauses = append(setClauses, "max_autonomous_turns = ?")
 		args = append(args, *patch.MaxAutonomousTurns)
 	}
 	if patch.SoftEscalateTurns != nil {
-		if *patch.SoftEscalateTurns <= 0 {
-			return protocol.WorkroomSummary{}, fmt.Errorf("%w: soft_escalate_turns must be > 0", ErrInvalidInput)
+		if *patch.SoftEscalateTurns < 0 {
+			return protocol.WorkroomSummary{}, fmt.Errorf("%w: soft_escalate_turns must be >= 0", ErrInvalidInput)
 		}
 		setClauses = append(setClauses, "soft_escalate_turns = ?")
 		args = append(args, *patch.SoftEscalateTurns)
@@ -1211,6 +1259,50 @@ func (s *Store) UnreadMessagesForMember(roomID, coworkerID string, limit int) ([
 	return out, nil
 }
 
+// MessagesAfterID returns up to limit messages in roomID with id > afterID,
+// ordered ascending by id. Unlike ListMessages, afterID == 0 starts from the
+// beginning of the room timeline in ascending order.
+func (s *Store) MessagesAfterID(roomID string, afterID int64, limit int) ([]protocol.WorkroomMessage, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return nil, err
+	}
+	if afterID < 0 {
+		afterID = 0
+	}
+	if limit <= 0 {
+		limit = MaxMessagePageLimit
+	}
+	if limit > MaxMessagePageLimit {
+		limit = MaxMessagePageLimit
+	}
+
+	rows, err := s.db.Query(
+		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+		 FROM workroom_messages
+		 WHERE room_id = ? AND id > ?
+		 ORDER BY id ASC
+		 LIMIT ?`,
+		roomID, afterID, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query messages after id: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]protocol.WorkroomMessage, 0)
+	for rows.Next() {
+		m, err := scanWorkroomMessage(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan message after id: %w", err)
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate messages after id: %w", err)
+	}
+	return out, nil
+}
+
 // AdvanceMemberWatermark atomically advances a member's last_read_msg_id monotonically
 // (never moving backwards) and returns the resulting watermark.
 func (s *Store) AdvanceMemberWatermark(roomID, coworkerID string, lastReadMsgID int64) (int64, error) {
@@ -1255,6 +1347,282 @@ func (s *Store) AdvanceMemberWatermark(roomID, coworkerID string, lastReadMsgID 
 		return 0, err
 	}
 	return updated, nil
+}
+
+// WorkroomRuntimeState stores internal orchestration flags for a Workroom.
+type WorkroomRuntimeState struct {
+	WatchdogNudged      bool
+	SoftEscalatedAtTurn int
+}
+
+// MemberRuntimeState stores internal orchestration state for a Workroom member.
+type MemberRuntimeState struct {
+	BootstrapSent          bool
+	PendingRefreshSummary  string
+	PendingRefreshContinue string
+}
+
+// GetWorkroomRuntimeState reads durable watchdog and soft-escalation state for a Workroom.
+func (s *Store) GetWorkroomRuntimeState(roomID string) (WorkroomRuntimeState, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return WorkroomRuntimeState{}, err
+	}
+	var (
+		watchdog int
+		softTurn int
+	)
+	err := s.db.QueryRow(
+		`SELECT watchdog_nudged, soft_escalated_at_turn FROM workrooms WHERE id = ?`,
+		roomID,
+	).Scan(&watchdog, &softTurn)
+	if errors.Is(err, sql.ErrNoRows) {
+		return WorkroomRuntimeState{}, fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
+	}
+	if err != nil {
+		return WorkroomRuntimeState{}, fmt.Errorf("get workroom runtime state: %w", err)
+	}
+	return WorkroomRuntimeState{
+		WatchdogNudged:      watchdog != 0,
+		SoftEscalatedAtTurn: softTurn,
+	}, nil
+}
+
+// UpdateWorkroomRuntimeState updates durable watchdog and/or soft-escalation state for a Workroom.
+func (s *Store) UpdateWorkroomRuntimeState(roomID string, watchdogNudged *bool, softEscalatedAtTurn *int) error {
+	if err := ValidateRoomID(roomID); err != nil {
+		return err
+	}
+	setClauses := make([]string, 0, 2)
+	args := make([]any, 0, 3)
+	if watchdogNudged != nil {
+		v := 0
+		if *watchdogNudged {
+			v = 1
+		}
+		setClauses = append(setClauses, "watchdog_nudged = ?")
+		args = append(args, v)
+	}
+	if softEscalatedAtTurn != nil {
+		setClauses = append(setClauses, "soft_escalated_at_turn = ?")
+		args = append(args, *softEscalatedAtTurn)
+	}
+	if len(setClauses) == 0 {
+		return nil
+	}
+	args = append(args, roomID)
+	res, err := s.db.Exec(
+		`UPDATE workrooms SET `+strings.Join(setClauses, ", ")+` WHERE id = ?`,
+		args...,
+	)
+	if err != nil {
+		return fmt.Errorf("update workroom runtime state: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
+	}
+	return nil
+}
+
+// IncrementAutonomousTurns atomically increments autonomous_turns_since_owner and returns the new value.
+func (s *Store) IncrementAutonomousTurns(roomID string) (int, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return 0, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(
+		`UPDATE workrooms SET autonomous_turns_since_owner = autonomous_turns_since_owner + 1, updated_at = ? WHERE id = ?`,
+		time.Now().Unix(), roomID,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("increment autonomous turns: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return 0, fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
+	}
+	var turns int
+	if err := tx.QueryRow(`SELECT autonomous_turns_since_owner FROM workrooms WHERE id = ?`, roomID).Scan(&turns); err != nil {
+		return 0, fmt.Errorf("read autonomous turns: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return turns, nil
+}
+
+// TransitionRoomToHardFuse atomically transitions an active workroom to paused/hard_fuse.
+// Returns transitioned=true only for the caller that performed the active -> paused transition,
+// preventing duplicate notices and notifications under concurrent deliveries.
+func (s *Store) TransitionRoomToHardFuse(roomID string) (protocol.WorkroomSummary, bool, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return protocol.WorkroomSummary{}, false, err
+	}
+	res, err := s.db.Exec(
+		`UPDATE workrooms
+		 SET status = ?, pause_reason = ?, needs_owner_attention = 1, updated_at = ?
+		 WHERE id = ? AND status = ?`,
+		WorkroomStatusPaused, PauseReasonHardFuse, time.Now().Unix(), roomID, WorkroomStatusActive,
+	)
+	if err != nil {
+		return protocol.WorkroomSummary{}, false, fmt.Errorf("transition workroom to hard fuse: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	room, err := s.GetWorkroom(roomID)
+	if err != nil {
+		return protocol.WorkroomSummary{}, false, err
+	}
+	return room, n > 0, nil
+}
+
+// TryMarkSoftEscalated atomically advances soft_escalated_at_turn to turn if turn is
+// strictly greater than the recorded value, returning true only for the winning caller.
+func (s *Store) TryMarkSoftEscalated(roomID string, turn int) (bool, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return false, err
+	}
+	res, err := s.db.Exec(
+		`UPDATE workrooms
+		 SET soft_escalated_at_turn = ?
+		 WHERE id = ? AND soft_escalated_at_turn < ?`,
+		turn, roomID, turn,
+	)
+	if err != nil {
+		return false, fmt.Errorf("mark soft escalated: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// GetMemberRuntimeState reads durable bootstrap and deferred-refresh state for a member.
+func (s *Store) GetMemberRuntimeState(roomID, coworkerID string) (MemberRuntimeState, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return MemberRuntimeState{}, err
+	}
+	if err := ValidateCoworkerID(coworkerID); err != nil {
+		return MemberRuntimeState{}, err
+	}
+	var (
+		boot int
+		st   MemberRuntimeState
+	)
+	err := s.db.QueryRow(
+		`SELECT bootstrap_sent, pending_refresh_summary, pending_refresh_continue
+		 FROM workroom_members WHERE room_id = ? AND coworker_id = ?`,
+		roomID, coworkerID,
+	).Scan(&boot, &st.PendingRefreshSummary, &st.PendingRefreshContinue)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MemberRuntimeState{}, fmt.Errorf("%w: member %q in workroom %q", ErrNotFound, coworkerID, roomID)
+	}
+	if err != nil {
+		return MemberRuntimeState{}, fmt.Errorf("get member runtime state: %w", err)
+	}
+	st.BootstrapSent = boot != 0
+	return st, nil
+}
+
+// UpdateMemberRuntimeState updates durable bootstrap and/or deferred-refresh fields for a member.
+func (s *Store) UpdateMemberRuntimeState(roomID, coworkerID string, bootstrapSent *bool, pendingSummary, pendingContinue *string) error {
+	if err := ValidateRoomID(roomID); err != nil {
+		return err
+	}
+	if err := ValidateCoworkerID(coworkerID); err != nil {
+		return err
+	}
+	setClauses := make([]string, 0, 3)
+	args := make([]any, 0, 5)
+	if bootstrapSent != nil {
+		v := 0
+		if *bootstrapSent {
+			v = 1
+		}
+		setClauses = append(setClauses, "bootstrap_sent = ?")
+		args = append(args, v)
+	}
+	if pendingSummary != nil {
+		setClauses = append(setClauses, "pending_refresh_summary = ?")
+		args = append(args, *pendingSummary)
+	}
+	if pendingContinue != nil {
+		setClauses = append(setClauses, "pending_refresh_continue = ?")
+		args = append(args, *pendingContinue)
+	}
+	if len(setClauses) == 0 {
+		return nil
+	}
+	args = append(args, roomID, coworkerID)
+	res, err := s.db.Exec(
+		`UPDATE workroom_members SET `+strings.Join(setClauses, ", ")+` WHERE room_id = ? AND coworker_id = ?`,
+		args...,
+	)
+	if err != nil {
+		return fmt.Errorf("update member runtime state: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("%w: member %q in workroom %q", ErrNotFound, coworkerID, roomID)
+	}
+	return nil
+}
+
+// ArchiveActiveMemberSession closes any open workroom_member_sessions row, clears the
+// member's active session_id, bootstrap_sent, and pending refresh fields, while strictly
+// preserving last_read_msg_id.
+func (s *Store) ArchiveActiveMemberSession(roomID, coworkerID, handoffSummary string) error {
+	if err := ValidateRoomID(roomID); err != nil {
+		return err
+	}
+	if err := ValidateCoworkerID(coworkerID); err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if handoffSummary != "" {
+		if _, err := tx.Exec(
+			`UPDATE workroom_member_sessions
+			 SET ended_at = ?, handoff_summary = CASE WHEN handoff_summary = '' THEN ? ELSE handoff_summary END
+			 WHERE room_id = ? AND coworker_id = ? AND ended_at = 0`,
+			now, handoffSummary, roomID, coworkerID,
+		); err != nil {
+			return fmt.Errorf("archive open member sessions: %w", err)
+		}
+	} else {
+		if _, err := tx.Exec(
+			`UPDATE workroom_member_sessions
+			 SET ended_at = ?
+			 WHERE room_id = ? AND coworker_id = ? AND ended_at = 0`,
+			now, roomID, coworkerID,
+		); err != nil {
+			return fmt.Errorf("archive open member sessions: %w", err)
+		}
+	}
+
+	// Keep pending_refresh_summary intact until the fresh session is created &
+	// bootstrapped so delayed wakeups and retries never lose the handoff summary.
+	res, err := tx.Exec(
+		`UPDATE workroom_members
+		 SET session_id = '', bootstrap_sent = 0, pending_refresh_continue = ''
+		 WHERE room_id = ? AND coworker_id = ?`,
+		roomID, coworkerID,
+	)
+	if err != nil {
+		return fmt.Errorf("clear member active session: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("%w: member %q in workroom %q", ErrNotFound, coworkerID, roomID)
+	}
+	return tx.Commit()
 }
 
 // --- Internal Hydration & Scan Helpers ---
