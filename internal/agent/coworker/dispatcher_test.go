@@ -527,9 +527,9 @@ func TestDispatcherWatermarkNotAdvancedOnSendPromptFailure(t *testing.T) {
 		t.Fatalf("PostMessage: %v", err)
 	}
 
-	waitUntil(t, 2*time.Second, "member enters error", func() bool {
+	waitUntil(t, 2*time.Second, "member enters error and notifies owner", func() bool {
 		mem, _ := h.store.GetWorkroomMember(room.ID, "se")
-		return mem.Status == MemberStatusError
+		return mem.Status == MemberStatusError && h.ownerNotifCount() > 0
 	})
 	mem, _ := h.store.GetWorkroomMember(room.ID, "se")
 	if mem.LastReadMsgID != 0 {
@@ -721,9 +721,9 @@ func TestDispatcherTwoLevelSoftEscalationAndHardFuseWithOwnerReset(t *testing.T)
 	if _, err := h.mgr.SendFromCoworker(context.Background(), room.ID, "dev", []string{"lead"}, MessageKindMessage, "pong 4", 0); err != nil {
 		t.Fatalf("send 4: %v", err)
 	}
-	waitUntil(t, 2*time.Second, "hard fuse pauses room", func() bool {
+	waitUntil(t, 2*time.Second, "hard fuse pauses room and notifies owner", func() bool {
 		r, _ := h.store.GetWorkroom(room.ID)
-		return r.Status == WorkroomStatusPaused && r.PauseReason == PauseReasonHardFuse && r.NeedsOwnerAttention
+		return r.Status == WorkroomStatusPaused && r.PauseReason == PauseReasonHardFuse && r.NeedsOwnerAttention && h.ownerNotifCount() > 0
 	})
 	if h.ownerNotifCount() == 0 {
 		t.Fatalf("expected Owner notification on hard fuse")
@@ -854,10 +854,10 @@ func TestDispatcherReadOnlyFreezeAndPendingInteractionBridge(t *testing.T) {
 		Kind:          "approval",
 		Title:         "Run go test?",
 	})
-	waitUntil(t, 2*time.Second, "member waiting_input and room needs_owner_attention", func() bool {
+	waitUntil(t, 2*time.Second, "member waiting_input, room needs_owner_attention, and notifies owner", func() bool {
 		m, _ := h.store.GetWorkroomMember(room.ID, "se")
 		r, _ := h.store.GetWorkroom(room.ID)
-		return m.Status == MemberStatusWaitingInput && r.NeedsOwnerAttention
+		return m.Status == MemberStatusWaitingInput && r.NeedsOwnerAttention && h.ownerNotifCount() > 0
 	})
 	if h.ownerNotifCount() == 0 {
 		t.Fatalf("expected Owner notification on PendingInteraction")
