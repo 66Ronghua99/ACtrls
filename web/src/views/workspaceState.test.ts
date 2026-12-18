@@ -44,4 +44,21 @@ describe("workspaceState tasks tab navigation", () => {
     expect(nav.activeSessionKey).toBeNull();
     expect(nav.section).toBe("tasks");
   });
+
+  it("parses #coworkers and #s=coworkers hashes and returns to coworkers section", () => {
+    expect(parseNavFromHash("#coworkers").section).toBe("coworkers");
+    expect(parseNavFromHash("#s=coworkers").section).toBe("coworkers");
+    expect(parseNavFromHash("#s=coworkers&ret=coworkers").returnTo).toBe("coworkers");
+    expect(serializeNavToHash({ ...initialNavState(), section: "coworkers" })).toContain(
+      "s=coworkers"
+    );
+
+    let nav: WorkspaceNavState = { ...initialNavState(), section: "coworkers" };
+    nav = openSessionNav(nav, mockSession, "coworkers");
+    expect(nav.returnTo).toBe("coworkers");
+
+    nav = closeSessionNav(nav);
+    expect(nav.activeSessionKey).toBeNull();
+    expect(nav.section).toBe("coworkers");
+  });
 });

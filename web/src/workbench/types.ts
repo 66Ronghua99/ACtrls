@@ -13,6 +13,11 @@ export type WorkbenchTab =
     }
   | {
       id: string;
+      kind: "coworkers";
+      title: string;
+    }
+  | {
+      id: string;
       kind: "project";
       machineId: string;
       projectId: string;

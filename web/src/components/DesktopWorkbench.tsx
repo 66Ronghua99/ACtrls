@@ -11,6 +11,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Users,
   Workflow,
 } from "lucide-react";
 import type {
@@ -19,6 +20,7 @@ import type {
   ParsedFileLink,
   SessionSummary,
   VaultKeyManager,
+  WorkroomSummary,
 } from "@hydra/protocol";
 import { DesktopSidebar } from "./DesktopSidebar.js";
 import { GlobalMachineSelector } from "./GlobalMachineSelector.js";
@@ -33,6 +35,7 @@ import { GitDiffContent } from "./GitDiffContent.js";
 import { AgentIcon, StatusDot } from "./AgentBadge.js";
 import type { SettingsSection } from "./SettingsModal.js";
 import { InboxView } from "../views/InboxView.js";
+import { CoworkersView } from "../views/CoworkersView.js";
 import { ProjectDetailView } from "../views/ProjectDetailView.js";
 import { SessionChatView, type ExternalFileAttachmentRequest } from "../views/SessionChatView.js";
 import { TasksView } from "../views/TasksView.js";
@@ -54,6 +57,7 @@ import type {
 import {
   clampSplitRatio,
   closeWorkbenchTab,
+  coworkersTab,
   createInitialWorkbenchState,
   DEFAULT_SPLIT_RATIO,
   diffTab,
@@ -65,7 +69,7 @@ import {
   openWorkbenchTab,
   projectTab,
   reorderOrMoveWorkbenchTab,
-  resolveActiveProjectContext,
+  resolveRightFileTreeProjectContext,
   selectWorkbenchTab,
   sessionTabFromSummary,
   splitActivePaneTab,
@@ -107,6 +111,12 @@ interface Props {
   onTasksNeedsYouCountChange: (machineId: string, count: number) => void;
   onTasksVisibleChange?: (visible: boolean) => void;
   externalOpenTasksSeq?: number;
+  coworkersNeedsBossCount?: number;
+  onCoworkersNeedsBossCountChange?: (
+    machineId: string,
+    count: number,
+    rooms?: ReadonlyArray<WorkroomSummary>
+  ) => void;
 }
 
 type DropIndicatorState = TabDropIndicatorState;
@@ -146,14 +156,21 @@ export function DesktopWorkbench({
   onTasksNeedsYouCountChange,
   onTasksVisibleChange,
   externalOpenTasksSeq = 0,
+  coworkersNeedsBossCount = 0,
+  onCoworkersNeedsBossCountChange,
 }: Props) {
   const [wb, setWb] = useState<WorkbenchState>(() => {
     const base = createInitialWorkbenchState();
-    if (
-      typeof window !== "undefined" &&
-      (window.location.hash === "#tasks" || window.location.hash.includes("s=tasks"))
-    ) {
-      return openWorkbenchTab(base, tasksTab(), "active");
+    if (typeof window !== "undefined") {
+      if (window.location.hash === "#tasks" || window.location.hash.includes("s=tasks")) {
+        return openWorkbenchTab(base, tasksTab(), "active");
+      }
+      if (
+        window.location.hash === "#coworkers" ||
+        window.location.hash.includes("s=coworkers")
+      ) {
+        return openWorkbenchTab(base, coworkersTab(), "active");
+      }
     }
     return base;
   });
@@ -421,8 +438,10 @@ export function DesktopWorkbench({
     }));
   }, [machineSessions, activeMachineId]);
 
-  const derivedProjectCtx = useMemo(() => resolveActiveProjectContext(wb), [wb]);
-  const rightFileTreeProject = derivedProjectCtx ?? manualProjectCtx ?? availableProjects[0] ?? null;
+  const rightFileTreeProject = useMemo(
+    () => resolveRightFileTreeProjectContext(wb, manualProjectCtx, availableProjects[0] ?? null),
+    [wb, manualProjectCtx, availableProjects]
+  );
 
   const activeTab = useMemo(() => getActiveTab(wb), [wb]);
   const activeSessionKey =
@@ -528,6 +547,8 @@ export function DesktopWorkbench({
         return <InboxIcon className="h-3.5 w-3.5 text-fg-muted shrink-0" />;
       case "tasks":
         return <Workflow className="h-3.5 w-3.5 text-accent-text shrink-0" />;
+      case "coworkers":
+        return <Users className="h-3.5 w-3.5 text-accent-text shrink-0" />;
       case "project":
         return <Folder className="h-3.5 w-3.5 text-fg-muted shrink-0" />;
       case "session": {
@@ -609,6 +630,50 @@ export function DesktopWorkbench({
               };
               setFallbackSessions((prev) => ({ ...prev, [sKey]: target }));
               openSession(target, "side");
+            }}
+          />
+        );
+
+      case "coworkers":
+        return (
+          <CoworkersView
+            key={activeMachineId ?? "none"}
+            client={client}
+            vault={vault}
+            machines={machines}
+            selectedMachineId={activeMachineId}
+            onRequestUnlock={onRequestUnlock}
+            onNeedsBossCountChange={onCoworkersNeedsBossCountChange}
+            syncGeneration={syncGeneration}
+            onBrowseWorkspace={({ machineId, mount, effectivePath }) => {
+              setManualProjectCtx({
+                machineId,
+                projectPath: effectivePath,
+                projectName: mount.label || effectivePath.split("/").filter(Boolean).pop() || "Workspace",
+              });
+              setWb((prev) => ({
+                ...focusWorkbenchPane(prev, pane.id),
+                rightSidebarOpen: true,
+              }));
+            }}
+            onOpenWorkspaceDiff={({ machineId, mount, effectivePath }) => {
+              openDiffInWorkbench(
+                {
+                  machineId,
+                  projectPath: effectivePath,
+                  projectName:
+                    mount.label || effectivePath.split("/").filter(Boolean).pop() || "Workspace",
+                },
+                "side"
+              );
+            }}
+            onOpenFileLink={({ machineId, projectPath, projectName, link }) => {
+              openFileInWorkbench(
+                { machineId, projectPath, projectName },
+                link.path,
+                "side",
+                { start: link.startLine, end: link.endLine }
+              );
             }}
           />
         );
@@ -855,6 +920,8 @@ export function DesktopWorkbench({
               ? "inbox"
               : activeTab?.kind === "tasks"
               ? "tasks"
+              : activeTab?.kind === "coworkers"
+              ? "coworkers"
               : "workspace"
           }
           selectedMachineId={activeMachineId}
@@ -865,6 +932,8 @@ export function DesktopWorkbench({
           onOpenInbox={() => setWb((prev) => openWorkbenchTab(prev, inboxTab(), "active"))}
           onOpenTasks={() => setWb((prev) => openWorkbenchTab(prev, tasksTab(), "active"))}
           tasksNeedsYouCount={tasksNeedsYouCount}
+          onOpenCoworkers={() => setWb((prev) => openWorkbenchTab(prev, coworkersTab(), "active"))}
+          coworkersNeedsBossCount={coworkersNeedsBossCount}
           onToggleExpandProject={onToggleExpandProject}
           onOpenProjectHistory={openProject}
           onSelectSession={(s) => openSession(s, "active")}

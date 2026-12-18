@@ -1,8 +1,8 @@
 import type { SessionSummary } from "@hydra/protocol";
 import { sessionCompositeKey } from "./sorting.js";
 
-export type MainSection = "inbox" | "workspace" | "tasks";
-export type ReturnTarget = "inbox" | "workspace" | "project" | "tasks";
+export type MainSection = "inbox" | "workspace" | "tasks" | "coworkers";
+export type ReturnTarget = "inbox" | "workspace" | "project" | "tasks" | "coworkers";
 
 export interface FocusedProject {
   machineId: string;
@@ -68,6 +68,13 @@ export function closeSessionNav(prev: WorkspaceNavState): WorkspaceNavState {
     return {
       ...prev,
       section: "tasks",
+      activeSessionKey: null,
+    };
+  }
+  if (prev.returnTo === "coworkers") {
+    return {
+      ...prev,
+      section: "coworkers",
       activeSessionKey: null,
     };
   }
@@ -157,9 +164,13 @@ export function parseNavFromHash(hash: string): WorkspaceNavState {
     base.section = "tasks";
     return base;
   }
+  if (trimmed === "coworkers") {
+    base.section = "coworkers";
+    return base;
+  }
   const params = new URLSearchParams(trimmed);
   const s = params.get("s");
-  if (s === "inbox" || s === "workspace" || s === "tasks") {
+  if (s === "inbox" || s === "workspace" || s === "tasks" || s === "coworkers") {
     base.section = s;
   }
   const m = params.get("m");
@@ -176,7 +187,13 @@ export function parseNavFromHash(hash: string): WorkspaceNavState {
   const chat = params.get("chat");
   if (chat) base.activeSessionKey = chat;
   const ret = params.get("ret");
-  if (ret === "inbox" || ret === "workspace" || ret === "project" || ret === "tasks") {
+  if (
+    ret === "inbox" ||
+    ret === "workspace" ||
+    ret === "project" ||
+    ret === "tasks" ||
+    ret === "coworkers"
+  ) {
     base.returnTo = ret;
   }
   return base;
