@@ -88,13 +88,17 @@ type memberKey struct {
 }
 
 type memberTurnState struct {
-	inFlight          bool
-	sentInCurrentTurn int
-	explicitIdle      bool
-	nudgeAttempted    bool
-	watchdogTurn      bool
-	aborted           bool
-	sessionKey        runtime.SessionKey
+	inFlight             bool
+	delivering           bool
+	deferredTurnFinished bool
+	deferredTurnErr      error
+	turnFinishedSeq      uint64
+	sentInCurrentTurn    int
+	explicitIdle         bool
+	nudgeAttempted       bool
+	watchdogTurn         bool
+	aborted              bool
+	sessionKey           runtime.SessionKey
 }
 
 type draftTurnResult struct {
@@ -216,7 +220,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		coworkerID string
 	}
 
-	activeRoomIDs := make(map[string]bool)
+	keepRoomIDs := make(map[string]bool)
 	var (
 		failures     []pendingFailure
 		interactions []pendingInteractionItem
@@ -226,10 +230,12 @@ func (m *Manager) Start(ctx context.Context) error {
 	// Pass 1: reattach live sessions, reconcile already-finished live turns, and mark
 	// dead/orphaned running members as error before emitting any cross-member notifications.
 	for _, room := range rooms {
+		// Retain token files for all non-archived rooms (active, paused, completed)
+		// so resumed rooms never lose their UDS token file across daemon restarts.
+		keepRoomIDs[room.ID] = true
 		if room.Status != WorkroomStatusActive {
 			continue
 		}
-		activeRoomIDs[room.ID] = true
 		for _, member := range room.Members {
 			wasActive := member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput
 			if member.SessionID == "" || member.SessionAgentType == "" {
@@ -261,12 +267,25 @@ func (m *Manager) Start(ctx context.Context) error {
 				m.sessionIndex[key] = mk
 				st := m.ensureMemberStateLocked(mk)
 				st.sessionKey = key
+				if wasActive {
+					st.inFlight = true
+				}
+				startTurnSeq := st.turnFinishedSeq
 				m.mu.Unlock()
 
 				if wasActive {
 					primaryDir := primaryWorkspaceDir(room)
 					live, liveErr := m.rt.GetSessionLiveState(m.baseCtx(), member.SessionAgentType, member.SessionID, primaryDir, false)
 					if liveErr == nil && live != nil && live.Status == "idle" {
+						m.mu.Lock()
+						shouldReconcile := st.inFlight && st.turnFinishedSeq == startTurnSeq
+						if shouldReconcile {
+							st.inFlight = false
+						}
+						m.mu.Unlock()
+						if !shouldReconcile {
+							continue
+						}
 						idle := MemberStatusIdle
 						zero := 0
 						emptyErr := ""
@@ -283,6 +302,15 @@ func (m *Manager) Start(ctx context.Context) error {
 						continue
 					}
 					if liveErr == nil && live != nil && live.Status == "error" {
+						m.mu.Lock()
+						shouldReconcile := st.inFlight && st.turnFinishedSeq == startTurnSeq
+						if shouldReconcile {
+							st.inFlight = false
+						}
+						m.mu.Unlock()
+						if !shouldReconcile {
+							continue
+						}
 						errStatus := MemberStatusError
 						lastErr := strings.TrimSpace(live.LastError)
 						if lastErr == "" {
@@ -299,11 +327,6 @@ func (m *Manager) Start(ctx context.Context) error {
 						}
 						continue
 					}
-
-					m.mu.Lock()
-					st := m.ensureMemberStateLocked(mk)
-					st.inFlight = true
-					m.mu.Unlock()
 				}
 
 				if pending := m.rt.PendingInteractions(member.SessionAgentType, member.SessionID); len(pending) > 0 {
@@ -330,7 +353,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 	}
 
-	m.cleanupStaleRoomTokenFiles(activeRoomIDs)
+	m.cleanupStaleRoomTokenFiles(keepRoomIDs)
 
 	// Pass 2: emit pending interaction alerts, failure notifications, and unread drains
 	// after all member states are reconciled so notification order is independent of slice order.
@@ -970,6 +993,14 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 
 	patch := m.buildRuntimePatch(detail, cli, isMemberRO, additionalDirs)
 
+	// Always ensure the 0600 room token file exists before launching/resuming a turn,
+	// even when needsBootstrap is false, so resumed sessions self-heal if the file was removed.
+	tokenFilePath, err := m.writeRoomTokenFile(room.ID, roomToken)
+	if err != nil {
+		m.handleDeliveryError(room, member, fmt.Errorf("write workroom token file: %w", err))
+		return
+	}
+
 	// Build prompt: one-time bootstrap preamble + unread batch, or incremental unread batch only.
 	var promptParts []string
 	needsBootstrap := !memberRT.BootstrapSent || member.SessionID == ""
@@ -977,11 +1008,6 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		handoffSummary = strings.TrimSpace(memberRT.PendingRefreshSummary)
 	}
 	if needsBootstrap {
-		tokenFilePath, err := m.writeRoomTokenFile(room.ID, roomToken)
-		if err != nil {
-			m.handleDeliveryError(room, member, fmt.Errorf("write workroom token file: %w", err))
-			return
-		}
 		_, cowDir, _ := m.roster.CoworkerDir(member.ScopeRoot, member.CoworkerID)
 		memPath := ""
 		if cowDir != "" {
@@ -1045,10 +1071,20 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		m.sessionIndex[key] = mk
 		st := m.ensureMemberStateLocked(mk)
 		st.sessionKey = key
+		st.delivering = true
+		st.deferredTurnFinished = false
+		st.deferredTurnErr = nil
 		m.mu.Unlock()
 
 		rpcErr = m.rt.SendPrompt(ctx, cli, sessionID, primaryDir, runtime.PromptInput{Text: promptText}, patch)
 		if rpcErr != nil {
+			m.mu.Lock()
+			if st, ok := m.members[mk]; ok {
+				st.delivering = false
+				st.deferredTurnFinished = false
+				st.deferredTurnErr = nil
+			}
+			m.mu.Unlock()
 			// Watermark is intentionally NOT advanced on SendPrompt failure.
 			m.handleDeliveryError(room, member, errors.New(rpcErr.Message))
 			return
@@ -1076,6 +1112,15 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 	m.sessionIndex[key] = mk
 	st := m.ensureMemberStateLocked(mk)
 	st.sessionKey = key
+	if st.delivering {
+		st.delivering = false
+		if st.deferredTurnFinished {
+			earlyFinished = true
+			earlyErr = st.deferredTurnErr
+			st.deferredTurnFinished = false
+			st.deferredTurnErr = nil
+		}
+	}
 	if eErr, ok := m.earlyTurnFinished[key]; ok {
 		earlyFinished = true
 		earlyErr = eErr
@@ -1170,13 +1215,20 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 		}
 		return
 	}
-	_, known := m.sessionIndex[key]
+	mk, known := m.sessionIndex[key]
 	if !known {
 		// Buffer only while a CreateSession call is actively in flight so unrelated
 		// human/bot sessions can never permanently saturate or leak earlyTurnFinished.
 		if m.pendingCreates > 0 && len(m.earlyTurnFinished) < 128 {
 			m.earlyTurnFinished[key] = turnErr
 		}
+		m.mu.Unlock()
+		return
+	}
+	st := m.ensureMemberStateLocked(mk)
+	if st.delivering {
+		st.deferredTurnFinished = true
+		st.deferredTurnErr = turnErr
 		m.mu.Unlock()
 		return
 	}
@@ -1193,6 +1245,7 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 		return
 	}
 	st := m.ensureMemberStateLocked(mk)
+	st.turnFinishedSeq++
 	if st.aborted {
 		st.aborted = false
 		st.inFlight = false
@@ -1715,6 +1768,9 @@ func (m *Manager) buildRuntimePatch(detail protocol.CoworkerDetail, cli string, 
 		patch.PermissionMode = &roPerm
 		patch.AutoApproveTools = false
 		patch.ToolApprovalMode = runtime.ToolApprovalNone
+		if patch.AgentMode != nil && strings.EqualFold(strings.TrimSpace(*patch.AgentMode), "auto") {
+			patch.AgentMode = nil
+		}
 		return patch
 	}
 

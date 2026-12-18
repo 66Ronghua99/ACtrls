@@ -39,10 +39,12 @@ type mockRuntimeBridge struct {
 	autoFinishDraft      bool
 	syncFinishDraft      bool
 	draftOutputText      string
-	turnListeners        []func(key runtime.SessionKey, err error)
-	interactionListeners []func(key runtime.SessionKey, item protocol.PendingInteraction)
-	resolvedListeners    []func(key runtime.SessionKey, interactionID string)
-	callNotify           chan recordedPromptCall
+	turnListeners         []func(key runtime.SessionKey, err error)
+	interactionListeners  []func(key runtime.SessionKey, item protocol.PendingInteraction)
+	resolvedListeners     []func(key runtime.SessionKey, interactionID string)
+	onGetSessionLiveState func(key runtime.SessionKey)
+	onSendPrompt          func(key runtime.SessionKey)
+	callNotify            chan recordedPromptCall
 }
 
 func newMockRuntimeBridge() *mockRuntimeBridge {
@@ -121,7 +123,12 @@ func (m *mockRuntimeBridge) SendPrompt(ctx context.Context, agentType, sessionID
 		Patch:       patch,
 	}
 	m.calls = append(m.calls, call)
+	hook := m.onSendPrompt
 	m.mu.Unlock()
+
+	if hook != nil {
+		hook(runtime.SessionKey{AgentType: agentType, SessionID: sessionID})
+	}
 
 	select {
 	case m.callNotify <- call:
@@ -162,7 +169,11 @@ func (m *mockRuntimeBridge) GetSessionLiveState(ctx context.Context, agentType, 
 	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
 	text := m.assistantText[key]
 	status := m.liveStatus[key]
+	hook := m.onGetSessionLiveState
 	m.mu.Unlock()
+	if hook != nil {
+		hook(key)
+	}
 	var segs []protocol.LiveSegment
 	if text != "" {
 		segs = []protocol.LiveSegment{{SegmentID: "seg-1", Status: "sealed", Markdown: text}}
@@ -1356,5 +1367,328 @@ func TestEdgeCasesRehydrationSessionAgentTypeAndReadOnlyMemory(t *testing.T) {
 	}
 	if _, err := h.mgr.CoworkerMemory(room.ID, "lead", "show", ""); err != nil {
 		t.Fatalf("expected memory show to succeed in readonly mode, got %v", err)
+	}
+}
+
+func TestPausedAndCompletedWorkroomRetainAndHealTokenFileAcrossRestart(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+
+	pausedRoom := h.createRoom(t, "Paused Room", "", []string{"dev"}, 40, 10, nil)
+	completedRoom := h.createRoom(t, "Completed Room", "", []string{"dev"}, 40, 10, nil)
+	archivedRoom := h.createRoom(t, "Archived Room", "", []string{"dev"}, 40, 10, nil)
+
+	bootstrapAndFinish := func(roomID string) runtime.SessionKey {
+		t.Helper()
+		if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+			RoomID:     roomID,
+			SenderType: SenderTypeOwner,
+			SenderID:   "owner",
+			Recipients: []string{"dev"},
+			BodyMD:     "Bootstrap turn",
+		}); err != nil {
+			t.Fatalf("PostMessage(%s): %v", roomID, err)
+		}
+		call := h.rt.WaitForCall(t, 2*time.Second)
+		key := runtime.SessionKey{AgentType: "codex", SessionID: call.SessionID}
+		_ = h.mgr.MarkCoworkerIdle(roomID, "dev")
+		h.rt.EmitTurnFinished(key, nil)
+		waitUntil(t, 2*time.Second, "dev idle "+roomID, func() bool {
+			m, _ := h.store.GetWorkroomMember(roomID, "dev")
+			rtSt, _ := h.store.GetMemberRuntimeState(roomID, "dev")
+			return m.Status == MemberStatusIdle && m.SessionID == call.SessionID && rtSt.BootstrapSent
+		})
+		return key
+	}
+
+	_ = bootstrapAndFinish(pausedRoom.ID)
+	_ = bootstrapAndFinish(completedRoom.ID)
+	_ = bootstrapAndFinish(archivedRoom.ID)
+
+	// Transition rooms to paused, completed, and archived.
+	pausedStatus := WorkroomStatusPaused
+	if _, err := h.store.UpdateWorkroom(pausedRoom.ID, WorkroomPatch{Status: &pausedStatus}); err != nil {
+		t.Fatalf("pause room: %v", err)
+	}
+	completedStatus := WorkroomStatusCompleted
+	if _, err := h.store.UpdateWorkroom(completedRoom.ID, WorkroomPatch{Status: &completedStatus}); err != nil {
+		t.Fatalf("complete room: %v", err)
+	}
+	archivedStatus := WorkroomStatusArchived
+	if _, err := h.store.UpdateWorkroom(archivedRoom.ID, WorkroomPatch{Status: &archivedStatus}); err != nil {
+		t.Fatalf("archive room: %v", err)
+	}
+
+	// Simulate daemon restart via Manager.Start().
+	if err := h.mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	assertTokenFile := func(roomID string) {
+		t.Helper()
+		tokPath := filepath.Join(h.mgr.roomTokenDir(), roomID+".tok")
+		info, err := os.Lstat(tokPath)
+		if err != nil {
+			t.Fatalf("expected token file for room %s at %s: %v", roomID, tokPath, err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 permissions for %s, got %o", tokPath, info.Mode().Perm())
+		}
+		raw, err := os.ReadFile(tokPath)
+		if err != nil {
+			t.Fatalf("read token file %s: %v", tokPath, err)
+		}
+		wantTok, err := h.store.GetWorkroomToken(roomID)
+		if err != nil {
+			t.Fatalf("GetWorkroomToken(%s): %v", roomID, err)
+		}
+		if strings.TrimSpace(string(raw)) != wantTok {
+			t.Fatalf("token file content mismatch for %s", roomID)
+		}
+	}
+
+	// Paused and completed rooms MUST retain their 0600 token files across Start();
+	// archived rooms MUST have their token files cleaned up.
+	assertTokenFile(pausedRoom.ID)
+	assertTokenFile(completedRoom.ID)
+	archivedTokPath := filepath.Join(h.mgr.roomTokenDir(), archivedRoom.ID+".tok")
+	if _, err := os.Lstat(archivedTokPath); !os.IsNotExist(err) {
+		t.Fatalf("expected archived room token file to be removed, got err=%v", err)
+	}
+
+	// Manually delete completedRoom's token file to verify deliverTurn self-heals even when needsBootstrap == false.
+	completedTokPath := filepath.Join(h.mgr.roomTokenDir(), completedRoom.ID+".tok")
+	if err := os.Remove(completedTokPath); err != nil {
+		t.Fatalf("remove completedRoom token file: %v", err)
+	}
+
+	// Resume both paused and completed rooms via Owner messages to already-bootstrapped members.
+	for _, roomID := range []string{pausedRoom.ID, completedRoom.ID} {
+		if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+			RoomID:     roomID,
+			SenderType: SenderTypeOwner,
+			SenderID:   "owner",
+			Recipients: []string{"dev"},
+			BodyMD:     "Resume after restart",
+		}); err != nil {
+			t.Fatalf("resume PostMessage(%s): %v", roomID, err)
+		}
+		call := h.rt.WaitForCall(t, 2*time.Second)
+		if call.Kind != "send" {
+			t.Fatalf("expected resumed room %s to use SendPrompt (needsBootstrap=false), got %s", roomID, call.Kind)
+		}
+		assertTokenFile(roomID)
+	}
+}
+
+func TestStartRehydrationConcurrentTurnFinishedDoesNotWedgeInFlight(t *testing.T) {
+	t.Run("turn finishes while GetSessionLiveState returns running", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+		room := h.createRoom(t, "Race Running Room", "", []string{"dev"}, 40, 10, nil)
+
+		if _, err := h.store.RecordMemberSession(room.ID, "dev", "codex", "live-race-1", ""); err != nil {
+			t.Fatalf("RecordMemberSession: %v", err)
+		}
+		running := MemberStatusRunning
+		if _, err := h.store.UpdateWorkroomMember(room.ID, "dev", MemberPatch{Status: &running}); err != nil {
+			t.Fatalf("set running: %v", err)
+		}
+		bootTrue := true
+		_ = h.store.UpdateMemberRuntimeState(room.ID, "dev", &bootTrue, nil, nil)
+
+		key := runtime.SessionKey{AgentType: "codex", SessionID: "live-race-1"}
+		h.rt.mu.Lock()
+		h.rt.liveSessions[key] = true
+		h.rt.liveStatus[key] = "running"
+		h.rt.onGetSessionLiveState = func(k runtime.SessionKey) {
+			if k == key {
+				// Simulate turn completing concurrently during GetSessionLiveState before Start() resumes.
+				_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+				h.rt.EmitTurnFinished(k, nil)
+			}
+		}
+		h.rt.mu.Unlock()
+
+		if err := h.mgr.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		// dev must be idle in DB and st.inFlight MUST be false (not wedged back to true!).
+		mem, _ := h.store.GetWorkroomMember(room.ID, "dev")
+		if mem.Status != MemberStatusIdle {
+			t.Fatalf("expected dev idle after concurrent TurnFinished, got %s", mem.Status)
+		}
+		h.mgr.mu.Lock()
+		st := h.mgr.members[memberKey{roomID: room.ID, coworkerID: "dev"}]
+		inFlight := st != nil && st.inFlight
+		h.mgr.mu.Unlock()
+		if inFlight {
+			t.Fatal("st.inFlight was wedged to true by Start() after concurrent TurnFinished")
+		}
+
+		// Verify future delivery is NOT blocked.
+		if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+			RoomID:     room.ID,
+			SenderType: SenderTypeOwner,
+			SenderID:   "owner",
+			Recipients: []string{"dev"},
+			BodyMD:     "Are you unwedged?",
+		}); err != nil {
+			t.Fatalf("PostMessage: %v", err)
+		}
+		call := h.rt.WaitForCall(t, 2*time.Second)
+		if call.Kind != "send" || call.SessionID != "live-race-1" {
+			t.Fatalf("expected SendPrompt to live-race-1, got %+v", call)
+		}
+	})
+
+	t.Run("turn finishes while GetSessionLiveState returns idle", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+		room := h.createRoom(t, "Race Idle Room", "", []string{"dev"}, 40, 10, nil)
+
+		if _, err := h.store.RecordMemberSession(room.ID, "dev", "codex", "live-race-2", ""); err != nil {
+			t.Fatalf("RecordMemberSession: %v", err)
+		}
+		running := MemberStatusRunning
+		if _, err := h.store.UpdateWorkroomMember(room.ID, "dev", MemberPatch{Status: &running}); err != nil {
+			t.Fatalf("set running: %v", err)
+		}
+		bootTrue := true
+		_ = h.store.UpdateMemberRuntimeState(room.ID, "dev", &bootTrue, nil, nil)
+
+		// Queue an unread message so handleTurnFinished drains it once.
+		if _, err := h.store.AppendMessage(protocol.WorkroomMessage{
+			RoomID:     room.ID,
+			SenderType: SenderTypeOwner,
+			SenderID:   "owner",
+			Recipients: []string{"dev"},
+			Kind:       MessageKindMessage,
+			BodyMD:     "Queued during restart",
+		}); err != nil {
+			t.Fatalf("AppendMessage: %v", err)
+		}
+
+		key := runtime.SessionKey{AgentType: "codex", SessionID: "live-race-2"}
+		h.rt.mu.Lock()
+		h.rt.liveSessions[key] = true
+		h.rt.liveStatus[key] = "idle"
+		h.rt.onGetSessionLiveState = func(k runtime.SessionKey) {
+			if k == key {
+				_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+				h.rt.EmitTurnFinished(k, nil)
+			}
+		}
+		h.rt.mu.Unlock()
+
+		if err := h.mgr.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		call := h.rt.WaitForCall(t, 2*time.Second)
+		if call.Kind != "send" || call.SessionID != "live-race-2" {
+			t.Fatalf("expected single drained SendPrompt, got %+v", call)
+		}
+		time.Sleep(60 * time.Millisecond)
+		if h.rt.CallCount() != 1 {
+			t.Fatalf("expected exactly 1 drained delivery, got %d", h.rt.CallCount())
+		}
+	})
+}
+
+func TestSendPromptSynchronousTurnFinishedNoDuplicateDelivery(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "Sync SendPrompt Room", "", []string{"dev"}, 40, 10, nil)
+
+	// 1. Initial bootstrap turn so dev has an active persistent session.
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Initial bootstrap",
+	}); err != nil {
+		t.Fatalf("PostMessage 1: %v", err)
+	}
+	call1 := h.rt.WaitForCall(t, 2*time.Second)
+	key := runtime.SessionKey{AgentType: "codex", SessionID: call1.SessionID}
+	_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+	h.rt.EmitTurnFinished(key, nil)
+	waitUntil(t, 2*time.Second, "dev idle after bootstrap", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+		return m.Status == MemberStatusIdle
+	})
+
+	// 2. Configure SendPrompt to fire EmitTurnFinished synchronously BEFORE returning.
+	h.rt.mu.Lock()
+	h.rt.onSendPrompt = func(k runtime.SessionKey) {
+		if k == key {
+			_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+			h.rt.EmitTurnFinished(k, nil)
+		}
+	}
+	h.rt.mu.Unlock()
+
+	msg2, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Fast synchronous completion message",
+	})
+	if err != nil {
+		t.Fatalf("PostMessage 2: %v", err)
+	}
+
+	call2 := h.rt.WaitForCall(t, 2*time.Second)
+	if call2.Kind != "send" || call2.SessionID != call1.SessionID {
+		t.Fatalf("expected SendPrompt on existing session, got %+v", call2)
+	}
+
+	waitUntil(t, 2*time.Second, "dev idle with updated watermark", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+		return m.Status == MemberStatusIdle && m.LastReadMsgID == msg2.ID
+	})
+
+	// Wait briefly to confirm no duplicate delivery was scheduled.
+	time.Sleep(80 * time.Millisecond)
+	if h.rt.CallCount() != 2 {
+		t.Fatalf("expected exactly 2 total runtime calls (1 create + 1 send), got %d (duplicate delivery!)", h.rt.CallCount())
+	}
+}
+
+func TestBuildRuntimePatchReadOnlyStripsAutoAgentMode(t *testing.T) {
+	h := newTestHarness(t)
+
+	autoDetail := protocol.CoworkerDetail{
+		Summary: protocol.CoworkerSummary{
+			ID: "ro-auto",
+			Runtime: protocol.CoworkerRuntimeSpec{
+				CLI:       "agy",
+				AgentMode: "auto",
+			},
+			Permissions: protocol.CoworkerPermissionsSpec{
+				CLIPermission: PermissionFullAccess,
+			},
+		},
+	}
+	patch := h.mgr.buildRuntimePatch(autoDetail, "agy", true, nil)
+	if patch.PermissionMode == nil || *patch.PermissionMode != "read-only" {
+		t.Fatalf("expected PermissionMode=read-only, got %v", patch.PermissionMode)
+	}
+	if patch.AutoApproveTools || patch.ToolApprovalMode != runtime.ToolApprovalNone {
+		t.Fatalf("expected read-only patch to disable auto-approve, got auto=%v mode=%s", patch.AutoApproveTools, patch.ToolApprovalMode)
+	}
+	if patch.AgentMode != nil {
+		t.Fatalf("expected read-only patch to strip AgentMode=auto, got %q", *patch.AgentMode)
+	}
+
+	planDetail := autoDetail
+	planDetail.Summary.Runtime.AgentMode = "plan"
+	planPatch := h.mgr.buildRuntimePatch(planDetail, "agy", true, nil)
+	if planPatch.AgentMode == nil || *planPatch.AgentMode != "plan" {
+		t.Fatalf("expected non-auto AgentMode=plan to be preserved in read-only patch, got %v", planPatch.AgentMode)
 	}
 }

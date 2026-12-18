@@ -1537,6 +1537,8 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		configIDs[k] = v
 	}
 	hasConfigOpts := meta.hasConfigOpts
+	currentPermMode := meta.permissionMode
+	currentAgentMode := meta.config.CurrentAgentMode
 	availableModes := append([]protocol.ModeOption(nil), meta.config.AvailableAgentModes...)
 	d.mu.Unlock()
 	if conn == nil {
@@ -1593,17 +1595,34 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		}
 	}
 
+	effectivePermMode := currentPermMode
+	if patch.PermissionMode != nil {
+		effectivePermMode = normalizePermissionMode(*patch.PermissionMode, policy)
+	}
+
 	desiredAgentMode := ""
 	if patch.AgentMode != nil && strings.TrimSpace(*patch.AgentMode) != "" {
 		desiredAgentMode = strings.TrimSpace(*patch.AgentMode)
-	} else if patch.PermissionMode != nil {
+	}
+	if effectivePermMode == "read-only" {
+		// Never allow CLI-native "auto" mode when permissionMode is read-only.
+		if strings.EqualFold(desiredAgentMode, "auto") {
+			desiredAgentMode = ""
+		}
+		if desiredAgentMode == "" && (patch.PermissionMode != nil || strings.EqualFold(strings.TrimSpace(currentAgentMode), "auto")) {
+			if hasModeID(availableModes, "read-only") {
+				desiredAgentMode = "read-only"
+			} else if hasModeID(availableModes, "default") {
+				desiredAgentMode = "default"
+			}
+		}
+	} else if desiredAgentMode == "" && patch.PermissionMode != nil {
 		// Sync CLI-native mode cleanly when switching default <-> full-access if supported by CLI.
-		pm := normalizePermissionMode(*patch.PermissionMode, policy)
-		if pm == "full-access" {
+		if effectivePermMode == "full-access" {
 			if hasModeID(availableModes, "auto") {
 				desiredAgentMode = "auto"
 			}
-		} else if pm == "default" {
+		} else if effectivePermMode == "default" {
 			if hasModeID(availableModes, "default") {
 				desiredAgentMode = "default"
 			}
