@@ -571,7 +571,7 @@ describe("WorkflowEdgeLayer spotlight & compactFx", () => {
 });
 
 describe("Viewport & MiniMap geometry helpers", () => {
-  it("clamps zoom scale to [0.35, 1.8] and keeps cursor world point anchored", () => {
+  it("clamps zoom scale to [0.01, 1.8] and keeps cursor world point anchored", () => {
     const start = { x: 100, y: 50, scale: 1 };
     const cursorX = 300;
     const cursorY = 200;
@@ -585,7 +585,13 @@ describe("Viewport & MiniMap geometry helpers", () => {
     expect(worldAfterX).toBeCloseTo(worldBeforeX, 2);
     expect(worldAfterY).toBeCloseTo(worldBeforeY, 2);
 
-    expect(zoomViewportAtPoint(start, cursorX, cursorY, 0.1).scale).toBe(0.35);
+    // Deep zoom-out to 10% and 5% works without prematurely clamping at 35%
+    const zoomedOut = zoomViewportAtPoint(start, cursorX, cursorY, 0.08);
+    expect(zoomedOut.scale).toBe(0.08);
+    expect((cursorX - zoomedOut.x) / zoomedOut.scale).toBeCloseTo(worldBeforeX, 1);
+    expect((cursorY - zoomedOut.y) / zoomedOut.scale).toBeCloseTo(worldBeforeY, 1);
+
+    expect(zoomViewportAtPoint(start, cursorX, cursorY, 0.001).scale).toBe(0.01);
     expect(zoomViewportAtPoint(start, cursorX, cursorY, 5.0).scale).toBe(1.8);
   });
 
@@ -618,10 +624,13 @@ describe("Viewport & MiniMap geometry helpers", () => {
     expect((340 - pinchPan.x) / pinchPan.scale).toBeCloseTo(200, 2);
     expect((180 - pinchPan.y) / pinchPan.scale).toBeCloseTo(150, 2);
 
-    // Clamp to [0.35, 1.8]
+    // Deep pinch zoom-out well below 0.35 and clamp to [0.01, 1.8]
     expect(
-      pinchViewportTransform(start, startP1, startP2, { x: 299, y: 200 }, { x: 301, y: 200 }).scale
-    ).toBe(0.35);
+      pinchViewportTransform(start, startP1, startP2, { x: 290, y: 200 }, { x: 310, y: 200 }).scale
+    ).toBe(0.1);
+    expect(
+      pinchViewportTransform(start, startP1, startP2, { x: 299.5, y: 200 }, { x: 300.5, y: 200 }).scale
+    ).toBe(0.01);
     expect(
       pinchViewportTransform(start, startP1, startP2, { x: 0, y: 200 }, { x: 1000, y: 200 }).scale
     ).toBe(1.8);

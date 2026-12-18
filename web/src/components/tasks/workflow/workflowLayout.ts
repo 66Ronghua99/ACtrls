@@ -31,8 +31,15 @@ export const CANVAS_PAD = 40;
 export const STANDALONE_FRAME_ID = "__standalone__";
 export const STANDALONE_FRAME_TITLE = "Standalone Workflows";
 
-const MIN_FIT_SCALE = 0.35;
-const MAX_FIT_SCALE = 1.8;
+export const MIN_WORKFLOW_SCALE = 0.01;
+export const MAX_WORKFLOW_SCALE = 1.8;
+
+const INITIAL_OVERVIEW_MIN_SCALE = 0.5;
+const INITIAL_MOBILE_BREAKPOINT_PX = 640;
+const INITIAL_MOBILE_SCALE = 0.72;
+const INITIAL_DESKTOP_SCALE = 0.85;
+const INITIAL_TOP_HUD_CLEARANCE_PX = 64;
+const INITIAL_LEFT_MARGIN_PX = 20;
 
 function roundCoord(value: number): number {
   return Math.round(value * 100) / 100;
@@ -1122,9 +1129,12 @@ export function computeLineageSet(
 }
 
 /**
- * Computes a centered pan/zoom viewport transform fitting `bounds` inside a
- * container of `containerWidth x containerHeight`, clamping scale to
- * `[0.35, 1.8]`.
+ * Computes a pan/zoom viewport transform fitting `bounds` inside a container of
+ * `containerWidth x containerHeight`, clamping scale to
+ * `[MIN_WORKFLOW_SCALE, MAX_WORKFLOW_SCALE]` (`[0.01, 1.8]`).
+ * Centers the graph when it fits within the available viewport; if even the
+ * minimum scale overflows the container, anchors the top-left start of the
+ * workflow below the top HUD bar instead of landing in empty space.
  */
 export function computeFitViewport(
   bounds: WorkflowGraphBounds,
@@ -1144,14 +1154,71 @@ export function computeFitViewport(
   const availW = Math.max(1, containerWidth - padding * 2);
   const availH = Math.max(1, containerHeight - padding * 2);
   const rawScale = Math.min(availW / bounds.width, availH / bounds.height);
-  const scale = Math.max(MIN_FIT_SCALE, Math.min(MAX_FIT_SCALE, rawScale));
+  const scale = Math.max(MIN_WORKFLOW_SCALE, Math.min(MAX_WORKFLOW_SCALE, rawScale));
+  const roundedScale = Math.round(scale * 10000) / 10000;
+
+  if (rawScale < MIN_WORKFLOW_SCALE) {
+    const leftMargin = Math.min(padding, INITIAL_LEFT_MARGIN_PX);
+    const topMargin = Math.max(padding, INITIAL_TOP_HUD_CLEARANCE_PX);
+    return {
+      x: roundCoord(leftMargin - bounds.minX * roundedScale),
+      y: roundCoord(topMargin - bounds.minY * roundedScale),
+      scale: roundedScale,
+    };
+  }
 
   const centerX = bounds.minX + bounds.width / 2;
   const centerY = bounds.minY + bounds.height / 2;
 
   return {
-    x: roundCoord(containerWidth / 2 - centerX * scale),
-    y: roundCoord(containerHeight / 2 - centerY * scale),
-    scale: Math.round(scale * 10000) / 10000,
+    x: roundCoord(containerWidth / 2 - centerX * roundedScale),
+    y: roundCoord(containerHeight / 2 - centerY * roundedScale),
+    scale: roundedScale,
+  };
+}
+
+/**
+ * Computes the initial viewport when opening the workflow graph.
+ * Fits and centers the entire graph when it remains readable (>= 50% scale);
+ * otherwise anchors the top-left start of the workflow (below the floating top
+ * HUD bar) at a comfortable reading scale so large or long workflows never open
+ * stranded in the middle of an empty canvas.
+ */
+export function computeInitialViewport(
+  bounds: WorkflowGraphBounds,
+  containerWidth: number,
+  containerHeight: number,
+  padding = CANVAS_PAD
+): ViewportTransform {
+  if (
+    containerWidth <= 0 ||
+    containerHeight <= 0 ||
+    bounds.width <= 0 ||
+    bounds.height <= 0
+  ) {
+    return { x: 0, y: 0, scale: 1 };
+  }
+
+  const availW = Math.max(1, containerWidth - padding * 2);
+  const availH = Math.max(1, containerHeight - padding * 2);
+  const rawFitScale = Math.min(availW / bounds.width, availH / bounds.height);
+
+  if (rawFitScale >= INITIAL_OVERVIEW_MIN_SCALE) {
+    return computeFitViewport(bounds, containerWidth, containerHeight, padding);
+  }
+
+  const targetScale =
+    containerWidth < INITIAL_MOBILE_BREAKPOINT_PX
+      ? INITIAL_MOBILE_SCALE
+      : INITIAL_DESKTOP_SCALE;
+  const scale = Math.max(MIN_WORKFLOW_SCALE, Math.min(MAX_WORKFLOW_SCALE, targetScale));
+  const roundedScale = Math.round(scale * 10000) / 10000;
+  const leftMargin = Math.min(padding, INITIAL_LEFT_MARGIN_PX);
+  const topMargin = Math.max(padding, INITIAL_TOP_HUD_CLEARANCE_PX);
+
+  return {
+    x: roundCoord(leftMargin - bounds.minX * roundedScale),
+    y: roundCoord(topMargin - bounds.minY * roundedScale),
+    scale: roundedScale,
   };
 }
