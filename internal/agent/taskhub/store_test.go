@@ -2112,3 +2112,127 @@ func TestStoreAreDependenciesCompletedChainRequiresZeroOpenAsks(t *testing.T) {
 		t.Fatalf("expected chain to return true once grandchild completes, got (%v, %v)", ok, err)
 	}
 }
+
+func TestClaimNextReadyEnforcesBotTrustAndEnabledAtomically(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	const scope = "/repo/trust-atomic"
+	if _, err := st.CreateTask(ctx, Task{
+		Type:        "child.capped",
+		Title:       "Queued task",
+		ProjectRoot: scope,
+		Status:      TaskStatusReady,
+	}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	bot := BotSpec{
+		ID:         "capped-bot",
+		ScopeRoot:  scope,
+		Accepts:    []string{"child.capped"},
+		ConfigHash: "hash-v1",
+		Budget:     BotBudgetSpec{MaxConcurrency: 1},
+	}
+
+	// 1. Untrusted (no bot_trust row) must not claim.
+	if claimed, _, err := st.ClaimNextReady(ctx, scope, false, bot, "grp", bot.Accepts); err != nil || claimed != nil {
+		t.Fatalf("expected untrusted bot to not claim, got task=%+v err=%v", claimed, err)
+	}
+
+	// 2. Trusted with mismatched hash must not claim.
+	if err := st.UpsertBotTrust(ctx, BotTrustRecord{
+		ScopeRoot:   scope,
+		BotID:       bot.ID,
+		TrustedHash: "hash-old",
+		Enabled:     true,
+	}); err != nil {
+		t.Fatalf("UpsertBotTrust(old): %v", err)
+	}
+	if claimed, _, err := st.ClaimNextReady(ctx, scope, false, bot, "grp", bot.Accepts); err != nil || claimed != nil {
+		t.Fatalf("expected modified bot (hash mismatch) to not claim, got task=%+v err=%v", claimed, err)
+	}
+
+	// 3. Trusted with matching hash, then disabled via SetBotEnabled(false) must not claim.
+	if err := st.UpsertBotTrust(ctx, BotTrustRecord{
+		ScopeRoot:   scope,
+		BotID:       bot.ID,
+		TrustedHash: bot.ConfigHash,
+		Enabled:     true,
+	}); err != nil {
+		t.Fatalf("UpsertBotTrust(v1): %v", err)
+	}
+	if err := st.SetBotEnabled(ctx, scope, bot.ID, false); err != nil {
+		t.Fatalf("SetBotEnabled(false): %v", err)
+	}
+	if claimed, _, err := st.ClaimNextReady(ctx, scope, false, bot, "grp", bot.Accepts); err != nil || claimed != nil {
+		t.Fatalf("expected disabled bot to not claim, got task=%+v err=%v", claimed, err)
+	}
+
+	// 4. Bot spec with enabled: false in YAML must not claim even if DB enabled=1.
+	if err := st.SetBotEnabled(ctx, scope, bot.ID, true); err != nil {
+		t.Fatalf("SetBotEnabled(true): %v", err)
+	}
+	yamlDisabled := false
+	disabledSpec := bot
+	disabledSpec.Enabled = &yamlDisabled
+	if claimed, _, err := st.ClaimNextReady(ctx, scope, false, disabledSpec, "grp", disabledSpec.Accepts); err != nil || claimed != nil {
+		t.Fatalf("expected YAML-disabled bot to not claim, got task=%+v err=%v", claimed, err)
+	}
+
+	// 5. Global bot claiming a project fallback task checks trust under bot.ScopeRoot == "",
+	// and a project-scoped trust row for the same bot_id must not authorize it.
+	globalBot := BotSpec{
+		ID:         "global-helper",
+		ScopeRoot:  "",
+		Accepts:    []string{"child.capped"},
+		ConfigHash: "global-hash-v1",
+		Budget:     BotBudgetSpec{MaxConcurrency: 1},
+	}
+	if err := st.UpsertBotTrust(ctx, BotTrustRecord{
+		ScopeRoot:   scope,
+		BotID:       globalBot.ID,
+		TrustedHash: globalBot.ConfigHash,
+		Enabled:     true,
+	}); err != nil {
+		t.Fatalf("UpsertBotTrust(project row for global id): %v", err)
+	}
+	if err := st.UpsertBotTrust(ctx, BotTrustRecord{
+		ScopeRoot:   "",
+		BotID:       globalBot.ID,
+		TrustedHash: globalBot.ConfigHash,
+		Enabled:     false,
+	}); err != nil {
+		t.Fatalf("UpsertBotTrust(global disabled): %v", err)
+	}
+	if claimed, _, err := st.ClaimNextReady(ctx, scope, true, globalBot, "grp", globalBot.Accepts); err != nil || claimed != nil {
+		t.Fatalf("expected disabled global bot to not claim project task, got task=%+v err=%v", claimed, err)
+	}
+
+	// 6. Trusted + enabled project bot claims cleanly.
+	claimed, run, err := st.ClaimNextReady(ctx, scope, false, bot, "grp", bot.Accepts)
+	if err != nil || claimed == nil || run == nil {
+		t.Fatalf("expected trusted+enabled bot to claim task, got task=%+v run=%+v err=%v", claimed, run, err)
+	}
+
+	// 7. Trusted + enabled global bot claims a project fallback task under bot.ScopeRoot == "".
+	if _, err := st.CreateTask(ctx, Task{
+		Type:        "child.capped",
+		Title:       "Fallback task",
+		ProjectRoot: scope,
+		Status:      TaskStatusReady,
+	}); err != nil {
+		t.Fatalf("CreateTask(fallback): %v", err)
+	}
+	if err := st.SetBotEnabled(ctx, "", globalBot.ID, true); err != nil {
+		t.Fatalf("SetBotEnabled(global true): %v", err)
+	}
+	globalClaimed, globalRun, err := st.ClaimNextReady(ctx, scope, true, globalBot, "grp", globalBot.Accepts)
+	if err != nil || globalClaimed == nil || globalRun == nil {
+		t.Fatalf("expected trusted+enabled global bot to claim project fallback task, got task=%+v run=%+v err=%v", globalClaimed, globalRun, err)
+	}
+}

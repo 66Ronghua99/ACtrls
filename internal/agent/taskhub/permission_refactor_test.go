@@ -632,6 +632,9 @@ permissions:
 	if !ok {
 		t.Fatalf("missing parent run token")
 	}
+	if rc.BotID != "parent-bot" {
+		t.Fatalf("expected parent-bot run token, got bot %q", rc.BotID)
+	}
 
 	// 1. max_queued=2 counts both queued (1) + staged (1) = 2, so 2nd StageEmit for child.capped must fail!
 	if _, err := mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{

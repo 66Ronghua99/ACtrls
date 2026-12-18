@@ -57,6 +57,9 @@ func (m *Manager) loadRegistryForScope(scopeRoot string) (*ScopeRegistry, error)
 }
 
 func (m *Manager) trustStateForBot(ctx context.Context, bot BotSpec) (status string, enabled bool) {
+	if bot.ConfigHash == "" {
+		return TrustStatusUntrusted, false
+	}
 	rec, err := m.store.GetBotTrust(ctx, bot.ScopeRoot, bot.ID)
 	if err != nil {
 		return TrustStatusUntrusted, false
