@@ -36,6 +36,7 @@ const (
 	handshakeTimeout     = 10 * time.Second
 	writeTimeout         = 20 * time.Second
 	rpcTimeout           = 25 * time.Second
+	refreshAccountTimeout = 60 * time.Second
 	selfUpdateRPCTimeout = 6 * time.Minute
 	pingInterval         = 25 * time.Second
 	pingTimeout          = 20 * time.Second
@@ -154,6 +155,7 @@ type TunnelClient struct {
 	sessions SessionProvider
 	tasks    *taskhub.Manager
 	skills   *skillsmgr.Manager
+	accounts AccountsService
 	updater  SelfUpdater
 	netGet   NetworkConfigGetter
 	netSet   NetworkConfigSetter
@@ -279,6 +281,20 @@ func (tc *TunnelClient) skillsManager() *skillsmgr.Manager {
 	sm := tc.skills
 	tc.spMu.RUnlock()
 	return sm
+}
+
+// SetAccountsManager binds or replaces the local CLI account manager safely at runtime.
+func (tc *TunnelClient) SetAccountsManager(am AccountsService) {
+	tc.spMu.Lock()
+	tc.accounts = am
+	tc.spMu.Unlock()
+}
+
+func (tc *TunnelClient) accountsManager() AccountsService {
+	tc.spMu.RLock()
+	am := tc.accounts
+	tc.spMu.RUnlock()
+	return am
 }
 
 // SetUpdater binds or replaces the local self-updater safely at runtime.
@@ -619,6 +635,8 @@ func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req p
 	timeout := tc.effectiveRPCTimeout()
 	if req.Action == protocol.ActionSelfUpdate {
 		timeout = selfUpdateRPCTimeout
+	} else if req.Action == protocol.ActionRefreshCLIAccount && tc.rpcTimeoutOverride <= 0 {
+		timeout = refreshAccountTimeout
 	}
 	rpcCtx, rpcCancel := context.WithTimeout(connCtx, timeout)
 	defer rpcCancel()
@@ -681,6 +699,9 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 	if res, rpcErr, handled := tc.dispatchMachineRead(action); handled {
 		return res, rpcErr
 	}
+	if res, rpcErr, handled := tc.dispatchAccountsRead(ctx, action, rawPayload); handled {
+		return res, rpcErr
+	}
 	return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "unknown action: " + action}
 }
 
@@ -692,6 +713,9 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		return res, rpcErr
 	}
 	if res, rpcErr, handled := tc.dispatchMachineWrite(ctx, env); handled {
+		return res, rpcErr
+	}
+	if res, rpcErr, handled := tc.dispatchAccountsWrite(ctx, env); handled {
 		return res, rpcErr
 	}
 	return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "unsupported write action"}

@@ -3361,6 +3361,31 @@ type catalogInvalidatorDriver interface {
 	invalidateCatalogCache()
 }
 
+// HasActiveTurns reports whether agentType currently has any running/waiting
+// managed sessions or in-flight session open handoffs.
+func (m *Manager) HasActiveTurns(agentType string) bool {
+	agentType = strings.TrimSpace(agentType)
+	if agentType == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, ms := range m.sessions {
+		if key.AgentType != agentType || ms == nil {
+			continue
+		}
+		if ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0 {
+			return true
+		}
+	}
+	for key := range m.opening {
+		if key.AgentType == agentType {
+			return true
+		}
+	}
+	return false
+}
+
 // RecycleIdleDriver invalidates cached catalog entries for agentType and, if the
 // registered driver implements IdleRecyclableDriver and has no active turns,
 // gracefully recycles its idle CLI processes and clears idle managed session state.

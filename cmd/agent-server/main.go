@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"syscall"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/accounts"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters/agy"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters/codex"
@@ -340,9 +342,13 @@ func runServe(args []string) {
 	sockPath := filepath.Join(*dir, "run", "control.sock")
 	runSockPath := filepath.Join(*dir, "run", "run.sock")
 	driverExtraEnv := []string{"HYDRA_SOCK=" + sockPath, "ACTRL_SOCK=" + sockPath}
+	agyExtraEnv := append([]string(nil), driverExtraEnv...)
+	if goruntime.GOOS == "linux" {
+		agyExtraEnv = append(agyExtraEnv, accounts.AgyLinuxSSHConnectionEnv)
+	}
 	rtDrivers := []runtime.Driver{
 		runtime.NewCodexDriver(runtime.CodexDriverOptions{DefaultBinary: "codex", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
-		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy", ExtraEnv: agyExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
 	}
@@ -413,6 +419,23 @@ func runServe(args []string) {
 	}))
 	tc.SetUpdater(upd)
 	tc.SetNetworkConfigHandlers(netMgr.View, netMgr.Update)
+	accMgr := accounts.NewManager(accounts.ManagerOptions{
+		MachineID:        cfg.MachineID,
+		VaultDir:         filepath.Join(*dir, "accounts"),
+		Config:           cfg.EffectiveAccounts(),
+		CLIPolicies:      cfg.CLIPolicies,
+		ProxyEnvProvider: netMgr.RuntimeProxyEnv,
+		RecycleIdle:      rtMgr.RecycleIdleDriver,
+		HasActiveTurns:   rtMgr.HasActiveTurns,
+		IsCLIAllowed: func(cli string) bool {
+			return g.ValidateCLIAndPath(cli, "") == nil
+		},
+		IsReadOnly: func() bool {
+			return g.Mode() == config.ModeReadOnly
+		},
+		EmitEvent: tc.EmitEvent,
+	})
+	tc.SetAccountsManager(accMgr)
 	udsSrv := taskhub.NewUDSServer(sockPath, thMgr)
 	runUdsSrv := taskhub.NewRunUDSServer(runSockPath, thMgr)
 
@@ -446,8 +469,9 @@ func runServe(args []string) {
 	if err := rtMgr.AttachExisting(ctx); err != nil {
 		log.Printf("warning: runtime broker attach: %v", err)
 	}
-	// 3. Start runtime background idle-eviction loop.
+	// 3. Start runtime background idle-eviction loop and CLI account keep-alive loop.
 	rtMgr.Start(ctx)
+	accMgr.Start(ctx)
 	// 4. Start TaskHub: rehydrates surviving Bot runs, tokens, active worktrees,
 	//    and resource locks (or aborts live Bot runs if ModeReadOnly).
 	thMgr.Start(ctx)
@@ -479,6 +503,7 @@ func runServe(args []string) {
 	log.Printf("agent-server %s (%s) connecting to %s", cfg.MachineID, cfg.MachineName, cfg.HubURL)
 	runErr := tc.Run(ctx)
 	cancel()
+	accMgr.Stop()
 	_ = runUdsSrv.Close()
 	_ = udsSrv.Close()
 	if g.Mode() == config.ModeReadOnly {
