@@ -1413,7 +1413,10 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
       onOpenMemory: () => {},
       onSignedAction: () => {},
     });
-    const headerBtn = (tree.props as { children: React.ReactElement[] }).children[0] as React.ReactElement<{
+    const headerBar = (tree.props as { children: React.ReactElement[] }).children[0] as React.ReactElement<{
+      children: React.ReactElement[];
+    }>;
+    const headerBtn = headerBar.props.children[0] as React.ReactElement<{
       onClick?: () => void;
     }>;
     headerBtn.props.onClick?.();

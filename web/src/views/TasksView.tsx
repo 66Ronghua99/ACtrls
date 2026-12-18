@@ -36,6 +36,7 @@ import {
   BotGroupCard,
   ColdStartCard,
   GlobalBotsSection,
+  type SignedActionItem,
 } from "../components/tasks/BotRegistryPanels.js";
 import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
 import { TaskGroupsAndStandaloneSection } from "../components/tasks/TaskGroupSection.js";
@@ -212,6 +213,7 @@ export function TasksView({
   const [busyAction, setBusyAction] = useState(false);
   const [err, setErr] = useState("");
   const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [bulkTrustTarget, setBulkTrustTarget] = useState<string | null>(null);
 
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
   const [newTaskDefaults, setNewTaskDefaults] = useState<{
@@ -353,6 +355,48 @@ export function TasksView({
         return;
       }
       await refreshAll();
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const sendSignedBatch = async (actions: SignedActionItem[]) => {
+    if (!machineId || actions.length === 0) return;
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+    setBusyAction(true);
+    setErr("");
+    const failures: string[] = [];
+    let succeeded = 0;
+    try {
+      for (const item of actions) {
+        const res = await dispatchSignedTaskAction({
+          client,
+          vault,
+          machineId,
+          action: item.action,
+          payload: item.payload,
+          onRequestUnlock,
+        });
+        if (res.ok) {
+          succeeded++;
+        } else {
+          if (!vault.isUnlocked()) break;
+          if (res.error) failures.push(res.error);
+        }
+      }
+      if (failures.length > 0) {
+        setErr(
+          failures.length === 1
+            ? failures[0]
+            : `${failures.length} of ${actions.length} actions failed: ${failures[0]}`
+        );
+      }
+      if (succeeded > 0 || failures.length === 0) {
+        await refreshAll();
+      }
     } finally {
       setBusyAction(false);
     }
@@ -888,6 +932,11 @@ export function TasksView({
                     onCopyInitPrompt={copyInitPrompt}
                     onOpenMemory={setMemoryTarget}
                     onSignedAction={sendSigned}
+                    onSignedBatchAction={sendSignedBatch}
+                    bulkTrustOpen={bulkTrustTarget === "__global"}
+                    onBulkTrustOpenChange={(open) =>
+                      setBulkTrustTarget(open ? "__global" : null)
+                    }
                   />
                 </>
               )}
@@ -1028,6 +1077,11 @@ export function TasksView({
                         onDispatchEntry={setNewTaskDefaults}
                         onOpenMemory={setMemoryTarget}
                         onSignedAction={sendSigned}
+                        onSignedBatchAction={sendSignedBatch}
+                        bulkTrustOpen={bulkTrustTarget === `${g.scope_root}|${g.id}`}
+                        onBulkTrustOpenChange={(open) =>
+                          setBulkTrustTarget(open ? `${g.scope_root}|${g.id}` : null)
+                        }
                       />
                     ))}
                   </div>

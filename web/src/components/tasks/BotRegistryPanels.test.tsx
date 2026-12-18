@@ -4,8 +4,14 @@ import { describe, expect, it, vi } from "vitest";
 import type { BotSummary } from "@hydra/protocol";
 import {
   BotCardView,
+  BotGroupCard,
+  BulkTrustConfirmPanel,
+  GlobalBotsSection,
   SOUL_PREVIEW_TRUNCATION_RUNES,
+  buildTrustAllActions,
+  getTrustableBots,
   isSoulPreviewTruncated,
+  trustAllActionLabel,
 } from "./BotRegistryPanels.js";
 
 function extractText(node: React.ReactNode): string {
@@ -188,5 +194,150 @@ describe("BotRegistryPanels Trust/Re-Trust preview panel", () => {
     );
     expect(html).toContain('data-testid="bot-soul-truncated-dev-bot"');
     expect(html).toContain("Truncated at 1,500 chars");
+  });
+});
+
+describe("BotRegistryPanels Trust All / Re-Trust All", () => {
+  it("filters only untrusted/modified bots without validation errors and builds trust_bot actions", () => {
+    const bots = [
+      makeUntrustedBot({ id: "dev-bot", trust_status: "modified", config_hash: "h1" }),
+      makeUntrustedBot({ id: "review-bot", trust_status: "untrusted", config_hash: "h2" }),
+      makeUntrustedBot({ id: "merge-bot", trust_status: "trusted", enabled: true, config_hash: "h3" }),
+      makeUntrustedBot({
+        id: "broken-bot",
+        trust_status: "untrusted",
+        validation_error: "invalid yaml",
+        config_hash: "h4",
+      }),
+    ];
+
+    const trustable = getTrustableBots(bots);
+    expect(trustable.map((b) => b.id)).toEqual(["dev-bot", "review-bot"]);
+
+    expect(buildTrustAllActions(bots)).toEqual([
+      {
+        action: "trust_bot",
+        payload: {
+          scope_root: "/repo/hydra",
+          bot_id: "dev-bot",
+          config_hash: "h1",
+          enabled: true,
+        },
+      },
+      {
+        action: "trust_bot",
+        payload: {
+          scope_root: "/repo/hydra",
+          bot_id: "review-bot",
+          config_hash: "h2",
+          enabled: true,
+        },
+      },
+    ]);
+  });
+
+  it("uses Re-Trust All labels when all trustable bots are modified and Trust All otherwise", () => {
+    const modifiedOnly = [
+      makeUntrustedBot({ id: "a", trust_status: "modified" }),
+      makeUntrustedBot({ id: "b", trust_status: "modified" }),
+    ];
+    expect(trustAllActionLabel(modifiedOnly)).toEqual({
+      buttonLabel: "Re-Trust All (2)",
+      confirmLabel: "Confirm Re-Trust All (2)",
+      verbGerund: "Re-Trusting",
+    });
+
+    const mixed = [
+      makeUntrustedBot({ id: "a", trust_status: "modified" }),
+      makeUntrustedBot({ id: "b", trust_status: "untrusted" }),
+    ];
+    expect(trustAllActionLabel(mixed)).toEqual({
+      buttonLabel: "Trust All (2)",
+      confirmLabel: "Confirm Trust All (2)",
+      verbGerund: "Trusting",
+    });
+  });
+
+  it("renders BulkTrustConfirmPanel with bot summaries and invokes confirm/cancel handlers", () => {
+    const onCancel = vi.fn();
+    const onConfirm = vi.fn();
+    const bots = [
+      makeUntrustedBot({ id: "dev-bot", name: "Dev Bot", trust_status: "modified" }),
+      makeUntrustedBot({
+        id: "review-bot",
+        name: "Review Bot",
+        trust_status: "modified",
+        workspace: { mode: "inherit_worktree" },
+      }),
+    ];
+
+    const html = renderToStaticMarkup(
+      <BulkTrustConfirmPanel
+        bots={bots}
+        busyAction={false}
+        onCancel={onCancel}
+        onConfirm={onConfirm}
+      />
+    );
+    expect(html).toContain('data-testid="bulk-trust-preview"');
+    expect(html).toContain("Dev Bot");
+    expect(html).toContain("Review Bot");
+    expect(html).toContain("inherit_worktree");
+    expect(html).toContain("Confirm Re-Trust All (2)");
+
+    const tree = BulkTrustConfirmPanel({
+      bots,
+      busyAction: false,
+      onCancel,
+      onConfirm,
+    });
+    findButton(tree, "Cancel").props.onClick?.();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onConfirm).not.toHaveBeenCalled();
+
+    findButton(tree, "Confirm Re-Trust All (2)").props.onClick?.();
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows Trust All button in GlobalBotsSection and BotGroupCard when trustable bots exist", () => {
+    const bots = [
+      makeUntrustedBot({ id: "dev-bot", trust_status: "modified" }),
+      makeUntrustedBot({ id: "review-bot", trust_status: "modified" }),
+    ];
+    const globalHtml = renderToStaticMarkup(
+      <GlobalBotsSection
+        bots={bots}
+        hasAnyTasksOrGroups={true}
+        expandedOverride={true}
+        onToggleExpanded={vi.fn()}
+        copiedPrompt={false}
+        busyAction={false}
+        onCopyInitPrompt={vi.fn()}
+        onOpenMemory={vi.fn()}
+        onSignedAction={vi.fn()}
+      />
+    );
+    expect(globalHtml).toContain("Re-Trust All (2)");
+
+    const botById = new Map(bots.map((b) => [`${b.scope_root}|${b.id}`, b]));
+    const groupHtml = renderToStaticMarkup(
+      <BotGroupCard
+        group={{
+          id: "grp-1",
+          name: "Dev Pipeline",
+          scope_root: "/repo/hydra",
+          bot_ids: ["dev-bot", "review-bot"],
+          entry_types: ["dev.code"],
+          has_cycle: true,
+          edges: [],
+        }}
+        botById={botById}
+        busyAction={false}
+        onDispatchEntry={vi.fn()}
+        onOpenMemory={vi.fn()}
+        onSignedAction={vi.fn()}
+      />
+    );
+    expect(groupHtml).toContain("Re-Trust All (2)");
   });
 });
