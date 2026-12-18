@@ -163,10 +163,11 @@ const (
 	ActionAbortWorkroomMember   = "abort_workroom_member"
 
 	// Coworkers & Workrooms ephemeral live events
-	EventCoworkerRosterUpdated = "coworker.roster_updated"
-	EventWorkroomUpdated       = "workroom.updated"
-	EventWorkroomMessage       = "workroom.message"
-	EventWorkroomMemberStatus  = "workroom.member_status"
+	EventCoworkerRosterUpdated  = "coworker.roster_updated"
+	EventWorkroomUpdated        = "workroom.updated"
+	EventWorkroomMessage        = "workroom.message"
+	EventWorkroomMemberStatus   = "workroom.member_status"
+	EventWorkroomNeedsAttention = "workroom.needs_attention"
 )
 
 type RPCError struct {

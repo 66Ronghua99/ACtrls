@@ -1097,6 +1097,33 @@ func (rt *Router) handleAgentEvent(frame protocol.WireFrame) {
 				rt.notifier.Send(ctx, title, body, clickURL)
 			}()
 		}
+	case protocol.EventWorkroomNeedsAttention:
+		var ev protocol.WorkroomNeedsAttentionEvent
+		if json.Unmarshal(frame.Payload, &ev) == nil && ev.Notify {
+			machineLabel := strings.TrimSpace(ev.MachineName)
+			if machineLabel == "" {
+				machineLabel = frame.MachineID
+			}
+			title := strings.TrimSpace(ev.Title)
+			if title == "" {
+				title = fmt.Sprintf("[%s · Coworkers] Needs Attention", machineLabel)
+			} else if machineLabel != "" && !strings.Contains(title, machineLabel) {
+				title = fmt.Sprintf("[%s] %s", machineLabel, title)
+			}
+			body := strings.TrimSpace(ev.Body)
+			if body == "" {
+				body = "Workroom requires your attention"
+			}
+			if runes := []rune(body); len(runes) > 180 {
+				body = string(runes[:180]) + "..."
+			}
+			clickURL := fmt.Sprintf("%s/#coworkers", rt.publicBaseURL)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
+				defer cancel()
+				rt.notifier.Send(ctx, title, body, clickURL)
+			}()
+		}
 	}
 }
 
@@ -1228,7 +1255,27 @@ func isKnownAction(action string) bool {
 		protocol.ActionSwitchCLIAccount,
 		protocol.ActionRefreshCLIAccount,
 		protocol.ActionUpdateCLIAccount,
-		protocol.ActionDeleteCLIAccount:
+		protocol.ActionDeleteCLIAccount,
+		protocol.ActionListCoworkers,
+		protocol.ActionGetCoworker,
+		protocol.ActionListWorkrooms,
+		protocol.ActionGetWorkroom,
+		protocol.ActionCreateCoworker,
+		protocol.ActionUpdateCoworker,
+		protocol.ActionDeleteCoworker,
+		protocol.ActionTrustCoworker,
+		protocol.ActionAIDraftCoworker,
+		protocol.ActionCreateWorkroom,
+		protocol.ActionUpdateWorkroom,
+		protocol.ActionPostWorkroomMessage,
+		protocol.ActionPauseWorkroom,
+		protocol.ActionResumeWorkroom,
+		protocol.ActionArchiveWorkroom,
+		protocol.ActionInviteWorkroomMember,
+		protocol.ActionRemoveWorkroomMember,
+		protocol.ActionSetWorkroomLead,
+		protocol.ActionRefreshWorkroomMember,
+		protocol.ActionAbortWorkroomMember:
 		return true
 	default:
 		return false

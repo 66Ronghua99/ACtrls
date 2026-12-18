@@ -24,18 +24,20 @@ const (
 )
 
 type Guard struct {
-	mu           sync.Mutex
-	auditMu      sync.Mutex
-	machineID    string
-	ownerPub     ed25519.PublicKey
-	mode         string
-	onModeChange func(mode string) error
-	enabledCLIs  map[string]bool
-	cliPolicies  map[string]config.CLIPolicy
-	fsPolicy     *fspolicy.Policy
-	nonces       map[string]int64
-	maxNonces    int
-	auditPath    string
+	mu              sync.Mutex
+	modeOpMu        sync.Mutex
+	auditMu         sync.Mutex
+	machineID       string
+	ownerPub        ed25519.PublicKey
+	mode            string
+	onModeChange    func(mode string) error
+	afterModeChange func(mode string)
+	enabledCLIs     map[string]bool
+	cliPolicies     map[string]config.CLIPolicy
+	fsPolicy        *fspolicy.Policy
+	nonces          map[string]int64
+	maxNonces       int
+	auditPath       string
 }
 
 func New(cfg *config.Config, auditPath string) (*Guard, error) {
@@ -114,10 +116,23 @@ func (g *Guard) SetOnModeChange(fn func(mode string) error) {
 	g.mu.Unlock()
 }
 
+// SetAfterModeChange registers an optional post-commit callback invoked
+// synchronously by SetMode AFTER g.mode is updated and g.mu is released.
+// Concurrent SetMode calls are serialized so post-commit notifications always
+// execute in the exact order mode transitions were committed.
+func (g *Guard) SetAfterModeChange(fn func(mode string)) {
+	g.mu.Lock()
+	g.afterModeChange = fn
+	g.mu.Unlock()
+}
+
 func (g *Guard) SetMode(mode string) error {
 	if mode != config.ModeControl && mode != config.ModeReadOnly {
 		return fmt.Errorf("invalid mode %q", mode)
 	}
+	g.modeOpMu.Lock()
+	defer g.modeOpMu.Unlock()
+
 	g.mu.Lock()
 	if g.onModeChange != nil {
 		if err := g.onModeChange(mode); err != nil {
@@ -127,8 +142,12 @@ func (g *Guard) SetMode(mode string) error {
 		}
 	}
 	g.mode = mode
+	afterFn := g.afterModeChange
 	g.mu.Unlock()
 	g.RecordAudit("set_machine_mode", "ok", "mode="+mode)
+	if afterFn != nil {
+		afterFn(mode)
+	}
 	return nil
 }
 

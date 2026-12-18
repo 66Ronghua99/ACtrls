@@ -363,6 +363,22 @@ func (p *Policy) SafeGitCommand(ctx context.Context, repoRoot string, extraEnv [
 	return safeGitCommand(ctx, repoRoot, p.WorktreeDir(), p, extraEnv, args...)
 }
 
+// SafeGitCommandWithinManagedRoot validates <repoRoot>/.git against p while
+// allowing repoRoot to reside inside a verified managed root (such as a Workroom
+// worktree under $HOME/.hydra/workroom-worktrees/<roomID>/<mountID>) when
+// managedRoot is non-empty. Linked-worktree back-link checks, p.IsPathAllowed
+// on mainRepo/.git, commondir validation, and host hard-deny guards remain enforced.
+func (p *Policy) SafeGitCommandWithinManagedRoot(ctx context.Context, repoRoot string, managedRoot string, extraEnv []string, args ...string) (*exec.Cmd, error) {
+	if p == nil {
+		return nil, fmt.Errorf("fspolicy is required")
+	}
+	allowedRoot := strings.TrimSpace(managedRoot)
+	if allowedRoot == "" {
+		allowedRoot = p.WorktreeDir()
+	}
+	return safeGitCommand(ctx, repoRoot, allowedRoot, p, extraEnv, args...)
+}
+
 func safeGitCommand(ctx context.Context, repoRoot string, allowedWorktreeRoot string, p *Policy, extraEnv []string, args ...string) (*exec.Cmd, error) {
 	realRepo, err := validateGitDir(repoRoot, allowedWorktreeRoot, p)
 	if err != nil {

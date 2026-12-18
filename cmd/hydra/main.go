@@ -238,6 +238,15 @@ Commands:
   task complete --summary <text> [--deliverable k=v]...
 
   worktree list [--project <path>]
+
+  Coworker Workroom commands (uses $HYDRA_COWORKER_SOCK, $HYDRA_WORKROOM_ID, $HYDRA_COWORKER_ID, $HYDRA_ROOM_TOKEN):
+  coworker send --to <@id[,@id|@all|@lead|@owner]> [--ref <msg-id>] [--kind <message|handoff|escalation>] [--body <md> | --body-file <path> | <message>]
+  coworker inbox [--peek] [--limit <n>]
+  coworker refresh --summary <md> [--continue <prompt>]
+  coworker memory [--show | --append <note> | show | append <note>]
+  coworker idle [--note <reason>]
+  coworker complete --summary <md>
+
   version
 
 Note: Privileged admin operations (trusting bots, cancelling/retrying/purging tasks,
@@ -331,6 +340,27 @@ func main() {
 	if len(args) < 2 {
 		usage()
 		os.Exit(2)
+	}
+
+	explicitFlags := make(map[string]bool)
+	globalFS.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+
+	if args[0] == "coworker" {
+		if err := runCoworkerCmd(args[1:], coworkerGlobalOverrides{
+			sockSet:      explicitFlags["sock"],
+			sock:         *sock,
+			tokenFileSet: explicitFlags["token-file"],
+			tokenFile:    *tokenFile,
+			tokenSet:     explicitFlags["token"],
+			token:        *token,
+			asJSON:       *asJSON,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	resolvedToken := *token
