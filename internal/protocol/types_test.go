@@ -1439,3 +1439,159 @@ func TestCLIAccountActionsAndCanonicalization(t *testing.T) {
 		t.Fatalf("CLILoginUpdatedEvent mismatch: %+v", decodedLoginEv)
 	}
 }
+
+func TestCoworkerProtocolActionsAndSerialization(t *testing.T) {
+	writeActions := []string{
+		ActionCreateCoworker,
+		ActionUpdateCoworker,
+		ActionDeleteCoworker,
+		ActionTrustCoworker,
+		ActionAIDraftCoworker,
+		ActionCreateWorkroom,
+		ActionUpdateWorkroom,
+		ActionPostWorkroomMessage,
+		ActionPauseWorkroom,
+		ActionResumeWorkroom,
+		ActionArchiveWorkroom,
+		ActionInviteWorkroomMember,
+		ActionRemoveWorkroomMember,
+		ActionSetWorkroomLead,
+		ActionRefreshWorkroomMember,
+		ActionAbortWorkroomMember,
+	}
+	if len(writeActions) != 16 {
+		t.Fatalf("expected 16 coworker write actions, got %d", len(writeActions))
+	}
+	for _, a := range writeActions {
+		if !IsControlWriteAction(a) {
+			t.Fatalf("expected coworker write action %q to require signed write", a)
+		}
+	}
+
+	readActions := []string{
+		ActionListCoworkers,
+		ActionGetCoworker,
+		ActionListWorkrooms,
+		ActionGetWorkroom,
+	}
+	if len(readActions) != 4 {
+		t.Fatalf("expected 4 coworker read actions, got %d", len(readActions))
+	}
+	for _, a := range readActions {
+		if IsControlWriteAction(a) {
+			t.Fatalf("expected coworker read action %q to be read-only", a)
+		}
+	}
+
+	events := []string{
+		EventCoworkerRosterUpdated,
+		EventWorkroomUpdated,
+		EventWorkroomMessage,
+		EventWorkroomMemberStatus,
+	}
+	for _, ev := range events {
+		if ev == "" {
+			t.Fatalf("event constant must not be empty")
+		}
+	}
+
+	// Verify WorkroomSummary JSON round-trip and absence of room_token.
+	summary := WorkroomSummary{
+		ID:                        "rm-001",
+		Title:                     "API Redesign",
+		Goal:                      "Ship v2 endpoints",
+		Status:                    "active",
+		PauseReason:               "",
+		LeadCoworkerID:            "tech-lead",
+		MaxAutonomousTurns:        12,
+		SoftEscalateTurns:         6,
+		AutonomousTurnsSinceOwner: 2,
+		NeedsOwnerAttention:       false,
+		Workspaces: []WorkroomWorkspaceMount{
+			{
+				ID:        "ws-1",
+				Path:      "/repo/api",
+				Label:     "API",
+				Access:    "rw",
+				IsPrimary: true,
+				GitWorktree: &WorkroomGitWorktree{
+					Enabled:      true,
+					Branch:       "coworker/rm-001/ws-1",
+					BaseRef:      "HEAD",
+					WorktreePath: "/tmp/wt/rm-001/ws-1",
+				},
+			},
+		},
+		Members: []WorkroomMember{
+			{
+				RoomID:           "rm-001",
+				CoworkerID:       "tech-lead",
+				ScopeRoot:        "",
+				DisplayName:      "Tech Lead",
+				Title:            "Principal Engineer",
+				Avatar:           "TL",
+				Color:            "#6366f1",
+				WorkspaceAccess:  map[string]string{"ws-1": "rw"},
+				SessionAgentType: "codex",
+				SessionID:        "sess-1",
+				Status:           "idle",
+				LastReadMsgID:    5,
+				JoinedAt:         1796220000,
+				LastActiveAt:     1796220100,
+				Sessions: []WorkroomMemberSession{
+					{
+						ID:               "ms-1",
+						SessionAgentType: "codex",
+						SessionID:        "sess-1",
+						HandoffSummary:   "initial",
+						StartedAt:        1796220000,
+					},
+				},
+			},
+		},
+		MessageCount: 5,
+		CreatedAt:    1796220000,
+		UpdatedAt:    1796220100,
+	}
+
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("marshal WorkroomSummary: %v", err)
+	}
+	if strings.Contains(string(raw), "room_token") {
+		t.Fatalf("WorkroomSummary JSON must never contain room_token: %s", raw)
+	}
+
+	var decoded WorkroomSummary
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal WorkroomSummary: %v", err)
+	}
+	if decoded.ID != summary.ID || decoded.LeadCoworkerID != "tech-lead" || len(decoded.Workspaces) != 1 || len(decoded.Members) != 1 || decoded.Members[0].LastReadMsgID != 5 {
+		t.Fatalf("WorkroomSummary round-trip mismatch: %+v", decoded)
+	}
+
+	// Verify AIDraftCoworkerRequest canonicalization.
+	draftReqBytes, err := json.Marshal(AIDraftCoworkerRequest{
+		Prompt: "Create a Rust systems reviewer",
+		CLI:    "codex",
+		Model:  "gpt-5",
+	})
+	if err != nil {
+		t.Fatalf("marshal AIDraftCoworkerRequest: %v", err)
+	}
+	canon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-draft-1",
+		MachineID: "m-01",
+		Action:    ActionAIDraftCoworker,
+		IssuedAt:  1796220500,
+		Nonce:     "nonce-draft-1",
+		Payload:   draftReqBytes,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(ai_draft_coworker): %v", err)
+	}
+	wantCanon := `{"action":"ai_draft_coworker","issued_at":1796220500,"machine_id":"m-01","nonce":"nonce-draft-1","payload":{"cli":"codex","model":"gpt-5","prompt":"Create a Rust systems reviewer"},"req_id":"req-draft-1"}`
+	if string(canon) != wantCanon {
+		t.Fatalf("canonical mismatch:\ngot:  %s\nwant: %s", string(canon), wantCanon)
+	}
+}
