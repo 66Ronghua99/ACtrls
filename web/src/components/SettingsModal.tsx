@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { ArrowUpCircle, Palette, Server, Settings, X } from "lucide-react";
+import { ArrowUpCircle, KeyRound, Palette, Server, Settings, X } from "lucide-react";
 import type {
   HydraClient,
   FleetUpdateSnapshot,
+  ListCLIAccountsResponse,
   MachineInfo,
   MachineSkillsStatusResponse,
   NetworkAccelConfigView,
@@ -13,8 +14,9 @@ import type {
 import { AppearanceSection } from "./AppearanceSection.js";
 import { MachineSkillsSection } from "./MachineSkillsSection.js";
 import { SystemUpdatesSection, type UpdateTab } from "./SystemUpdatesSection.js";
+import { AccountsSettingsSection } from "./accounts/AccountsSettingsSection.js";
 
-export type SettingsSection = "appearance" | "machine_skills" | "system_updates";
+export type SettingsSection = "appearance" | "machine_skills" | "accounts" | "system_updates";
 
 export interface SettingsModalProps {
   client: HydraClient;
@@ -39,6 +41,7 @@ export interface SettingsModalProps {
   initialRollout?: FleetUpdateSnapshot | null;
   initialHubNetworkConfig?: NetworkAccelConfigView | null;
   initialMachineNetworkConfigs?: Record<string, NetworkAccelConfigView>;
+  initialAccountsData?: ListCLIAccountsResponse | null;
 }
 
 export function SettingsModal({
@@ -64,12 +67,13 @@ export function SettingsModal({
   initialRollout = null,
   initialHubNetworkConfig = null,
   initialMachineNetworkConfigs,
+  initialAccountsData = null,
 }: SettingsModalProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented) {
         e.preventDefault();
         onClose();
       }
@@ -99,6 +103,12 @@ export function SettingsModal({
       hasDot: showSkillsDot,
     },
     {
+      id: "accounts",
+      label: "Accounts",
+      icon: <KeyRound className="h-3.5 w-3.5 shrink-0" />,
+      hasDot: false,
+    },
+    {
       id: "system_updates",
       label: "System Updates",
       icon: <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />,
@@ -113,6 +123,10 @@ export function SettingsModal({
       ? activeMachine
         ? `Machine & Skills — ${activeMachine.name}`
         : "Machine & Platform Skills"
+      : section === "accounts"
+      ? activeMachine
+        ? `CLI Accounts — ${activeMachine.name}`
+        : "CLI Accounts"
       : "System Updates & Fleet Rollout";
 
   return (
@@ -230,6 +244,14 @@ export function SettingsModal({
                 onStatusUpdated={onSkillsStatusUpdated}
                 initialStatus={initialSkillsStatus}
                 initialNetworkConfig={initialMachineNetworkConfig}
+              />
+            ) : section === "accounts" ? (
+              <AccountsSettingsSection
+                client={client}
+                vault={vault}
+                machine={activeMachine}
+                onRequestUnlock={onRequestUnlock}
+                initialData={initialAccountsData}
               />
             ) : (
               <SystemUpdatesSection
