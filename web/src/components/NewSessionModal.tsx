@@ -214,7 +214,7 @@ export function NewSessionModal({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [client, machineId, agent, projectPath]);
+  }, [client, machineId, agent, projectPath, catalogRefreshNonce]);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {

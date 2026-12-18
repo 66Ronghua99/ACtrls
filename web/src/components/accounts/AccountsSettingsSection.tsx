@@ -57,6 +57,52 @@ export function cliDisplayName(cli: CLIAccountCLI): string {
   }
 }
 
+function normalizeCLIStatus(status: CLIAccountCLIStatus): CLIAccountCLIStatus {
+  return {
+    ...status,
+    accounts: Array.isArray(status.accounts) ? status.accounts : [],
+  };
+}
+
+function normalizeListAccountsResponse(
+  resp: ListCLIAccountsResponse | null | undefined
+): ListCLIAccountsResponse | null {
+  if (!resp) return null;
+  const clis = Array.isArray(resp.clis) ? resp.clis.map(normalizeCLIStatus) : [];
+  return { ...resp, clis };
+}
+
+export function mergeRefreshedAccounts(
+  existing: CLIAccountSummary[],
+  updated: CLIAccountSummary[],
+  singleAccountId?: string
+): CLIAccountSummary[] {
+  const safeUpdated = Array.isArray(updated) ? updated : [];
+  if (!singleAccountId) {
+    return safeUpdated;
+  }
+  const safeExisting = Array.isArray(existing) ? existing : [];
+  const updatedById = new Map<string, CLIAccountSummary>();
+  for (const acc of safeUpdated) {
+    updatedById.set(acc.account_id, acc);
+  }
+  const seen = new Set<string>();
+  const merged = safeExisting.map((acc) => {
+    const replacement = updatedById.get(acc.account_id);
+    if (replacement) {
+      seen.add(acc.account_id);
+      return replacement;
+    }
+    return acc;
+  });
+  for (const acc of safeUpdated) {
+    if (!seen.has(acc.account_id)) {
+      merged.push(acc);
+    }
+  }
+  return merged;
+}
+
 export interface AccountsSettingsSectionProps {
   client: HydraClient;
   vault: VaultKeyManager;
@@ -72,9 +118,11 @@ export function AccountsSettingsSection({
   onRequestUnlock,
   initialData = null,
 }: AccountsSettingsSectionProps) {
-  const [data, setData] = useState<ListCLIAccountsResponse | null>(initialData);
+  const [data, setData] = useState<ListCLIAccountsResponse | null>(() =>
+    normalizeListAccountsResponse(initialData)
+  );
   const [selectedCLI, setSelectedCLI] = useState<CLIAccountCLI>(
-    () => initialData?.clis[0]?.cli ?? "codex"
+    () => normalizeListAccountsResponse(initialData)?.clis[0]?.cli ?? "codex"
   );
   const [loading, setLoading] = useState(false);
   const [unsupported, setUnsupported] = useState(false);
@@ -94,23 +142,42 @@ export function AccountsSettingsSection({
     cli: CLIAccountCLI;
     accountId?: string;
     initialLabel?: string;
+    activateOnSuccess: boolean;
   } | null>(null);
 
   const reqSeqRef = useRef(0);
-  const initialDataRef = useRef(initialData);
+  const initialDataRef = useRef(normalizeListAccountsResponse(initialData));
+  const mountedRef = useRef(true);
 
   const machineId = machine?.machine_id ?? null;
   const machineOnline = Boolean(machine?.online);
   const isRO = machine?.mode === "readonly";
 
+  const machineIdRef = useRef<string | null>(machineId);
+  machineIdRef.current = machineId;
+
+  const isCurrentMachine = useCallback(
+    (targetMachineId: string) => mountedRef.current && machineIdRef.current === targetMachineId,
+    []
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeqRef.current += 1;
+    };
+  }, []);
+
   const loadAccounts = useCallback(async () => {
     if (!machineId || !machineOnline) return;
+    const targetMachineId = machineId;
     const seq = ++reqSeqRef.current;
     setLoading(true);
     setErr("");
     try {
-      const resp = await client.listCLIAccounts(machineId, {});
-      if (seq !== reqSeqRef.current) return;
+      const resp = await client.listCLIAccounts(targetMachineId, {});
+      if (seq !== reqSeqRef.current || !isCurrentMachine(targetMachineId)) return;
       if (resp.error) {
         if (isUnsupportedAccountsError(resp.error)) {
           setUnsupported(true);
@@ -121,7 +188,8 @@ export function AccountsSettingsSection({
         return;
       }
       if (resp.payload) {
-        const loaded = resp.payload;
+        const loaded = normalizeListAccountsResponse(resp.payload);
+        if (!loaded) return;
         setUnsupported(false);
         setData(loaded);
         if (loaded.clis.length > 0) {
@@ -131,25 +199,32 @@ export function AccountsSettingsSection({
         }
       }
     } catch (e) {
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== reqSeqRef.current || !isCurrentMachine(targetMachineId)) return;
       setErr(e instanceof Error ? e.message : "Failed to load CLI accounts");
     } finally {
-      if (seq === reqSeqRef.current) {
+      if (seq === reqSeqRef.current && isCurrentMachine(targetMachineId)) {
         setLoading(false);
       }
     }
-  }, [client, machineId, machineOnline]);
+  }, [client, isCurrentMachine, machineId, machineOnline]);
 
   useEffect(() => {
+    reqSeqRef.current += 1;
     setRenamingId(null);
     setConfirmDeleteId(null);
     setLoginTarget(null);
+    setBusyKey(null);
     setNotice("");
     setErr("");
-    if (!machineId) {
-      setData(null);
-      setUnsupported(false);
-      return;
+    if (!machineId || !machineOnline) {
+      setLoading(false);
+      if (!machineId) {
+        setData(null);
+        setUnsupported(false);
+      }
+      return () => {
+        reqSeqRef.current += 1;
+      };
     }
     if (initialDataRef.current) {
       const preset = initialDataRef.current;
@@ -158,12 +233,17 @@ export function AccountsSettingsSection({
       if (preset.clis.length > 0) {
         setSelectedCLI(preset.clis[0].cli);
       }
-      return;
+      return () => {
+        reqSeqRef.current += 1;
+      };
     }
     setData(null);
     setUnsupported(false);
     void loadAccounts();
-  }, [machineId, loadAccounts]);
+    return () => {
+      reqSeqRef.current += 1;
+    };
+  }, [machineId, machineOnline, loadAccounts]);
 
   useEffect(() => {
     if (!machineId || !machineOnline) return;
@@ -171,6 +251,7 @@ export function AccountsSettingsSection({
       if (frame.type !== "event" || frame.action !== EventCLIAccountUpdated) return;
       const payload = frame.payload as CLIAccountUpdatedEvent | undefined;
       if (!payload || payload.machine_id !== machineId) return;
+      const nextAccounts = Array.isArray(payload.accounts) ? payload.accounts : [];
       setData((prev) => {
         if (!prev) return prev;
         const exists = prev.clis.some((c) => c.cli === payload.cli);
@@ -182,7 +263,7 @@ export function AccountsSettingsSection({
               ? {
                   ...c,
                   active_account_id: payload.active_account_id,
-                  accounts: payload.accounts,
+                  accounts: nextAccounts,
                 }
               : c
           ),
@@ -211,15 +292,18 @@ export function AccountsSettingsSection({
 
   const handleSwitch = async (cli: CLIAccountCLI, accountId: string) => {
     if (!ensureWriteReady() || !machineId) return;
+    const targetMachineId = machineId;
     setBusyKey(`switch:${accountId}`);
     setErr("");
     setNotice("");
     try {
-      const env = await vault.signWriteEnvelope(machineId, ActionSwitchCLIAccount, {
+      const env = await vault.signWriteEnvelope(targetMachineId, ActionSwitchCLIAccount, {
         cli,
         account_id: accountId,
       });
-      const resp = await client.switchCLIAccount(machineId, env);
+      if (!isCurrentMachine(targetMachineId)) return;
+      const resp = await client.switchCLIAccount(targetMachineId, env);
+      if (!isCurrentMachine(targetMachineId)) return;
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
         return;
@@ -259,33 +343,44 @@ export function AccountsSettingsSection({
         }
       }
     } catch (e) {
+      if (!isCurrentMachine(targetMachineId)) return;
       setErr(e instanceof Error ? e.message : "Failed to switch account");
     } finally {
-      setBusyKey(null);
+      if (isCurrentMachine(targetMachineId)) {
+        setBusyKey(null);
+      }
     }
   };
 
   const handleRefresh = async (cli: CLIAccountCLI, accountId?: string) => {
     if (!ensureWriteReady() || !machineId) return;
+    const targetMachineId = machineId;
     setBusyKey(accountId ? `refresh:${accountId}` : `refresh-all:${cli}`);
     setErr("");
     setNotice("");
     try {
       const payload = accountId ? { cli, account_id: accountId } : { cli };
-      const env = await vault.signWriteEnvelope(machineId, ActionRefreshCLIAccount, payload);
-      const resp = await client.refreshCLIAccount(machineId, env);
+      const env = await vault.signWriteEnvelope(targetMachineId, ActionRefreshCLIAccount, payload);
+      if (!isCurrentMachine(targetMachineId)) return;
+      const resp = await client.refreshCLIAccount(targetMachineId, env);
+      if (!isCurrentMachine(targetMachineId)) return;
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
         return;
       }
       if (resp.payload) {
-        const updatedAccounts = resp.payload.accounts;
+        const updatedAccounts = Array.isArray(resp.payload.accounts) ? resp.payload.accounts : [];
         setData((prev) =>
           prev
             ? {
                 ...prev,
                 clis: prev.clis.map((c) =>
-                  c.cli === cli ? { ...c, accounts: updatedAccounts } : c
+                  c.cli === cli
+                    ? {
+                        ...c,
+                        accounts: mergeRefreshedAccounts(c.accounts, updatedAccounts, accountId),
+                      }
+                    : c
                 ),
               }
             : prev
@@ -297,25 +392,31 @@ export function AccountsSettingsSection({
         );
       }
     } catch (e) {
+      if (!isCurrentMachine(targetMachineId)) return;
       setErr(e instanceof Error ? e.message : "Failed to refresh account");
     } finally {
-      setBusyKey(null);
+      if (isCurrentMachine(targetMachineId)) {
+        setBusyKey(null);
+      }
     }
   };
 
   const handleToggleKeepalive = async (cli: CLIAccountCLI, acc: CLIAccountSummary) => {
     if (!ensureWriteReady() || !machineId) return;
+    const targetMachineId = machineId;
     setBusyKey(`keepalive:${acc.account_id}`);
     setErr("");
     setNotice("");
     try {
       const nextKeepalive = !acc.keepalive_enabled;
-      const env = await vault.signWriteEnvelope(machineId, ActionUpdateCLIAccount, {
+      const env = await vault.signWriteEnvelope(targetMachineId, ActionUpdateCLIAccount, {
         cli,
         account_id: acc.account_id,
         keepalive_enabled: nextKeepalive,
       });
-      const resp = await client.updateCLIAccount(machineId, env);
+      if (!isCurrentMachine(targetMachineId)) return;
+      const resp = await client.updateCLIAccount(targetMachineId, env);
+      if (!isCurrentMachine(targetMachineId)) return;
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
         return;
@@ -341,9 +442,12 @@ export function AccountsSettingsSection({
         );
       }
     } catch (e) {
+      if (!isCurrentMachine(targetMachineId)) return;
       setErr(e instanceof Error ? e.message : "Failed to update keep-alive setting");
     } finally {
-      setBusyKey(null);
+      if (isCurrentMachine(targetMachineId)) {
+        setBusyKey(null);
+      }
     }
   };
 
@@ -354,16 +458,19 @@ export function AccountsSettingsSection({
       return;
     }
     if (!ensureWriteReady() || !machineId) return;
+    const targetMachineId = machineId;
     setBusyKey(`rename:${accountId}`);
     setErr("");
     setNotice("");
     try {
-      const env = await vault.signWriteEnvelope(machineId, ActionUpdateCLIAccount, {
+      const env = await vault.signWriteEnvelope(targetMachineId, ActionUpdateCLIAccount, {
         cli,
         account_id: accountId,
         label: trimmed,
       });
-      const resp = await client.updateCLIAccount(machineId, env);
+      if (!isCurrentMachine(targetMachineId)) return;
+      const resp = await client.updateCLIAccount(targetMachineId, env);
+      if (!isCurrentMachine(targetMachineId)) return;
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
         return;
@@ -392,24 +499,30 @@ export function AccountsSettingsSection({
         setNotice("Account label updated.");
       }
     } catch (e) {
+      if (!isCurrentMachine(targetMachineId)) return;
       setErr(e instanceof Error ? e.message : "Failed to rename account");
     } finally {
-      setBusyKey(null);
+      if (isCurrentMachine(targetMachineId)) {
+        setBusyKey(null);
+      }
     }
   };
 
-  const handleDelete = async (cli: CLIAccountCLI, acc: CLIAccountSummary) => {
+  const handleDelete = async (cli: CLIAccountCLI, acc: CLIAccountSummary, isActive: boolean) => {
     if (!ensureWriteReady() || !machineId) return;
+    const targetMachineId = machineId;
     setBusyKey(`delete:${acc.account_id}`);
     setErr("");
     setNotice("");
     try {
-      const env = await vault.signWriteEnvelope(machineId, ActionDeleteCLIAccount, {
+      const env = await vault.signWriteEnvelope(targetMachineId, ActionDeleteCLIAccount, {
         cli,
         account_id: acc.account_id,
-        force: acc.active ? true : undefined,
+        force: isActive ? true : undefined,
       });
-      const resp = await client.deleteCLIAccount(machineId, env);
+      if (!isCurrentMachine(targetMachineId)) return;
+      const resp = await client.deleteCLIAccount(targetMachineId, env);
+      if (!isCurrentMachine(targetMachineId)) return;
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
         return;
@@ -436,9 +549,12 @@ export function AccountsSettingsSection({
       );
       setNotice(`Deleted account ${acc.label || acc.email || acc.account_id}.`);
     } catch (e) {
+      if (!isCurrentMachine(targetMachineId)) return;
       setErr(e instanceof Error ? e.message : "Failed to delete account");
     } finally {
-      setBusyKey(null);
+      if (isCurrentMachine(targetMachineId)) {
+        setBusyKey(null);
+      }
     }
   };
 
@@ -512,6 +628,7 @@ export function AccountsSettingsSection({
                 onClick={() =>
                   setLoginTarget({
                     cli: activeCLIStatus.cli,
+                    activateOnSuccess: activeCLIStatus.accounts.length === 0,
                   })
                 }
                 className="h-7 px-2.5 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 text-[11px] font-semibold text-accent-fg transition"
@@ -667,7 +784,12 @@ export function AccountsSettingsSection({
                   <button
                     type="button"
                     disabled={isRO}
-                    onClick={() => setLoginTarget({ cli: activeCLIStatus.cli })}
+                    onClick={() =>
+                      setLoginTarget({
+                        cli: activeCLIStatus.cli,
+                        activateOnSuccess: activeCLIStatus.accounts.length === 0,
+                      })
+                    }
                     className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-semibold text-accent-fg transition"
                   >
                     <Plus className="h-3.5 w-3.5" />
@@ -711,6 +833,8 @@ export function AccountsSettingsSection({
                                       e.preventDefault();
                                       void handleSaveRename(activeCLIStatus!.cli, acc.account_id);
                                     } else if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      e.stopPropagation();
                                       setRenamingId(null);
                                       setRenameValue("");
                                     }
@@ -834,6 +958,7 @@ export function AccountsSettingsSection({
                                   cli: activeCLIStatus!.cli,
                                   accountId: acc.account_id,
                                   initialLabel: acc.label,
+                                  activateOnSuccess: isActive,
                                 })
                               }
                               className={`h-7 px-2 inline-flex items-center gap-1 rounded-lg border disabled:opacity-40 text-[11px] font-medium transition ${
@@ -922,7 +1047,7 @@ export function AccountsSettingsSection({
                             <button
                               type="button"
                               disabled={rowBusy}
-                              onClick={() => void handleDelete(activeCLIStatus!.cli, acc)}
+                              onClick={() => void handleDelete(activeCLIStatus!.cli, acc, isActive)}
                               className="inline-flex items-center gap-1 rounded-md bg-danger-solid px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-40"
                             >
                               {busyKey === `delete:${acc.account_id}` && (
@@ -970,9 +1095,7 @@ export function AccountsSettingsSection({
           cli={loginTarget.cli}
           accountId={loginTarget.accountId}
           initialLabel={loginTarget.initialLabel ?? ""}
-          activateOnSuccess={
-            Boolean(loginTarget.accountId) || (activeCLIStatus?.accounts.length ?? 0) === 0
-          }
+          activateOnSuccess={loginTarget.activateOnSuccess}
           readonly={isRO}
           onRequestUnlock={onRequestUnlock}
           onCompleted={() => {

@@ -354,7 +354,11 @@ describe("AccountsSettingsSection", () => {
       confirmTree,
       (el) => el.type === "button" && renderToStaticMarkup(el).includes("Confirm Delete")
     )[0];
-    await (confirmBtn.props.onClick as () => Promise<void>)();
+    (confirmBtn.props.onClick as () => void)();
+    await vi.waitFor(() => {
+      expect(client.deleteCLIAccount).toHaveBeenCalledTimes(1);
+    });
+    await new Promise((r) => setTimeout(r, 0));
 
     expect(unlockedVault.signWriteEnvelope).toHaveBeenCalledWith(
       "m-mac",
@@ -362,5 +366,347 @@ describe("AccountsSettingsSection", () => {
       { cli: "codex", account_id: "codex-1", force: true }
     );
     expect(client.deleteCLIAccount).toHaveBeenCalledTimes(1);
+  });
+
+  it("merges single-account refresh by account_id without dropping sibling accounts and handles null slices defensively", async () => {
+    const refreshedSingle = {
+      ...sampleAccountsData.clis[0].accounts[0],
+      label: "Primary Plus (Updated)",
+    };
+    const client = makeClient();
+    client.refreshCLIAccount = vi.fn().mockResolvedValue({
+      type: "rpc_response",
+      payload: { ok: true, accounts: [refreshedSingle] },
+    });
+    const vault = makeVault(true);
+    const props = {
+      client,
+      vault,
+      machine: controlMachine,
+      onRequestUnlock: vi.fn(),
+      initialData: sampleAccountsData,
+    };
+
+    stateHook.cursor = 0;
+    const tree = AccountsSettingsSection(props);
+    const card1 = findElements(tree, (el) => el.props["data-testid"] === "account-card-codex-1")[0];
+    const refreshBtn = findElements(
+      card1,
+      (el) => el.type === "button" && renderToStaticMarkup(el).includes("Refresh")
+    )[0];
+    expect(refreshBtn).toBeDefined();
+
+    (refreshBtn.props.onClick as () => void)();
+    await vi.waitFor(() => {
+      expect(client.refreshCLIAccount).toHaveBeenCalledTimes(1);
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(vault.signWriteEnvelope).toHaveBeenCalledWith("m-mac", ActionRefreshCLIAccount, {
+      cli: "codex",
+      account_id: "codex-1",
+    });
+
+    stateHook.cursor = 0;
+    const afterHtml = renderToStaticMarkup(AccountsSettingsSection(props));
+    expect(afterHtml).toContain("Primary Plus (Updated)");
+    expect(afterHtml).toContain("Expired Backup");
+
+    // Also verify null Go slices do not throw on render
+    stateHook.slots = [];
+    stateHook.cursor = 0;
+    stateHook.effects = [];
+    const nullSliceData = {
+      ...sampleAccountsData,
+      clis: [
+        {
+          cli: "codex" as const,
+          supported: true,
+          storage_backend: "file" as const,
+          accounts: null as unknown as ListCLIAccountsResponse["clis"][number]["accounts"],
+        },
+      ],
+    };
+    const nullHtml = renderToStaticMarkup(
+      AccountsSettingsSection({
+        ...props,
+        initialData: nullSliceData,
+      })
+    );
+    expect(nullHtml).toContain("No Codex Accounts Saved");
+  });
+
+  it("submits inline rename and cancels inline rename on Escape with preventDefault and stopPropagation", async () => {
+    const renamedAcc = {
+      ...sampleAccountsData.clis[0].accounts[0],
+      label: "Work Renamed",
+    };
+    const client = makeClient();
+    client.updateCLIAccount = vi.fn().mockResolvedValue({
+      type: "rpc_response",
+      payload: { ok: true, account: renamedAcc },
+    });
+    const vault = makeVault(true);
+    const props = {
+      client,
+      vault,
+      machine: controlMachine,
+      onRequestUnlock: vi.fn(),
+      initialData: sampleAccountsData,
+    };
+
+    // Open inline rename
+    stateHook.cursor = 0;
+    const tree1 = AccountsSettingsSection(props);
+    const renameBtn = findElements(
+      tree1,
+      (el) => el.type === "button" && el.props["aria-label"] === "Rename Primary Plus"
+    )[0];
+    (renameBtn.props.onClick as () => void)();
+
+    // Press Escape -> prevents default & stops propagation so SettingsModal stays open
+    stateHook.cursor = 0;
+    const treeEditing = AccountsSettingsSection(props);
+    const renameInput = findElements(
+      treeEditing,
+      (el) => el.type === "input" && el.props["aria-label"] === "Account label"
+    )[0];
+    expect(renameInput).toBeDefined();
+    const preventDefault = vi.fn();
+    const stopPropagation = vi.fn();
+    (
+      renameInput.props.onKeyDown as (e: {
+        key: string;
+        preventDefault: () => void;
+        stopPropagation: () => void;
+      }) => void
+    )({
+      key: "Escape",
+      preventDefault,
+      stopPropagation,
+    });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(stopPropagation).toHaveBeenCalledTimes(1);
+
+    // Re-open inline rename and submit
+    stateHook.cursor = 0;
+    const treeAfterEsc = AccountsSettingsSection(props);
+    expect(
+      findElements(
+        treeAfterEsc,
+        (el) => el.type === "input" && el.props["aria-label"] === "Account label"
+      )
+    ).toHaveLength(0);
+
+    const renameBtn2 = findElements(
+      treeAfterEsc,
+      (el) => el.type === "button" && el.props["aria-label"] === "Rename Primary Plus"
+    )[0];
+    (renameBtn2.props.onClick as () => void)();
+
+    stateHook.cursor = 0;
+    const treeEditing2 = AccountsSettingsSection(props);
+    const renameInput2 = findElements(
+      treeEditing2,
+      (el) => el.type === "input" && el.props["aria-label"] === "Account label"
+    )[0];
+    (renameInput2.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "  Work Renamed  " },
+    });
+
+    stateHook.cursor = 0;
+    const treeEditing3 = AccountsSettingsSection(props);
+    const saveBtn = findElements(
+      treeEditing3,
+      (el) => el.type === "button" && el.props["aria-label"] === "Save label"
+    )[0];
+    (saveBtn.props.onClick as () => void)();
+    await vi.waitFor(() => {
+      expect(client.updateCLIAccount).toHaveBeenCalledTimes(1);
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(vault.signWriteEnvelope).toHaveBeenCalledWith("m-mac", ActionUpdateCLIAccount, {
+      cli: "codex",
+      account_id: "codex-1",
+      label: "Work Renamed",
+    });
+    expect(client.updateCLIAccount).toHaveBeenCalledTimes(1);
+
+    stateHook.cursor = 0;
+    const afterRenameHtml = renderToStaticMarkup(AccountsSettingsSection(props));
+    expect(afterRenameHtml).toContain("Work Renamed");
+  });
+
+  it("sets activateOnSuccess=false when re-logging in an inactive account and true for active account", () => {
+    const props = {
+      client: makeClient(),
+      vault: makeVault(true),
+      machine: controlMachine,
+      onRequestUnlock: vi.fn(),
+      initialData: sampleAccountsData,
+    };
+
+    stateHook.cursor = 0;
+    const tree = AccountsSettingsSection(props);
+    const inactiveCard = findElements(
+      tree,
+      (el) => el.props["data-testid"] === "account-card-codex-2"
+    )[0];
+    const reloginInactiveBtn = findElements(
+      inactiveCard,
+      (el) => el.type === "button" && renderToStaticMarkup(el).includes("Re-login")
+    )[0];
+    (reloginInactiveBtn.props.onClick as () => void)();
+
+    stateHook.cursor = 0;
+    const modalTreeInactive = AccountsSettingsSection(props);
+    const modalElInactive = findElements(
+      modalTreeInactive,
+      (el) => typeof el.type === "function" && el.props.accountId === "codex-2"
+    )[0];
+    expect(modalElInactive).toBeDefined();
+    expect(modalElInactive.props.activateOnSuccess).toBe(false);
+
+    // Active account re-login should keep activateOnSuccess=true
+    const activeCard = findElements(
+      modalTreeInactive,
+      (el) => el.props["data-testid"] === "account-card-codex-1"
+    )[0];
+    const reloginActiveBtn = findElements(
+      activeCard,
+      (el) => el.type === "button" && renderToStaticMarkup(el).includes("Re-login")
+    )[0];
+    (reloginActiveBtn.props.onClick as () => void)();
+
+    stateHook.cursor = 0;
+    const modalTreeActive = AccountsSettingsSection(props);
+    const modalElActive = findElements(
+      modalTreeActive,
+      (el) => typeof el.type === "function" && el.props.accountId === "codex-1"
+    )[0];
+    expect(modalElActive).toBeDefined();
+    expect(modalElActive.props.activateOnSuccess).toBe(true);
+  });
+
+  it("ignores stale RPC results when the selected machine changes while a request is in flight", async () => {
+    let resolveRefresh!: (value: unknown) => void;
+    const refreshPromise = new Promise((resolve) => {
+      resolveRefresh = resolve;
+    });
+    const client = makeClient();
+    client.refreshCLIAccount = vi.fn().mockReturnValue(refreshPromise);
+    const vault = makeVault(true);
+
+    const machineB: MachineInfo = {
+      ...controlMachine,
+      machine_id: "m-linux",
+      name: "Linux Box",
+    };
+
+    const propsA = {
+      client,
+      vault,
+      machine: controlMachine,
+      onRequestUnlock: vi.fn(),
+      initialData: sampleAccountsData,
+    };
+
+    stateHook.cursor = 0;
+    const treeA = AccountsSettingsSection(propsA);
+    const refreshAllBtn = findElements(
+      treeA,
+      (el) => el.type === "button" && renderToStaticMarkup(el).includes("Refresh All")
+    )[0];
+    (refreshAllBtn.props.onClick as () => void)();
+    await vi.waitFor(() => {
+      expect(client.refreshCLIAccount).toHaveBeenCalledTimes(1);
+    });
+
+    // Switch to machine B before machine A's refresh resolves
+    stateHook.cursor = 0;
+    AccountsSettingsSection({
+      ...propsA,
+      machine: machineB,
+      initialData: null,
+    });
+
+    // Resolve machine A's stale refresh with a different label
+    resolveRefresh({
+      type: "rpc_response",
+      payload: {
+        ok: true,
+        accounts: [
+          {
+            ...sampleAccountsData.clis[0].accounts[0],
+            label: "Stale Machine A Account",
+          },
+        ],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    stateHook.cursor = 0;
+    const htmlB = renderToStaticMarkup(
+      AccountsSettingsSection({
+        ...propsA,
+        machine: machineB,
+        initialData: null,
+      })
+    );
+    expect(htmlB).not.toContain("Stale Machine A Account");
+    expect(htmlB).not.toContain("Refreshed 1 Codex account(s).");
+  });
+
+  it("sends force: true when deleting an account matched via active_account_id even if acc.active is false", async () => {
+    const client = makeClient();
+    const vault = makeVault(true);
+    const activeByIdData: ListCLIAccountsResponse = {
+      ...sampleAccountsData,
+      clis: [
+        {
+          ...sampleAccountsData.clis[0],
+          active_account_id: "codex-1",
+          accounts: [
+            {
+              ...sampleAccountsData.clis[0].accounts[0],
+              active: false,
+            },
+          ],
+        },
+      ],
+    };
+    const props = {
+      client,
+      vault,
+      machine: controlMachine,
+      onRequestUnlock: vi.fn(),
+      initialData: activeByIdData,
+    };
+
+    stateHook.cursor = 0;
+    const tree = AccountsSettingsSection(props);
+    const deleteBtn = findElements(
+      tree,
+      (el) => el.type === "button" && el.props["aria-label"] === "Delete Primary Plus"
+    )[0];
+    (deleteBtn.props.onClick as () => void)();
+
+    stateHook.cursor = 0;
+    const confirmTree = AccountsSettingsSection(props);
+    const confirmBtn = findElements(
+      confirmTree,
+      (el) => el.type === "button" && renderToStaticMarkup(el).includes("Confirm Delete")
+    )[0];
+    (confirmBtn.props.onClick as () => void)();
+    await vi.waitFor(() => {
+      expect(client.deleteCLIAccount).toHaveBeenCalledTimes(1);
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(vault.signWriteEnvelope).toHaveBeenCalledWith("m-mac", ActionDeleteCLIAccount, {
+      cli: "codex",
+      account_id: "codex-1",
+      force: true,
+    });
   });
 });

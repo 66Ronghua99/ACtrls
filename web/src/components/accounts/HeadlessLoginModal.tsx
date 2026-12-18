@@ -44,6 +44,16 @@ export function isTerminalLoginState(state?: string): boolean {
   );
 }
 
+export function shouldAcceptLoginFlowUpdate(
+  prev: CLILoginFlowView | null,
+  next: CLILoginFlowView
+): boolean {
+  if (!prev || prev.flow_id !== next.flow_id) return true;
+  if (isTerminalLoginState(prev.state)) return false;
+  if (next.updated_at > 0 && prev.updated_at > next.updated_at) return false;
+  return true;
+}
+
 export function extractLoginUpdatedFlow(
   frame: WireFrame,
   machineId: string,
@@ -105,6 +115,7 @@ export function HeadlessLoginModal({
   onCompletedRef.current = onCompleted;
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
+  const modalRef = useRef<HTMLDivElement | null>(null);
 
   const isRelogin = Boolean(accountId);
   const cliTitle = cli === "codex" ? "Codex" : cli === "agy" ? "Antigravity (agy)" : cli;
@@ -116,6 +127,16 @@ export function HeadlessLoginModal({
       onCompletedRef.current?.(nextFlow);
     }
   }, []);
+
+  const applyFlowUpdate = useCallback(
+    (nextFlow: CLILoginFlowView) => {
+      if (!shouldAcceptLoginFlowUpdate(flowRef.current, nextFlow)) return;
+      flowRef.current = nextFlow;
+      setFlow((prev) => (shouldAcceptLoginFlowUpdate(prev, nextFlow) ? nextFlow : prev));
+      notifyIfSucceeded(nextFlow);
+    },
+    [notifyIfSucceeded]
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -137,16 +158,14 @@ export function HeadlessLoginModal({
       if (disposed) return;
       const updated = extractLoginUpdatedFlow(frame, machineId, activeFlowId);
       if (!updated) return;
-      setFlow(updated);
-      notifyIfSucceeded(updated);
+      applyFlowUpdate(updated);
     });
 
     const poll = async () => {
       try {
         const resp = await client.getCLILoginStatus(machineId, { flow_id: activeFlowId });
         if (disposed || resp.error || !resp.payload?.flow) return;
-        setFlow(resp.payload.flow);
-        notifyIfSucceeded(resp.payload.flow);
+        applyFlowUpdate(resp.payload.flow);
       } catch {
         // Ignore transient polling failures; next tick or WS event will update.
       }
@@ -161,16 +180,23 @@ export function HeadlessLoginModal({
       unsubscribe();
       clearInterval(timer);
     };
-  }, [activeFlowId, client, machineId, notifyIfSucceeded]);
+  }, [activeFlowId, applyFlowUpdate, client, machineId]);
 
   const handleCopy = async (value: string, key: "code" | "url") => {
     try {
       await navigator.clipboard.writeText(value);
+      if (!mountedRef.current) return;
       setCopiedKey(key);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1800);
+      copyTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) {
+          setCopiedKey(null);
+        }
+      }, 1800);
     } catch {
-      setErr("Clipboard copy failed. Please copy the value manually.");
+      if (mountedRef.current) {
+        setErr("Clipboard copy failed. Please copy the value manually.");
+      }
     }
   };
 
@@ -205,8 +231,7 @@ export function HeadlessLoginModal({
         return;
       }
       if (resp.payload?.flow) {
-        setFlow(resp.payload.flow);
-        notifyIfSucceeded(resp.payload.flow);
+        applyFlowUpdate(resp.payload.flow);
       } else {
         setErr("Empty response from agent-server while starting login.");
       }
@@ -248,8 +273,7 @@ export function HeadlessLoginModal({
         return;
       }
       if (resp.payload?.flow) {
-        setFlow(resp.payload.flow);
-        notifyIfSucceeded(resp.payload.flow);
+        applyFlowUpdate(resp.payload.flow);
       }
     } catch (e) {
       if (mountedRef.current) {
@@ -263,6 +287,7 @@ export function HeadlessLoginModal({
   };
 
   const handleCancelAndClose = useCallback(async () => {
+    if (!mountedRef.current) return;
     const currentFlow = flowRef.current;
     setAuthCode("");
     if (currentFlow && !isTerminalLoginState(currentFlow.state)) {
@@ -272,21 +297,32 @@ export function HeadlessLoginModal({
           const env = await vault.signWriteEnvelope(machineId, ActionCancelCLILogin, {
             flow_id: currentFlow.flow_id,
           });
+          if (!mountedRef.current) return;
           await client.cancelCLILogin(machineId, env);
         } catch {
           // Best-effort cancellation on close; do not trap the user in the modal.
         } finally {
-          setCancelling(false);
+          if (mountedRef.current) {
+            setCancelling(false);
+          }
         }
       }
     }
-    onClose();
+    if (mountedRef.current) {
+      onClose();
+    }
   }, [client, machineId, onClose, readonly, vault]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
+        if (typeof document !== "undefined" && modalRef.current) {
+          const dialogs = document.querySelectorAll('[role="dialog"]');
+          if (dialogs.length > 0 && dialogs[dialogs.length - 1] !== modalRef.current) {
+            return;
+          }
+        }
         ev.preventDefault();
         ev.stopPropagation();
         if (!starting && !submitting && !cancelling) {
@@ -305,6 +341,7 @@ export function HeadlessLoginModal({
 
   return (
     <div
+      ref={modalRef}
       className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
       role="dialog"
       aria-modal="true"

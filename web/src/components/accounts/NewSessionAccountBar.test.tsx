@@ -314,4 +314,108 @@ describe("NewSessionAccountBar", () => {
     const afterTree = NewSessionAccountBar(props);
     expect(afterTree).toBeNull();
   });
+
+  it("ignores stale switchCLIAccount response after agent changes mid-switch", async () => {
+    let resolveSwitch!: (value: unknown) => void;
+    const switchPromise = new Promise((resolve) => {
+      resolveSwitch = resolve;
+    });
+    const client = {
+      listCLIAccounts: vi.fn(),
+      switchCLIAccount: vi.fn().mockReturnValue(switchPromise),
+      subscribeEvent: vi.fn(() => () => {}),
+    } as unknown as HydraClient & { switchCLIAccount: ReturnType<typeof vi.fn> };
+    const onAccountSwitched = vi.fn();
+
+    const codexProps = {
+      client,
+      vault: makeVault(true),
+      machine: onlineMachine,
+      agent: "codex",
+      initialStatus: sampleCLIStatus,
+      onRequestUnlock: vi.fn(),
+      onAccountSwitched,
+    };
+
+    stateHook.cursor = 0;
+    const tree1 = NewSessionAccountBar(codexProps);
+    const selectEl = findElements(tree1, (el) => el.type === "select")[0];
+    (selectEl.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "acc-2" },
+    });
+    await vi.waitFor(() => {
+      expect(client.switchCLIAccount).toHaveBeenCalledTimes(1);
+    });
+
+    // Switch CLI to agy before codex switch completes
+    const agyProps = { ...codexProps, agent: "agy" };
+    stateHook.cursor = 0;
+    NewSessionAccountBar(agyProps);
+
+    resolveSwitch({
+      type: "rpc_response",
+      payload: {
+        ok: true,
+        account: { ...sampleCLIStatus.accounts[1], active: true },
+        runtime_recycled: true,
+        notice: "Stale codex switch notice",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(onAccountSwitched).not.toHaveBeenCalled();
+    stateHook.cursor = 0;
+    const html = renderToStaticMarkup(NewSessionAccountBar(agyProps));
+    expect(html).not.toContain("Stale codex switch notice");
+  });
+
+  it("reloads accounts and invokes onAccountSwitched when inline HeadlessLoginModal completes", async () => {
+    const client = {
+      listCLIAccounts: vi.fn().mockResolvedValue({
+        type: "rpc_response",
+        payload: {
+          machine_id: "m-linux",
+          enabled: true,
+          allow_remote_login: true,
+          keepalive_interval_sec: 1800,
+          clis: [sampleCLIStatus],
+        },
+      }),
+      subscribeEvent: vi.fn(() => () => {}),
+    } as unknown as HydraClient & { listCLIAccounts: ReturnType<typeof vi.fn> };
+    const onAccountSwitched = vi.fn();
+
+    const props = {
+      client,
+      vault: makeVault(true),
+      machine: onlineMachine,
+      agent: "codex",
+      initialStatus: sampleCLIStatus,
+      onRequestUnlock: vi.fn(),
+      onAccountSwitched,
+    };
+
+    stateHook.cursor = 0;
+    const tree = NewSessionAccountBar(props);
+    const loginBtn = findElements(
+      tree,
+      (el) => el.type === "button" && renderToStaticMarkup(el).includes("Login")
+    )[0];
+    expect(loginBtn).toBeDefined();
+    (loginBtn.props.onClick as () => void)();
+
+    stateHook.cursor = 0;
+    const treeWithModal = NewSessionAccountBar(props);
+    const modalEl = findElements(
+      treeWithModal,
+      (el) => typeof el.type === "function" && el.props.cli === "codex"
+    )[0];
+    expect(modalEl).toBeDefined();
+
+    (modalEl.props.onCompleted as () => void)();
+    await vi.waitFor(() => {
+      expect(client.listCLIAccounts).toHaveBeenCalledWith("m-linux", { cli: "codex" });
+    });
+    expect(onAccountSwitched).toHaveBeenCalledTimes(1);
+  });
 });

@@ -23,6 +23,16 @@ export function isAccountManagedCLI(agent: string): agent is "codex" | "agy" {
   return agent === "codex" || agent === "agy";
 }
 
+function normalizeCLIStatus(
+  status: CLIAccountCLIStatus | null | undefined
+): CLIAccountCLIStatus | null {
+  if (!status) return null;
+  return {
+    ...status,
+    accounts: Array.isArray(status.accounts) ? status.accounts : [],
+  };
+}
+
 export function extractAccountUpdatedEvent(
   frame: WireFrame,
   machineId: string,
@@ -81,7 +91,9 @@ export function NewSessionAccountBar({
   const machineOnline = machine.online;
   const isRO = machine.mode === "readonly";
 
-  const [cliStatus, setCLIStatus] = useState<CLIAccountCLIStatus | null>(initialStatus);
+  const [cliStatus, setCLIStatus] = useState<CLIAccountCLIStatus | null>(() =>
+    normalizeCLIStatus(initialStatus)
+  );
   const [enabled, setEnabled] = useState<boolean>(initialEnabled);
   const [allowRemoteLogin, setAllowRemoteLogin] = useState<boolean>(initialAllowRemoteLogin);
   const [unsupported, setUnsupported] = useState<boolean>(false);
@@ -93,18 +105,39 @@ export function NewSessionAccountBar({
   const [reloginAccount, setReloginAccount] = useState<CLIAccountSummary | null>(null);
 
   const reqSeqRef = useRef(0);
-  const initialStatusRef = useRef(initialStatus);
+  const initialStatusRef = useRef(normalizeCLIStatus(initialStatus));
   const onAccountSwitchedRef = useRef(onAccountSwitched);
   onAccountSwitchedRef.current = onAccountSwitched;
+  const mountedRef = useRef(true);
+  const contextRef = useRef({ machineId, agent });
+  contextRef.current = { machineId, agent };
+
+  const isCurrentContext = useCallback(
+    (targetMachineId: string, targetAgent: string) =>
+      mountedRef.current &&
+      contextRef.current.machineId === targetMachineId &&
+      contextRef.current.agent === targetAgent,
+    []
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeqRef.current += 1;
+    };
+  }, []);
 
   const loadAccounts = useCallback(async () => {
     if (!supportedCLI || !machineId || !machineOnline) return;
+    const targetMachineId = machineId;
+    const targetAgent = agent;
     const seq = ++reqSeqRef.current;
     setLoading(true);
     setErr("");
     try {
-      const resp = await client.listCLIAccounts(machineId, { cli: agent });
-      if (seq !== reqSeqRef.current) return;
+      const resp = await client.listCLIAccounts(targetMachineId, { cli: targetAgent });
+      if (seq !== reqSeqRef.current || !isCurrentContext(targetMachineId, targetAgent)) return;
       if (resp.error) {
         if (isUnsupportedAccountsError(resp.error)) {
           setUnsupported(true);
@@ -121,37 +154,48 @@ export function NewSessionAccountBar({
       setUnsupported(false);
       setEnabled(resp.payload.enabled);
       setAllowRemoteLogin(resp.payload.allow_remote_login);
-      const found = resp.payload.clis.find((c) => c.cli === agent) ?? null;
+      const clis = Array.isArray(resp.payload.clis) ? resp.payload.clis : [];
+      const found = normalizeCLIStatus(clis.find((c) => c.cli === targetAgent));
       setCLIStatus(found);
     } catch (e) {
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== reqSeqRef.current || !isCurrentContext(targetMachineId, targetAgent)) return;
       setErr(e instanceof Error ? e.message : "Failed to load accounts");
     } finally {
-      if (seq === reqSeqRef.current) {
+      if (seq === reqSeqRef.current && isCurrentContext(targetMachineId, targetAgent)) {
         setLoading(false);
       }
     }
-  }, [agent, client, machineId, machineOnline, supportedCLI]);
+  }, [agent, client, isCurrentContext, machineId, machineOnline, supportedCLI]);
 
   useEffect(() => {
+    reqSeqRef.current += 1;
     setNotice("");
     setErr("");
+    setSwitching(false);
     setLoginModalOpen(false);
     setReloginAccount(null);
     if (!supportedCLI || !machineId || !machineOnline) {
+      setLoading(false);
       setCLIStatus(null);
       setUnsupported(false);
-      return;
+      return () => {
+        reqSeqRef.current += 1;
+      };
     }
     if (initialStatusRef.current) {
       const preset = initialStatusRef.current;
       initialStatusRef.current = null;
       setCLIStatus(preset);
-      return;
+      return () => {
+        reqSeqRef.current += 1;
+      };
     }
     setCLIStatus(null);
     setUnsupported(false);
     void loadAccounts();
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [agent, loadAccounts, machineId, machineOnline, supportedCLI]);
 
   useEffect(() => {
@@ -159,19 +203,20 @@ export function NewSessionAccountBar({
     return client.subscribeEvent((frame) => {
       const updated = extractAccountUpdatedEvent(frame, machineId, agent);
       if (!updated) return;
+      const nextAccounts = Array.isArray(updated.accounts) ? updated.accounts : [];
       setCLIStatus((prev) =>
         prev
           ? {
               ...prev,
               active_account_id: updated.active_account_id,
-              accounts: updated.accounts,
+              accounts: nextAccounts,
             }
           : {
               cli: updated.cli,
               supported: true,
               storage_backend: "file",
               active_account_id: updated.active_account_id,
-              accounts: updated.accounts,
+              accounts: nextAccounts,
             }
       );
     });
@@ -204,15 +249,19 @@ export function NewSessionAccountBar({
       onRequestUnlock();
       return;
     }
+    const targetMachineId = machineId;
+    const targetAgent = agent;
     setSwitching(true);
     setErr("");
     setNotice("");
     try {
-      const env = await vault.signWriteEnvelope(machineId, ActionSwitchCLIAccount, {
-        cli: agent,
+      const env = await vault.signWriteEnvelope(targetMachineId, ActionSwitchCLIAccount, {
+        cli: targetAgent,
         account_id: nextAccountId,
       });
-      const resp = await client.switchCLIAccount(machineId, env);
+      if (!isCurrentContext(targetMachineId, targetAgent)) return;
+      const resp = await client.switchCLIAccount(targetMachineId, env);
+      if (!isCurrentContext(targetMachineId, targetAgent)) return;
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
         return;
@@ -245,9 +294,12 @@ export function NewSessionAccountBar({
         }
       }
     } catch (e) {
+      if (!isCurrentContext(targetMachineId, targetAgent)) return;
       setErr(e instanceof Error ? e.message : "Failed to switch account");
     } finally {
-      setSwitching(false);
+      if (isCurrentContext(targetMachineId, targetAgent)) {
+        setSwitching(false);
+      }
     }
   };
 

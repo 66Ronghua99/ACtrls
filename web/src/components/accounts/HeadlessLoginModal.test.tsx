@@ -393,4 +393,143 @@ describe("HeadlessLoginModal", () => {
     });
     expect(client.cancelCLILogin).toHaveBeenCalledTimes(1);
   });
+
+  it("does not intercept Escape when another [role=dialog] (such as VaultUnlockModal) is on top", () => {
+    const keydownListeners: Array<(ev: KeyboardEvent) => void> = [];
+    const mockModalEl = { id: "headless-login" };
+    const mockVaultModalEl = { id: "vault-unlock" };
+
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    let dialogs: unknown[] = [mockModalEl, mockVaultModalEl];
+
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        addEventListener: vi.fn((type: string, fn: (ev: KeyboardEvent) => void) => {
+          if (type === "keydown") keydownListeners.push(fn);
+        }),
+        removeEventListener: vi.fn(),
+      },
+    });
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: {
+        querySelectorAll: vi.fn(() => dialogs),
+      },
+    });
+
+    try {
+      const { client } = makeClient();
+      const onClose = vi.fn();
+
+      stateHook.cursor = 0;
+      const tree = HeadlessLoginModal({
+        client,
+        vault: makeVault(false),
+        machineId: "m-1",
+        cli: "codex",
+        onRequestUnlock: vi.fn(),
+        onClose,
+      });
+
+      // Attach the rendered ref to our mock modal DOM element
+      const modalRef = (tree.props as { ref?: { current: unknown } }).ref;
+      expect(modalRef).toBeDefined();
+      modalRef!.current = mockModalEl;
+
+      const cleanups: Array<() => void> = [];
+      for (const eff of stateHook.effects.splice(0)) {
+        const c = eff();
+        if (typeof c === "function") cleanups.push(c);
+      }
+      expect(keydownListeners.length).toBe(1);
+
+      // Escape while VaultUnlockModal is on top -> must NOT preventDefault, stopPropagation, or close
+      const evTop = {
+        key: "Escape",
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      } as unknown as KeyboardEvent;
+      keydownListeners[0](evTop);
+      expect(evTop.preventDefault).not.toHaveBeenCalled();
+      expect(evTop.stopPropagation).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Once VaultUnlockModal closes and HeadlessLoginModal is topmost -> Escape closes it
+      dialogs = [mockModalEl];
+      const evSelf = {
+        key: "Escape",
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      } as unknown as KeyboardEvent;
+      keydownListeners[0](evSelf);
+      expect(evSelf.preventDefault).toHaveBeenCalledTimes(1);
+      expect(evSelf.stopPropagation).toHaveBeenCalledTimes(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      for (const c of cleanups) c();
+    } finally {
+      Object.defineProperty(globalThis, "window", { configurable: true, value: prevWindow });
+      Object.defineProperty(globalThis, "document", { configurable: true, value: prevDocument });
+    }
+  });
+
+  it("does not allow an older getCLILoginStatus poll response to regress flow state", async () => {
+    vi.useFakeTimers();
+    try {
+      const newerFlow: CLILoginFlowView = {
+        flow_id: "flow-poll-1",
+        cli: "agy",
+        label: "Ultra",
+        mode: "url_code",
+        state: "verifying",
+        auth_url: "https://accounts.google.com/o/oauth2/v2/auth?client_id=test",
+        needs_code_input: true,
+        created_at: 1700000000,
+        expires_at: 1700000600,
+        updated_at: 1700000020,
+      };
+      const olderFlow: CLILoginFlowView = {
+        ...newerFlow,
+        state: "awaiting_user",
+        updated_at: 1700000010,
+      };
+      const { client } = makeClient({
+        getCLILoginStatus: vi.fn().mockResolvedValue({
+          type: "rpc_response",
+          payload: { flow: olderFlow },
+        }),
+      });
+      const props = {
+        client,
+        vault: makeVault(true),
+        machineId: "m-1",
+        cli: "agy" as const,
+        initialFlow: newerFlow,
+        onRequestUnlock: vi.fn(),
+        onClose: vi.fn(),
+      };
+
+      stateHook.cursor = 0;
+      HeadlessLoginModal(props);
+      const cleanups: Array<() => void> = [];
+      for (const eff of stateHook.effects.splice(0)) {
+        const c = eff();
+        if (typeof c === "function") cleanups.push(c);
+      }
+
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(client.getCLILoginStatus).toHaveBeenCalledTimes(1);
+
+      stateHook.cursor = 0;
+      const html = renderToStaticMarkup(HeadlessLoginModal(props));
+      expect(html).toContain("Verifying authorization...");
+      expect(html).not.toContain("Waiting for browser authorization...");
+
+      for (const c of cleanups) c();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
