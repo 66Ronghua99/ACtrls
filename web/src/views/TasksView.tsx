@@ -159,6 +159,10 @@ interface Props {
 
 type ProjectSubTab = "tasks" | "groups" | "worktrees";
 
+export function filterActiveWorktrees(worktrees: WorktreeInfo[]): WorktreeInfo[] {
+  return worktrees.filter((wt) => wt.exists_on_disk);
+}
+
 export function TasksView({
   client,
   vault,
@@ -201,6 +205,7 @@ export function TasksView({
   const [taskGroups, setTaskGroups] = useState<TaskGroupSummary[]>([]);
   const [collapsedTaskGroups, setCollapsedTaskGroups] = useState<Record<string, boolean>>({});
   const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([]);
+  const activeWorktrees = useMemo(() => filterActiveWorktrees(worktrees), [worktrees]);
   const [metrics, setMetrics] = useState<TaskMetricsResponse | null>(null);
 
   const [loading, setLoading] = useState(false);
@@ -900,7 +905,7 @@ export function TasksView({
                     [
                       { id: "tasks", label: `Tasks (${scopedTasks.length})` },
                       { id: "groups", label: `Bot Groups (${scopedGroups.length})` },
-                      { id: "worktrees", label: `Worktrees (${worktrees.length})` },
+                      { id: "worktrees", label: `Worktrees (${activeWorktrees.length})` },
                     ] as const
                   ).map((t) => (
                     <button
@@ -1030,12 +1035,12 @@ export function TasksView({
 
               {projectSubTab === "worktrees" && (
                 <div className="space-y-2">
-                  {worktrees.length === 0 ? (
+                  {activeWorktrees.length === 0 ? (
                     <div className="rounded-xl border border-dashed border-line p-8 text-center text-xs text-fg-muted">
                       No managed worktrees recorded for this project.
                     </div>
                   ) : (
-                    worktrees.map((wt) => (
+                    activeWorktrees.map((wt) => (
                       <div
                         key={wt.worktree_path}
                         className="rounded-xl border border-line-subtle bg-surface p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
@@ -1053,30 +1058,25 @@ export function TasksView({
                                 {wt.task_status}
                               </span>
                             )}
-                            {!wt.exists_on_disk && (
-                              <span className="text-[10.5px] text-fg-muted">(cleaned)</span>
-                            )}
                           </div>
                           <div className="font-mono text-[10.5px] text-fg-muted truncate">
                             {wt.worktree_path}
                           </div>
                         </div>
-                        {wt.exists_on_disk && (
-                          <button
-                            type="button"
-                            disabled={busyAction}
-                            onClick={() =>
-                              void sendSigned("cleanup_worktree", {
-                                worktree_path: wt.worktree_path,
-                                project_root: wt.project_root,
-                              })
-                            }
-                            className="h-7 inline-flex items-center gap-1 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2.5 text-xs text-danger disabled:opacity-50"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                            <span>Cleanup</span>
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() =>
+                            void sendSigned("cleanup_worktree", {
+                              worktree_path: wt.worktree_path,
+                              project_root: wt.project_root,
+                            })
+                          }
+                          className="h-7 inline-flex items-center gap-1 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2.5 text-xs text-danger disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          <span>Cleanup</span>
+                        </button>
                       </div>
                     ))
                   )}
