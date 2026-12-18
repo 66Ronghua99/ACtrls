@@ -163,6 +163,9 @@ func runGitLocal(ctx context.Context, resolvedRepo string, args ...string) (stri
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("%w: %w", ctx.Err(), err)
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
 			return "", fmt.Errorf("%w: %s", err, msg)

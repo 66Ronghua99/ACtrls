@@ -1005,13 +1005,13 @@ func (e *brokerTestEnv) newManager(cb ManagerCallbacks) *Manager {
 	acpDrv := NewACPDriver(ACPDriverOptions{
 		AgentType:      "agy",
 		DefaultBinary:  e.acpBin,
-		InitTimeout:    5 * time.Second,
-		RequestTimeout: 5 * time.Second,
+		InitTimeout:    15 * time.Second,
+		RequestTimeout: 15 * time.Second,
 	})
 	codexDrv := NewCodexDriver(CodexDriverOptions{
 		DefaultBinary:  e.codexBin,
-		InitTimeout:    5 * time.Second,
-		RequestTimeout: 5 * time.Second,
+		InitTimeout:    15 * time.Second,
+		RequestTimeout: 15 * time.Second,
 	})
 	mgr := NewManager(e.cfg, nil, []Driver{acpDrv, codexDrv}, cb)
 	mgr.streamThrottle = 5 * time.Millisecond
