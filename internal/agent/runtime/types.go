@@ -265,3 +265,10 @@ type BotBrokerAwareDriver interface {
 	)
 	AttachFromBotBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession
 }
+
+// IdleRecyclableDriver is optionally implemented by Drivers that can invalidate
+// cached catalogs and gracefully close all idle runtime connections when no turns
+// or interactions are active (e.g. after switching CLI OAuth accounts).
+type IdleRecyclableDriver interface {
+	RecycleIdle(ctx context.Context) (recycled bool, activeTurns int)
+}

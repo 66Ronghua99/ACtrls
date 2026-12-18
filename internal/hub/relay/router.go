@@ -1219,7 +1219,16 @@ func isKnownAction(action string) bool {
 		protocol.ActionArchiveTaskGroup,
 		protocol.ActionSelfUpdate,
 		protocol.ActionGetMachineNetworkConfig,
-		protocol.ActionSetMachineNetworkConfig:
+		protocol.ActionSetMachineNetworkConfig,
+		protocol.ActionListCLIAccounts,
+		protocol.ActionGetCLILoginStatus,
+		protocol.ActionStartCLILogin,
+		protocol.ActionSubmitCLILoginCode,
+		protocol.ActionCancelCLILogin,
+		protocol.ActionSwitchCLIAccount,
+		protocol.ActionRefreshCLIAccount,
+		protocol.ActionUpdateCLIAccount,
+		protocol.ActionDeleteCLIAccount:
 		return true
 	default:
 		return false

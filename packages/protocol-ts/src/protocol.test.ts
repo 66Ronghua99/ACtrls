@@ -6,22 +6,33 @@ import { VaultKeyManager } from "./signer.js";
 import {
   ActionApproveTaskGroup,
   ActionArchiveTaskGroup,
+  ActionCancelCLILogin,
   ActionCancelQueuedPrompt,
   ActionCancelTaskGroup,
   ActionCreateTaskGroup,
+  ActionDeleteCLIAccount,
   ActionDismissError,
   ActionGetBotSchema,
+  ActionGetCLILoginStatus,
   ActionGetMachineNetworkConfig,
   ActionGetTaskGroupDetail,
   ActionHubSelfUpdate,
   ActionInsertQueuedPrompt,
+  ActionListCLIAccounts,
   ActionListTaskGroups,
+  ActionRefreshCLIAccount,
   ActionSelfUpdate,
   ActionSetHubNetworkConfig,
   ActionSetMachineNetworkConfig,
+  ActionStartCLILogin,
+  ActionSubmitCLILoginCode,
+  ActionSwitchCLIAccount,
+  ActionUpdateCLIAccount,
   ActionUpdateTaskGroup,
   AskKindRuntimeInteraction,
   ErrUpdateInProgress,
+  EventCLIAccountUpdated,
+  EventCLILoginUpdated,
   EventFleetUpdateProgress,
   EventSessionQueueUpdated,
   EventTaskAskOpened,
@@ -31,8 +42,14 @@ import {
   type BotPermissionsSummary,
   type BotSchemaResponse,
   type BotSummary,
+  type CLIAccountSummary,
+  type CLIAccountUpdatedEvent,
+  type CLILoginFlowView,
+  type CLILoginUpdatedEvent,
+  type CancelCLILoginRequest,
   type CreateTaskGroupRequest,
   type CreateTaskRequest,
+  type DeleteCLIAccountRequest,
   type DirListResponse,
   type FleetUpdateRequest,
   type FleetUpdateSnapshot,
@@ -41,6 +58,7 @@ import {
   type InteractionOptionScope,
   type InteractionRequestedEvent,
   type InteractionResolvedEvent,
+  type ListCLIAccountsResponse,
   type ListTasksRequest,
   type LiveSegment,
   type NetworkAccelConfigView,
@@ -48,6 +66,7 @@ import {
   type QueuedPromptActionResponse,
   type QueuedPromptState,
   type QueuedPromptView,
+  type RefreshCLIAccountRequest,
   type ResolveTaskAskRequest,
   type SelfUpdateRequest,
   type SendPromptResponse,
@@ -57,6 +76,9 @@ import {
   type SessionSummary,
   type SetHubNetworkConfigPayload,
   type SetMachineNetworkConfigPayload,
+  type StartCLILoginRequest,
+  type SubmitCLILoginCodeRequest,
+  type SwitchCLIAccountRequest,
   type SystemUpdatesResponse,
   type SystemVersionResponse,
   type TaskAskItem,
@@ -65,6 +87,7 @@ import {
   type TaskGroupSummary,
   type TaskPermissionGrant,
   type TurnOutcome,
+  type UpdateCLIAccountRequest,
 } from "./index.js";
 
 // Cross-check vectors generated directly from Go internal/crypto/ed25519.go
@@ -2346,5 +2369,206 @@ describe("Pending prompt queue contracts", () => {
     expect(canon).toContain(`"option_id":"allow_once"`);
     expect(canon).toContain(`"answers":{"q1":["yes"]}`);
     expect(canon).toContain(`"custom_texts":{"q1":"looks good"}`);
+  });
+
+  it("exports CLI account constants, canonicalizes writes, and routes all 9 HydraClient account RPCs", async () => {
+    expect(ActionListCLIAccounts).toBe("list_cli_accounts");
+    expect(ActionGetCLILoginStatus).toBe("get_cli_login_status");
+    expect(ActionStartCLILogin).toBe("start_cli_login");
+    expect(ActionSubmitCLILoginCode).toBe("submit_cli_login_code");
+    expect(ActionCancelCLILogin).toBe("cancel_cli_login");
+    expect(ActionSwitchCLIAccount).toBe("switch_cli_account");
+    expect(ActionRefreshCLIAccount).toBe("refresh_cli_account");
+    expect(ActionUpdateCLIAccount).toBe("update_cli_account");
+    expect(ActionDeleteCLIAccount).toBe("delete_cli_account");
+    expect(EventCLIAccountUpdated).toBe("cli_account.updated");
+    expect(EventCLILoginUpdated).toBe("cli_account.login_updated");
+
+    // Byte-for-byte parity with Go TestCLIAccountActionsAndCanonicalization.
+    const updateCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-acc-1",
+        machine_id: "m-01",
+        action: ActionUpdateCLIAccount,
+        issued_at: 1796220100,
+        nonce: "nonce-acc-1",
+        payload: {
+          cli: "codex",
+          account_id: "acc-1",
+          label: "work-account",
+          keepalive_enabled: false,
+        } satisfies UpdateCLIAccountRequest,
+      })
+    );
+    expect(updateCanon).toBe(
+      `{"action":"update_cli_account","issued_at":1796220100,"machine_id":"m-01","nonce":"nonce-acc-1","payload":{"account_id":"acc-1","cli":"codex","keepalive_enabled":false,"label":"work-account"},"req_id":"req-acc-1"}`
+    );
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+
+    const sampleAccount: CLIAccountSummary = {
+      account_id: "acc-1",
+      cli: "codex",
+      label: "Personal",
+      email: "owner@example.com",
+      tier: "plus",
+      storage_format: "file",
+      active: true,
+      keepalive_enabled: true,
+      status: "valid",
+    };
+    const sampleFlow: CLILoginFlowView = {
+      flow_id: "flow-1",
+      cli: "agy",
+      label: "Work",
+      mode: "url_code",
+      state: "awaiting_user",
+      auth_url: "https://accounts.google.com/o/oauth2/v2/auth",
+      needs_code_input: true,
+      created_at: 1796220000,
+      expires_at: 1796220600,
+      updated_at: 1796220005,
+    };
+    const accEvent: CLIAccountUpdatedEvent = {
+      machine_id: "m-01",
+      cli: "codex",
+      active_account_id: "acc-1",
+      accounts: [sampleAccount],
+    };
+    const loginEvent: CLILoginUpdatedEvent = {
+      machine_id: "m-01",
+      flow: sampleFlow,
+    };
+    expect(accEvent.accounts).toHaveLength(1);
+    expect(loginEvent.flow.flow_id).toBe("flow-1");
+
+    const seenActions: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        action: string;
+        payload: Record<string, unknown>;
+      };
+      seenActions.push(body.action);
+      if (body.action === ActionListCLIAccounts) {
+        const resp: ListCLIAccountsResponse = {
+          machine_id: "m-01",
+          enabled: true,
+          allow_remote_login: true,
+          keepalive_interval_sec: 14400,
+          clis: [
+            {
+              cli: "codex",
+              supported: true,
+              storage_backend: "linux_file",
+              active_account_id: "acc-1",
+              accounts: [sampleAccount],
+            },
+          ],
+        };
+        return new Response(
+          JSON.stringify({ type: "rpc_response", machine_id: "m-01", action: body.action, payload: resp }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (
+        body.action === ActionGetCLILoginStatus ||
+        body.action === ActionStartCLILogin ||
+        body.action === ActionSubmitCLILoginCode ||
+        body.action === ActionCancelCLILogin
+      ) {
+        return new Response(
+          JSON.stringify({
+            type: "rpc_response",
+            machine_id: "m-01",
+            action: body.action,
+            payload: { flow: sampleFlow },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          type: "rpc_response",
+          machine_id: "m-01",
+          action: body.action,
+          payload: { ok: true, account: sampleAccount, accounts: [sampleAccount], runtime_recycled: true },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const client = new HydraClient("https://hub.example.com");
+
+    const listed = await client.listCLIAccounts("m-01", { cli: "codex" });
+    expect(listed.payload?.machine_id).toBe("m-01");
+
+    const loginStatus = await client.getCLILoginStatus("m-01", { flow_id: "flow-1" });
+    expect(loginStatus.payload?.flow.flow_id).toBe("flow-1");
+
+    const startEnv = await vm.signWriteEnvelope<StartCLILoginRequest>("m-01", ActionStartCLILogin, {
+      cli: "agy",
+      label: "Work",
+      activate_on_success: true,
+    });
+    expect((await client.startCLILogin("m-01", startEnv)).payload?.flow.state).toBe("awaiting_user");
+
+    const submitEnv = await vm.signWriteEnvelope<SubmitCLILoginCodeRequest>(
+      "m-01",
+      ActionSubmitCLILoginCode,
+      { flow_id: "flow-1", code: "4/0A-code" }
+    );
+    expect((await client.submitCLILoginCode("m-01", submitEnv)).payload?.flow.flow_id).toBe("flow-1");
+
+    const cancelEnv = await vm.signWriteEnvelope<CancelCLILoginRequest>("m-01", ActionCancelCLILogin, {
+      flow_id: "flow-1",
+    });
+    expect((await client.cancelCLILogin("m-01", cancelEnv)).payload?.flow.flow_id).toBe("flow-1");
+
+    const switchEnv = await vm.signWriteEnvelope<SwitchCLIAccountRequest>(
+      "m-01",
+      ActionSwitchCLIAccount,
+      { cli: "codex", account_id: "acc-1" }
+    );
+    expect((await client.switchCLIAccount("m-01", switchEnv)).payload?.runtime_recycled).toBe(true);
+
+    const refreshEnv = await vm.signWriteEnvelope<RefreshCLIAccountRequest>(
+      "m-01",
+      ActionRefreshCLIAccount,
+      { cli: "codex" }
+    );
+    expect((await client.refreshCLIAccount("m-01", refreshEnv)).payload?.accounts).toHaveLength(1);
+
+    const updateEnv = await vm.signWriteEnvelope<UpdateCLIAccountRequest>(
+      "m-01",
+      ActionUpdateCLIAccount,
+      { cli: "codex", account_id: "acc-1", label: "Renamed", keepalive_enabled: true }
+    );
+    expect((await client.updateCLIAccount("m-01", updateEnv)).payload?.ok).toBe(true);
+
+    const deleteEnv = await vm.signWriteEnvelope<DeleteCLIAccountRequest>(
+      "m-01",
+      ActionDeleteCLIAccount,
+      { cli: "codex", account_id: "acc-1", force: false }
+    );
+    expect((await client.deleteCLIAccount("m-01", deleteEnv)).payload?.ok).toBe(true);
+
+    expect(seenActions).toEqual([
+      ActionListCLIAccounts,
+      ActionGetCLILoginStatus,
+      ActionStartCLILogin,
+      ActionSubmitCLILoginCode,
+      ActionCancelCLILogin,
+      ActionSwitchCLIAccount,
+      ActionRefreshCLIAccount,
+      ActionUpdateCLIAccount,
+      ActionDeleteCLIAccount,
+    ]);
+    fetchSpy.mockRestore();
   });
 });
