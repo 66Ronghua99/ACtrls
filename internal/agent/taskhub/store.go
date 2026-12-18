@@ -77,6 +77,7 @@ func (s *Store) migrate() error {
 			root_id TEXT NOT NULL,
 			parent_id TEXT NOT NULL DEFAULT '',
 			hop_count INTEGER NOT NULL DEFAULT 0,
+			extra_hops INTEGER NOT NULL DEFAULT 0,
 			type TEXT NOT NULL,
 			title TEXT NOT NULL,
 			project_root TEXT NOT NULL DEFAULT '',
@@ -218,6 +219,7 @@ func (s *Store) migrate() error {
 		{"tasks", "resume_note", "TEXT NOT NULL DEFAULT ''"},
 		{"tasks", "superseded", "INTEGER NOT NULL DEFAULT 0"},
 		{"tasks", "task_group_id", "TEXT NOT NULL DEFAULT ''"},
+		{"tasks", "extra_hops", "INTEGER NOT NULL DEFAULT 0"},
 		{"task_runs", "worktree_inherited", "INTEGER NOT NULL DEFAULT 0"},
 		{"task_runs", "checkpoint_json", "TEXT NOT NULL DEFAULT ''"},
 	}
@@ -398,16 +400,19 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (*Task, error) {
 	if strings.TrimSpace(t.DependsMode) == "" {
 		t.DependsMode = DependsModeTask
 	}
+	if t.ExtraHops < 0 {
+		t.ExtraHops = 0
+	}
 	const insertTaskSQL = `
 		INSERT INTO tasks (
-			id, root_id, parent_id, hop_count, type, title, project_root, group_id, task_group_id,
+			id, root_id, parent_id, hop_count, extra_hops, type, title, project_root, group_id, task_group_id,
 			target_bot_id, assigned_bot_id, assigned_cli, status,
 			fields_json, body_md, permission_grant_json, runtime_override_json,
 			depends_on_json, depends_mode, next_attempt_mode, resume_note, superseded, result_summary, deliverables_json,
 			active_run_id, active_session_id, branch_name, created_by, archived, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	insertArgs := []any{
-		t.ID, t.RootID, t.ParentID, t.HopCount, t.Type, t.Title, t.ProjectRoot, t.GroupID, t.TaskGroupID,
+		t.ID, t.RootID, t.ParentID, t.HopCount, t.ExtraHops, t.Type, t.Title, t.ProjectRoot, t.GroupID, t.TaskGroupID,
 		t.TargetBotID, t.AssignedBotID, t.AssignedCLI, t.Status,
 		fieldsJSON, t.BodyMD, grantJSON, overrideJSON,
 		depsJSON, t.DependsMode, t.NextAttemptMode, t.ResumeNote, boolToInt(t.Superseded), t.ResultSummary, delivJSON,
@@ -468,7 +473,7 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 		archivedInt   int
 	)
 	err := scanner.Scan(
-		&t.ID, &t.RootID, &t.ParentID, &t.HopCount, &t.Type, &t.Title, &t.ProjectRoot, &t.GroupID, &t.TaskGroupID,
+		&t.ID, &t.RootID, &t.ParentID, &t.HopCount, &t.ExtraHops, &t.Type, &t.Title, &t.ProjectRoot, &t.GroupID, &t.TaskGroupID,
 		&t.TargetBotID, &t.AssignedBotID, &t.AssignedCLI, &t.Status,
 		&fieldsJSON, &t.BodyMD, &grantJSON, &overrideJSON,
 		&depsJSON, &t.DependsMode, &t.NextAttemptMode, &t.ResumeNote, &supersededInt, &t.ResultSummary, &delivJSON,
@@ -507,7 +512,7 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 }
 
 const taskSelectCols = `
-	id, root_id, parent_id, hop_count, type, title, project_root, group_id, task_group_id,
+	id, root_id, parent_id, hop_count, extra_hops, type, title, project_root, group_id, task_group_id,
 	target_bot_id, assigned_bot_id, assigned_cli, status,
 	fields_json, body_md, permission_grant_json, runtime_override_json,
 	depends_on_json, depends_mode, next_attempt_mode, resume_note, superseded, result_summary, deliverables_json,
@@ -724,6 +729,41 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, taskID, status string) err
 		return ErrNotFound
 	}
 	return nil
+}
+
+// IncrementTaskExtraHops atomically adds delta to tasks.extra_hops and returns the updated value.
+func (s *Store) IncrementTaskExtraHops(ctx context.Context, taskID string, delta int) (int, error) {
+	if delta <= 0 {
+		t, err := s.GetTask(ctx, taskID)
+		if err != nil {
+			return 0, err
+		}
+		return t.ExtraHops, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
+		`UPDATE tasks SET extra_hops = extra_hops + ?, updated_at = ? WHERE id = ?`,
+		delta, time.Now().Unix(), taskID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return 0, ErrNotFound
+	}
+	var updated int
+	if err := tx.QueryRowContext(ctx, `SELECT extra_hops FROM tasks WHERE id = ?`, taskID).Scan(&updated); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return updated, nil
 }
 
 func (s *Store) UpdateTaskResult(ctx context.Context, taskID, status, summary string, deliverables map[string]string) error {
@@ -2130,9 +2170,9 @@ func depsAllCompletedQuery(ctx context.Context, q sqlQueryer, deps []string, dep
 		}
 
 		// Chain-aware mode: hold dependent task until the entire causal subtree rooted at depID
-		// reaches successful terminal completion. Superseded staged children cancelled during a
-		// prior retry attempt are ignored, while any active, failed, or non-superseded cancelled
-		// descendant blocks unlocking.
+		// reaches successful terminal completion with zero open asks. Superseded staged children
+		// cancelled during a prior retry attempt are ignored (unless they somehow have an open ask),
+		// while any open ask or active, failed, or non-superseded cancelled descendant blocks unlocking.
 		rows, err := q.QueryContext(ctx, `
 			WITH RECURSIVE subtree(id, status, superseded) AS (
 				SELECT id, status, superseded FROM tasks WHERE id = ?
@@ -2141,7 +2181,12 @@ func depsAllCompletedQuery(ctx context.Context, q sqlQueryer, deps []string, dep
 				FROM tasks t
 				JOIN subtree s ON t.parent_id = s.id
 			)
-			SELECT id, status, superseded FROM subtree`, depID)
+			SELECT s.id, s.status, s.superseded,
+				EXISTS (
+					SELECT 1 FROM task_asks a
+					WHERE a.task_id = s.id AND a.status = ?
+				) AS has_open_ask
+			FROM subtree s`, depID, AskStatusOpen)
 		if err != nil {
 			return false, err
 		}
@@ -2152,10 +2197,15 @@ func depsAllCompletedQuery(ctx context.Context, q sqlQueryer, deps []string, dep
 				id            string
 				status        string
 				supersededInt int
+				hasOpenAskInt int
 			)
-			if scanErr := rows.Scan(&id, &status, &supersededInt); scanErr != nil {
+			if scanErr := rows.Scan(&id, &status, &supersededInt, &hasOpenAskInt); scanErr != nil {
 				_ = rows.Close()
 				return false, scanErr
+			}
+			if hasOpenAskInt != 0 {
+				chainOK = false
+				break
 			}
 			if id == depID {
 				rootFound = true
@@ -2451,6 +2501,15 @@ func (s *Store) ListAsksByTask(ctx context.Context, taskID string) ([]TaskAsk, e
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) CountOpenAsksForTask(ctx context.Context, taskID string) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM task_asks WHERE task_id = ? AND status = ?`,
+		taskID, AskStatusOpen,
+	).Scan(&count)
+	return count, err
 }
 
 func (s *Store) CountNeedsYou(ctx context.Context) (int, error) {
