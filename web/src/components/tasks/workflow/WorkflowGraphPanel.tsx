@@ -22,9 +22,12 @@ import { WorkflowNodeCard, type WorkflowStatusTokens } from "./WorkflowNodeCard.
 import {
   CANVAS_PAD,
   computeFitViewport,
+  computeInitialViewport,
   computeLineageSet,
   GROUP_HEADER_H,
   layoutWorkflowGraph,
+  MAX_WORKFLOW_SCALE,
+  MIN_WORKFLOW_SCALE,
 } from "./workflowLayout.js";
 import type {
   ViewportTransform,
@@ -33,15 +36,16 @@ import type {
   WorkflowNode,
 } from "./workflowTypes.js";
 
-const MIN_SCALE = 0.35;
-const MAX_SCALE = 1.8;
 const DRAG_CLICK_THRESHOLD_PX = 5;
 const DOT_GRID_BASE_PX = 24;
 const DEFAULT_CONTAINER_W = 960;
 const DEFAULT_CONTAINER_H = 560;
 
 export function clampWorkflowScale(scale: number): number {
-  return Math.max(MIN_SCALE, Math.min(MAX_SCALE, Math.round(scale * 10000) / 10000));
+  return Math.max(
+    MIN_WORKFLOW_SCALE,
+    Math.min(MAX_WORKFLOW_SCALE, Math.round(scale * 10000) / 10000)
+  );
 }
 
 export function zoomViewportAtPoint(
@@ -647,9 +651,9 @@ export function WorkflowGraphPanel({
     const { width, height } = measureContainer();
     if (width <= 0 || height <= 0) return;
 
-    const fitted = computeFitViewport(layout.bounds, width, height, CANVAS_PAD);
-    viewportRef.current = fitted;
-    setViewport(fitted);
+    const initial = computeInitialViewport(layout.bounds, width, height, CANVAS_PAD);
+    viewportRef.current = initial;
+    setViewport(initial);
     hasAutoFitRef.current = true;
   }, [machineId, layout.nodes.length, layout.bounds, measureContainer]);
 

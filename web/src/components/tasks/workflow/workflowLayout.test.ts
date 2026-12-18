@@ -5,6 +5,7 @@ import {
   COL_GAP,
   computeEdgePath,
   computeFitViewport,
+  computeInitialViewport,
   computeLineageSet,
   GROUP_GAP,
   GROUP_HEADER_H,
@@ -12,6 +13,8 @@ import {
   GROUP_PAD_Y,
   hasNodeAlertStrip,
   layoutWorkflowGraph,
+  MAX_WORKFLOW_SCALE,
+  MIN_WORKFLOW_SCALE,
   NODE_HEIGHT_BASE,
   NODE_HEIGHT_WITH_ALERT,
   NODE_WIDTH,
@@ -826,7 +829,7 @@ describe("computeLineageSet & computeFitViewport", () => {
     expect(mergeLineage.edgeIds.size).toBe(5);
   });
 
-  it("clamps viewport scale to [0.35, 1.8] and centers bounds cleanly", () => {
+  it("clamps viewport scale to [MIN_WORKFLOW_SCALE, MAX_WORKFLOW_SCALE] and supports deep zoom-out", () => {
     // Empty bounds fallback
     expect(
       computeFitViewport({ minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 }, 800, 600)
@@ -846,22 +849,66 @@ describe("computeLineageSet & computeFitViewport", () => {
       1
     );
 
-    // Upper clamp at 1.8 for tiny graph in large viewport
+    // Upper clamp at MAX_WORKFLOW_SCALE (1.8) for tiny graph in large viewport
     const tiny = computeFitViewport(
       { minX: 40, minY: 40, maxX: 240, maxY: 140, width: 200, height: 100 },
       1600,
       1000,
       40
     );
-    expect(tiny.scale).toBe(1.8);
+    expect(tiny.scale).toBe(MAX_WORKFLOW_SCALE);
 
-    // Lower clamp at 0.35 for huge graph in small viewport
-    const huge = computeFitViewport(
-      { minX: 0, minY: 0, maxX: 8000, maxY: 4000, width: 8000, height: 4000 },
-      800,
-      600,
-      40
-    );
-    expect(huge.scale).toBe(0.35);
+    // Large graph on desktop / mobile zooms out deeply instead of clamping at 0.35
+    const largeBounds = { minX: 40, minY: 40, maxX: 8040, maxY: 4040, width: 8000, height: 4000 };
+    const large = computeFitViewport(largeBounds, 800, 600, 40);
+    expect(large.scale).toBeCloseTo(720 / 8000, 4);
+    expect(large.scale).toBeLessThan(0.1);
+    expect((largeBounds.minX + largeBounds.width / 2) * large.scale + large.x).toBeCloseTo(400, 1);
+
+    // Extreme graph that still exceeds MIN_WORKFLOW_SCALE (0.01) clamps and anchors top-left
+    const extremeBounds = {
+      minX: 40,
+      minY: 40,
+      maxX: 100040,
+      maxY: 60040,
+      width: 100000,
+      height: 60000,
+    };
+    const extreme = computeFitViewport(extremeBounds, 375, 500, 40);
+    expect(extreme.scale).toBe(MIN_WORKFLOW_SCALE);
+    expect(extremeBounds.minX * extreme.scale + extreme.x).toBeCloseTo(20, 1);
+    expect(extremeBounds.minY * extreme.scale + extreme.y).toBeCloseTo(64, 1);
+  });
+
+  it("computeInitialViewport fits readable graphs and anchors top-left start for oversized graphs", () => {
+    // Empty bounds fallback
+    expect(
+      computeInitialViewport({ minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 }, 375, 500)
+    ).toEqual({ x: 0, y: 0, scale: 1 });
+
+    // Small readable graph fits & centers normally
+    const smallBounds = { minX: 40, minY: 40, maxX: 356, maxY: 244, width: 316, height: 204 };
+    const small = computeInitialViewport(smallBounds, 375, 500, 40);
+    expect(small).toEqual(computeFitViewport(smallBounds, 375, 500, 40));
+
+    // Large / tall graph on mobile opens at top-left start below HUD bar at readable scale
+    const largeMobileBounds = {
+      minX: 40,
+      minY: 40,
+      maxX: 3240,
+      maxY: 6040,
+      width: 3200,
+      height: 6000,
+    };
+    const mobileInitial = computeInitialViewport(largeMobileBounds, 375, 500, 40);
+    expect(mobileInitial.scale).toBe(0.72);
+    expect(largeMobileBounds.minX * mobileInitial.scale + mobileInitial.x).toBeCloseTo(20, 1);
+    expect(largeMobileBounds.minY * mobileInitial.scale + mobileInitial.y).toBeCloseTo(64, 1);
+
+    // Large graph on desktop opens at top-left start below HUD bar at desktop reading scale
+    const desktopInitial = computeInitialViewport(largeMobileBounds, 1280, 720, 40);
+    expect(desktopInitial.scale).toBe(0.85);
+    expect(largeMobileBounds.minX * desktopInitial.scale + desktopInitial.x).toBeCloseTo(20, 1);
+    expect(largeMobileBounds.minY * desktopInitial.scale + desktopInitial.y).toBeCloseTo(64, 1);
   });
 });
