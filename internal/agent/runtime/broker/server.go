@@ -609,10 +609,14 @@ func (s *Server) handleConn(raw net.Conn) {
 			_ = sc.writeResp(firstMsg.ReqID, nil, fmt.Errorf("broker shutting down"))
 			return
 		}
+		ver := version.Current()
 		status := BrokerStatus{
 			ProtocolVersion: ProtocolVersion,
 			BrokerPID:       os.Getpid(),
 			StartedAt:       s.startedAt,
+			BinaryVersion:   ver.Version,
+			BinaryCommit:    ver.Commit,
+			Capabilities:    CurrentCapabilities(),
 			Procs:           s.snapshotProcsLocked(),
 		}
 		s.mu.Unlock()
@@ -641,6 +645,7 @@ func (s *Server) handleConn(raw net.Conn) {
 		StartedAt:        s.startedAt,
 		BinaryVersion:    ver.Version,
 		BinaryCommit:     ver.Commit,
+		Capabilities:     CurrentCapabilities(),
 		Procs:            s.snapshotProcsLocked(),
 		ExitedTombstones: tombstones,
 	}
@@ -794,10 +799,14 @@ func (s *Server) dispatchMessage(sc *serverConn, msg wireMessage) bool {
 
 	case msgTypeBrokerStatus:
 		s.mu.Lock()
+		ver := version.Current()
 		status := BrokerStatus{
 			ProtocolVersion: ProtocolVersion,
 			BrokerPID:       os.Getpid(),
 			StartedAt:       s.startedAt,
+			BinaryVersion:   ver.Version,
+			BinaryCommit:    ver.Commit,
+			Capabilities:    CurrentCapabilities(),
 			Procs:           s.snapshotProcsLocked(),
 		}
 		s.mu.Unlock()
@@ -871,6 +880,9 @@ func (s *Server) handleEnsureProc(req EnsureProcRequest) (*ProcSnapshot, error) 
 			"HYDRA_SOCK=" + runSock,
 			"ACTRL_SOCK=" + runSock,
 		})
+	}
+	if defaultEnv := defaultAgentEnvOverrides(resolved.AgentType, os.Environ(), resolved.EnvOverrides); len(defaultEnv) > 0 {
+		resolved.EnvOverrides = mergeEnv(defaultEnv, resolved.EnvOverrides)
 	}
 
 	s.mu.Lock()

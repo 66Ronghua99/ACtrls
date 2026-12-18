@@ -33,7 +33,22 @@ const (
 	envBrokerRole   = "HYDRA_RUNTIME_BROKER_ROLE"
 	envBrokerSocket = "HYDRA_RUNTIME_BROKER_SOCK"
 	envBrokerLock   = "HYDRA_RUNTIME_BROKER_LOCK"
+
+	// CapabilityAgySSHConnectionEnv advertises that the broker accepts controlled
+	// SSH_CONNECTION env overrides for `agy` and defaults Linux `agy` child processes
+	// to file-backed OAuth storage without requiring systemd service edits.
+	CapabilityAgySSHConnectionEnv = "agy_ssh_connection_env"
+
+	// DefaultAgyLinuxSSHConnectionEnv forces Linux `agy` processes to select pure
+	// file-based OAuth storage via composite_token_storage rather than failing
+	// against a locked headless gnome-keyring.
+	DefaultAgyLinuxSSHConnectionEnv = "SSH_CONNECTION=127.0.0.1 0 127.0.0.1 22"
 )
+
+// CurrentCapabilities returns the capability tokens advertised by this broker binary.
+func CurrentCapabilities() []string {
+	return []string{CapabilityAgySSHConnectionEnv}
+}
 
 // DefaultSocketPath returns the canonical Unix domain socket path for the runtime broker.
 func DefaultSocketPath(configDir string) string {
@@ -170,8 +185,64 @@ type WelcomePayload struct {
 	StartedAt        int64             `json:"started_at"`
 	BinaryVersion    string            `json:"binary_version,omitempty"`
 	BinaryCommit     string            `json:"binary_commit,omitempty"`
+	Capabilities     []string          `json:"capabilities,omitempty"`
 	Procs            []ProcSnapshot    `json:"procs"`
 	ExitedTombstones []ExitedTombstone `json:"exited_tombstones,omitempty"`
+}
+
+// HasCapability reports whether the broker advertised capability cap in its handshake.
+func (w *WelcomePayload) HasCapability(cap string) bool {
+	if w == nil || cap == "" {
+		return false
+	}
+	for _, c := range w.Capabilities {
+		if c == cap {
+			return true
+		}
+	}
+	return false
+}
+
+// IsStaleWelcome reports whether a running broker's welcome payload indicates an
+// older binary that should roll over once idle (missing current capabilities or
+// running a different released version/commit than the current agent-server).
+func IsStaleWelcome(w *WelcomePayload, curVersion, curCommit string) bool {
+	if w == nil {
+		return false
+	}
+	return isStaleBrokerIdentity(w.BinaryVersion, w.BinaryCommit, w.HasCapability, curVersion, curCommit)
+}
+
+func isStaleBrokerIdentity(brokerVersion, brokerCommit string, hasCap func(string) bool, curVersion, curCommit string) bool {
+	for _, required := range CurrentCapabilities() {
+		if hasCap == nil || !hasCap(required) {
+			return true
+		}
+	}
+	curCommit = strings.TrimSpace(curCommit)
+	brokerCommit = strings.TrimSpace(brokerCommit)
+	if isConcreteBuildToken(curCommit) && brokerCommit != curCommit {
+		return true
+	}
+	curVersion = strings.TrimSpace(curVersion)
+	brokerVersion = strings.TrimSpace(brokerVersion)
+	if isConcreteVersionToken(curVersion) && brokerVersion != curVersion {
+		return true
+	}
+	return false
+}
+
+func isConcreteBuildToken(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "none", "unknown", "dev", "dev-local":
+		return false
+	default:
+		return true
+	}
+}
+
+func isConcreteVersionToken(v string) bool {
+	return isConcreteBuildToken(v)
 }
 
 // ReplayResult returns buffered frames and unanswered server requests after a sequence cursor.
@@ -188,6 +259,9 @@ type BrokerStatus struct {
 	ProtocolVersion int            `json:"protocol_version"`
 	BrokerPID       int            `json:"broker_pid"`
 	StartedAt       int64          `json:"started_at"`
+	BinaryVersion   string         `json:"binary_version,omitempty"`
+	BinaryCommit    string         `json:"binary_commit,omitempty"`
+	Capabilities    []string       `json:"capabilities,omitempty"`
 	Procs           []ProcSnapshot `json:"procs"`
 }
 

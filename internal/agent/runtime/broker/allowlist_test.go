@@ -237,3 +237,115 @@ func TestAllowlistSSHConnectionOnlyForAgy(t *testing.T) {
 		t.Fatalf("expected 128-byte SSH_CONNECTION to be allowed for agy, got %v", err)
 	}
 }
+
+func TestDefaultAgentEnvOverridesLinuxAgy(t *testing.T) {
+	origGOOS := currentGOOS
+	t.Cleanup(func() { currentGOOS = origGOOS })
+
+	currentGOOS = "linux"
+	got := defaultAgentEnvOverrides("agy", nil, nil)
+	if len(got) != 1 || got[0] != DefaultAgyLinuxSSHConnectionEnv {
+		t.Fatalf("linux agy default env = %v, want [%q]", got, DefaultAgyLinuxSSHConnectionEnv)
+	}
+
+	// Existing non-empty SSH_CONNECTION in base env or overrides must not be duplicated.
+	if got := defaultAgentEnvOverrides("agy", []string{"SSH_CONNECTION=10.0.0.1 1 10.0.0.2 22"}, nil); len(got) != 0 {
+		t.Fatalf("expected no default when baseEnv sets SSH_CONNECTION, got %v", got)
+	}
+	if got := defaultAgentEnvOverrides("agy", nil, []string{"SSH_CONNECTION=10.0.0.1 1 10.0.0.2 22"}); len(got) != 0 {
+		t.Fatalf("expected no default when overrides set SSH_CONNECTION, got %v", got)
+	}
+	// Empty SSH_CONNECTION= in baseEnv still gets the safe default.
+	if got := defaultAgentEnvOverrides("agy", []string{"SSH_CONNECTION="}, nil); len(got) != 1 || got[0] != DefaultAgyLinuxSSHConnectionEnv {
+		t.Fatalf("expected default when baseEnv has empty SSH_CONNECTION, got %v", got)
+	}
+
+	// Non-agy CLIs never receive SSH_CONNECTION default.
+	for _, cli := range []string{"codex", "omp", "kimi-code"} {
+		if got := defaultAgentEnvOverrides(cli, nil, nil); len(got) != 0 {
+			t.Fatalf("expected no SSH_CONNECTION default for %q on linux, got %v", cli, got)
+		}
+	}
+
+	// macOS must not inject SSH_CONNECTION (macOS uses Keychain regardless).
+	currentGOOS = "darwin"
+	if got := defaultAgentEnvOverrides("agy", nil, nil); len(got) != 0 {
+		t.Fatalf("expected no SSH_CONNECTION default for agy on darwin, got %v", got)
+	}
+}
+
+func TestWelcomeCapabilitiesAndStaleBrokerDetection(t *testing.T) {
+	root := makeShortTempDir(t)
+	cfgDir := filepath.Join(root, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir cfg: %v", err)
+	}
+	fakeBin := writeFakeCLIWrapper(t, root, "fake-cli.sh")
+	writeTestBrokerConfig(t, cfgDir, fakeBin, nil)
+
+	_, sockPath, _, stopSrv := startTestServer(t, Options{
+		ConfigDir:  cfgDir,
+		SocketPath: DefaultSocketPath(cfgDir),
+		LockPath:   DefaultLockPath(cfgDir),
+	})
+	defer func() { _ = stopSrv() }()
+
+	client, welcome, err := Dial(context.Background(), sockPath, ClientHandlers{})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if !welcome.HasCapability(CapabilityAgySSHConnectionEnv) {
+		t.Fatalf("expected welcome to advertise %q, got %v", CapabilityAgySSHConnectionEnv, welcome.Capabilities)
+	}
+	if !client.HasCapability(CapabilityAgySSHConnectionEnv) {
+		t.Fatalf("expected client.HasCapability(%q) == true", CapabilityAgySSHConnectionEnv)
+	}
+
+	cur := version.Current()
+	if IsStaleWelcome(welcome, cur.Version, cur.Commit) {
+		t.Fatalf("expected current broker welcome not to be stale")
+	}
+	if client.IsStale(cur.Version, cur.Commit) {
+		t.Fatalf("expected current broker client not to be stale")
+	}
+
+	status, err := QueryStatus(context.Background(), sockPath)
+	if err != nil {
+		t.Fatalf("QueryStatus: %v", err)
+	}
+	foundCap := false
+	for _, c := range status.Capabilities {
+		if c == CapabilityAgySSHConnectionEnv {
+			foundCap = true
+		}
+	}
+	if !foundCap {
+		t.Fatalf("expected BrokerStatus to advertise %q, got %v", CapabilityAgySSHConnectionEnv, status.Capabilities)
+	}
+
+	// Unit matrix for IsStaleWelcome.
+	legacyWelcome := &WelcomePayload{ProtocolVersion: ProtocolVersion, BinaryVersion: "v0.2.0", BinaryCommit: "aaaa111"}
+	if !IsStaleWelcome(legacyWelcome, "dev-local", "") {
+		t.Fatalf("expected welcome without %q to be stale even in dev-local", CapabilityAgySSHConnectionEnv)
+	}
+	sameCapsOldCommit := &WelcomePayload{
+		ProtocolVersion: ProtocolVersion,
+		BinaryVersion:   "v0.3.0",
+		BinaryCommit:    "aaaa111",
+		Capabilities:    CurrentCapabilities(),
+	}
+	if !IsStaleWelcome(sameCapsOldCommit, "v0.3.0", "bbbb222") {
+		t.Fatalf("expected mismatched concrete commit to be stale")
+	}
+	if IsStaleWelcome(sameCapsOldCommit, "v0.3.0", "aaaa111") {
+		t.Fatalf("expected matching concrete version+commit+capabilities not to be stale")
+	}
+	if !IsStaleWelcome(sameCapsOldCommit, "v0.3.1", "") {
+		t.Fatalf("expected mismatched concrete version to be stale")
+	}
+	if IsStaleWelcome(sameCapsOldCommit, "dev-local", "") {
+		t.Fatalf("expected dev-local build with empty commit not to mark capable broker stale")
+	}
+}

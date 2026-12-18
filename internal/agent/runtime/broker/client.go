@@ -31,6 +31,10 @@ type Client struct {
 	conn     net.Conn
 	handlers ClientHandlers
 
+	binaryVersion string
+	binaryCommit  string
+	capabilities  map[string]struct{}
+
 	writeMu sync.Mutex
 	nextReq atomic.Uint64
 
@@ -181,15 +185,24 @@ func Dial(ctx context.Context, sockPath string, handlers ClientHandlers) (*Clien
 		return nil, nil, fmt.Errorf("decode broker welcome: %w", err)
 	}
 
+	caps := make(map[string]struct{}, len(welcome.Capabilities))
+	for _, capName := range welcome.Capabilities {
+		if trimmed := strings.TrimSpace(capName); trimmed != "" {
+			caps[trimmed] = struct{}{}
+		}
+	}
 	c := &Client{
-		conn:        conn,
-		handlers:    handlers,
-		pending:     make(map[uint64]chan wireMessage),
-		pendingAcks: make(map[string]uint64),
-		ackWakeCh:   make(chan struct{}, 1),
-		ackStopCh:   make(chan struct{}),
-		ackDoneCh:   make(chan struct{}),
-		done:        make(chan struct{}),
+		conn:          conn,
+		handlers:      handlers,
+		binaryVersion: welcome.BinaryVersion,
+		binaryCommit:  welcome.BinaryCommit,
+		capabilities:  caps,
+		pending:       make(map[uint64]chan wireMessage),
+		pendingAcks:   make(map[string]uint64),
+		ackWakeCh:     make(chan struct{}, 1),
+		ackStopCh:     make(chan struct{}),
+		ackDoneCh:     make(chan struct{}),
+		done:          make(chan struct{}),
 	}
 	c.nextReq.Store(1)
 
@@ -197,6 +210,74 @@ func Dial(ctx context.Context, sockPath string, handlers ClientHandlers) (*Clien
 	go c.readLoop()
 
 	return c, &welcome, nil
+}
+
+// HasCapability reports whether the connected broker advertised capability cap
+// in its WelcomePayload handshake.
+func (c *Client) HasCapability(cap string) bool {
+	if c == nil || cap == "" {
+		return false
+	}
+	_, ok := c.capabilities[cap]
+	return ok
+}
+
+// BinaryVersion returns the connected broker's advertised binary version.
+func (c *Client) BinaryVersion() string {
+	if c == nil {
+		return ""
+	}
+	return c.binaryVersion
+}
+
+// BinaryCommit returns the connected broker's advertised binary commit.
+func (c *Client) BinaryCommit() string {
+	if c == nil {
+		return ""
+	}
+	return c.binaryCommit
+}
+
+// IsStale reports whether the connected broker is running an older binary that
+// lacks current capabilities or mismatches the current agent-server build.
+func (c *Client) IsStale(curVersion, curCommit string) bool {
+	if c == nil {
+		return false
+	}
+	return isStaleBrokerIdentity(c.binaryVersion, c.binaryCommit, c.HasCapability, curVersion, curCommit)
+}
+
+// WaitUnavailable polls sockPath until the broker stops accepting connections
+// or timeout/ctx expires, returning true once the socket is unavailable.
+func WaitUnavailable(ctx context.Context, sockPath string, timeout time.Duration) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	backoff := 15 * time.Millisecond
+	for {
+		probeCtx, probeCancel := context.WithTimeout(waitCtx, 200*time.Millisecond)
+		_, err := QueryStatus(probeCtx, sockPath)
+		probeCancel()
+		if err != nil && IsUnavailableErr(err) {
+			return true
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+		if backoff < 100*time.Millisecond {
+			backoff += 15 * time.Millisecond
+		}
+	}
 }
 
 // DialOrSpawn connects to a running broker if present, or atomically spawns a

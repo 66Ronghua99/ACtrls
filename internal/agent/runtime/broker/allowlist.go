@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode"
 
@@ -258,6 +259,32 @@ func validateEnvOverrides(agentType string, overrides []string) ([]string, error
 		out = append(out, kv)
 	}
 	return out, nil
+}
+
+var currentGOOS = runtime.GOOS
+
+// defaultAgentEnvOverrides returns safe, platform-default environment entries
+// injected by the broker itself when neither baseEnv nor explicit overrides
+// already provide them.
+func defaultAgentEnvOverrides(agentType string, baseEnv, overrides []string) []string {
+	if currentGOOS != "linux" || agentType != "agy" {
+		return nil
+	}
+	if hasNonEmptyEnvKey(overrides, "SSH_CONNECTION") || hasNonEmptyEnvKey(baseEnv, "SSH_CONNECTION") {
+		return nil
+	}
+	return []string{DefaultAgyLinuxSSHConnectionEnv}
+}
+
+func hasNonEmptyEnvKey(entries []string, key string) bool {
+	prefix := key + "="
+	found := false
+	for _, kv := range entries {
+		if strings.HasPrefix(kv, prefix) {
+			found = strings.TrimSpace(kv[len(prefix):]) != ""
+		}
+	}
+	return found
 }
 
 func mergeEnv(base, overrides []string) []string {
