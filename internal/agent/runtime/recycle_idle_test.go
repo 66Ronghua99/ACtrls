@@ -239,3 +239,252 @@ func TestManagerRecycleIdleDriver(t *testing.T) {
 		t.Fatalf("expected codex managedSession preserved")
 	}
 }
+
+func TestManagerRecycleIdleDriverDefersBusyAndOpeningHandoff(t *testing.T) {
+	agyDrv := NewACPDriver(ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy"})
+	codexDrv := NewCodexDriver(CodexDriverOptions{DefaultBinary: "codex"})
+	mgr := NewManager(&config.Config{}, nil, []Driver{agyDrv, codexDrv}, ManagerCallbacks{})
+	defer mgr.Shutdown(context.Background())
+
+	connAgy, prAgy := newTestIdleConn()
+	defer prAgy.Close()
+	agyDrv.mu.Lock()
+	agyDrv.conns[acpConnKey{}] = &acpConnEntry{conn: connAgy, lastUsedAt: time.Now()}
+	agyDrv.sessions["s-handoff"] = &acpSessionMeta{sessionID: "s-handoff", conn: connAgy, activeTurn: false}
+	agyDrv.catalog = &protocol.CLICatalog{AgentType: "agy", Models: []protocol.ModelOption{{ID: "m1", Name: "M1"}}}
+	agyDrv.catalogFetchedAt = time.Now()
+	agyDrv.mu.Unlock()
+
+	mgr.mu.Lock()
+	mgr.catalogCache[catalogCacheKey{agentType: "agy", projectPath: "/p"}] = catalogCacheEntry{
+		catalog:   &protocol.CLICatalog{AgentType: "agy"},
+		fetchedAt: time.Now(),
+	}
+	// Simulate CreateSession / SendPrompt handoff: managedSession is "running" while driver activeTurn is still false.
+	mgr.sessions[SessionKey{AgentType: "agy", SessionID: "s-handoff"}] = &managedSession{
+		key:    SessionKey{AgentType: "agy", SessionID: "s-handoff"},
+		status: "running",
+	}
+	mgr.sessions[SessionKey{AgentType: "agy", SessionID: "s-wait"}] = &managedSession{
+		key:    SessionKey{AgentType: "agy", SessionID: "s-wait"},
+		status: "waiting_input",
+	}
+	mgr.mu.Unlock()
+
+	recycled, busy := mgr.RecycleIdleDriver(context.Background(), "agy")
+	if recycled || busy != 2 {
+		t.Fatalf("expected (false, 2) during busy handoff, got (%v, %d)", recycled, busy)
+	}
+	select {
+	case <-connAgy.done:
+		t.Fatalf("expected agy connection preserved during busy managed handoff")
+	default:
+	}
+	agyDrv.mu.Lock()
+	if agyDrv.catalog != nil || !agyDrv.catalogFetchedAt.IsZero() {
+		agyDrv.mu.Unlock()
+		t.Fatalf("expected driver catalog invalidated even when Manager defers recycle")
+	}
+	if len(agyDrv.conns) != 1 || len(agyDrv.sessions) != 1 {
+		agyDrv.mu.Unlock()
+		t.Fatalf("expected driver conn/session preserved, got conns=%d sessions=%d", len(agyDrv.conns), len(agyDrv.sessions))
+	}
+	agyDrv.mu.Unlock()
+	mgr.mu.Lock()
+	if _, ok := mgr.catalogCache[catalogCacheKey{agentType: "agy", projectPath: "/p"}]; ok {
+		mgr.mu.Unlock()
+		t.Fatalf("expected manager catalogCache invalidated even when deferred")
+	}
+	// Clear running/waiting_input, add an in-flight m.opening entry.
+	mgr.sessions[SessionKey{AgentType: "agy", SessionID: "s-handoff"}].status = "idle"
+	mgr.sessions[SessionKey{AgentType: "agy", SessionID: "s-wait"}].status = "idle"
+	mgr.opening[SessionKey{AgentType: "agy", SessionID: "s-opening"}] = make(chan struct{})
+	mgr.catalogCache[catalogCacheKey{agentType: "agy", projectPath: "/p"}] = catalogCacheEntry{
+		catalog:   &protocol.CLICatalog{AgentType: "agy"},
+		fetchedAt: time.Now(),
+	}
+	mgr.mu.Unlock()
+
+	agyDrv.mu.Lock()
+	agyDrv.catalog = &protocol.CLICatalog{AgentType: "agy", Models: []protocol.ModelOption{{ID: "m2", Name: "M2"}}}
+	agyDrv.catalogFetchedAt = time.Now()
+	agyDrv.mu.Unlock()
+
+	recycled, busy = mgr.RecycleIdleDriver(context.Background(), "agy")
+	if recycled || busy != 0 {
+		t.Fatalf("expected (false, 0) while m.opening has in-flight open, got (%v, %d)", recycled, busy)
+	}
+	select {
+	case <-connAgy.done:
+		t.Fatalf("expected agy connection preserved while m.opening is active")
+	default:
+	}
+	agyDrv.mu.Lock()
+	if agyDrv.catalog != nil {
+		agyDrv.mu.Unlock()
+		t.Fatalf("expected driver catalog invalidated when deferred by m.opening")
+	}
+	agyDrv.mu.Unlock()
+
+	// Also verify Codex skillCache + catalog invalidation when deferred by Manager.
+	connCodex, prCodex := newTestIdleConn()
+	defer prCodex.Close()
+	codexDrv.mu.Lock()
+	codexDrv.conn = connCodex
+	codexDrv.catalog = &protocol.CLICatalog{AgentType: "codex", Models: []protocol.ModelOption{{ID: "gpt-5", Name: "GPT-5"}}}
+	codexDrv.catalogFetchedAt = time.Now()
+	codexDrv.skillCache["/p"] = codexSkillCacheEntry{fetchedAt: time.Now()}
+	codexDrv.mu.Unlock()
+
+	mgr.mu.Lock()
+	mgr.sessions[SessionKey{AgentType: "codex", SessionID: "c-pending"}] = &managedSession{
+		key:    SessionKey{AgentType: "codex", SessionID: "c-pending"},
+		status: "idle",
+		pending: map[string]protocol.PendingInteraction{
+			"int-1": {InteractionID: "int-1"},
+		},
+	}
+	mgr.mu.Unlock()
+
+	recycled, busy = mgr.RecycleIdleDriver(context.Background(), "codex")
+	if recycled || busy != 1 {
+		t.Fatalf("expected (false, 1) for codex pending interaction, got (%v, %d)", recycled, busy)
+	}
+	codexDrv.mu.Lock()
+	if codexDrv.catalog != nil || len(codexDrv.skillCache) != 0 || codexDrv.conn == nil {
+		codexDrv.mu.Unlock()
+		t.Fatalf("expected codex catalog/skillCache invalidated and conn preserved")
+	}
+	codexDrv.mu.Unlock()
+
+	// Once m.opening clears, agy recycles cleanly.
+	mgr.mu.Lock()
+	delete(mgr.opening, SessionKey{AgentType: "agy", SessionID: "s-opening"})
+	mgr.mu.Unlock()
+
+	recycled, busy = mgr.RecycleIdleDriver(context.Background(), "agy")
+	if !recycled || busy != 0 {
+		t.Fatalf("expected (true, 0) once handoff/opening cleared, got (%v, %d)", recycled, busy)
+	}
+	select {
+	case <-connAgy.done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected agy connection closed after becoming idle")
+	}
+}
+
+func TestACPDriverRecycleIdleConnStartMuAndDetached(t *testing.T) {
+	drv := NewACPDriver(ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy"})
+	defer drv.Shutdown(context.Background())
+
+	drv.mu.Lock()
+	drv.catalog = &protocol.CLICatalog{AgentType: "agy", Models: []protocol.ModelOption{{ID: "m1", Name: "M1"}}}
+	drv.catalogFetchedAt = time.Now()
+	drv.mu.Unlock()
+
+	// 1. In-flight connection spawn holding connStartMu must defer non-blockingly and invalidate catalog.
+	drv.connStartMu.Lock()
+	done := make(chan struct {
+		recycled bool
+		active   int
+	}, 1)
+	go func() {
+		r, a := drv.RecycleIdle(context.Background())
+		done <- struct {
+			recycled bool
+			active   int
+		}{r, a}
+	}()
+	select {
+	case res := <-done:
+		if res.recycled || res.active != 0 {
+			drv.connStartMu.Unlock()
+			t.Fatalf("expected (false, 0) while connStartMu held, got (%v, %d)", res.recycled, res.active)
+		}
+	case <-time.After(1 * time.Second):
+		drv.connStartMu.Unlock()
+		t.Fatalf("RecycleIdle blocked while connStartMu was held")
+	}
+	drv.connStartMu.Unlock()
+
+	drv.mu.Lock()
+	if drv.catalog != nil || !drv.catalogFetchedAt.IsZero() {
+		drv.mu.Unlock()
+		t.Fatalf("expected ACP catalog invalidated when connStartMu held")
+	}
+	// 2. Detached driver must return (false, 0) and invalidate catalog.
+	drv.detached = true
+	drv.catalog = &protocol.CLICatalog{AgentType: "agy", Models: []protocol.ModelOption{{ID: "m2", Name: "M2"}}}
+	drv.catalogFetchedAt = time.Now()
+	drv.mu.Unlock()
+
+	recycled, active := drv.RecycleIdle(context.Background())
+	if recycled || active != 0 {
+		t.Fatalf("expected (false, 0) when ACP driver detached, got (%v, %d)", recycled, active)
+	}
+	drv.mu.Lock()
+	if drv.catalog != nil || !drv.catalogFetchedAt.IsZero() {
+		drv.mu.Unlock()
+		t.Fatalf("expected ACP catalog invalidated when detached")
+	}
+	drv.mu.Unlock()
+}
+
+func TestCodexDriverRecycleIdleConnStartMuAndDetached(t *testing.T) {
+	drv := NewCodexDriver(CodexDriverOptions{DefaultBinary: "codex"})
+	defer drv.Shutdown(context.Background())
+
+	drv.mu.Lock()
+	drv.catalog = &protocol.CLICatalog{AgentType: "codex", Models: []protocol.ModelOption{{ID: "gpt-5", Name: "GPT-5"}}}
+	drv.catalogFetchedAt = time.Now()
+	drv.skillCache["/proj"] = codexSkillCacheEntry{fetchedAt: time.Now()}
+	drv.mu.Unlock()
+
+	// 1. In-flight connection spawn holding connStartMu must defer non-blockingly and invalidate caches.
+	drv.connStartMu.Lock()
+	done := make(chan struct {
+		recycled bool
+		active   int
+	}, 1)
+	go func() {
+		r, a := drv.RecycleIdle(context.Background())
+		done <- struct {
+			recycled bool
+			active   int
+		}{r, a}
+	}()
+	select {
+	case res := <-done:
+		if res.recycled || res.active != 0 {
+			drv.connStartMu.Unlock()
+			t.Fatalf("expected (false, 0) while connStartMu held, got (%v, %d)", res.recycled, res.active)
+		}
+	case <-time.After(1 * time.Second):
+		drv.connStartMu.Unlock()
+		t.Fatalf("RecycleIdle blocked while connStartMu was held")
+	}
+	drv.connStartMu.Unlock()
+
+	drv.mu.Lock()
+	if drv.catalog != nil || !drv.catalogFetchedAt.IsZero() || len(drv.skillCache) != 0 {
+		drv.mu.Unlock()
+		t.Fatalf("expected Codex catalog and skillCache invalidated when connStartMu held")
+	}
+	// 2. Detached driver must return (false, 0) and invalidate caches.
+	drv.detached = true
+	drv.catalog = &protocol.CLICatalog{AgentType: "codex", Models: []protocol.ModelOption{{ID: "gpt-5", Name: "GPT-5"}}}
+	drv.catalogFetchedAt = time.Now()
+	drv.skillCache["/proj"] = codexSkillCacheEntry{fetchedAt: time.Now()}
+	drv.mu.Unlock()
+
+	recycled, active := drv.RecycleIdle(context.Background())
+	if recycled || active != 0 {
+		t.Fatalf("expected (false, 0) when Codex driver detached, got (%v, %d)", recycled, active)
+	}
+	drv.mu.Lock()
+	if drv.catalog != nil || !drv.catalogFetchedAt.IsZero() || len(drv.skillCache) != 0 {
+		drv.mu.Unlock()
+		t.Fatalf("expected Codex catalog and skillCache invalidated when detached")
+	}
+	drv.mu.Unlock()
+}

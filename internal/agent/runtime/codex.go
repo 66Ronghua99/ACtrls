@@ -799,19 +799,19 @@ func (d *CodexDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duratio
 	}
 }
 
-// RecycleIdle invalidates cached model catalogs/skills and, when no active turns,
-// pending interactions, or in-flight RPCs exist, gracefully closes all idle
-// Codex app-server connections so the next operation spawns a fresh CLI process.
-func (d *CodexDriver) RecycleIdle(ctx context.Context) (bool, int) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	var toClose []*jsonrpcConn
-	d.mu.Lock()
+func (d *CodexDriver) invalidateCatalogLocked() {
 	d.catalog = nil
 	d.catalogFetchedAt = time.Time{}
 	d.skillCache = make(map[string]codexSkillCacheEntry)
+}
 
+func (d *CodexDriver) invalidateCatalogCache() {
+	d.mu.Lock()
+	d.invalidateCatalogLocked()
+	d.mu.Unlock()
+}
+
+func (d *CodexDriver) countActiveThreadsLocked() int {
 	activeThreads := make(map[string]struct{})
 	for tid, meta := range d.threads {
 		if meta != nil && (meta.turnActive || meta.activeTurnID != "") {
@@ -827,12 +827,41 @@ func (d *CodexDriver) RecycleIdle(ctx context.Context) (bool, int) {
 			}
 		}
 	}
-	if len(activeThreads) > 0 {
+	return len(activeThreads)
+}
+
+// RecycleIdle invalidates cached model catalogs/skills and, when no active turns,
+// pending interactions, or in-flight RPCs exist, gracefully closes all idle
+// Codex app-server connections so the next operation spawns a fresh CLI process.
+func (d *CodexDriver) RecycleIdle(ctx context.Context) (bool, int) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !d.connStartMu.TryLock() {
+		d.mu.Lock()
+		d.invalidateCatalogLocked()
+		activeCount := d.countActiveThreadsLocked()
 		d.mu.Unlock()
-		return false, len(activeThreads)
+		return false, activeCount
+	}
+
+	var toClose []*jsonrpcConn
+	d.mu.Lock()
+	d.invalidateCatalogLocked()
+	if d.detached {
+		d.mu.Unlock()
+		d.connStartMu.Unlock()
+		return false, 0
+	}
+
+	if activeCount := d.countActiveThreadsLocked(); activeCount > 0 {
+		d.mu.Unlock()
+		d.connStartMu.Unlock()
+		return false, activeCount
 	}
 	if d.connInUse > 0 || d.botConnInUse > 0 {
 		d.mu.Unlock()
+		d.connStartMu.Unlock()
 		return false, 0
 	}
 
@@ -850,6 +879,7 @@ func (d *CodexDriver) RecycleIdle(ctx context.Context) (bool, int) {
 	}
 	d.threads = make(map[string]*codexThreadMeta)
 	d.mu.Unlock()
+	d.connStartMu.Unlock()
 
 	for _, conn := range toClose {
 		unregisterBrokerConn(conn, humanUnreg, botUnreg)

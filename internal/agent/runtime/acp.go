@@ -903,18 +903,18 @@ func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 	}
 }
 
-// RecycleIdle invalidates cached model catalogs and, when no active turns,
-// pending interactions, or in-flight RPCs exist, gracefully closes all idle
-// ACP connections so the next operation spawns a fresh CLI process.
-func (d *ACPDriver) RecycleIdle(ctx context.Context) (bool, int) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	var toClose []*jsonrpcConn
-	d.mu.Lock()
+func (d *ACPDriver) invalidateCatalogLocked() {
 	d.catalog = nil
 	d.catalogFetchedAt = time.Time{}
+}
 
+func (d *ACPDriver) invalidateCatalogCache() {
+	d.mu.Lock()
+	d.invalidateCatalogLocked()
+	d.mu.Unlock()
+}
+
+func (d *ACPDriver) countActiveSessionsLocked() int {
 	activeSessions := make(map[string]struct{})
 	for sid, meta := range d.sessions {
 		if meta != nil && meta.activeTurn {
@@ -930,13 +930,42 @@ func (d *ACPDriver) RecycleIdle(ctx context.Context) (bool, int) {
 			}
 		}
 	}
-	if len(activeSessions) > 0 {
+	return len(activeSessions)
+}
+
+// RecycleIdle invalidates cached model catalogs and, when no active turns,
+// pending interactions, or in-flight RPCs exist, gracefully closes all idle
+// ACP connections so the next operation spawns a fresh CLI process.
+func (d *ACPDriver) RecycleIdle(ctx context.Context) (bool, int) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !d.connStartMu.TryLock() {
+		d.mu.Lock()
+		d.invalidateCatalogLocked()
+		activeCount := d.countActiveSessionsLocked()
 		d.mu.Unlock()
-		return false, len(activeSessions)
+		return false, activeCount
+	}
+
+	var toClose []*jsonrpcConn
+	d.mu.Lock()
+	d.invalidateCatalogLocked()
+	if d.detached {
+		d.mu.Unlock()
+		d.connStartMu.Unlock()
+		return false, 0
+	}
+
+	if activeCount := d.countActiveSessionsLocked(); activeCount > 0 {
+		d.mu.Unlock()
+		d.connStartMu.Unlock()
+		return false, activeCount
 	}
 	for _, entry := range d.conns {
 		if entry != nil && entry.inUse > 0 {
 			d.mu.Unlock()
+			d.connStartMu.Unlock()
 			return false, 0
 		}
 	}
@@ -953,6 +982,7 @@ func (d *ACPDriver) RecycleIdle(ctx context.Context) (bool, int) {
 	d.sessionCommands = make(map[string][]protocol.SlashCommand)
 	d.projectCommands = make(map[string][]protocol.SlashCommand)
 	d.mu.Unlock()
+	d.connStartMu.Unlock()
 
 	for _, conn := range toClose {
 		unregisterBrokerConn(conn, humanUnreg, botUnreg)

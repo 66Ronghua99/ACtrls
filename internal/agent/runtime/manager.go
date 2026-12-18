@@ -3357,6 +3357,10 @@ func (m *Manager) EvictIdleSessions(ctx context.Context) int {
 	return len(victims)
 }
 
+type catalogInvalidatorDriver interface {
+	invalidateCatalogCache()
+}
+
 // RecycleIdleDriver invalidates cached catalog entries for agentType and, if the
 // registered driver implements IdleRecyclableDriver and has no active turns,
 // gracefully recycles its idle CLI processes and clears idle managed session state.
@@ -3376,10 +3380,31 @@ func (m *Manager) RecycleIdleDriver(ctx context.Context, agentType string) (bool
 		}
 	}
 	drv := m.drivers[agentType]
+	busyManaged := 0
+	for key, ms := range m.sessions {
+		if key.AgentType != agentType || ms == nil {
+			continue
+		}
+		if ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0 {
+			busyManaged++
+		}
+	}
+	openingCount := 0
+	for key := range m.opening {
+		if key.AgentType == agentType {
+			openingCount++
+		}
+	}
 	m.mu.Unlock()
 
 	if drv == nil {
 		return false, 0
+	}
+	if busyManaged > 0 || openingCount > 0 {
+		if inv, ok := drv.(catalogInvalidatorDriver); ok {
+			inv.invalidateCatalogCache()
+		}
+		return false, busyManaged
 	}
 	recyclable, ok := drv.(IdleRecyclableDriver)
 	if !ok {
