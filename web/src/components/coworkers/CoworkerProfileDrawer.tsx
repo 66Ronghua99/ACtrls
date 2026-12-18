@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
@@ -6,6 +6,7 @@ import {
   Eye,
   FileEdit,
   Loader2,
+  RefreshCw,
   Save,
   ShieldAlert,
   ShieldCheck,
@@ -92,6 +93,21 @@ export function buildTrustCoworkerPayload(
   };
 }
 
+export function canSaveCoworkerProfile(state: {
+  loading: boolean;
+  saving: boolean;
+  detailLoaded: boolean;
+}): boolean {
+  return !state.loading && !state.saving && state.detailLoaded;
+}
+
+export function resolveTrustPreviewSoul(
+  loadedSoulMd: string,
+  soulPreview?: string
+): string {
+  return loadedSoulMd || soulPreview || "(empty SOUL.md)";
+}
+
 function initFieldsFromSummary(
   summary: CoworkerSummary,
   detail?: CoworkerDetail | null
@@ -143,7 +159,12 @@ export function CoworkerProfileDrawer({
   const [fields, setFields] = useState<CoworkerEditorFields>(() =>
     initFieldsFromSummary(initialDetail?.summary ?? coworker, initialDetail)
   );
+  const [loadedSoulMd, setLoadedSoulMd] = useState<string>(
+    initialDetail?.soul_md ?? ""
+  );
+  const [detailLoaded, setDetailLoaded] = useState<boolean>(Boolean(initialDetail));
   const [loading, setLoading] = useState(!initialDetail);
+  const [reloadSeq, setReloadSeq] = useState(0);
   const [saving, setSaving] = useState(false);
   const [trusting, setTrusting] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -153,15 +174,39 @@ export function CoworkerProfileDrawer({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
+  const coworkerRef = useRef(coworker);
+  coworkerRef.current = coworker;
+  const initialDetailRef = useRef(initialDetail);
+  initialDetailRef.current = initialDetail;
+  const lastReloadSeqRef = useRef(0);
+
+  const coworkerId = coworker.id;
+  const coworkerScopeRoot = coworker.scope_root;
+
   useEffect(() => {
     let alive = true;
-    setSummary(initialDetail?.summary ?? coworker);
-    setFields(initFieldsFromSummary(initialDetail?.summary ?? coworker, initialDetail));
+    const isManualRetry = reloadSeq !== lastReloadSeqRef.current;
+    lastReloadSeqRef.current = reloadSeq;
+    const targetSummary = coworkerRef.current;
+    const matchingDetail =
+      !isManualRetry &&
+      initialDetailRef.current &&
+      initialDetailRef.current.summary.id === coworkerId &&
+      initialDetailRef.current.summary.scope_root === coworkerScopeRoot
+        ? initialDetailRef.current
+        : null;
+
+    setSummary(matchingDetail?.summary ?? targetSummary);
+    setFields(
+      initFieldsFromSummary(matchingDetail?.summary ?? targetSummary, matchingDetail)
+    );
+    setLoadedSoulMd(matchingDetail?.soul_md ?? "");
+    setDetailLoaded(Boolean(matchingDetail));
     setConfirmDelete(false);
     setError("");
     setNotice("");
 
-    if (initialDetail) {
+    if (matchingDetail) {
       setLoading(false);
       return;
     }
@@ -169,12 +214,13 @@ export function CoworkerProfileDrawer({
     setLoading(true);
     void client
       .getCoworker(machineId, {
-        coworker_id: coworker.id,
-        scope_root: coworker.scope_root || undefined,
+        coworker_id: coworkerId,
+        scope_root: coworkerScopeRoot || undefined,
       })
       .then((resp) => {
         if (!alive) return;
         if (resp.error) {
+          setDetailLoaded(false);
           setError(resp.error.message);
           return;
         }
@@ -182,10 +228,16 @@ export function CoworkerProfileDrawer({
           const detail = resp.payload.coworker;
           setSummary(detail.summary);
           setFields(initFieldsFromSummary(detail.summary, detail));
+          setLoadedSoulMd(detail.soul_md);
+          setDetailLoaded(true);
+          return;
         }
+        setDetailLoaded(false);
+        setError("Failed to load coworker profile.");
       })
       .catch((e) => {
         if (alive) {
+          setDetailLoaded(false);
           setError(e instanceof Error ? e.message : "Failed to load coworker profile");
         }
       })
@@ -196,13 +248,15 @@ export function CoworkerProfileDrawer({
     return () => {
       alive = false;
     };
-  }, [client, machineId, coworker, initialDetail]);
+  }, [client, machineId, coworkerId, coworkerScopeRoot, reloadSeq]);
 
   const colorToken = getCoworkerColorToken(fields.color || summary.color, summary.id);
   const needsTrust = summary.trust_status !== "trusted" && Boolean(summary.scope_root);
   const parsedSkills = parseSkillsInput(fields.skillsText);
+  const saveAllowed = canSaveCoworkerProfile({ loading, saving, detailLoaded });
 
   const handleSave = async () => {
+    if (!detailLoaded) return;
     if (!fields.name.trim()) {
       setError("Coworker name is required.");
       return;
@@ -228,6 +282,8 @@ export function CoworkerProfileDrawer({
     if (res.payload?.coworker) {
       setSummary(res.payload.coworker.summary);
       setFields(initFieldsFromSummary(res.payload.coworker.summary, res.payload.coworker));
+      setLoadedSoulMd(res.payload.coworker.soul_md);
+      setDetailLoaded(true);
       onUpdated(res.payload.coworker);
     }
     setNotice("Saved coworker blueprint (SOUL.md & MEMORY.md updated).");
@@ -399,7 +455,7 @@ export function CoworkerProfileDrawer({
                   SOUL.md Preview
                 </div>
                 <pre className="whitespace-pre-wrap font-mono text-[11px] text-fg-secondary leading-relaxed">
-                  {fields.soulMd || summary.soul_preview || "(empty SOUL.md)"}
+                  {resolveTrustPreviewSoul(loadedSoulMd, summary.soul_preview)}
                 </pre>
               </div>
 
@@ -429,6 +485,24 @@ export function CoworkerProfileDrawer({
             <div className="flex items-center justify-center py-10 text-xs text-fg-muted gap-2">
               <Loader2 className="h-4 w-4 animate-spin" />
               <span>Loading SOUL.md &amp; MEMORY.md...</span>
+            </div>
+          ) : !detailLoaded ? (
+            <div
+              data-testid="coworker-load-failed"
+              className="rounded-xl border border-line bg-canvas p-6 flex flex-col items-center justify-center gap-3 text-center"
+            >
+              <p className="text-xs text-fg-secondary">
+                Could not load full <code className="font-mono">SOUL.md</code> and{" "}
+                <code className="font-mono">MEMORY.md</code> content. Editing is disabled to prevent data loss.
+              </p>
+              <button
+                type="button"
+                onClick={() => setReloadSeq((s) => s + 1)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover px-3 py-1.5 text-xs font-medium text-fg transition"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Retry Load</span>
+              </button>
             </div>
           ) : (
             <>
@@ -711,7 +785,7 @@ export function CoworkerProfileDrawer({
             </button>
             <button
               type="button"
-              disabled={saving || loading}
+              disabled={!saveAllowed}
               onClick={() => void handleSave()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3.5 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50 transition"
             >

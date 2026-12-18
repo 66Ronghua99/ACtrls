@@ -61,6 +61,59 @@ function baseName(p: string): string {
   return idx >= 0 ? cleaned.slice(idx + 1) || "root" : cleaned;
 }
 
+export function normalizeWorkspacePath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  const stripped = trimmed.replace(/\/+$/, "");
+  return stripped || "/";
+}
+
+export function allocateUniqueWorkspaceId(
+  existingIds: ReadonlyArray<string>,
+  path: string
+): string {
+  const existing = new Set(existingIds);
+  const base = slugifyCoworkerId(baseName(path)) || "ws";
+  if (!existing.has(base)) {
+    return base;
+  }
+  let counter = 2;
+  while (existing.has(`${base}-${counter}`)) {
+    counter += 1;
+  }
+  return `${base}-${counter}`;
+}
+
+export function appendWorkspaceMountDraft(
+  prev: ReadonlyArray<WorkspaceMountDraft>,
+  rawPath: string,
+  isGitRepo: boolean
+): WorkspaceMountDraft[] {
+  const cleaned = normalizeWorkspacePath(rawPath);
+  if (!cleaned) return [...prev];
+  if (prev.some((w) => normalizeWorkspacePath(w.path) === cleaned)) {
+    return [...prev];
+  }
+  const base = baseName(cleaned);
+  const uniqueId = allocateUniqueWorkspaceId(
+    prev.map((w) => w.id),
+    cleaned
+  );
+  return [
+    ...prev,
+    {
+      id: uniqueId,
+      path: cleaned,
+      label: base,
+      access: "rw",
+      is_primary: prev.length === 0,
+      isGitRepo,
+      gitWorktreeEnabled: false,
+      gitBaseRef: "",
+    },
+  ];
+}
+
 function parentDir(p: string): string {
   const cleaned = p.replace(/\/+$/, "");
   const idx = cleaned.lastIndexOf("/");
@@ -257,7 +310,7 @@ export function NewWorkroomModal({
     if (coworker.trust_status !== "trusted") return;
     setSelectedMembers((prev) => {
       const exists = prev.some((m) => m.coworker_id === coworker.id);
-      const next = exists
+      return exists
         ? prev.filter((m) => m.coworker_id !== coworker.id)
         : [
             ...prev,
@@ -267,13 +320,6 @@ export function NewWorkroomModal({
               workspace_access: "rw" as const,
             },
           ];
-      setLeadCoworkerId((cur) =>
-        reconcileLeadSelection(
-          next.map((m) => m.coworker_id),
-          cur
-        )
-      );
-      return next;
     });
   };
 
@@ -288,33 +334,16 @@ export function NewWorkroomModal({
   };
 
   const handleAddWorkspacePath = async (selectedPath: string) => {
-    const cleaned = selectedPath.trim();
+    const cleaned = normalizeWorkspacePath(selectedPath);
     if (!cleaned) return;
-    if (workspaces.some((w) => w.path === cleaned)) {
+    if (workspaces.some((w) => normalizeWorkspacePath(w.path) === cleaned)) {
       setPickerOpen(false);
       return;
     }
     setProbingPath(true);
     const isGitRepo = await probePathIsGitRepo(client, machineId, cleaned);
     setProbingPath(false);
-    setWorkspaces((prev) => {
-      const base = baseName(cleaned);
-      const id = slugifyCoworkerId(base) || `ws-${prev.length + 1}`;
-      const uniqueId = prev.some((w) => w.id === id) ? `${id}-${prev.length + 1}` : id;
-      return [
-        ...prev,
-        {
-          id: uniqueId,
-          path: cleaned,
-          label: base,
-          access: "rw",
-          is_primary: prev.length === 0,
-          isGitRepo,
-          gitWorktreeEnabled: false,
-          gitBaseRef: "",
-        },
-      ];
-    });
+    setWorkspaces((prev) => appendWorkspaceMountDraft(prev, cleaned, isGitRepo));
     setPickerOpen(false);
   };
 

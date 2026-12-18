@@ -28,19 +28,26 @@ import {
   CoworkerProfileDrawer,
   buildTrustCoworkerPayload,
   buildUpdateCoworkerPayload,
+  canSaveCoworkerProfile,
+  resolveTrustPreviewSoul,
 } from "./CoworkerProfileDrawer.js";
 import {
   RecruitCoworkerModal,
+  applyRecruitNameChange,
   buildCreateCoworkerPayload,
   createBlankRecruitForm,
   draftToFormState,
   filterTemplatesByCategory,
+  sanitizeSlugInputWhileTyping,
   templateToFormState,
 } from "./RecruitCoworkerModal.js";
 import {
   NewWorkroomModal,
+  allocateUniqueWorkspaceId,
+  appendWorkspaceMountDraft,
   buildCreateWorkroomPayload,
   normalizeWorkspaceMounts,
+  normalizeWorkspacePath,
   reconcileLeadSelection,
   shouldShowSingleCwdHint,
   type WorkspaceMountDraft,
@@ -48,6 +55,8 @@ import {
 import {
   RoomFeedPanel,
   getDefaultComposerRecipients,
+  getQuoteForwardRecipients,
+  reconcileComposerRecipients,
   shouldShowWorkroomActionBanner,
 } from "./RoomFeedPanel.js";
 import {
@@ -348,6 +357,33 @@ describe("CoworkerProfileDrawer", () => {
       config_hash: "sha256-xyz",
     });
   });
+
+  it("blocks saving until full detail is loaded and keeps Trust review bound to loaded on-disk SOUL.md", () => {
+    expect(canSaveCoworkerProfile({ loading: true, saving: false, detailLoaded: false })).toBe(false);
+    expect(canSaveCoworkerProfile({ loading: false, saving: false, detailLoaded: false })).toBe(false);
+    expect(canSaveCoworkerProfile({ loading: false, saving: true, detailLoaded: true })).toBe(false);
+    expect(canSaveCoworkerProfile({ loading: false, saving: false, detailLoaded: true })).toBe(true);
+
+    expect(resolveTrustPreviewSoul("# On-disk SOUL", "# Truncated preview")).toBe("# On-disk SOUL");
+    expect(resolveTrustPreviewSoul("", "# Truncated preview")).toBe("# Truncated preview");
+    expect(resolveTrustPreviewSoul("", "")).toBe("(empty SOUL.md)");
+
+    const unloadedHtml = renderToStaticMarkup(
+      <CoworkerProfileDrawer
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        coworker={makeCoworker()}
+        onClose={vi.fn()}
+        onUpdated={vi.fn()}
+        onDeleted={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(unloadedHtml).toContain("Loading SOUL.md &amp; MEMORY.md...");
+    expect(unloadedHtml).not.toContain('aria-label="SOUL.md editor"');
+    expect(unloadedHtml).toMatch(/disabled=""[^>]*>.*Save Changes/s);
+  });
 });
 
 describe("RecruitCoworkerModal", () => {
@@ -417,6 +453,27 @@ describe("RecruitCoworkerModal", () => {
     const fromBlank = buildCreateCoworkerPayload(blank);
     expect(fromBlank.id).toBe("ops-helper");
     expect(fromBlank.title).toBe("Incident Responder");
+  });
+
+  it("preserves hyphens while typing Slug ID, keeps auto-slugifying Name until touched, and normalizes on submit", () => {
+    expect(sanitizeSlugInputWhileTyping("staff-")).toBe("staff-");
+    expect(sanitizeSlugInputWhileTyping("staff-engineer")).toBe("staff-engineer");
+    expect(sanitizeSlugInputWhileTyping("Staff_Engineer ")).toBe("staff-engineer-");
+
+    let form = createBlankRecruitForm();
+    form = applyRecruitNameChange(form, "S", false);
+    expect(form.id).toBe("s");
+    form = applyRecruitNameChange(form, "Staff Engineer", false);
+    expect(form.id).toBe("staff-engineer");
+
+    // Once the user manually edits Slug ID (idTouched = true), subsequent Name edits do not overwrite it
+    form = { ...form, id: sanitizeSlugInputWhileTyping("custom-slug-") };
+    form = applyRecruitNameChange(form, "Renamed Role", true);
+    expect(form.id).toBe("custom-slug-");
+
+    // Final payload strips trailing hyphens via slugifyCoworkerId
+    const payload = buildCreateCoworkerPayload({ ...form, title: "Lead" });
+    expect(payload.id).toBe("custom-slug");
   });
 });
 
@@ -495,6 +552,34 @@ describe("NewWorkroomModal", () => {
     const worktreeOccurrences = html.match(/Isolate in Git Worktree/g) ?? [];
     expect(worktreeOccurrences).toHaveLength(1);
   });
+
+  it("deduplicates normalized workspace paths and allocates collision-free IDs across add/remove cycles", () => {
+    expect(normalizeWorkspacePath(" /code/repo/// ")).toBe("/code/repo");
+    expect(normalizeWorkspacePath("///")).toBe("/");
+
+    expect(allocateUniqueWorkspaceId(["foo", "foo-3"], "/other/foo")).toBe("foo-2");
+    expect(allocateUniqueWorkspaceId(["foo", "foo-2", "foo-3"], "/other/foo")).toBe("foo-4");
+
+    let mounts: WorkspaceMountDraft[] = [];
+    mounts = appendWorkspaceMountDraft(mounts, "/a/foo/", true);
+    expect(mounts.map((w) => [w.id, w.path, w.is_primary])).toEqual([
+      ["foo", "/a/foo", true],
+    ]);
+
+    // Duplicate path with/without trailing slash is ignored
+    mounts = appendWorkspaceMountDraft(mounts, "/a/foo", true);
+    expect(mounts).toHaveLength(1);
+
+    mounts = appendWorkspaceMountDraft(mounts, "/b/foo", false);
+    mounts = appendWorkspaceMountDraft(mounts, "/c/foo", false);
+    expect(mounts.map((w) => w.id)).toEqual(["foo", "foo-2", "foo-3"]);
+
+    // Remove foo-2, then add /d/foo -> must allocate foo-2 instead of colliding with foo-3
+    mounts = mounts.filter((w) => w.id !== "foo-2");
+    mounts = appendWorkspaceMountDraft(mounts, "/d/foo", false);
+    expect(mounts.map((w) => w.id)).toEqual(["foo", "foo-3", "foo-2"]);
+    expect(new Set(mounts.map((w) => w.id)).size).toBe(3);
+  });
 });
 
 describe("RoomFeedPanel", () => {
@@ -565,6 +650,71 @@ describe("RoomFeedPanel", () => {
     expect(html).toContain("Context Refreshed");
     // Collapsed by default so handoff summary body is hidden until expanded
     expect(html).not.toContain("completed T5 roster");
+  });
+
+  it("reconciles composer recipients on member removal, guards quote-forward for removed members, and tolerates missing/duplicate recipients", () => {
+    const room = makeWorkroom();
+    expect(reconcileComposerRecipients(["sec-rev"], room)).toEqual(["sec-rev"]);
+    expect(reconcileComposerRecipients(["all"], room)).toEqual(["all"]);
+
+    // Remove sec-rev from room -> falls back to lead (staff-eng)
+    const afterRemoval = makeWorkroom({
+      members: [makeMember({ coworker_id: "staff-eng", display_name: "Staff Engineer" })],
+    });
+    expect(reconcileComposerRecipients(["sec-rev"], afterRemoval)).toEqual(["staff-eng"]);
+    expect(reconcileComposerRecipients(["staff-eng", "sec-rev"], afterRemoval)).toEqual([
+      "staff-eng",
+    ]);
+
+    // Quote/Forward from removed member falls back to default recipients instead of targeting removed ID
+    expect(
+      getQuoteForwardRecipients(
+        { sender_type: "coworker", sender_id: "sec-rev" },
+        afterRemoval
+      )
+    ).toEqual(["staff-eng"]);
+    expect(
+      getQuoteForwardRecipients(
+        { sender_type: "coworker", sender_id: "sec-rev" },
+        room
+      )
+    ).toEqual(["sec-rev"]);
+
+    // Guard missing/duplicate recipients in message rendering
+    const edgeMessages: WorkroomMessage[] = [
+      {
+        id: 10,
+        room_id: "rm-1",
+        sender_type: "coworker",
+        sender_id: "staff-eng",
+        recipients: undefined as unknown as string[],
+        kind: "message",
+        body_md: "Fallback recipient test",
+        created_at: 1700000200,
+      },
+      {
+        id: 11,
+        room_id: "rm-1",
+        sender_type: "owner",
+        sender_id: "owner",
+        recipients: ["sec-rev", "sec-rev"],
+        kind: "message",
+        body_md: "Duplicate recipient badge test",
+        created_at: 1700000210,
+      },
+    ];
+    const html = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={room}
+        messages={edgeMessages}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(html).toContain("@all");
+    expect(html).toContain("Duplicate recipient badge test");
   });
 });
 

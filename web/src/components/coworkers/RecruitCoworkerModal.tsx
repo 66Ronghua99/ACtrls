@@ -134,10 +134,29 @@ export function filterTemplatesByCategory(
   return templates.filter((t) => t.category === category);
 }
 
+export function sanitizeSlugInputWhileTyping(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .slice(0, 48);
+}
+
+export function applyRecruitNameChange(
+  prev: RecruitFormState,
+  nextName: string,
+  idTouched: boolean
+): RecruitFormState {
+  return {
+    ...prev,
+    name: nextName,
+    id: idTouched ? prev.id : slugifyCoworkerId(nextName),
+  };
+}
+
 export function buildCreateCoworkerPayload(
   form: RecruitFormState
 ): CreateCoworkerRequest {
-  const effectiveId = form.id.trim() || slugifyCoworkerId(form.name);
+  const effectiveId = slugifyCoworkerId(form.id) || slugifyCoworkerId(form.name);
   return {
     id: effectiveId,
     scope_root: form.scopeRoot.trim() || undefined,
@@ -193,6 +212,7 @@ export function RecruitCoworkerModal({
   const [form, setForm] = useState<RecruitFormState>(() =>
     createBlankRecruitForm(defaultScopeRoot)
   );
+  const [idTouched, setIdTouched] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -236,11 +256,13 @@ export function RecruitCoworkerModal({
       return;
     }
     setForm(draftToFormState(res.payload, defaultScopeRoot));
+    setIdTouched(false);
     setHasDraftPreview(true);
   };
 
   const handleSelectTemplate = (tpl: CoworkerTemplate) => {
     setForm(templateToFormState(tpl, defaultScopeRoot));
+    setIdTouched(false);
     setError("");
     setTab("custom");
   };
@@ -516,11 +538,9 @@ export function RecruitCoworkerModal({
                     value={form.name}
                     onChange={(e) => {
                       const nextName = e.target.value;
-                      setForm((prev) => ({
-                        ...prev,
-                        name: nextName,
-                        id: prev.id ? prev.id : slugifyCoworkerId(nextName),
-                      }));
+                      setForm((prev) =>
+                        applyRecruitNameChange(prev, nextName, idTouched)
+                      );
                     }}
                     placeholder="e.g. Staff Engineer"
                     className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
@@ -534,8 +554,18 @@ export function RecruitCoworkerModal({
                   <input
                     type="text"
                     value={form.id}
-                    onChange={(e) =>
-                      setForm((prev) => ({ ...prev, id: slugifyCoworkerId(e.target.value) }))
+                    onChange={(e) => {
+                      setIdTouched(true);
+                      setForm((prev) => ({
+                        ...prev,
+                        id: sanitizeSlugInputWhileTyping(e.target.value),
+                      }));
+                    }}
+                    onBlur={() =>
+                      setForm((prev) => ({
+                        ...prev,
+                        id: slugifyCoworkerId(prev.id),
+                      }))
                     }
                     placeholder="staff-engineer"
                     className="rounded-lg border border-line bg-input px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"

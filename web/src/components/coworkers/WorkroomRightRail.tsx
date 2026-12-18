@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Folder,
@@ -33,7 +33,9 @@ import {
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
 import {
+  coworkerCompositeKey,
   dispatchSignedCoworkerAction,
+  formatCoworkerScopeLabel,
   getCoworkerColorToken,
   getCoworkerInitials,
   shortenPathLabel,
@@ -81,6 +83,12 @@ export function WorkroomRightRail({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState("");
 
+  useEffect(() => {
+    setInviteOpen(false);
+    setInviteId("");
+    setError("");
+  }, [workroom.id]);
+
   const invitable = useMemo(
     () => getInvitableCoworkers(availableCoworkers, workroom.members),
     [availableCoworkers, workroom.members]
@@ -116,7 +124,8 @@ export function WorkroomRightRail({
   };
 
   const handleInvite = async () => {
-    const selected = invitable.find((c) => c.id === inviteId) ?? invitable[0];
+    const selected =
+      invitable.find((c) => coworkerCompositeKey(c) === inviteId) ?? invitable[0];
     if (!selected) return;
     const ok = await runAction("invite", ActionInviteWorkroomMember, {
       room_id: workroom.id,
@@ -177,15 +186,28 @@ export function WorkroomRightRail({
               <>
                 <select
                   aria-label="Select coworker to invite"
-                  value={inviteId || invitable[0]?.id || ""}
+                  value={
+                    inviteId &&
+                    invitable.some((c) => coworkerCompositeKey(c) === inviteId)
+                      ? inviteId
+                      : invitable[0]
+                        ? coworkerCompositeKey(invitable[0])
+                        : ""
+                  }
                   onChange={(e) => setInviteId(e.target.value)}
                   className="w-full rounded-lg border border-line bg-input px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-accent-line"
                 >
-                  {invitable.map((c) => (
-                    <option key={`${c.scope_root}::${c.id}`} value={c.id}>
-                      {c.name} (@{c.id}) · {c.runtime.cli}
-                    </option>
-                  ))}
+                  {invitable.map((c) => {
+                    const key = coworkerCompositeKey(c);
+                    const scopeSuffix = c.scope_root
+                      ? ` [${formatCoworkerScopeLabel(c.scope_root)}]`
+                      : "";
+                    return (
+                      <option key={key} value={key}>
+                        {c.name} (@{c.id}){scopeSuffix} · {c.runtime.cli}
+                      </option>
+                    );
+                  })}
                 </select>
                 <div className="flex items-center justify-between gap-2">
                   <button

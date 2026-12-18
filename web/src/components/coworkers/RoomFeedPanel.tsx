@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -46,13 +46,42 @@ export function shouldShowWorkroomActionBanner(room: WorkroomSummary): boolean {
 }
 
 export function getDefaultComposerRecipients(room: WorkroomSummary): string[] {
-  if (room.lead_coworker_id) {
+  if (
+    room.lead_coworker_id &&
+    room.members.some((m) => m.coworker_id === room.lead_coworker_id)
+  ) {
     return [room.lead_coworker_id];
   }
   if (room.members.length === 1 && room.members[0]) {
     return [room.members[0].coworker_id];
   }
   return ["all"];
+}
+
+export function reconcileComposerRecipients(
+  current: ReadonlyArray<string>,
+  room: WorkroomSummary
+): string[] {
+  if (current.includes("all")) {
+    return ["all"];
+  }
+  const validIds = new Set(room.members.map((m) => m.coworker_id));
+  const filtered = current.filter((id) => validIds.has(id));
+  return filtered.length > 0 ? filtered : getDefaultComposerRecipients(room);
+}
+
+export function getQuoteForwardRecipients(
+  msg: Pick<WorkroomMessage, "sender_type" | "sender_id">,
+  room: WorkroomSummary
+): string[] {
+  if (
+    msg.sender_type === "coworker" &&
+    msg.sender_id &&
+    room.members.some((m) => m.coworker_id === msg.sender_id)
+  ) {
+    return [msg.sender_id];
+  }
+  return getDefaultComposerRecipients(room);
 }
 
 export function resolveSenderLabel(
@@ -171,6 +200,27 @@ export function RoomFeedPanel({
   const [bannerBusy, setBannerBusy] = useState<"resume" | "archive" | null>(null);
   const [error, setError] = useState("");
 
+  useEffect(() => {
+    setRecipients(getDefaultComposerRecipients(workroom));
+    setQuotedMsg(null);
+    setDraftBody("");
+    setError("");
+    setExpandedRefreshes({});
+  }, [workroom.id]);
+
+  useEffect(() => {
+    setRecipients((prev) => {
+      const next = reconcileComposerRecipients(prev, workroom);
+      if (
+        next.length === prev.length &&
+        next.every((id, idx) => id === prev[idx])
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [workroom.members, workroom.lead_coworker_id]);
+
   const messagesById = useMemo(() => {
     const map = new Map<number, WorkroomMessage>();
     for (const m of messages) map.set(m.id, m);
@@ -187,11 +237,7 @@ export function RoomFeedPanel({
 
   const handleQuoteForward = (msg: WorkroomMessage) => {
     setQuotedMsg(msg);
-    if (msg.sender_type === "coworker" && msg.sender_id) {
-      setRecipients([msg.sender_id]);
-    } else {
-      setRecipients(getDefaultComposerRecipients(workroom));
-    }
+    setRecipients(getQuoteForwardRecipients(msg, workroom));
   };
 
   const toggleRecipient = (id: string) => {
@@ -216,7 +262,7 @@ export function RoomFeedPanel({
     setError("");
     const payload: PostWorkroomMessageRequest = {
       room_id: workroom.id,
-      recipients: recipients.length > 0 ? recipients : getDefaultComposerRecipients(workroom),
+      recipients: reconcileComposerRecipients(recipients, workroom),
       body_md: body,
       ref_msg_id: quotedMsg?.id,
     };
@@ -456,11 +502,14 @@ export function RoomFeedPanel({
                     <ArrowRight className="h-3 w-3 text-fg-faint shrink-0" />
 
                     <div className="flex flex-wrap items-center gap-1">
-                      {(msg.recipients.length > 0 ? msg.recipients : ["all"]).map((r) => {
+                      {((msg.recipients && msg.recipients.length > 0)
+                        ? msg.recipients
+                        : ["all"]
+                      ).map((r, idx) => {
                         const formatted = formatRecipientBadge(r, workroom);
                         return (
                           <span
-                            key={r}
+                            key={`${r}-${idx}`}
                             className="inline-flex items-center gap-0.5 rounded-md border border-line-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-[10.5px] text-fg-secondary"
                           >
                             {formatted.isLead && (
