@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -82,11 +83,19 @@ func (s *Service) resolveWorkroomRoot(target string) (string, bool) {
 	if trimmed == "" || !filepath.IsAbs(trimmed) {
 		return "", false
 	}
-	resolved, err := filepath.EvalSymlinks(filepath.Clean(trimmed))
+	cleanTarget := filepath.Clean(trimmed)
+	resolved, err := filepath.EvalSymlinks(cleanTarget)
 	if err != nil {
 		return "", false
 	}
-	return s.workroomRootResolver(filepath.Clean(resolved))
+	workroomRoot, ok := s.workroomRootResolver(filepath.Clean(resolved))
+	if !ok {
+		return "", false
+	}
+	if !s.policy.IsManagedRootIngressAllowed(cleanTarget, workroomRoot) {
+		return "", false
+	}
+	return workroomRoot, true
 }
 
 func (s *Service) isPathAllowed(target string) bool {
@@ -148,8 +157,14 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project outside allowed roots"}
 	}
 	workroomRoot, isWorkroomProj := s.resolveWorkroomRoot(projReal)
-	if isWorkroomProj && s.policy.IsHostHardDeniedWithinManagedRoot(projReal, workroomRoot) {
-		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive paths is blocked"}
+	if isWorkroomProj {
+		if !s.policy.IsManagedRootIngressAllowed(absProj, workroomRoot) {
+			return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive paths is blocked"}
+		}
+		if s.policy.IsHostHardDeniedWithinManagedRoot(projReal, workroomRoot) {
+			return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive paths is blocked"}
+		}
+		matchedRoot = workroomRoot
 	}
 	if s.hasSecretProjectPath(absProj, projReal, matchedRoot) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing secret paths is blocked"}
@@ -224,10 +239,10 @@ func (s *Service) matchingAllowedRoot(resolved string) (string, bool) {
 			best = root
 		}
 	}
-	if best != "" {
-		return best, true
+	if workroomRoot, ok := s.resolveWorkroomRoot(resolved); ok && isWithinDir(resolved, workroomRoot) && len(workroomRoot) > len(best) {
+		best = workroomRoot
 	}
-	return s.resolveWorkroomRoot(resolved)
+	return best, best != ""
 }
 
 // hasSecretProjectPath checks whether any path segment between the matching
@@ -1492,7 +1507,15 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func (s *Service) runGitBounded(ctx context.Context, dir string, maxBytes int, args ...string) ([]byte, bool, *protocol.RPCError) {
-	cmd, err := s.policy.SafeGitCommand(ctx, dir, nil, args...)
+	var (
+		cmd *exec.Cmd
+		err error
+	)
+	if workroomRoot, ok := s.resolveWorkroomRoot(dir); ok {
+		cmd, err = s.policy.SafeGitCommandWithinManagedRoot(ctx, dir, workroomRoot, nil, args...)
+	} else {
+		cmd, err = s.policy.SafeGitCommand(ctx, dir, nil, args...)
+	}
 	if err != nil {
 		return nil, false, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: fmt.Sprintf("git repository rejected: %v", err)}
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -896,5 +897,324 @@ func TestCoworkerRPC_ModeChangeTransitionsConsistent(t *testing.T) {
 		if observed[i] != want {
 			t.Fatalf("transition[%d] = %q, want %q (all=%v)", i, observed[i], want, observed)
 		}
+	}
+}
+
+func runTestGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Hydra Test",
+		"GIT_AUTHOR_EMAIL=test@hydra.local",
+		"GIT_COMMITTER_NAME=Hydra Test",
+		"GIT_COMMITTER_EMAIL=test@hydra.local",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+}
+
+func TestCoworkerRPC_WorkroomHomeAllowedRootGitDiffAndIngress(t *testing.T) {
+	cases := []struct {
+		name         string
+		allowedRoots func(fakeHome string) []string
+	}{
+		{
+			name:         "allowed_roots_contains_fakeHome",
+			allowedRoots: func(fakeHome string) []string { return []string{fakeHome} },
+		},
+		{
+			name:         "allowed_roots_contains_slash",
+			allowedRoots: func(_ string) []string { return []string{string(filepath.Separator)} },
+		},
+	}
+
+	for _, tcCase := range cases {
+		t.Run(tcCase.name, func(t *testing.T) {
+			fakeHome := t.TempDir()
+			t.Setenv("HOME", fakeHome)
+			globalDir := filepath.Join(fakeHome, ".hydra")
+
+			repoDir := filepath.Join(fakeHome, "myrepo")
+			if err := os.MkdirAll(repoDir, 0o755); err != nil {
+				t.Fatalf("mkdir repoDir: %v", err)
+			}
+			runTestGit(t, repoDir, "init", "-b", "main")
+			if err := os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+				t.Fatalf("write app.go: %v", err)
+			}
+			runTestGit(t, repoDir, "add", "app.go")
+			runTestGit(t, repoDir, "commit", "-m", "initial commit")
+
+			ownerPub, ownerPriv, err := crypto.GenerateEd25519Keypair()
+			if err != nil {
+				t.Fatalf("GenerateEd25519Keypair owner: %v", err)
+			}
+			_, machinePriv, err := crypto.GenerateEd25519Keypair()
+			if err != nil {
+				t.Fatalf("GenerateEd25519Keypair machine: %v", err)
+			}
+			cfg := &config.Config{
+				MachineID:    "m1",
+				MachineName:  "devbox",
+				OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+				Mode:         config.ModeControl,
+				EnabledCLIs:  []string{"codex", "agy"},
+				AllowedRoots: tcCase.allowedRoots(fakeHome),
+			}
+			g, err := guard.New(cfg, filepath.Join(t.TempDir(), "audit.jsonl"))
+			if err != nil {
+				t.Fatalf("guard.New: %v", err)
+			}
+			fileSvc := files.NewService(g, nil)
+			tc := NewTunnelClient(cfg, machinePriv, g, nil, nil, fileSvc, nil)
+
+			cwStore, err := coworker.OpenStore(filepath.Join(globalDir, "coworkers.db"))
+			if err != nil {
+				t.Fatalf("OpenStore: %v", err)
+			}
+			defer cwStore.Close()
+
+			roster := coworker.NewRoster(globalDir, cwStore, g.FSPolicy())
+			mgr, err := coworker.NewManager(coworker.ManagerConfig{
+				MachineID: "m1",
+				GlobalDir: globalDir,
+				Store:     cwStore,
+				Roster:    roster,
+				Guard:     g,
+			})
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			defer mgr.Shutdown()
+
+			tc.SetCoworker(mgr)
+			tc.files.SetWorkroomRootResolver(mgr.ResolveAllowedWorkroomRoot)
+			ctx := context.Background()
+
+			// Create coworker + workroom with a real Git worktree under $HOME/.hydra/workroom-worktrees/<roomID>/repo.
+			createCW := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionCreateCoworker, 1, protocol.CreateCoworkerRequest{
+				ID:      "dev",
+				Name:    "Dev",
+				Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"},
+			})
+			if _, rpcErr := tc.dispatch(ctx, protocol.ActionCreateCoworker, createCW); rpcErr != nil {
+				t.Fatalf("create_coworker: %+v", rpcErr)
+			}
+			createRoom := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionCreateWorkroom, 2, protocol.CreateWorkroomRequest{
+				Title:          "Home Root Workroom",
+				LeadCoworkerID: "dev",
+				Workspaces: []protocol.WorkroomWorkspaceMount{
+					{
+						ID:        "repo",
+						Path:      repoDir,
+						Access:    "rw",
+						IsPrimary: true,
+						GitWorktree: &protocol.WorkroomGitWorktree{
+							Enabled: true,
+						},
+					},
+				},
+				Members: []protocol.WorkroomMemberInviteSpec{{CoworkerID: "dev"}},
+			})
+			roomRes, rpcErr := tc.dispatch(ctx, protocol.ActionCreateWorkroom, createRoom)
+			if rpcErr != nil {
+				t.Fatalf("create_workroom: %+v", rpcErr)
+			}
+			room := roomRes.(*protocol.CreateWorkroomResponse).Workroom
+			roomID := room.ID
+			scratchDir := filepath.Join(globalDir, "workrooms", roomID, "scratch")
+			wtDir := filepath.Join(globalDir, "workroom-worktrees", roomID, "repo")
+			if len(room.Workspaces) != 1 || room.Workspaces[0].GitWorktree == nil || room.Workspaces[0].GitWorktree.WorktreePath == "" {
+				t.Fatalf("expected worktree path to be populated, got %+v", room.Workspaces)
+			}
+
+			// Seed scratch files + nested sensitive dirs + symlink escape.
+			if err := os.MkdirAll(filepath.Join(scratchDir, ".ssh"), 0o700); err != nil {
+				t.Fatalf("mkdir scratch/.ssh: %v", err)
+			}
+			if err := os.MkdirAll(filepath.Join(scratchDir, ".hydra"), 0o700); err != nil {
+				t.Fatalf("mkdir scratch/.hydra: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(scratchDir, "notes.md"), []byte("# Home Notes\n"), 0o600); err != nil {
+				t.Fatalf("write notes.md: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(scratchDir, ".env"), []byte("SCRATCH_SECRET=1\n"), 0o600); err != nil {
+				t.Fatalf("write scratch .env: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(scratchDir, ".ssh", "id_rsa"), []byte("KEY"), 0o600); err != nil {
+				t.Fatalf("write scratch .ssh/id_rsa: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(scratchDir, ".hydra", "secret.txt"), []byte("NESTED"), 0o600); err != nil {
+				t.Fatalf("write scratch .hydra/secret.txt: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(globalDir, "machine.key"), []byte("MACHINE_PRIV"), 0o600); err != nil {
+				t.Fatalf("write machine.key: %v", err)
+			}
+			_ = os.Symlink(filepath.Join(globalDir, "machine.key"), filepath.Join(scratchDir, "escape.txt"))
+
+			// Modify tracked file and add secret .env inside the real worktree.
+			if err := os.WriteFile(filepath.Join(wtDir, "app.go"), []byte("package main\n\nfunc main() { println(\"hi\") }\n"), 0o644); err != nil {
+				t.Fatalf("modify wt app.go: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(wtDir, ".env"), []byte("API_SECRET=topsecret\n"), 0o600); err != nil {
+				t.Fatalf("write wt .env: %v", err)
+			}
+			_ = os.Symlink(filepath.Join(globalDir, "machine.key"), filepath.Join(wtDir, "escape.txt"))
+
+			// 1. Scratch dir: ListTree, ReadFile, SearchFiles, ResolveContextFile succeed.
+			tree, rpcErr := tc.files.ListTree(scratchDir, "", true)
+			if rpcErr != nil {
+				t.Fatalf("ListTree scratch failed: %+v", rpcErr)
+			}
+			foundNotes := false
+			for _, e := range tree {
+				if e.Name == "notes.md" {
+					foundNotes = true
+				}
+				if e.Name == ".env" || e.Name == ".ssh" || e.Name == ".hydra" || e.Name == "escape.txt" {
+					t.Fatalf("sensitive/escape entry %q leaked in scratch ListTree", e.Name)
+				}
+			}
+			if !foundNotes {
+				t.Fatalf("expected notes.md in scratch ListTree, got %+v", tree)
+			}
+			if res, err := tc.files.ReadFile(scratchDir, "notes.md"); err != nil || res.Content != "# Home Notes\n" {
+				t.Fatalf("ReadFile scratch notes.md failed: res=%+v err=%+v", res, err)
+			}
+			if res, err := tc.files.SearchFiles(scratchDir, "notes", 10); err != nil || len(res.Entries) != 1 || res.Entries[0].Path != "notes.md" {
+				t.Fatalf("SearchFiles scratch failed: res=%+v err=%+v", res, err)
+			}
+			if res, err := tc.files.ResolveContextFile(scratchDir, "notes.md", 0, 0, 4096); err != nil || res.Content != "# Home Notes\n" {
+				t.Fatalf("ResolveContextFile scratch failed: res=%+v err=%+v", res, err)
+			}
+
+			// 2. Real git worktree under $HOME/.hydra: ListTree, ReadFile, SearchFiles, ResolveContextFile succeed.
+			wtTree, rpcErr := tc.files.ListTree(wtDir, "", true)
+			if rpcErr != nil {
+				t.Fatalf("ListTree worktree failed: %+v", rpcErr)
+			}
+			foundApp := false
+			for _, e := range wtTree {
+				if e.Name == "app.go" {
+					foundApp = true
+				}
+				if e.Name == ".env" || e.Name == "escape.txt" {
+					t.Fatalf("sensitive/escape entry %q leaked in worktree ListTree", e.Name)
+				}
+			}
+			if !foundApp {
+				t.Fatalf("expected app.go in worktree ListTree, got %+v", wtTree)
+			}
+			if res, err := tc.files.ReadFile(wtDir, "app.go"); err != nil || !strings.Contains(res.Content, "println") {
+				t.Fatalf("ReadFile worktree app.go failed: res=%+v err=%+v", res, err)
+			}
+			if res, err := tc.files.SearchFiles(wtDir, "app", 10); err != nil || len(res.Entries) != 1 || res.Entries[0].Path != "app.go" {
+				t.Fatalf("SearchFiles worktree failed: res=%+v err=%+v", res, err)
+			}
+			if res, err := tc.files.ResolveContextFile(wtDir, "app.go", 0, 0, 4096); err != nil || !strings.Contains(res.Content, "println") {
+				t.Fatalf("ResolveContextFile worktree failed: res=%+v err=%+v", res, err)
+			}
+
+			// 3. GitDiff on real worktree under $HOME/.hydra succeeds, includes app.go diff, and excludes .env.
+			diffRes, rpcErr := tc.files.GitDiff(ctx, wtDir)
+			if rpcErr != nil {
+				t.Fatalf("GitDiff on workroom worktree failed: %+v", rpcErr)
+			}
+			if !strings.Contains(diffRes.UnifiedDiff, "app.go") || !strings.Contains(diffRes.UnifiedDiff, "println") {
+				t.Fatalf("expected app.go diff in UnifiedDiff, got %q", diffRes.UnifiedDiff)
+			}
+			if !strings.Contains(diffRes.StatusShort, "app.go") {
+				t.Fatalf("expected app.go in StatusShort, got %q", diffRes.StatusShort)
+			}
+			if strings.Contains(diffRes.StatusShort, ".env") || strings.Contains(diffRes.DiffStat, ".env") || strings.Contains(diffRes.UnifiedDiff, ".env") || strings.Contains(diffRes.UnifiedDiff, "API_SECRET") {
+				t.Fatalf("expected .env excluded from GitDiff output, got %+v", diffRes)
+			}
+
+			// 4. Non-workroom git repo under $HOME/.hydra must still be rejected by GitDiff with ERR_PATH_FORBIDDEN.
+			rogueRepo := filepath.Join(globalDir, "rogue-repo")
+			if err := os.MkdirAll(rogueRepo, 0o755); err != nil {
+				t.Fatalf("mkdir rogueRepo: %v", err)
+			}
+			runTestGit(t, rogueRepo, "init", "-b", "main")
+			if err := os.WriteFile(filepath.Join(rogueRepo, "x.txt"), []byte("x\n"), 0o644); err != nil {
+				t.Fatalf("write rogue x.txt: %v", err)
+			}
+			runTestGit(t, rogueRepo, "add", "x.txt")
+			runTestGit(t, rogueRepo, "commit", "-m", "rogue")
+			if _, err := tc.files.GitDiff(ctx, rogueRepo); err == nil || err.Code != protocol.ErrPathForbidden {
+				t.Fatalf("expected ERR_PATH_FORBIDDEN for non-workroom repo under $HOME/.hydra, got %+v", err)
+			}
+
+			// 5. Symlink ingress through sensitive dirs or outside workroom root must be rejected with ERR_PATH_FORBIDDEN.
+			sshDir := filepath.Join(fakeHome, ".ssh")
+			if err := os.MkdirAll(sshDir, 0o700); err != nil {
+				t.Fatalf("mkdir .ssh: %v", err)
+			}
+			sshLinkToScratch := filepath.Join(sshDir, "link")
+			if err := os.Symlink(scratchDir, sshLinkToScratch); err != nil {
+				t.Fatalf("symlink .ssh/link: %v", err)
+			}
+			sshDirLinkToRoom := filepath.Join(sshDir, "roomlink")
+			if err := os.Symlink(filepath.Join(globalDir, "workrooms", roomID), sshDirLinkToRoom); err != nil {
+				t.Fatalf("symlink .ssh/roomlink: %v", err)
+			}
+			sshLinkToWT := filepath.Join(sshDir, "wtlink")
+			if err := os.Symlink(wtDir, sshLinkToWT); err != nil {
+				t.Fatalf("symlink .ssh/wtlink: %v", err)
+			}
+			homeLinkToScratch := filepath.Join(fakeHome, "scratch-link")
+			if err := os.Symlink(scratchDir, homeLinkToScratch); err != nil {
+				t.Fatalf("symlink home scratch-link: %v", err)
+			}
+
+			ingressCases := []struct {
+				label string
+				proj  string
+			}{
+				{"$HOME/.ssh/link -> scratch", sshLinkToScratch},
+				{"$HOME/.ssh/roomlink/scratch", filepath.Join(sshDirLinkToRoom, "scratch")},
+				{"$HOME/scratch-link -> scratch", homeLinkToScratch},
+			}
+			for _, ic := range ingressCases {
+				if _, err := tc.files.ListTree(ic.proj, "", true); err == nil || err.Code != protocol.ErrPathForbidden {
+					t.Fatalf("%s ListTree: expected ERR_PATH_FORBIDDEN, got %+v", ic.label, err)
+				}
+				if _, err := tc.files.ReadFile(ic.proj, "notes.md"); err == nil || err.Code != protocol.ErrPathForbidden {
+					t.Fatalf("%s ReadFile: expected ERR_PATH_FORBIDDEN, got %+v", ic.label, err)
+				}
+				if _, err := tc.files.SearchFiles(ic.proj, "notes", 10); err == nil || err.Code != protocol.ErrPathForbidden {
+					t.Fatalf("%s SearchFiles: expected ERR_PATH_FORBIDDEN, got %+v", ic.label, err)
+				}
+				if _, err := tc.files.ResolveContextFile(ic.proj, "notes.md", 0, 0, 4096); err == nil || err.Code != protocol.ErrPathForbidden {
+					t.Fatalf("%s ResolveContextFile: expected ERR_PATH_FORBIDDEN, got %+v", ic.label, err)
+				}
+			}
+			if _, err := tc.files.GitDiff(ctx, sshLinkToWT); err == nil || err.Code != protocol.ErrPathForbidden {
+				t.Fatalf("$HOME/.ssh/wtlink GitDiff: expected ERR_PATH_FORBIDDEN, got %+v", err)
+			}
+
+			// 6. Secret/escape paths inside scratch and worktree remain ERR_PATH_FORBIDDEN.
+			blockedCases := []struct {
+				label  string
+				proj   string
+				target string
+			}{
+				{"scratch .env", scratchDir, ".env"},
+				{"scratch nested .ssh", scratchDir, ".ssh/id_rsa"},
+				{"scratch nested .hydra", scratchDir, ".hydra/secret.txt"},
+				{"scratch symlink escape", scratchDir, "escape.txt"},
+				{"worktree .env", wtDir, ".env"},
+				{"worktree symlink escape", wtDir, "escape.txt"},
+				{"globalDir coworkers.db", globalDir, "coworkers.db"},
+				{"scratch abs coworkers.db", scratchDir, filepath.Join(globalDir, "coworkers.db")},
+			}
+			for _, bc := range blockedCases {
+				if _, err := tc.files.ReadFile(bc.proj, bc.target); err == nil || err.Code != protocol.ErrPathForbidden {
+					t.Fatalf("%s: expected ERR_PATH_FORBIDDEN, got %+v", bc.label, err)
+				}
+			}
+		})
 	}
 }

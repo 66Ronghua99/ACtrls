@@ -801,6 +801,129 @@ func prefixSensitiveSegmentsMatch(basePrefix, resolvedWT string) bool {
 	return true
 }
 
+func hasPathSuffix(p, suffix string, caseInsensitive bool) bool {
+	if len(p) < len(suffix) {
+		return false
+	}
+	tail := p[len(p)-len(suffix):]
+	if caseInsensitive {
+		return strings.EqualFold(tail, suffix)
+	}
+	return tail == suffix
+}
+
+func (p *Policy) prefixSecretSegmentsMatch(basePrefix, resolvedRoot string) bool {
+	allowedCounts := make(map[string]int)
+	for _, seg := range strings.Split(filepath.ToSlash(resolvedRoot), "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if p.IsSecretPath(seg) {
+			allowedCounts[pathKey(seg, p.caseInsensitive)]++
+		}
+	}
+	prefixCounts := make(map[string]int)
+	for _, seg := range strings.Split(filepath.ToSlash(basePrefix), "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if p.IsSecretPath(seg) {
+			k := pathKey(seg, p.caseInsensitive)
+			prefixCounts[k]++
+			if prefixCounts[k] > allowedCounts[k] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func prefixDeniedSubpathsMatch(basePrefix, resolvedRoot string) bool {
+	lowerBase := "/" + strings.ToLower(strings.Trim(filepath.ToSlash(basePrefix), "/")) + "/"
+	lowerRoot := "/" + strings.ToLower(strings.Trim(filepath.ToSlash(resolvedRoot), "/")) + "/"
+	for _, sub := range defaultDeniedSubpathList {
+		needle := "/" + strings.ToLower(strings.Trim(sub, "/")) + "/"
+		if strings.Count(lowerBase, needle) > strings.Count(lowerRoot, needle) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsManagedRootIngressAllowed reports whether rawPath is a safe ingress path
+// into a verified managed root (such as a Workroom scratch or worktree directory).
+// It mirrors IsWorktreePathAllowed's syntactic ingress checks so OS-level aliases
+// (e.g. /var -> /private/var) remain allowed while symlink ingress or sensitive/
+// secret directory traversal outside managedRoot (e.g. ~/.ssh/link -> managedRoot)
+// is rejected.
+func (p *Policy) IsManagedRootIngressAllowed(rawPath, managedRoot string) bool {
+	if p == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(rawPath)
+	mr := strings.TrimSpace(managedRoot)
+	if trimmed == "" || mr == "" || !filepath.IsAbs(trimmed) || !filepath.IsAbs(mr) {
+		return false
+	}
+	cleanPath := filepath.Clean(trimmed)
+	cleanMR := filepath.Clean(mr)
+
+	resolvedMR, overflowMR := resolvePathWithHopCap(cleanMR, maxSymlinkHops)
+	if overflowMR || resolvedMR == "" || IsFilesystemRoot(resolvedMR) || p.isSystemHardDenied(resolvedMR) {
+		return false
+	}
+	resolvedPath, overflowPath := resolvePathWithHopCap(cleanPath, maxSymlinkHops)
+	if overflowPath || resolvedPath == "" {
+		return false
+	}
+
+	rel, ok := relUnderRoot(resolvedMR, resolvedPath, p.caseInsensitive)
+	if !ok {
+		return false
+	}
+
+	var basePrefix string
+	if rel == "." {
+		basePrefix = cleanPath
+	} else {
+		relSuffix := string(filepath.Separator) + rel
+		if !hasPathSuffix(cleanPath, relSuffix, p.caseInsensitive) {
+			return false
+		}
+		basePrefix = cleanPath[:len(cleanPath)-len(relSuffix)]
+		if basePrefix == "" {
+			return false
+		}
+	}
+
+	resolvedPrefix, overflowPrefix := resolvePathWithHopCap(basePrefix, maxSymlinkHops)
+	if overflowPrefix || pathKey(resolvedPrefix, p.caseInsensitive) != pathKey(resolvedMR, p.caseInsensitive) {
+		return false
+	}
+	if info, statErr := os.Lstat(basePrefix); statErr != nil || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	if !prefixSensitiveSegmentsMatch(basePrefix, resolvedMR) {
+		return false
+	}
+	if !p.prefixSecretSegmentsMatch(basePrefix, resolvedMR) {
+		return false
+	}
+	if !prefixDeniedSubpathsMatch(basePrefix, resolvedMR) {
+		return false
+	}
+	for _, deny := range p.hardDenyPaths {
+		if !isSameOrUnder(basePrefix, deny, p.caseInsensitive) {
+			continue
+		}
+		if p.isExemptWorktreeHardDenyPrefix(deny, resolvedMR) || p.isExemptWorktreeHardDenyPrefix(deny, basePrefix) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func resolveRootPath(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
