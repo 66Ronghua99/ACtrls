@@ -3498,6 +3498,10 @@ func (m *Manager) handleActivity(key SessionKey, act protocol.LiveActivity) {
 	for _, fn := range listeners {
 		fn(key, act)
 	}
+
+	if promoted && !m.checkAdapterStillRunning(key) {
+		m.FinishBackgroundWakeup(key.AgentType, key.SessionID)
+	}
 }
 
 // AddActivityListener registers a callback invoked on every driver LiveActivity event.
@@ -3666,6 +3670,14 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 	changed := ms.activeTurn.appendDelta(segmentID, delta, nowUnix)
 	if !changed {
 		m.mu.Unlock()
+		if promoted {
+			if m.callbacks.OnSessionUpdated != nil {
+				m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
+			}
+			if !m.checkAdapterStillRunning(key) {
+				m.FinishBackgroundWakeup(key.AgentType, key.SessionID)
+			}
+		}
 		return
 	}
 	ms.lastActiveAt = now
@@ -3709,8 +3721,13 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 	if emitNow && m.callbacks.OnLiveUpdate != nil {
 		m.callbacks.OnLiveUpdate(m.baseCtx, ev)
 	}
-	if promoted && m.callbacks.OnSessionUpdated != nil {
-		m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
+	if promoted {
+		if m.callbacks.OnSessionUpdated != nil {
+			m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
+		}
+		if !m.checkAdapterStillRunning(key) {
+			m.FinishBackgroundWakeup(key.AgentType, key.SessionID)
+		}
 	}
 }
 

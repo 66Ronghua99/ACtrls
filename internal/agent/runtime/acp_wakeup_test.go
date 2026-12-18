@@ -205,3 +205,103 @@ func TestACPPermissionRequestCancelWithEmptyValidOpts(t *testing.T) {
 		t.Fatalf("timed out waiting for permission response")
 	}
 }
+
+func TestReactiveWakeupPromotionTOCTOUClosesOrphanedTurn(t *testing.T) {
+	cases := []struct {
+		name    string
+		trigger func(rtMgr *Manager, key SessionKey)
+	}{
+		{
+			name: "handleActivity",
+			trigger: func(rtMgr *Manager, key SessionKey) {
+				rtMgr.handleActivity(key, protocol.LiveActivity{
+					Phase: "running",
+					Label: "Background tool output",
+				})
+			},
+		},
+		{
+			name: "handleContentDelta",
+			trigger: func(rtMgr *Manager, key SessionKey) {
+				rtMgr.handleContentDelta(key, "", "seg-1", "late background delta")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := &config.Config{
+				MachineID:   "m-wakeup-toctou",
+				Mode:        config.ModeControl,
+				EnabledCLIs: []string{"agy"},
+			}
+
+			const sid = "s-toctou"
+			key := SessionKey{AgentType: "agy", SessionID: sid}
+
+			var bgRunning atomic.Bool
+			bgRunning.Store(true)
+
+			var finishedMu sync.Mutex
+			var finishedCount int
+			var rtMgr *Manager
+
+			rtMgr = NewManager(cfg, nil, nil, ManagerCallbacks{
+				CheckAdapterStillRunning: func(agentType, sessionID string) bool {
+					return agentType == "agy" && sessionID == sid && bgRunning.Load()
+				},
+				LookupSessionSeqWatermark: func(agentType, sessionID string) (int64, int64) {
+					// Simulate watcher observing adapter background running -> idle and calling
+					// FinishBackgroundWakeup right in the TOCTOU window between the initial
+					// checkAdapterStillRunning(key) and reacquiring m.mu to promote wakeup-*.
+					if agentType == "agy" && sessionID == sid && bgRunning.CompareAndSwap(true, false) {
+						rtMgr.FinishBackgroundWakeup(agentType, sessionID)
+					}
+					return 0, 0
+				},
+				OnTurnFinished: func(_ context.Context, agentType, sessionID string, _ error) {
+					if agentType == "agy" && sessionID == sid {
+						finishedMu.Lock()
+						finishedCount++
+						finishedMu.Unlock()
+					}
+				},
+			})
+			t.Cleanup(func() { rtMgr.Shutdown(ctx) })
+
+			rtMgr.mu.Lock()
+			rtMgr.sessions[key] = &managedSession{
+				key:             key,
+				status:          "idle",
+				hasExecutedTurn: true,
+				pending:         make(map[string]protocol.PendingInteraction),
+				resolving:       make(map[string]bool),
+				lastActiveAt:    time.Now(),
+			}
+			rtMgr.mu.Unlock()
+
+			tc.trigger(rtMgr, key)
+
+			if rtMgr.IsSessionBusy("agy", sid) {
+				t.Fatalf("expected session NOT to remain stuck busy after TOCTOU promotion")
+			}
+			live, rpcErr := rtMgr.GetSessionLiveState(ctx, "agy", sid, "", false)
+			if rpcErr != nil || live == nil {
+				t.Fatalf("GetSessionLiveState: live=%+v err=%+v", live, rpcErr)
+			}
+			if live.Status != "idle" {
+				t.Fatalf("expected session status=idle after post-promotion settlement, got %q", live.Status)
+			}
+			if seq := rtMgr.TurnFinishedSeq("agy", sid); seq != 1 {
+				t.Fatalf("expected TurnFinishedSeq=1 after post-promotion settlement, got %d", seq)
+			}
+			finishedMu.Lock()
+			gotFinished := finishedCount
+			finishedMu.Unlock()
+			if gotFinished != 1 {
+				t.Fatalf("expected OnTurnFinished called once, got %d", gotFinished)
+			}
+		})
+	}
+}

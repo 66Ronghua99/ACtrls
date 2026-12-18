@@ -546,6 +546,9 @@ func TestBotAgyBackgroundDeferralAndFinishBackgroundWakeupSingleReminder(t *test
 	// 2. Background settles (running -> idle): watcher calls FinishBackgroundWakeup (which triggers
 	//    onRuntimeTurnFinished) immediately followed by OnAdapterBackgroundIdle (which wakes the
 	//    deferred waiter goroutine). Only ONE handleNormalTurnEndedWithoutFinalize may run!
+	//    Model the active reactive-wakeup turn (rtBusy=true) before bgRunning flips to false,
+	//    matching real runtime.Manager where FinishBackgroundWakeup atomically clears busy + bumps TurnFinishedSeq.
+	rt.setSessionBusy(cli, sid, true)
 	bgRunning.Store(false)
 	rt.emitTurnFinished(cli, sid, nil)
 	mgr.OnAdapterBackgroundIdle(cli, sid)
@@ -563,6 +566,182 @@ func TestBotAgyBackgroundDeferralAndFinishBackgroundWakeupSingleReminder(t *test
 	if det.Task.Status != TaskStatusRunning {
 		t.Fatalf("expected task to stay running (not killed by double handleNormalTurnEndedWithoutFinalize), got %q", det.Task.Status)
 	}
+}
+
+func TestBotReminderInFlightIgnoresLateFinishBackgroundWakeup(t *testing.T) {
+	t.Run("SendPromptSucceedsAfterOverlap", func(t *testing.T) {
+		ctx := context.Background()
+		mgr, rt, projDir := setupRuntimeInteractionManager(t, 60, nil)
+
+		inFlight := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var reminderCalls atomic.Int32
+		rt.onSendPrompt = func(_, _, _, _ string, _ runtime.ConfigPatch) *protocol.RPCError {
+			reminderCalls.Add(1)
+			select {
+			case inFlight <- struct{}{}:
+			default:
+			}
+			<-release
+			return nil
+		}
+
+		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "dev.code",
+			Title:       "Reminder in-flight overlap test",
+			ProjectRoot: projDir,
+		}, "owner")
+		if err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+		cli, sid := waitForActiveSession(t, mgr, task.ID)
+
+		// Initial turn finishes -> spawns reminder SendPrompt goroutine (blocks on release).
+		rt.emitTurnFinished(cli, sid, nil)
+		select {
+		case <-inFlight:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for reminder SendPrompt to start")
+		}
+
+		// While reminder SendPrompt is in flight, a late FinishBackgroundWakeup fires
+		// onRuntimeTurnFinished (with synthetic wakeup-* TurnID) -> must NOT fail the running task.
+		rt.mu.Lock()
+		if rt.lastOutcomes == nil {
+			rt.lastOutcomes = make(map[runtime.SessionKey]protocol.TurnOutcome)
+		}
+		rt.lastOutcomes[runtime.SessionKey{AgentType: cli, SessionID: sid}] = protocol.TurnOutcome{
+			TurnID: "wakeup-overlap-1",
+			State:  "completed",
+		}
+		rt.mu.Unlock()
+		rt.emitTurnFinished(cli, sid, nil)
+		detMid, err := mgr.GetTaskDetail(ctx, task.ID)
+		if err != nil {
+			t.Fatalf("GetTaskDetail mid: %v", err)
+		}
+		if detMid.Task.Status != TaskStatusRunning {
+			t.Fatalf("expected task to remain running during in-flight reminder overlap, got %q", detMid.Task.Status)
+		}
+
+		// Release the reminder SendPrompt -> task stays running until reminder turn completes.
+		close(release)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mgr.mu.Lock()
+			rc := mgr.runsBySession[runtime.SessionKey{AgentType: cli, SessionID: sid}]
+			stillInFlight := rc != nil && rc.ReminderInFlight
+			mgr.mu.Unlock()
+			if !stillInFlight {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		if reminderCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 reminder call, got %d", reminderCalls.Load())
+		}
+		detAfter, err := mgr.GetTaskDetail(ctx, task.ID)
+		if err != nil {
+			t.Fatalf("GetTaskDetail after: %v", err)
+		}
+		if detAfter.Task.Status != TaskStatusRunning {
+			t.Fatalf("expected task to stay running after reminder SendPrompt succeeded, got %q", detAfter.Task.Status)
+		}
+
+		// Now when the reminder turn itself finishes without finalizing (normal turnID), the task must fail.
+		rt.mu.Lock()
+		rt.lastOutcomes[runtime.SessionKey{AgentType: cli, SessionID: sid}] = protocol.TurnOutcome{
+			TurnID: "turn-reminder-1",
+			State:  "completed",
+		}
+		rt.mu.Unlock()
+		rt.emitTurnFinished(cli, sid, nil)
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			det, _ := mgr.GetTaskDetail(ctx, task.ID)
+			if det != nil && det.Task.Status == TaskStatusFailed {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		detFinal, _ := mgr.GetTaskDetail(ctx, task.ID)
+		if detFinal == nil || detFinal.Task.Status != TaskStatusFailed {
+			t.Fatalf("expected task to fail after reminder turn ended without finalize, got %+v", detFinal)
+		}
+	})
+
+	t.Run("ErrSessionBusyRetriesWhenTurnEndedDuringFlight", func(t *testing.T) {
+		ctx := context.Background()
+		mgr, rt, projDir := setupRuntimeInteractionManager(t, 60, nil)
+
+		firstInFlight := make(chan struct{}, 1)
+		releaseFirst := make(chan struct{})
+		secondDone := make(chan struct{}, 1)
+		var reminderCalls atomic.Int32
+		rt.onSendPrompt = func(_, _, _, _ string, _ runtime.ConfigPatch) *protocol.RPCError {
+			n := reminderCalls.Add(1)
+			if n == 1 {
+				select {
+				case firstInFlight <- struct{}{}:
+				default:
+				}
+				<-releaseFirst
+				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "busy"}
+			}
+			select {
+			case secondDone <- struct{}{}:
+			default:
+			}
+			return nil
+		}
+
+		task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+			Type:        "dev.code",
+			Title:       "Reminder busy retry during flight test",
+			ProjectRoot: projDir,
+		}, "owner")
+		if err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+		cli, sid := waitForActiveSession(t, mgr, task.ID)
+
+		rt.emitTurnFinished(cli, sid, nil)
+		select {
+		case <-firstInFlight:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for first reminder SendPrompt")
+		}
+
+		// Late FinishBackgroundWakeup (wakeup-* TurnID) arrives while first SendPrompt is blocked (and about to return ErrSessionBusy).
+		rt.mu.Lock()
+		if rt.lastOutcomes == nil {
+			rt.lastOutcomes = make(map[runtime.SessionKey]protocol.TurnOutcome)
+		}
+		rt.lastOutcomes[runtime.SessionKey{AgentType: cli, SessionID: sid}] = protocol.TurnOutcome{
+			TurnID: "wakeup-overlap-2",
+			State:  "completed",
+		}
+		rt.mu.Unlock()
+		rt.emitTurnFinished(cli, sid, nil)
+		close(releaseFirst)
+
+		select {
+		case <-secondDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("expected immediate retry of reminder SendPrompt after overlapping turn ended")
+		}
+		if reminderCalls.Load() != 2 {
+			t.Fatalf("expected 2 SendPrompt attempts (1 busy + 1 retry), got %d", reminderCalls.Load())
+		}
+		det, err := mgr.GetTaskDetail(ctx, task.ID)
+		if err != nil {
+			t.Fatalf("GetTaskDetail: %v", err)
+		}
+		if det.Task.Status != TaskStatusRunning {
+			t.Fatalf("expected task to remain running after retry succeeded, got %q", det.Task.Status)
+		}
+	})
 }
 
 func TestBotRuntimeInteractionRaceOrphanedNeedsYouAndWatchdogInit(t *testing.T) {

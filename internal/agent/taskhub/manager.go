@@ -59,7 +59,7 @@ type LiveSessionChecker interface {
 }
 
 // RunTokenContext binds an in-memory short-lived HYDRA_RUN_TOKEN to a live Bot execution.
-// Mutable fields (State, SessionID, MaxHops, ReminderSent, LastActivityKey, GateCancel)
+// Mutable fields (State, SessionID, MaxHops, ReminderSent, ReminderInFlight, ReminderRetryPending, LastActivityKey, GateCancel)
 // are strictly guarded by Manager.mu.
 type RunTokenContext struct {
 	Token              string
@@ -91,9 +91,11 @@ type RunTokenContext struct {
 	GateCommands       []CommandGateSpec
 	ApprovalOnComplete bool
 	MaxRetries         int
-	Attempt            int
-	ReminderSent       bool
-	DeadlineUnix       int64
+	Attempt              int
+	ReminderSent         bool
+	ReminderInFlight     bool
+	ReminderRetryPending bool
+	DeadlineUnix         int64
 	TimeoutSec           int
 	WatchdogTask         Task
 	WatchdogRun          TaskRun
@@ -4976,11 +4978,13 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 
 	// Inspect structured TurnOutcome when available: abnormal outcomes (error/interrupted/truncated)
 	// fail/retry immediately with the structured reason instead of sending a premature-idle Reminder.
+	isWakeupTurn := false
 	if m.rt != nil {
 		if ol, ok := m.rt.(interface {
 			LastTurnOutcome(agentType, sessionID string) (protocol.TurnOutcome, bool)
 		}); ok {
 			if outcome, hasOutcome := ol.LastTurnOutcome(key.AgentType, key.SessionID); hasOutcome {
+				isWakeupTurn = strings.HasPrefix(outcome.TurnID, "wakeup-")
 				switch outcome.State {
 				case "error", "interrupted", "truncated":
 					if m.isShuttingDown() {
@@ -5014,7 +5018,7 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 		return
 	}
 
-	m.handleNormalTurnEndedWithoutFinalize(key, rc, task, runID, botID, attempt, cli, sessID, workDir, tokenFile, false, 0)
+	m.handleNormalTurnEndedWithoutFinalize(key, rc, task, runID, botID, attempt, cli, sessID, workDir, tokenFile, false, 0, isWakeupTurn)
 }
 
 func (m *Manager) deferPrematureIdleReminderForBackground(
@@ -5130,7 +5134,7 @@ func (m *Manager) deferPrematureIdleReminderForBackground(
 			if err != nil || task == nil || task.Status != TaskStatusRunning {
 				return
 			}
-			m.handleNormalTurnEndedWithoutFinalize(key, rc, task, runID, botID, attempt, cli, sessID, workDir, tokenFile, true, waitGen)
+			m.handleNormalTurnEndedWithoutFinalize(key, rc, task, runID, botID, attempt, cli, sessID, workDir, tokenFile, true, waitGen, false)
 			return
 		}
 	}()
@@ -5145,6 +5149,7 @@ func (m *Manager) handleNormalTurnEndedWithoutFinalize(
 	cli, sessID, workDir, tokenFile string,
 	fromBgWaiter bool,
 	expectedWaitGen uint64,
+	isWakeupTurn bool,
 ) {
 	m.mu.Lock()
 	if m.shuttingDown || m.runsBySession[key] != rc || rc.State != runStateActive {
@@ -5169,8 +5174,19 @@ func (m *Manager) handleNormalTurnEndedWithoutFinalize(
 			}
 		}
 	}
+	if rc.ReminderInFlight && isWakeupTurn {
+		// A reminder SendPrompt goroutine is already in flight; do not treat an
+		// overlapping synthetic reactive-wakeup settlement (FinishBackgroundWakeup)
+		// as the Bot ignoring the reminder. Record that the wakeup turn ended during
+		// flight so the goroutine can retry immediately if SendPrompt bounces with ErrSessionBusy.
+		rc.ReminderRetryPending = true
+		m.mu.Unlock()
+		return
+	}
 	if !rc.ReminderSent && m.rt != nil && sessID != "" {
 		rc.ReminderSent = true
+		rc.ReminderInFlight = true
+		rc.ReminderRetryPending = false
 		m.wg.Add(1)
 		m.mu.Unlock()
 		m.persistRunCheckpointForContext(m.baseCtx, rc)
@@ -5179,46 +5195,74 @@ func (m *Manager) handleNormalTurnEndedWithoutFinalize(
 		taskID := task.ID
 		go func() {
 			defer m.wg.Done()
-			if m.isReadOnly() || m.isShuttingDown() {
-				if !m.isShuttingDown() {
-					m.mu.Lock()
-					if !m.shuttingDown && m.runsBySession[key] == rc && rc.State == runStateActive {
+			clearInFlight := func(revertReminderSent bool) {
+				m.mu.Lock()
+				if m.runsBySession[key] == rc {
+					rc.ReminderInFlight = false
+					rc.ReminderRetryPending = false
+					if revertReminderSent && !m.shuttingDown && rc.State == runStateActive {
 						rc.ReminderSent = false
 					}
-					m.mu.Unlock()
-					m.persistRunCheckpointForContext(m.baseCtx, rc)
-				}
-				return
-			}
-			rpcErr := m.rt.SendPrompt(m.baseCtx, cli, sessID, workDir, runtime.PromptInput{Text: reminder}, runtime.ConfigPatch{UseBotBroker: true})
-			if rpcErr == nil {
-				return
-			}
-			if rpcErr.Code == protocol.ErrSessionBusy {
-				// Another turn (e.g. reactive wakeup) is still active; clear ReminderSent so
-				// that turn's onRuntimeTurnFinished delivers the reminder when it finishes.
-				m.mu.Lock()
-				if !m.shuttingDown && m.runsBySession[key] == rc && rc.State == runStateActive {
-					rc.ReminderSent = false
 				}
 				m.mu.Unlock()
-				m.persistRunCheckpointForContext(m.baseCtx, rc)
+			}
+			for sendAttempt := 0; sendAttempt < 2; sendAttempt++ {
+				if m.isReadOnly() || m.isShuttingDown() {
+					shuttingDown := m.isShuttingDown()
+					clearInFlight(!shuttingDown)
+					if !shuttingDown {
+						m.persistRunCheckpointForContext(m.baseCtx, rc)
+					}
+					return
+				}
+				rpcErr := m.rt.SendPrompt(m.baseCtx, cli, sessID, workDir, runtime.PromptInput{Text: reminder}, runtime.ConfigPatch{UseBotBroker: true})
+				if rpcErr == nil {
+					clearInFlight(false)
+					return
+				}
+				if rpcErr.Code == protocol.ErrSessionBusy {
+					// Another turn (e.g. reactive wakeup) was active when SendPrompt ran.
+					// If that turn already finished while SendPrompt was in flight
+					// (ReminderRetryPending == true), retry SendPrompt once now; otherwise
+					// clear ReminderSent so that turn's onRuntimeTurnFinished delivers it.
+					retryNow := false
+					m.mu.Lock()
+					if m.runsBySession[key] == rc {
+						if rc.ReminderRetryPending && sendAttempt == 0 && !m.shuttingDown && rc.State == runStateActive {
+							rc.ReminderRetryPending = false
+							retryNow = true
+						} else {
+							rc.ReminderInFlight = false
+							rc.ReminderRetryPending = false
+							if !m.shuttingDown && rc.State == runStateActive {
+								rc.ReminderSent = false
+							}
+						}
+					}
+					m.mu.Unlock()
+					if retryNow {
+						continue
+					}
+					m.persistRunCheckpointForContext(m.baseCtx, rc)
+					return
+				}
+				clearInFlight(false)
+				if m.isShuttingDown() {
+					return
+				}
+				curTask, tErr := m.store.GetTask(m.baseCtx, taskID)
+				if tErr != nil || curTask == nil || curTask.Status != TaskStatusRunning {
+					return
+				}
+				_, bot, _, _ := m.resolveBotForTask(m.baseCtx, curTask.ProjectRoot, curTask.Type, botID)
+				var bSpec BotSpec
+				if bot != nil {
+					bSpec = *bot
+				}
+				errMsg := fmt.Sprintf("failed to send reminder prompt: %s", rpcErr.Message)
+				m.failRunAndMaybeRetryWithStatus(m.baseCtx, *curTask, TaskRun{ID: runID, TaskID: curTask.ID, BotID: botID, Attempt: attempt}, bSpec, RunStatusInterrupted, false, errMsg)
 				return
 			}
-			if m.isShuttingDown() {
-				return
-			}
-			curTask, tErr := m.store.GetTask(m.baseCtx, taskID)
-			if tErr != nil || curTask == nil || curTask.Status != TaskStatusRunning {
-				return
-			}
-			_, bot, _, _ := m.resolveBotForTask(m.baseCtx, curTask.ProjectRoot, curTask.Type, botID)
-			var bSpec BotSpec
-			if bot != nil {
-				bSpec = *bot
-			}
-			errMsg := fmt.Sprintf("failed to send reminder prompt: %s", rpcErr.Message)
-			m.failRunAndMaybeRetryWithStatus(m.baseCtx, *curTask, TaskRun{ID: runID, TaskID: curTask.ID, BotID: botID, Attempt: attempt}, bSpec, RunStatusInterrupted, false, errMsg)
 		}()
 		return
 	}

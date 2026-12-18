@@ -261,6 +261,9 @@ func (f *fakeRuntime) emitInteractionRequested(agentType, sid string, item proto
 func (f *fakeRuntime) emitTurnFinished(agentType, sid string, err error) {
 	key := runtime.SessionKey{AgentType: agentType, SessionID: sid}
 	f.mu.Lock()
+	if f.busySessions != nil {
+		delete(f.busySessions, key)
+	}
 	if f.turnFinishedSeqs == nil {
 		f.turnFinishedSeqs = make(map[runtime.SessionKey]uint64)
 	}
