@@ -1,25 +1,12 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown,
-  ArrowLeft,
   ArrowUp,
   AtSign,
-  Bell,
-  BellOff,
-  Check,
-  Copy,
-  FileCode2,
-  GitBranch,
-  GitCompare,
   History,
   ImagePlus,
   Loader2,
-  MoreHorizontal,
-  Pin,
   RotateCcw,
   Slash,
-  Square,
-  Terminal,
 } from "lucide-react";
 import {
   ActionCancelQueuedPrompt,
@@ -32,7 +19,6 @@ import {
   type ForkSessionResponse,
   type InteractionRequestedEvent,
   type InteractionResolvedEvent,
-  type LiveSegment,
   type MachineInfo,
   type ParsedFileLink,
   type RewindSessionResponse,
@@ -45,16 +31,16 @@ import {
   type SlashCommand,
   type VaultKeyManager,
 } from "@hydra/protocol";
-import { MarkdownContent } from "../components/MarkdownContent.js";
 import { FileViewerModal } from "../components/FileViewerModal.js";
 import { GitDiffModal } from "../components/GitDiffModal.js";
 import {
   RewindSessionModal,
   type RewindConfirmOptions,
 } from "../components/RewindSessionModal.js";
-import { TurnJumpRail, extractTurnJumpItems } from "../components/TurnJumpRail.js";
-import { AgentBadge, StatusIndicator } from "../components/AgentBadge.js";
-import { PinnedStrip } from "../components/PinnedStrip.js";
+import { extractTurnJumpItems } from "../components/TurnJumpRail.js";
+import { SessionChatHeader } from "../components/chat/SessionChatHeader.js";
+import { LocalTmuxDrawer } from "../components/chat/LocalTmuxDrawer.js";
+import { SessionMessageList } from "../components/chat/SessionMessageList.js";
 import {
   ComposerControlStrip,
   type ConfigUpdatePatch,
@@ -95,7 +81,7 @@ import {
   type ComposerFileDraft,
   type ComposerImageDraft,
 } from "../utils/imageAttachment.js";
-import { formatRelativeTime, sessionCompositeKey } from "./sorting.js";
+import { sessionCompositeKey } from "./sorting.js";
 import { computeStallState } from "../utils/stallDetection.js";
 import {
   ABORT_SAFETY_TIMEOUT_MS,
@@ -126,7 +112,6 @@ import {
   createInitialLiveProjectionState,
   isAbnormalOutcome,
   isLiveStateRPCFresh,
-  isSegmentActivelyStreaming,
   isTerminalProjectionStatus,
   reconcileSummaryStatus,
   selectDisplayTail,
@@ -153,8 +138,14 @@ import {
   type PromptQueueSyncCursor,
 } from "../utils/promptQueue.js";
 
-const TMUX_QUICK_KEYS = ["y", "n", "Enter", "C-c"] as const;
 const BOTTOM_STICKY_PX = 100;
+
+export {
+  OptimisticUserMessageBubble,
+  LiveStreamTail,
+  type OptimisticUserMessageBubbleProps,
+  type LiveStreamTailProps,
+} from "../components/chat/SessionMessageList.js";
 
 export interface ExternalFileAttachmentRequest {
   id: number;
@@ -197,136 +188,6 @@ function initialConfigFromSummary(s: SessionSummary): SessionConfigState {
     available_agent_modes: [],
     runtime_active: s.control_mode === "native",
   };
-}
-
-export interface OptimisticUserMessageBubbleProps {
-  message: OptimisticUserMessage;
-  projectPath: string;
-  isNativeControl: boolean;
-  isCopied: boolean;
-  onCopy: (id: string, markdown: string) => void;
-  onOpenFileLink: (link: ParsedFileLink) => void;
-}
-
-export function OptimisticUserMessageBubble({
-  message,
-  projectPath,
-  isNativeControl,
-  isCopied,
-  onCopy,
-  onOpenFileLink,
-}: OptimisticUserMessageBubbleProps) {
-  const rel = formatRelativeTime(message.timestamp);
-  return (
-    <div data-testid="optimistic-user-message" className="group flex justify-end">
-      <div className="max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md border border-line-subtle bg-elevated px-3.5 py-2.5 space-y-1 transition">
-        <MarkdownContent
-          markdown={message.markdown}
-          projectPath={projectPath}
-          onOpenFileLink={onOpenFileLink}
-        />
-        <div className="flex items-center justify-between gap-3 pt-1">
-          <div className="flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
-            <button
-              type="button"
-              onClick={() => onCopy(message.id, message.markdown)}
-              title={isCopied ? "Copied" : "Copy message"}
-              aria-label={isCopied ? "Copied message" : "Copy message"}
-              className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
-            >
-              {isCopied ? (
-                <Check className="h-2.5 w-2.5 text-success" />
-              ) : (
-                <Copy className="h-2.5 w-2.5" />
-              )}
-              <span>{isCopied ? "Copied" : "Copy"}</span>
-            </button>
-            <button
-              type="button"
-              disabled
-              title="Wait for message to be recorded"
-              className="inline-flex items-center gap-1 rounded-md border border-line bg-surface disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary transition"
-            >
-              <RotateCcw className="h-2.5 w-2.5" />
-              <span>Back</span>
-            </button>
-            {isNativeControl && (
-              <button
-                type="button"
-                disabled
-                title="Wait for message to be recorded"
-                className="inline-flex items-center gap-1 rounded-md border border-line bg-surface disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary transition"
-              >
-                <GitBranch className="h-2.5 w-2.5" />
-                <span>Fork</span>
-              </button>
-            )}
-          </div>
-          <div className="flex items-center justify-end gap-1.5 text-[10px] text-fg-muted tabular-nums">
-            <span>remote</span>
-            {rel && <span>{rel}</span>}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export interface LiveStreamTailProps {
-  segments: LiveSegment[];
-  projection: Pick<LiveProjectionState, "status">;
-  isActiveTurn: boolean;
-  projectPath: string;
-  onOpenFileLink: (link: ParsedFileLink) => void;
-}
-
-export function LiveStreamTail({
-  segments,
-  projection,
-  isActiveTurn,
-  projectPath,
-  onOpenFileLink,
-}: LiveStreamTailProps) {
-  if (segments.length === 0) return null;
-  return (
-    <>
-      {segments.map((seg) => {
-        const streaming = isSegmentActivelyStreaming(projection, seg);
-        return (
-          <div
-            key={seg.segment_id}
-            data-testid="live-segment"
-            data-segment-id={seg.segment_id}
-            data-segment-status={streaming ? "streaming" : "sealed"}
-            className={`space-y-1.5 px-0.5 ${streaming ? "opacity-95" : ""}`}
-          >
-            <MarkdownContent
-              markdown={seg.markdown}
-              projectPath={projectPath}
-              isStreaming={streaming}
-              onOpenFileLink={onOpenFileLink}
-            />
-            {streaming ? (
-              <div
-                data-testid="live-segment-streaming-indicator"
-                className="inline-flex items-center gap-1.5 text-[11px] text-info"
-              >
-                <Loader2 className="h-3 w-3 animate-spin" />
-                <span>Streaming...</span>
-              </div>
-            ) : !isActiveTurn ? (
-              <div
-                data-testid="unpersisted-partial-badge"
-                className="inline-flex items-center gap-1.5 text-[10.5px] text-fg-muted"
-              >
-                <span>Partial output (not persisted)</span>
-              </div>
-            ) : null}
-          </div>
-        );
-      })}
-    </>
-  );
 }
 
 export function SessionChatView({
@@ -380,7 +241,6 @@ export function SessionChatView({
   const [err, setErr] = useState("");
   const [fileModal, setFileModal] = useState<ParsedFileLink | { path?: string } | null>(null);
   const [showDiff, setShowDiff] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
   const [rewindTarget, setRewindTarget] = useState<ContentMessage | null>(null);
   const [rewindBusy, setRewindBusy] = useState(false);
   const [rewindErr, setRewindErr] = useState("");
@@ -389,10 +249,8 @@ export function SessionChatView({
     null
   );
   const [undoRestoreCheckpointId, setUndoRestoreCheckpointId] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [activeTurnSeq, setActiveTurnSeq] = useState<number | null>(null);
   const [highlightedTurnSeq, setHighlightedTurnSeq] = useState<number | null>(null);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const userMsgRefs = useRef<Map<number, HTMLDivElement>>(new Map());
 
@@ -500,9 +358,6 @@ export function SessionChatView({
   // Local terminal tmux compatibility (user's own personal tmux panes only).
   const hasLocalTmux = session.control_mode === "local_tmux" && Boolean(session.pane_id);
   const [showTmux, setShowTmux] = useState(false);
-  const [tmuxTail, setTmuxTail] = useState("");
-  const [tmuxLoading, setTmuxLoading] = useState(false);
-  const [tmuxBusyKey, setTmuxBusyKey] = useState<string | null>(null);
 
   // Smart scroll tracking: instant jump on initial load, smooth follow only when near bottom.
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -517,7 +372,6 @@ export function SessionChatView({
   const liveReqSeqRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const unmountedRef = useRef(false);
-  const tmuxReqSeqRef = useRef(0);
   const onSessionChangedRef = useRef(onSessionChanged);
   onSessionChangedRef.current = onSessionChanged;
   const onOpenFileLinkTabRef = useRef(onOpenFileLinkTab);
@@ -638,49 +492,6 @@ export function SessionChatView({
     container.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
 
-  const copyMessageText = useCallback(async (key: string, markdown: string) => {
-    let ok = false;
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(markdown);
-        ok = true;
-      } catch {
-        ok = false;
-      }
-    }
-    if (!ok && typeof document !== "undefined") {
-      const prevFocused = document.activeElement as HTMLElement | null;
-      const ta = document.createElement("textarea");
-      ta.value = markdown;
-      ta.setAttribute("readonly", "");
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      try {
-        ta.select();
-        ok = document.execCommand("copy");
-      } catch {
-        ok = false;
-      } finally {
-        if (ta.parentNode) {
-          ta.parentNode.removeChild(ta);
-        }
-        prevFocused?.focus?.();
-      }
-    }
-    if (!ok || unmountedRef.current) return;
-    setCopiedKey(key);
-    if (copyTimerRef.current !== null) {
-      clearTimeout(copyTimerRef.current);
-    }
-    copyTimerRef.current = setTimeout(() => {
-      copyTimerRef.current = null;
-      if (!unmountedRef.current) {
-        setCopiedKey((prev) => (prev === key ? null : prev));
-      }
-    }, 1500);
-  }, []);
-
   const clearRetryTimer = useCallback(() => {
     if (retryTimerRef.current !== null) {
       clearTimeout(retryTimerRef.current);
@@ -709,10 +520,6 @@ export function SessionChatView({
       attachmentGenRef.current += 1;
       clearRetryTimer();
       clearAbortTimer();
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
       if (highlightTimerRef.current !== null) {
         clearTimeout(highlightTimerRef.current);
         highlightTimerRef.current = null;
@@ -859,7 +666,6 @@ export function SessionChatView({
     setLoadingMessages(true);
     setErr("");
     setShowJumpLatest(false);
-    setMenuOpen(false);
     setRewindTarget(null);
     setRewindBusy(false);
     setRewindErr("");
@@ -867,20 +673,14 @@ export function SessionChatView({
     setSending(false);
     setPendingRewind(null);
     setUndoRestoreCheckpointId(null);
-    setCopiedKey(null);
     setActiveTurnSeq(null);
     setHighlightedTurnSeq(null);
-    if (copyTimerRef.current !== null) {
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
     if (highlightTimerRef.current !== null) {
       clearTimeout(highlightTimerRef.current);
       highlightTimerRef.current = null;
     }
     userMsgRefs.current.clear();
     setShowTmux(false);
-    setTmuxTail("");
     setLiveConfig(initialConfigFromSummary(session));
     liveWsEpochRef.current += 1;
     setProjectionState({
@@ -913,7 +713,6 @@ export function SessionChatView({
     setAttachedFiles([]);
     setActiveMention(null);
     setDragActive(false);
-    tmuxReqSeqRef.current += 1;
     initialScrolledKeyRef.current = "";
     isNearBottomRef.current = true;
     lastMarkedRef.current = "";
@@ -1217,41 +1016,11 @@ export function SessionChatView({
     sessionKey,
   ]);
 
-  const loadTmuxTail = useCallback(async () => {
-    if (!session.pane_id) return;
-    const reqId = ++tmuxReqSeqRef.current;
-    setTmuxLoading(true);
-    try {
-      const resp = await client.rpc<{ output: string }>(session.machine_id, "tmux_tail", {
-        pane_id: session.pane_id,
-        lines: 20,
-      });
-      if (reqId !== tmuxReqSeqRef.current) return;
-      if (resp.error) {
-        setErr(`${resp.error.code}: ${resp.error.message}`);
-      } else {
-        setTmuxTail(resp.payload?.output ?? "");
-      }
-    } catch (e) {
-      if (reqId !== tmuxReqSeqRef.current) return;
-      setErr(e instanceof Error ? e.message : "Failed to fetch tmux tail");
-    } finally {
-      if (reqId === tmuxReqSeqRef.current) {
-        setTmuxLoading(false);
-      }
-    }
-  }, [client, session.machine_id, session.pane_id]);
-
   useEffect(() => {
-    if (!hasLocalTmux) {
-      if (showTmux) setShowTmux(false);
-      if (tmuxTail) setTmuxTail("");
-      return;
+    if (!hasLocalTmux && showTmux) {
+      setShowTmux(false);
     }
-    if (showTmux) {
-      void loadTmuxTail();
-    }
-  }, [showTmux, hasLocalTmux, tmuxTail, loadTmuxTail]);
+  }, [hasLocalTmux, showTmux]);
 
   const toggleWatch = async () => {
     setWatchBusy(true);
@@ -1271,35 +1040,6 @@ export function SessionChatView({
       setErr(e instanceof Error ? e.message : "Failed to toggle watch");
     } finally {
       setWatchBusy(false);
-    }
-  };
-
-  const sendTmuxKey = async (key: (typeof TMUX_QUICK_KEYS)[number]) => {
-    if (!session.pane_id) return;
-    if (!vault.isUnlocked()) {
-      onRequestUnlock();
-      return;
-    }
-    setTmuxBusyKey(key);
-    setErr("");
-    try {
-      const signed = await vault.signWriteEnvelope(session.machine_id, "tmux_send_keys", {
-        pane_id: session.pane_id,
-        key,
-      });
-      const resp = await client.rpc(session.machine_id, "tmux_send_keys", signed);
-      if (resp.error) {
-        setErr(`${resp.error.code}: ${resp.error.message}`);
-      } else {
-        setTimeout(() => {
-          void loadTmuxTail();
-        }, 250);
-        onSessionChanged();
-      }
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to send tmux key");
-    } finally {
-      setTmuxBusyKey(null);
     }
   };
 
@@ -2264,546 +2004,76 @@ export function SessionChatView({
 
   return (
     <div className="flex flex-col h-dvh md:h-full bg-canvas">
-      {/* Single-row compact Header */}
-      <header className="relative z-20 h-11 md:h-9 shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle/95 backdrop-blur px-2.5 md:px-3">
-        <div className="flex items-center gap-2 min-w-0">
-          {!embeddedInTab && (
-            <button
-              type="button"
-              onClick={onBack}
-              aria-label="Back"
-              className="h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition"
-            >
-              <ArrowLeft className="h-4 w-4" />
-            </button>
-          )}
-          {embeddedInTab ? (
-            <div className="flex items-center gap-2 min-w-0 overflow-hidden text-[11px]">
-              <AgentBadge agent={session.agent_type} compact />
-              {externalSourceLabel && (
-                <span className="rounded border border-info-line bg-info-subtle px-1.5 py-0.5 text-[10px] font-medium text-info shrink-0">
-                  {externalSourceLabel}
-                </span>
-              )}
-              <span className="truncate text-fg-muted font-medium">{session.project_name}</span>
-              <StatusIndicator session={effectiveSession} />
-            </div>
-          ) : (
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="text-[13px] font-semibold tracking-tight text-fg truncate">
-                  {session.title || session.session_id}
-                </span>
-                {externalSourceLabel && (
-                  <span className="rounded border border-info-line bg-info-subtle px-1.5 py-0.5 text-[10px] font-medium text-info shrink-0">
-                    {externalSourceLabel}
-                  </span>
-                )}
-                <StatusIndicator session={effectiveSession} />
-              </div>
-              <div className="flex items-center gap-1.5 text-[11px] text-fg-muted min-w-0">
-                <AgentBadge agent={session.agent_type} compact />
-                <span className="truncate">{session.project_name}</span>
-              </div>
-            </div>
-          )}
-        </div>
+      <SessionChatHeader
+        session={session}
+        effectiveSession={effectiveSession}
+        sessionKey={sessionKey}
+        pinnedSessions={pinnedSessions}
+        embeddedInTab={embeddedInTab}
+        externalSourceLabel={externalSourceLabel}
+        isActiveTurn={isActiveTurn}
+        isNativeControl={isNativeControl}
+        hasLocalTmux={hasLocalTmux}
+        showTmux={showTmux}
+        watchBusy={watchBusy}
+        forkBusySeq={forkBusySeq}
+        abortBusy={abortBusy}
+        onBack={onBack}
+        onSelectSession={onSelectSession}
+        onTogglePin={onTogglePin}
+        onToggleWatch={() => void toggleWatch()}
+        onOpenFilesDesktop={() => (onOpenFilesPanel ? onOpenFilesPanel() : setFileModal({}))}
+        onOpenFilesMobile={() => setFileModal({})}
+        onOpenDiffDesktop={() => (onOpenDiffTab ? onOpenDiffTab() : setShowDiff(true))}
+        onOpenDiffMobile={() => setShowDiff(true)}
+        onForkSession={() => void forkFrom()}
+        onToggleTmux={() => setShowTmux((v) => !v)}
+        onAbort={() => void abortRun()}
+      />
 
-        {/* Actions: Desktop inline, Mobile compact (Pin + Stop + overflow menu) */}
-        <div className="flex items-center gap-1 shrink-0 relative">
-          <button
-            type="button"
-            onClick={() => onTogglePin(session)}
-            title={session.pinned ? "Unpin session" : "Pin session"}
-            aria-label={session.pinned ? "Unpin session" : "Pin session"}
-            className={`h-7 w-7 inline-flex items-center justify-center rounded-lg transition ${
-              session.pinned
-                ? "bg-active text-fg"
-                : "text-fg-muted hover:bg-hover hover:text-fg"
-            }`}
-          >
-            <Pin className={`h-3.5 w-3.5 ${session.pinned ? "fill-current" : ""}`} />
-          </button>
-
-          {/* Desktop inline secondary buttons */}
-          <div className="hidden md:flex items-center gap-1">
-            <button
-              type="button"
-              disabled={watchBusy}
-              onClick={() => void toggleWatch()}
-              title={session.watched ? "Watching alerts (click to mute)" : "Watch notifications"}
-              aria-label={session.watched ? "Stop watching" : "Watch notifications"}
-              className={`h-7 inline-flex items-center gap-1 rounded-lg border text-[11px] transition ${
-                embeddedInTab ? "w-7 justify-center px-0" : "px-2"
-              } ${
-                session.watched
-                  ? "border-accent-line bg-accent-subtle text-accent-text"
-                  : "border-line-subtle text-fg-muted hover:bg-hover hover:text-fg"
-              }`}
-            >
-              {session.watched ? (
-                <Bell className="h-3.5 w-3.5" />
-              ) : (
-                <BellOff className="h-3.5 w-3.5" />
-              )}
-              {!embeddedInTab && <span>{session.watched ? "Watching" : "Watch"}</span>}
-            </button>
-            <button
-              type="button"
-              onClick={() => (onOpenFilesPanel ? onOpenFilesPanel() : setFileModal({}))}
-              title="Toggle Project File Tree"
-              aria-label="Files"
-              className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg transition ${
-                embeddedInTab ? "w-7 justify-center px-0" : "px-2"
-              }`}
-            >
-              <FileCode2 className="h-3.5 w-3.5" />
-              {!embeddedInTab && <span>Files</span>}
-            </button>
-            {session.is_git_repo && (
-              <button
-                type="button"
-                onClick={() => (onOpenDiffTab ? onOpenDiffTab() : setShowDiff(true))}
-                title="Open Git Diff tab"
-                aria-label="Diff"
-                className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg transition ${
-                  embeddedInTab ? "w-7 justify-center px-0" : "px-2"
-                }`}
-              >
-                <GitCompare className="h-3.5 w-3.5" />
-                {!embeddedInTab && <span>Diff</span>}
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={isActiveTurn || forkBusySeq !== null || !isNativeControl}
-              onClick={() => void forkFrom()}
-              title={
-                !isNativeControl
-                  ? "Switch to Native Takeover to fork session"
-                  : isActiveTurn
-                    ? "Wait for current turn to finish before forking"
-                    : "Fork new session from current conversation"
-              }
-              aria-label="Fork session"
-              className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition ${
-                embeddedInTab ? "w-7 justify-center px-0" : "px-2"
-              }`}
-            >
-              {forkBusySeq === -1 ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <GitBranch className="h-3.5 w-3.5" />
-              )}
-              {!embeddedInTab && <span>Fork</span>}
-            </button>
-            {hasLocalTmux && (
-              <button
-                type="button"
-                onClick={() => setShowTmux((v) => !v)}
-                title={`Local tmux ${session.pane_id}`}
-                aria-label={`tmux ${session.pane_id}`}
-                className={`h-7 inline-flex items-center gap-1 rounded-lg border px-2 text-[11px] font-mono transition ${
-                  showTmux
-                    ? "border-warning-line bg-warning-subtle text-warning"
-                    : "border-line-subtle text-fg-secondary hover:bg-hover hover:text-fg"
-                }`}
-              >
-                <Terminal className="h-3.5 w-3.5 shrink-0" />
-                <span>tmux {session.pane_id}</span>
-              </button>
-            )}
-          </div>
-
-          {isActiveTurn && (
-            <button
-              type="button"
-              data-testid="session-stop-button"
-              disabled={abortBusy}
-              onClick={() => void abortRun()}
-              className="h-8 min-w-[64px] inline-flex items-center justify-center gap-1 rounded-lg border border-danger-line bg-danger-subtle hover:bg-surface disabled:opacity-50 px-2.5 text-[11px] font-semibold text-danger transition"
-            >
-              <Square className="h-3 w-3 shrink-0 fill-current" />
-              <span>{abortBusy ? "..." : "Stop"}</span>
-            </button>
-          )}
-
-          {/* Mobile-only overflow menu (Watch, Files, Diff, local tmux) */}
-          <button
-            type="button"
-            onClick={() => setMenuOpen((v) => !v)}
-            aria-label="Session tools"
-            aria-expanded={menuOpen}
-            className="md:hidden h-8 w-8 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition"
-          >
-            <MoreHorizontal className="h-4 w-4" />
-          </button>
-        </div>
-      </header>
-
-      {/* Mobile overflow menu */}
-      {menuOpen && (
-        <div className="md:hidden">
-          <div
-            className="fixed inset-0 z-40 bg-overlay/50"
-            onClick={() => setMenuOpen(false)}
-            aria-hidden="true"
-          />
-          <div
-            role="menu"
-            aria-label="Session tools menu"
-            className="fixed right-2.5 top-[52px] z-50 w-52 rounded-xl border border-line bg-surface p-1.5 shadow-2xl space-y-0.5 text-xs"
-          >
-            <button
-              type="button"
-              role="menuitem"
-              disabled={watchBusy}
-              onClick={() => {
-                setMenuOpen(false);
-                void toggleWatch();
-              }}
-              className="w-full min-h-10 flex items-center justify-between rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
-            >
-              <span className="flex items-center gap-2">
-                <Bell className="h-3.5 w-3.5 text-fg-muted" />
-                <span>Watch alerts</span>
-              </span>
-              <span className={session.watched ? "text-success" : "text-fg-muted"}>
-                {session.watched ? "On" : "Off"}
-              </span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setMenuOpen(false);
-                setFileModal({});
-              }}
-              className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
-            >
-              <FileCode2 className="h-3.5 w-3.5 text-fg-muted" />
-              <span>Browse Files</span>
-            </button>
-            {session.is_git_repo && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setMenuOpen(false);
-                  setShowDiff(true);
-                }}
-                className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
-              >
-                <GitCompare className="h-3.5 w-3.5 text-fg-muted" />
-                <span>Git Diff</span>
-              </button>
-            )}
-            <button
-              type="button"
-              role="menuitem"
-              disabled={isActiveTurn || forkBusySeq !== null || !isNativeControl}
-              onClick={() => {
-                setMenuOpen(false);
-                void forkFrom();
-              }}
-              className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-fg hover:bg-hover disabled:opacity-40 transition"
-            >
-              <GitBranch className="h-3.5 w-3.5 text-fg-muted" />
-              <span>Fork Session</span>
-            </button>
-            {hasLocalTmux && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setMenuOpen(false);
-                  setShowTmux((v) => !v);
-                }}
-                className="w-full min-h-10 flex items-center justify-between rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
-              >
-                <span className="flex items-center gap-2">
-                  <Terminal className="h-3.5 w-3.5 text-fg-muted" />
-                  <span>tmux {session.pane_id}</span>
-                </span>
-                <span className="text-fg-muted">{showTmux ? "Hide" : "Show"}</span>
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Mobile quick-switcher across pinned sessions */}
-      {pinnedSessions.length >= 2 && (
-        <div className="md:hidden shrink-0 border-b border-line-subtle bg-surface-subtle px-2.5 py-1.5">
-          <PinnedStrip
-            pinnedSessions={pinnedSessions}
-            activeSessionKey={sessionKey}
-            onSelectSession={onSelectSession}
-          />
-        </div>
-      )}
-
-      {/* Optional local_tmux tail drawer */}
-      {hasLocalTmux && showTmux && (
-        <section className="shrink-0 border-b border-line-subtle bg-surface-subtle px-3 py-2.5 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] font-mono text-warning">
-              local tmux {session.pane_id} (last 20 lines)
-            </span>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {TMUX_QUICK_KEYS.map((key) => (
-                <button
-                  key={key}
-                  type="button"
-                  disabled={tmuxBusyKey !== null}
-                  onClick={() => void sendTmuxKey(key)}
-                  className="rounded border border-line bg-surface hover:bg-hover disabled:opacity-50 px-2 py-0.5 text-[11px] font-mono text-fg transition"
-                >
-                  {key}
-                </button>
-              ))}
-              <button
-                type="button"
-                disabled={tmuxLoading}
-                onClick={() => void loadTmuxTail()}
-                className="rounded border border-line bg-surface hover:bg-hover px-2 py-0.5 text-[11px] text-fg-muted hover:text-fg disabled:opacity-50 transition"
-              >
-                {tmuxLoading ? "..." : "Refresh"}
-              </button>
-            </div>
-          </div>
-          <pre className="max-h-44 overflow-auto rounded-lg border border-line-subtle bg-code p-2.5 font-mono text-[11px] leading-4 text-code-fg whitespace-pre-wrap break-all">
-            {tmuxTail || (tmuxLoading ? "Capturing tmux pane..." : "(empty pane output)")}
-          </pre>
-        </section>
-      )}
-
-      {/* Messages Container */}
-      <div className="relative flex-1 min-h-0">
-        <div
-          ref={scrollContainerRef}
-          onScroll={handleScroll}
-          onWheel={handleUserScrollInterrupt}
-          onTouchMove={handleUserScrollInterrupt}
-          className={`h-full overflow-y-auto px-3 py-4 md:px-6 md:py-6 ${
-            turnJumpItems.length >= 2 ? "pr-8 md:pr-10" : ""
-          }`}
-        >
-          <div className="max-w-3xl mx-auto space-y-5">
-            {loadingMessages &&
-              messages.length === 0 &&
-              visibleOptimisticUserMsgs.length === 0 &&
-              displayTail.length === 0 && (
-                <p className="text-xs text-fg-muted text-center py-8">Loading conversation...</p>
-              )}
-            {!loadingMessages &&
-              messages.length === 0 &&
-              visibleOptimisticUserMsgs.length === 0 &&
-              displayTail.length === 0 && (
-                <p className="text-xs text-fg-muted text-center py-8">
-                  No conversation messages recorded yet.
-                </p>
-              )}
-            {messages.map((m, idx) => {
-              const rel = formatRelativeTime(m.timestamp);
-              const subsequentCount = messages.length - 1 - idx;
-              const isPendingMsg = Boolean(m.pending);
-              const actionDisabled =
-                isActiveTurn || rewindBusy || forkBusySeq !== null || isPendingMsg;
-              const msgCopyKey = String(m.seq);
-              const isCopied = copiedKey === msgCopyKey;
-              if (m.role === "user") {
-                return (
-                  <div
-                    key={m.seq}
-                    data-turn-seq={m.seq}
-                    ref={(el) => {
-                      if (el) {
-                        userMsgRefs.current.set(m.seq, el);
-                      } else {
-                        userMsgRefs.current.delete(m.seq);
-                      }
-                    }}
-                    className="group flex justify-end"
-                  >
-                    <div
-                      className={`max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md border bg-elevated px-3.5 py-2.5 space-y-1 transition ${
-                        highlightedTurnSeq === m.seq
-                          ? "border-accent ring-2 ring-accent-line"
-                          : "border-line-subtle"
-                      }`}
-                    >
-                      <MarkdownContent
-                        markdown={m.markdown}
-                        projectPath={session.project_path}
-                        onOpenFileLink={handleOpenFileLink}
-                      />
-                      <div className="flex items-center justify-between gap-3 pt-1">
-                        <div className="flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
-                          <button
-                            type="button"
-                            onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
-                            title={isCopied ? "Copied" : "Copy message"}
-                            aria-label={isCopied ? "Copied message" : "Copy message"}
-                            className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
-                          >
-                            {isCopied ? (
-                              <Check className="h-2.5 w-2.5 text-success" />
-                            ) : (
-                              <Copy className="h-2.5 w-2.5" />
-                            )}
-                            <span>{isCopied ? "Copied" : "Copy"}</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={actionDisabled}
-                            onClick={() => {
-                              setRewindErr("");
-                              setRewindTarget(m);
-                            }}
-                            title={
-                              isPendingMsg
-                                ? "Wait for message to be recorded"
-                                : isActiveTurn
-                                  ? "Wait for current turn to finish"
-                                  : "Back to this message (rewind conversation and/or workspace)"
-                            }
-                            className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
-                          >
-                            <RotateCcw className="h-2.5 w-2.5" />
-                            <span>Back</span>
-                          </button>
-                          {isNativeControl && (
-                            <button
-                              type="button"
-                              disabled={actionDisabled}
-                              onClick={() => void forkFrom(m.seq)}
-                              title={
-                                isPendingMsg
-                                  ? "Wait for message to be recorded"
-                                  : "Fork a new session from this turn"
-                              }
-                              className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
-                            >
-                              {forkBusySeq === m.seq ? (
-                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                              ) : (
-                                <GitBranch className="h-2.5 w-2.5" />
-                              )}
-                              <span>Fork</span>
-                            </button>
-                          )}
-                        </div>
-                        <div className="flex items-center justify-end gap-1.5 text-[10px] text-fg-muted tabular-nums">
-                          {m.has_checkpoint && (
-                            <span
-                              title="Workspace checkpoint recorded before this turn"
-                              className="inline-flex items-center text-warning"
-                            >
-                              <History className="h-2.5 w-2.5" />
-                            </span>
-                          )}
-                          {m.origin === "remote" && <span>remote</span>}
-                          {rel && <span>{rel}</span>}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                );
-              }
-              return (
-                <div key={m.seq} className="group space-y-1.5 px-0.5">
-                  <MarkdownContent
-                    markdown={m.markdown}
-                    projectPath={session.project_path}
-                    onOpenFileLink={handleOpenFileLink}
-                  />
-                  <div className="flex items-center gap-1.5 text-[11px] text-fg-muted tabular-nums">
-                    {rel && <span>{rel}</span>}
-                    <button
-                      type="button"
-                      onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
-                      title={isCopied ? "Copied" : "Copy reply"}
-                      aria-label={isCopied ? "Copied reply" : "Copy reply"}
-                      className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
-                    >
-                      {isCopied ? (
-                        <Check className="h-2.5 w-2.5 text-success" />
-                      ) : (
-                        <Copy className="h-2.5 w-2.5" />
-                      )}
-                      <span>{isCopied ? "Copied" : "Copy"}</span>
-                    </button>
-                    {isNativeControl && (
-                      <button
-                        type="button"
-                        disabled={actionDisabled}
-                        onClick={() => void forkFrom(m.seq)}
-                        title={
-                          subsequentCount === 0
-                            ? "Fork a new session from here"
-                            : "Fork a new session from this reply"
-                        }
-                        className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
-                      >
-                        {forkBusySeq === m.seq ? (
-                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                        ) : (
-                          <GitBranch className="h-2.5 w-2.5" />
-                        )}
-                        <span>Fork</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-
-            {/* Session-scoped optimistic user bubbles shown immediately while waiting for read_messages */}
-            {visibleOptimisticUserMsgs.map((opt) => (
-              <OptimisticUserMessageBubble
-                key={opt.id}
-                message={opt}
-                projectPath={session.project_path}
-                isNativeControl={isNativeControl}
-                isCopied={copiedKey === opt.id}
-                onCopy={(id, markdown) => void copyMessageText(id, markdown)}
-                onOpenFileLink={handleOpenFileLink}
-              />
-            ))}
-
-            {/* Segmented live streaming bubbles / read-only unpersisted partial output */}
-            <LiveStreamTail
-              segments={displayTail}
-              projection={projection}
-              isActiveTurn={isActiveTurn}
-              projectPath={session.project_path}
-              onOpenFileLink={handleOpenFileLink}
-            />
-          </div>
-        </div>
-
-        {/* Floating right-edge Turn Jump Rail (collapsed ticks -> expandable turn list) */}
-        <TurnJumpRail
-          turns={turnJumpItems}
-          activeTurnSeq={activeTurnSeq}
-          onJumpToTurn={jumpToTurn}
-          onJumpTop={jumpToTop}
-          onJumpBottom={() => scrollToBottom("smooth", true)}
+      {hasLocalTmux && showTmux && session.pane_id && (
+        <LocalTmuxDrawer
+          key={`${sessionKey}:${session.pane_id}`}
+          client={client}
+          vault={vault}
+          machineId={session.machine_id}
+          paneId={session.pane_id}
+          onRequestUnlock={onRequestUnlock}
+          onSessionChanged={onSessionChanged}
+          onError={setErr}
         />
+      )}
 
-        {/* Floating Jump to Latest button when user scrolled up */}
-        {showJumpLatest && (
-          <button
-            type="button"
-            onClick={() => scrollToBottom("smooth", true)}
-            className="absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full border border-line bg-elevated/95 backdrop-blur px-3.5 py-2 text-xs font-medium text-fg shadow-lg hover:bg-active transition"
-          >
-            <ArrowDown className="h-3.5 w-3.5" />
-            <span>Latest</span>
-          </button>
-        )}
-      </div>
+      <SessionMessageList
+        sessionKey={sessionKey}
+        projectPath={session.project_path}
+        messages={messages}
+        visibleOptimisticUserMsgs={visibleOptimisticUserMsgs}
+        displayTail={displayTail}
+        projection={projection}
+        loadingMessages={loadingMessages}
+        isActiveTurn={isActiveTurn}
+        isNativeControl={isNativeControl}
+        rewindBusy={rewindBusy}
+        forkBusySeq={forkBusySeq}
+        scrollContainerRef={scrollContainerRef}
+        userMsgRefs={userMsgRefs}
+        turnJumpItems={turnJumpItems}
+        activeTurnSeq={activeTurnSeq}
+        highlightedTurnSeq={highlightedTurnSeq}
+        showJumpLatest={showJumpLatest}
+        onScroll={handleScroll}
+        onUserScrollInterrupt={handleUserScrollInterrupt}
+        onOpenFileLink={handleOpenFileLink}
+        onSelectRewindTarget={(m) => {
+          setRewindErr("");
+          setRewindTarget(m);
+        }}
+        onForkFrom={(seq) => void forkFrom(seq)}
+        onJumpToTurn={jumpToTurn}
+        onJumpTop={jumpToTop}
+        onJumpBottom={() => scrollToBottom("smooth", true)}
+      />
 
       {/* Interactive Confirmation Dock + Direct Runtime Controls + Composer */}
       <div
