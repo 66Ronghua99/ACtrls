@@ -2974,3 +2974,191 @@ func TestWatcherNewManagerEmptyEnabledCLIsFailClosed(t *testing.T) {
 		t.Fatalf("expected empty enabled_clis to fail closed with 0 adapters, got %d", len(mgr.adapters))
 	}
 }
+
+func TestWatcherDeduplicatesCollidingSessionIDsWithoutUnreadPingPong(t *testing.T) {
+	base := t.TempDir()
+	projDir := filepath.Join(base, "Sasiki")
+	outsideDir := filepath.Join(base, "Outside")
+	for _, d := range []string{projDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	st, err := store.Open(filepath.Join(base, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Intentionally put the disallowed and automated colliding records BEFORE the human root record
+	// to verify deduplication filters allowed paths first and deterministically prefers the human record.
+	collidingRecs := []adapters.SessionRecord{
+		{
+			AgentType:               "codex",
+			SessionID:               "dup-1",
+			ProjectPath:             outsideDir,
+			FilePath:                filepath.Join(base, "0-outside.jsonl"),
+			Status:                  "idle",
+			UpdatedAt:               9999999999,
+			LatestUserSeq:           1,
+			LatestAssistantSeq:      2,
+			LatestAssistantMarkdown: "Outside reply",
+		},
+		{
+			AgentType:               "codex",
+			SessionID:               "dup-1",
+			ProjectPath:             projDir,
+			FilePath:                filepath.Join(base, "1-subagent.jsonl"),
+			Status:                  "idle",
+			IsAutomated:             true,
+			UpdatedAt:               2000,
+			LatestUserSeq:           1,
+			LatestAssistantSeq:      2,
+			LatestAssistantMarkdown: "Subagent conflicting reply",
+		},
+		{
+			AgentType:               "codex",
+			SessionID:               "dup-1",
+			ProjectPath:             projDir,
+			FilePath:                filepath.Join(base, "2-root.jsonl"),
+			Status:                  "idle",
+			IsAutomated:             false,
+			UpdatedAt:               1000,
+			LatestUserSeq:           1,
+			LatestAssistantSeq:      2,
+			LatestAssistantMarkdown: "Root human reply",
+		},
+	}
+
+	adapter := &blockingMockAdapter{
+		name: "codex",
+		onDiscover: func(_ context.Context, _ int32) ([]adapters.SessionRecord, error) {
+			out := make([]adapters.SessionRecord, len(collidingRecs))
+			copy(out, collidingRecs)
+			return out, nil
+		},
+	}
+
+	var emittedMu sync.Mutex
+	var emitted []string
+	mgr := NewManager(&config.Config{
+		MachineID:    "m-dup",
+		EnabledCLIs:  []string{"codex"},
+		AllowedRoots: []string{projDir},
+	}, st, &mockTmux{}, []adapters.AgentAdapter{adapter}, func(_ context.Context, action string, _ any) error {
+		emittedMu.Lock()
+		emitted = append(emitted, action)
+		emittedMu.Unlock()
+		return nil
+	})
+
+	ctx := context.Background()
+	mgr.scanAll(ctx, true)
+	for i := 0; i < 3; i++ {
+		mgr.scanAll(ctx, false)
+	}
+
+	emittedMu.Lock()
+	eventCount := len(emitted)
+	emittedMu.Unlock()
+	if eventCount != 0 {
+		t.Fatalf("expected 0 session.updated events across repeated scans with colliding records, got %d", eventCount)
+	}
+
+	key := mgr.runs.Key("codex", "dup-1")
+	mgr.mu.RLock()
+	cs, ok := mgr.sessions[key]
+	mgr.mu.RUnlock()
+	if !ok {
+		t.Fatalf("expected session %q in cache", key)
+	}
+	if cs.rec.FilePath != filepath.Join(base, "2-root.jsonl") {
+		t.Fatalf("expected human root record to win deduplication, got FilePath=%q", cs.rec.FilePath)
+	}
+	if cs.effectiveAutomated || cs.hasUnread {
+		t.Fatalf("expected effectiveAutomated=false hasUnread=false, got auto=%v unread=%v", cs.effectiveAutomated, cs.hasUnread)
+	}
+
+	// Verify ScanSessionNow picks the exact same canonical allowed human record when cache is empty.
+	mgr.mu.Lock()
+	delete(mgr.sessions, key)
+	mgr.mu.Unlock()
+	mgr.ScanSessionNow(ctx, "codex", "dup-1")
+	mgr.mu.RLock()
+	cs2, ok := mgr.sessions[key]
+	mgr.mu.RUnlock()
+	if !ok {
+		t.Fatalf("expected ScanSessionNow to populate %q", key)
+	}
+	if cs2.rec.FilePath != filepath.Join(base, "2-root.jsonl") {
+		t.Fatalf("ScanSessionNow picked wrong record: got FilePath=%q", cs2.rec.FilePath)
+	}
+}
+
+func TestPreferDiscoveredRecordTieBreakers(t *testing.T) {
+	base := adapters.SessionRecord{
+		AgentType:          "codex",
+		SessionID:          "s1",
+		IsAutomated:        false,
+		UpdatedAt:          100,
+		LatestAssistantSeq: 5,
+		LatestUserSeq:      4,
+		FilePath:           "/tmp/b.jsonl",
+	}
+
+	cases := []struct {
+		name string
+		a    adapters.SessionRecord
+		b    adapters.SessionRecord
+		want bool
+	}{
+		{
+			name: "non-automated beats automated",
+			a:    base,
+			b:    func() adapters.SessionRecord { r := base; r.IsAutomated = true; r.UpdatedAt = 999; return r }(),
+			want: true,
+		},
+		{
+			name: "primary root beats isolated AppDataDir",
+			a:    base,
+			b:    func() adapters.SessionRecord { r := base; r.AppDataDir = "/tmp/orca"; r.UpdatedAt = 999; return r }(),
+			want: true,
+		},
+		{
+			name: "newer UpdatedAt wins",
+			a:    func() adapters.SessionRecord { r := base; r.UpdatedAt = 200; return r }(),
+			b:    base,
+			want: true,
+		},
+		{
+			name: "higher LatestAssistantSeq wins on equal UpdatedAt",
+			a:    func() adapters.SessionRecord { r := base; r.LatestAssistantSeq = 6; return r }(),
+			b:    base,
+			want: true,
+		},
+		{
+			name: "non-empty FilePath beats empty FilePath",
+			a:    base,
+			b:    func() adapters.SessionRecord { r := base; r.FilePath = ""; return r }(),
+			want: true,
+		},
+		{
+			name: "lexicographically smaller non-empty FilePath breaks full tie",
+			a:    func() adapters.SessionRecord { r := base; r.FilePath = "/tmp/a.jsonl"; return r }(),
+			b:    base,
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := preferDiscoveredRecord(tc.a, tc.b); got != tc.want {
+				t.Fatalf("preferDiscoveredRecord(a, b) = %v, want %v", got, tc.want)
+			}
+			if got := preferDiscoveredRecord(tc.b, tc.a); got == tc.want {
+				t.Fatalf("expected antisymmetry for preferDiscoveredRecord(b, a): got %v", got)
+			}
+		})
+	}
+}
