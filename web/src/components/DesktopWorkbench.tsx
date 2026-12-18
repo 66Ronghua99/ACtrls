@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Bot,
   FileCode2,
   FileText,
   Folder,
@@ -12,6 +11,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Workflow,
 } from "lucide-react";
 import type {
   HydraClient,
@@ -538,7 +538,7 @@ export function DesktopWorkbench({
       case "inbox":
         return <InboxIcon className="h-3.5 w-3.5 text-fg-muted shrink-0" />;
       case "tasks":
-        return <Bot className="h-3.5 w-3.5 text-accent-text shrink-0" />;
+        return <Workflow className="h-3.5 w-3.5 text-accent-text shrink-0" />;
       case "project":
         return <Folder className="h-3.5 w-3.5 text-fg-muted shrink-0" />;
       case "session": {

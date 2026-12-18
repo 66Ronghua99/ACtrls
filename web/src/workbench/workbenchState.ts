@@ -16,7 +16,7 @@ export function inboxTab(): WorkbenchTab {
 }
 
 export function tasksTab(): WorkbenchTab {
-  return { id: "tasks", kind: "tasks", title: "Tasks" };
+  return { id: "tasks", kind: "tasks", title: "Workflow" };
 }
 
 export function sessionTabFromSummary(s: SessionSummary): WorkbenchTab {

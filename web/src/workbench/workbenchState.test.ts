@@ -299,6 +299,7 @@ describe("Desktop Workbench state machine", () => {
   it("opens, deduplicates, and closes standalone tasks tab cleanly", () => {
     let st = createInitialWorkbenchState();
     const tTab = tasksTab();
+    expect(tTab.title).toBe("Workflow");
     st = openWorkbenchTab(st, tTab, "active");
     expect(getActiveTab(st)?.kind).toBe("tasks");
     expect(st.panes[0].tabs.filter((t) => t.kind === "tasks")).toHaveLength(1);

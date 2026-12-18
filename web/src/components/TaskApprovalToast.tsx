@@ -62,7 +62,7 @@ export function TaskApprovalToast({ toasts, onViewTasks, onDismiss }: Props) {
               onClick={() => onViewTasks(toast)}
               className="inline-flex items-center gap-1 rounded-lg border border-warning-line bg-warning-subtle hover:opacity-90 px-2.5 py-1 text-[11px] font-medium text-warning transition"
             >
-              <span>View Tasks</span>
+              <span>View Workflow</span>
               <ArrowRight className="h-3 w-3" aria-hidden="true" />
             </button>
           </div>

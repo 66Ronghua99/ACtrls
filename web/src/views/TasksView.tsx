@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Archive,
   BarChart3,
-  Bot,
   FolderGit2,
   GitBranch,
   GitFork,
@@ -12,6 +11,7 @@ import {
   RefreshCw,
   Sparkles,
   Trash2,
+  Workflow,
 } from "lucide-react";
 import {
   ActionListTaskGroups,
@@ -100,7 +100,7 @@ export function TasksViewModeSwitcher({
   return (
     <div
       role="group"
-      aria-label="Tasks view mode"
+      aria-label="Workflow view mode"
       data-testid="tasks-view-mode-switcher"
       className="inline-flex items-center rounded-lg border border-line bg-surface p-0.5 shrink-0"
     >
@@ -130,7 +130,7 @@ export function TasksViewModeSwitcher({
         }`}
       >
         <GitFork className="h-3.5 w-3.5 shrink-0" />
-        <span>Workflow</span>
+        <span>Graph</span>
       </button>
     </div>
   );
@@ -299,7 +299,7 @@ export function TasksView({
       if (wResp.payload) setWorktrees(wResp.payload.worktrees ?? []);
     } catch (e) {
       if (seq !== reqSeqRef.current) return;
-      setErr(e instanceof Error ? e.message : "Failed to load Task Hub");
+      setErr(e instanceof Error ? e.message : "Failed to load workflows");
     } finally {
       if (seq === reqSeqRef.current) {
         setLoading(false);
@@ -518,7 +518,7 @@ export function TasksView({
   if (!activeMachine) {
     return (
       <div className="h-full flex items-center justify-center p-6 text-xs text-fg-muted">
-        No machines enrolled yet. Enroll an agent-server to use the Task Hub.
+        No machines enrolled yet. Enroll an agent-server to use Workflows.
       </div>
     );
   }
@@ -528,7 +528,7 @@ export function TasksView({
       <div className="h-full flex items-center justify-center p-6 text-xs text-fg-muted text-center">
         <span>
           <strong className="text-fg-secondary">{activeMachine.name}</strong> is currently offline.
-          Switch to an online machine in the header to manage tasks and bots.
+          Switch to an online machine in the header to manage workflows and bots.
         </span>
       </div>
     );
@@ -553,11 +553,11 @@ export function TasksView({
         } items-center justify-between gap-2 shrink-0`}
       >
         <div className="flex items-center gap-2 min-w-0">
-          <Bot className="h-4 w-4 text-accent-text shrink-0" />
-          <h1 className="text-sm font-semibold text-fg truncate">
-            <span className="sm:hidden">Tasks</span>
-            <span className="hidden sm:inline">Task Hub & Bots</span>
-          </h1>
+          <Workflow className="h-4 w-4 text-accent-text shrink-0" />
+          <h1 className="text-sm font-semibold text-fg truncate">Workflow</h1>
+          <span className="hidden md:inline text-[11px] text-fg-muted truncate">
+            Task-driven bot pipelines
+          </span>
         </div>
 
         <div
@@ -627,7 +627,7 @@ export function TasksView({
           <button
             type="button"
             onClick={() => void refreshAll()}
-            aria-label="Refresh Task Hub"
+            aria-label="Refresh Workflow"
             className="h-7 w-7 inline-flex items-center justify-center rounded-md border border-line bg-surface hover:bg-hover text-fg-secondary"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -904,7 +904,7 @@ export function TasksView({
                   {(
                     [
                       { id: "tasks", label: `Tasks (${scopedTasks.length})` },
-                      { id: "groups", label: `Bot Groups (${scopedGroups.length})` },
+                      { id: "groups", label: `Bot Pipelines (${scopedGroups.length})` },
                       { id: "worktrees", label: `Worktrees (${activeWorktrees.length})` },
                     ] as const
                   ).map((t) => (
@@ -931,7 +931,7 @@ export function TasksView({
                         onChange={(e) => setGroupFilter(e.target.value)}
                         className="rounded-md border border-line bg-input px-2 py-1 text-xs text-fg"
                       >
-                        <option value="all">All Bot Groups</option>
+                        <option value="all">All Bot Pipelines</option>
                         {scopedGroups.map((g) => (
                           <option key={g.id} value={g.id}>
                             {g.name}

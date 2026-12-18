@@ -86,7 +86,7 @@ describe("TaskApprovalToast component", () => {
     expect(html).toBe("");
   });
 
-  it("renders up to 3 stacked toasts with accessible labels and invokes View Tasks and Dismiss", () => {
+  it("renders up to 3 stacked toasts with accessible labels and invokes View Workflow and Dismiss", () => {
     const toasts: TaskApprovalToastItem[] = [
       makeToast({ id: "ask:1", title: "First ask", machineId: "m-1" }),
       makeToast({
@@ -124,7 +124,7 @@ describe("TaskApprovalToast component", () => {
       onDismiss,
     });
     const buttons = findButtons(tree);
-    const viewButtons = buttons.filter((b) => extractText(b.props.children).includes("View Tasks"));
+    const viewButtons = buttons.filter((b) => extractText(b.props.children).includes("View Workflow"));
     const dismissButtons = buttons.filter(
       (b) => b.props["aria-label"] === "Dismiss notification"
     );
