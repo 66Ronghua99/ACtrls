@@ -87,6 +87,28 @@ export function filterPinnedSessions(list: SessionSummary[]): SessionSummary[] {
   return sortSessionsByRecency(list.filter((s) => !s.is_bot && Boolean(s.pinned)));
 }
 
+/**
+ * Counts human sessions requiring attention per machine for machine-selector badges:
+ * unread idle replies, waiting_input prompts, and errors (never actively running turns).
+ */
+export function countUnreadByMachine(
+  sessions: readonly SessionSummary[]
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const s of sessions) {
+    if (
+      !s.is_bot &&
+      !s.is_automated &&
+      ((s.status === "idle" && s.has_unread) ||
+        s.status === "waiting_input" ||
+        s.status === "error")
+    ) {
+      counts[s.machine_id] = (counts[s.machine_id] ?? 0) + 1;
+    }
+  }
+  return counts;
+}
+
 export interface ProjectGroup {
   machineId: string;
   projectId: string;
@@ -153,7 +175,7 @@ export function groupProjectsForMachine(
       recentActiveSessions: activeHuman.slice(0, recentLimit),
       isInactive,
       agents,
-      unreadCount: human.filter((s) => s.has_unread).length,
+      unreadCount: human.filter((s) => s.has_unread && s.status === "idle").length,
       runningCount: human.filter((s) => s.status === "running").length,
       waitingCount: human.filter((s) => s.status === "waiting_input").length,
       errorCount: human.filter((s) => s.status === "error").length,

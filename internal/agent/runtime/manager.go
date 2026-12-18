@@ -58,6 +58,7 @@ type SessionOverlay struct {
 	AgentMode               string
 	PendingInteractionCount int
 	LastActivityAt          int64
+	LastTurnStartedAt       int64
 	LastError               string
 	LastErrorAt             int64
 }
@@ -71,7 +72,9 @@ type managedSession struct {
 	commands                   []protocol.SlashCommand
 	status                     string // "idle" | "running" | "waiting_input" | "error"
 	cancelling                 bool
+	backgroundRunning          bool
 	hasExecutedTurn            bool
+	lastTurnStartedAt          int64
 	activity                   *protocol.LiveActivity
 	lastError                  string
 	lastErrorAt                int64
@@ -110,6 +113,7 @@ func (ms *managedSession) stopTimersLocked() {
 
 func (ms *managedSession) startTurnLocked(turnID string, baseSeq int64) {
 	ms.stopTimersLocked()
+	ms.backgroundRunning = false
 	ms.streamDirty = false
 	ms.unpersistedPartialSegments = nil
 	ms.lastOutcome = nil
@@ -126,7 +130,10 @@ func (ms *managedSession) liveEventStatusLocked() string {
 	if len(ms.pending) > 0 {
 		return "waiting_input"
 	}
-	if ms.status == "" {
+	if ms.status == "" || ms.status == "idle" {
+		if ms.backgroundRunning {
+			return "background_running"
+		}
 		return "idle"
 	}
 	return ms.status
@@ -2483,27 +2490,55 @@ func (m *Manager) LastTurnOutcome(agentType, sessionID string) (protocol.TurnOut
 }
 
 // FinishBackgroundWakeup seals and completes a synthetic reactive-wakeup turn
-// ("wakeup-*") once the underlying adapter leaves its background running state.
+// ("wakeup-*") or settles a silent "background_running" projection back to "idle"
+// once the underlying adapter leaves its background running state.
 func (m *Manager) FinishBackgroundWakeup(agentType, sessionID string) {
 	if m == nil {
 		return
 	}
 	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	var turnID string
+	var emitIdle bool
+	var idleEv protocol.SessionLiveUpdateEvent
+
 	m.mu.Lock()
 	ms, ok := m.sessions[key]
-	if !ok || m.stopping || ms == nil || ms.cancelling || ms.activeTurn == nil ||
-		!strings.HasPrefix(ms.activeTurn.turnID, "wakeup-") || len(ms.pending) > 0 {
+	if !ok || m.stopping || ms == nil || ms.cancelling || len(ms.pending) > 0 {
 		m.mu.Unlock()
 		return
 	}
-	turnID := ms.activeTurn.turnID
+	if ms.activeTurn != nil && strings.HasPrefix(ms.activeTurn.turnID, "wakeup-") {
+		turnID = ms.activeTurn.turnID
+	} else if ms.activeTurn == nil && ms.backgroundRunning && (ms.status == "idle" || ms.status == "") {
+		now := m.now()
+		ms.backgroundRunning = false
+		ms.lastActiveAt = now
+		ms.bumpRevision()
+		idleEv = m.buildLiveUpdateEventLocked(ms, false, nil)
+		idleEv.Activity = &protocol.LiveActivity{Phase: "idle", Label: "", UpdatedAt: now.Unix()}
+		emitIdle = true
+	} else {
+		m.mu.Unlock()
+		return
+	}
 	m.mu.Unlock()
 
-	m.handleTurnFinished(key, protocol.TurnOutcome{
-		TurnID:     turnID,
-		State:      "completed",
-		OccurredAt: m.now().Unix(),
-	})
+	if turnID != "" {
+		m.handleTurnFinished(key, protocol.TurnOutcome{
+			TurnID:     turnID,
+			State:      "completed",
+			OccurredAt: m.now().Unix(),
+		})
+		return
+	}
+	if emitIdle {
+		if m.callbacks.OnLiveUpdate != nil {
+			m.callbacks.OnLiveUpdate(m.baseCtx, idleEv)
+		}
+		if m.callbacks.OnSessionUpdated != nil {
+			m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
+		}
+	}
 }
 
 func (m *Manager) buildLiveUpdateEventLocked(ms *managedSession, resetStream bool, outcome *protocol.TurnOutcome) protocol.SessionLiveUpdateEvent {
@@ -2553,7 +2588,7 @@ func (m *Manager) snapshotLiveStateLocked(ms *managedSession) *protocol.SessionL
 	state := &protocol.SessionLiveState{
 		AgentType:                  ms.key.AgentType,
 		SessionID:                  ms.key.SessionID,
-		Status:                     ms.status,
+		Status:                     ms.liveEventStatusLocked(),
 		Config:                     ms.config,
 		Activity:                   act,
 		PendingInteractions:        pending,
@@ -2616,26 +2651,28 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath stri
 	key := SessionKey{AgentType: agentType, SessionID: sessionID}
 
 	baseSeq, _ := m.lookupSessionSeqWatermark(key)
+	createNow := m.now()
 	m.mu.Lock()
 	ms := &managedSession{
-		key:             key,
-		projectPath:     projectPath,
-		useBotBroker:    patch.UseBotBroker,
-		config:          cfg,
-		commands:        cloneSlashCommands(snap.Commands),
-		status:          "running",
-		hasExecutedTurn: true,
-		liveRevision:    1,
+		key:               key,
+		projectPath:       projectPath,
+		useBotBroker:      patch.UseBotBroker,
+		config:            cfg,
+		commands:          cloneSlashCommands(snap.Commands),
+		status:            "running",
+		hasExecutedTurn:   true,
+		lastTurnStartedAt: createNow.Unix(),
+		liveRevision:      1,
 		activeTurn: &activeTurnState{
 			turnBaseSeq: baseSeq,
 		},
 		pending:      make(map[string]protocol.PendingInteraction),
 		resolving:    make(map[string]bool),
-		lastActiveAt: m.now(),
+		lastActiveAt: createNow,
 		activity: &protocol.LiveActivity{
 			Phase:     "thinking",
 			Label:     "Starting...",
-			UpdatedAt: m.now().Unix(),
+			UpdatedAt: createNow.Unix(),
 		},
 	}
 	m.sessions[key] = ms
@@ -2796,6 +2833,7 @@ func (m *Manager) RevertSession(ctx context.Context, agentType, sessionID, proje
 		cur.stopTimersLocked()
 		cur.status = "idle"
 		cur.cancelling = false
+		cur.backgroundRunning = false
 		cur.activity = nil
 		cur.lastError = ""
 		cur.lastErrorAt = 0
@@ -2896,17 +2934,21 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectP
 		m.mu.Unlock()
 		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
 	}
+	sendNow := m.now()
+	prevTurnStartedAt := ms.lastTurnStartedAt
+	prevBackgroundRunning := ms.backgroundRunning
 	ms.status = "running"
 	ms.cancelling = false
 	ms.hasExecutedTurn = true
+	ms.lastTurnStartedAt = sendNow.Unix()
 	ms.lastError = ""
 	ms.lastErrorAt = 0
 	ms.startTurnLocked("", baseSeq)
-	ms.lastActiveAt = m.now()
+	ms.lastActiveAt = sendNow
 	ms.activity = &protocol.LiveActivity{
 		Phase:     "thinking",
 		Label:     "Thinking...",
-		UpdatedAt: m.now().Unix(),
+		UpdatedAt: sendNow.Unix(),
 	}
 	ms.bumpRevision()
 	startEv := m.buildLiveUpdateEventLocked(ms, true, nil)
@@ -2923,6 +2965,8 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectP
 		ms.activeTurn = nil
 		if isBadReq {
 			ms.status = "idle"
+			ms.lastTurnStartedAt = prevTurnStartedAt
+			ms.backgroundRunning = prevBackgroundRunning
 			ms.lastError = ""
 			ms.lastErrorAt = 0
 		} else {
@@ -3089,6 +3133,7 @@ func (m *Manager) CancelTurn(ctx context.Context, agentType, sessionID string) *
 	ms.lastError = ""
 	ms.lastErrorAt = 0
 	ms.unpersistedPartialSegments = nil
+	ms.backgroundRunning = false
 	ms.stopTimersLocked()
 	ms.streamDirty = false
 	var activeTurnID string
@@ -3159,6 +3204,7 @@ func (m *Manager) CancelTurn(ctx context.Context, agentType, sessionID string) *
 			}
 			cur.status = "idle"
 			cur.cancelling = false
+			cur.backgroundRunning = false
 			cur.bumpRevision()
 			errResetEv = m.buildLiveUpdateEventLocked(cur, true, cur.lastOutcome)
 			errResetEv.Activity = &protocol.LiveActivity{Phase: "idle", Label: "", UpdatedAt: m.now().Unix()}
@@ -3286,6 +3332,7 @@ func (m *Manager) OverlaySummary(agentType, sessionID string) (SessionOverlay, b
 		AgentMode:               ms.config.CurrentAgentMode,
 		PendingInteractionCount: len(ms.pending),
 		LastActivityAt:          lastActivityAt,
+		LastTurnStartedAt:       ms.lastTurnStartedAt,
 		LastError:               ms.lastError,
 		LastErrorAt:             ms.lastErrorAt,
 	}, true
@@ -3397,7 +3444,7 @@ func (m *Manager) EvictIdleSessions(ctx context.Context) int {
 
 	m.mu.Lock()
 	for key, ms := range m.sessions {
-		if ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0 {
+		if ms.status == "running" || ms.status == "waiting_input" || ms.backgroundRunning || len(ms.pending) > 0 {
 			continue
 		}
 		effectiveTTL := ttl
@@ -3891,18 +3938,25 @@ func (m *Manager) handleTurnStarted(key SessionKey, turnID string) {
 		m.mu.Unlock()
 		return
 	}
+	newTurn := false
 	if ms.activeTurn == nil {
 		ms.startTurnLocked(turnID, baseSeq)
+		newTurn = true
 	} else if turnID != "" && ms.activeTurn.turnID == "" {
 		ms.activeTurn.turnID = turnID
 	} else if turnID != "" && ms.activeTurn.turnID != turnID {
 		ms.startTurnLocked(turnID, baseSeq)
+		newTurn = true
 	}
 	if ms.status != "waiting_input" {
 		ms.status = "running"
 	}
 	now := m.now()
+	ms.backgroundRunning = false
 	ms.hasExecutedTurn = true
+	if newTurn || ms.lastTurnStartedAt == 0 {
+		ms.lastTurnStartedAt = now.Unix()
+	}
 	ms.lastActiveAt = now
 	ms.bumpRevision()
 	ev = m.buildLiveUpdateEventLocked(ms, false, nil)
@@ -4413,6 +4467,14 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 		}
 	}
 
+	bgStillRunning := !wasCancelling &&
+		outcome.State != "cancelled" &&
+		outcome.State != "error" &&
+		outcome.State != "interrupted" &&
+		!strings.HasPrefix(outcome.TurnID, "wakeup-") &&
+		clidesc.HasBackgroundRunState(key.AgentType) &&
+		m.checkAdapterStillRunning(key)
+
 	var clearedIDs []string
 	var resetEv protocol.SessionLiveUpdateEvent
 	var rev uint64
@@ -4445,6 +4507,7 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 	ms.hasExecutedTurn = true
 	ms.turnFinishedSeq++
 	ms.cancelling = false
+	ms.backgroundRunning = bgStillRunning
 	ocCopy := outcome
 	ms.lastOutcome = &ocCopy
 	if keepUnpersisted {
@@ -4460,6 +4523,7 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 			errMsg = "Agent turn failed"
 		}
 		ms.status = "error"
+		ms.backgroundRunning = false
 		ms.lastError = errMsg
 		ms.lastErrorAt = nowUnix
 		act := protocol.LiveActivity{Phase: "error", Label: errMsg, UpdatedAt: nowUnix}
@@ -4472,7 +4536,9 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 		ms.lastError = ""
 		ms.lastErrorAt = 0
 		ms.activity = nil
-		liveAct = &protocol.LiveActivity{Phase: "idle", Label: "", UpdatedAt: nowUnix}
+		if !bgStillRunning {
+			liveAct = &protocol.LiveActivity{Phase: "idle", Label: "", UpdatedAt: nowUnix}
+		}
 	}
 	clearedIDs = append(clearedIDs, ms.pendingOrder...)
 	ms.pendingOrder = nil
@@ -4514,6 +4580,10 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 	m.listenersMu.RUnlock()
 	for _, fn := range turnListeners {
 		fn(key, turnErr)
+	}
+
+	if bgStillRunning && !m.checkAdapterStillRunning(key) {
+		m.FinishBackgroundWakeup(key.AgentType, key.SessionID)
 	}
 }
 

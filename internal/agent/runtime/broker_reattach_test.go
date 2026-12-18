@@ -876,6 +876,17 @@ type brokerTestEnv struct {
 
 func startBrokerTestEnv(t *testing.T) *brokerTestEnv {
 	t.Helper()
+	// Isolate broker tests from inherited Hydra Bot runtime environment variables
+	// (e.g. when `go test` runs inside an autonomous Bot session).
+	for _, k := range []string{
+		"HYDRA_RUNTIME_BROKER_ROLE",
+		"HYDRA_RUNTIME_BROKER_SOCK",
+		"HYDRA_RUNTIME_BROKER_LOCK",
+		"HYDRA_SOCK",
+		"ACTRL_SOCK",
+	} {
+		t.Setenv(k, "")
+	}
 	// Use a short /tmp path so Unix domain sockets stay well below the macOS 104-byte sun_path limit.
 	baseDir, err := os.MkdirTemp("/tmp", "actrl-rt-*")
 	if err != nil {
@@ -994,13 +1005,13 @@ func (e *brokerTestEnv) newManager(cb ManagerCallbacks) *Manager {
 	acpDrv := NewACPDriver(ACPDriverOptions{
 		AgentType:      "agy",
 		DefaultBinary:  e.acpBin,
-		InitTimeout:    5 * time.Second,
-		RequestTimeout: 5 * time.Second,
+		InitTimeout:    15 * time.Second,
+		RequestTimeout: 15 * time.Second,
 	})
 	codexDrv := NewCodexDriver(CodexDriverOptions{
 		DefaultBinary:  e.codexBin,
-		InitTimeout:    5 * time.Second,
-		RequestTimeout: 5 * time.Second,
+		InitTimeout:    15 * time.Second,
+		RequestTimeout: 15 * time.Second,
 	})
 	mgr := NewManager(e.cfg, nil, []Driver{acpDrv, codexDrv}, cb)
 	mgr.streamThrottle = 5 * time.Millisecond

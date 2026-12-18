@@ -240,6 +240,16 @@ type hotReloadEnv struct {
 
 func setupHotReloadEnv(t *testing.T) *hotReloadEnv {
 	t.Helper()
+	// Isolate tests from inherited Hydra Bot runtime environment variables.
+	for _, k := range []string{
+		"HYDRA_RUNTIME_BROKER_ROLE",
+		"HYDRA_RUNTIME_BROKER_SOCK",
+		"HYDRA_RUNTIME_BROKER_LOCK",
+		"HYDRA_SOCK",
+		"ACTRL_SOCK",
+	} {
+		t.Setenv(k, "")
+	}
 
 	// Keep Unix domain socket paths well below macOS's 104-byte sun_path limit.
 	baseDir, err := os.MkdirTemp("/tmp", "actrl-hr-*")

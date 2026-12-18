@@ -63,7 +63,7 @@ func NewServer(opts Options) (*Server, error) {
 	}
 	opts.SocketPath = strings.TrimSpace(opts.SocketPath)
 	opts.LockPath = strings.TrimSpace(opts.LockPath)
-	if !opts.BotMode && strings.EqualFold(strings.TrimSpace(os.Getenv(envBrokerRole)), "bot") {
+	if !opts.BotMode && opts.SocketPath == "" && strings.EqualFold(strings.TrimSpace(os.Getenv(envBrokerRole)), "bot") {
 		opts.BotMode = true
 	}
 	if opts.SocketPath == "" {

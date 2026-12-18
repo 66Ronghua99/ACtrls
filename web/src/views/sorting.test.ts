@@ -7,6 +7,7 @@ import { buildBreadcrumbs, isPathWithinAnyRoot } from "../components/DirectoryPi
 import { ProjectDetailView } from "./ProjectDetailView.js";
 import {
   ACTIVE_WINDOW_SEC,
+  countUnreadByMachine,
   filterActionableInbox,
   filterPinnedSessions,
   filterProjectSessions,
@@ -533,5 +534,73 @@ describe("Bot session filtering (is_bot)", () => {
     expect(filterPinnedSessions(sessions).map((s) => s.session_id)).toEqual([
       "human-pinned-unread",
     ]);
+  });
+
+  it("excludes running, waiting_input, and error sessions from project unreadCount and excludes running from countUnreadByMachine", () => {
+    const nowSec = 1_700_000_000;
+    const sessions = [
+      base({
+        machine_id: "m1",
+        project_id: "p1",
+        session_id: "running-with-stale-unread",
+        status: "running",
+        has_unread: true,
+        last_completed_at: nowSec,
+      }),
+      base({
+        machine_id: "m1",
+        project_id: "p1",
+        session_id: "waiting-with-unread",
+        status: "waiting_input",
+        has_unread: true,
+        last_completed_at: nowSec - 1,
+      }),
+      base({
+        machine_id: "m1",
+        project_id: "p1",
+        session_id: "error-with-unread",
+        status: "error",
+        has_unread: true,
+        last_completed_at: nowSec - 2,
+      }),
+      base({
+        machine_id: "m1",
+        project_id: "p1",
+        session_id: "idle-unread",
+        status: "idle",
+        has_unread: true,
+        last_completed_at: nowSec - 3,
+      }),
+      base({
+        machine_id: "m2",
+        project_id: "p2",
+        session_id: "m2-running-only",
+        status: "running",
+        has_unread: true,
+        last_completed_at: nowSec,
+      }),
+      base({
+        machine_id: "m2",
+        project_id: "p2",
+        session_id: "m2-bot-unread",
+        status: "idle",
+        has_unread: true,
+        is_bot: true,
+        last_completed_at: nowSec,
+      }),
+    ];
+
+    const groups = groupProjectsForMachine(sessions, "m1", 5, nowSec);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].runningCount).toBe(1);
+    expect(groups[0].waitingCount).toBe(1);
+    expect(groups[0].errorCount).toBe(1);
+    expect(groups[0].unreadCount).toBe(1);
+
+    const byMachine = countUnreadByMachine(sessions);
+    // m1 counts waiting_input + error + idle_unread (3), NOT running-with-stale-unread.
+    expect(byMachine["m1"]).toBe(3);
+    // m2 has only running and bot sessions -> omitted / 0.
+    expect(byMachine["m2"]).toBeUndefined();
   });
 });

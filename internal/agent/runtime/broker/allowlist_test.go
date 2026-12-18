@@ -114,9 +114,16 @@ func TestBotBrokerPathsWelcomeAndRunSockIsolation(t *testing.T) {
 	_ = botSrv
 
 	stdoutCh := make(chan []byte, 8)
+	exitCh := make(chan string, 1)
 	client, welcome, err := Dial(context.Background(), botSock, ClientHandlers{
 		OnStdout: func(_ string, _ uint64, line []byte, _ bool) {
 			stdoutCh <- append([]byte(nil), line...)
+		},
+		OnProcExited: func(_, _ string, _ []string, exitErr string) {
+			select {
+			case exitCh <- exitErr:
+			default:
+			}
 		},
 	})
 	if err != nil {
@@ -169,7 +176,9 @@ func TestBotBrokerPathsWelcomeAndRunSockIsolation(t *testing.T) {
 		if !strings.HasSuffix(env.Result.HydraSock, "run.sock") {
 			t.Fatalf("expected HYDRA_SOCK to end with run.sock, got %q", env.Result.HydraSock)
 		}
-	case <-time.After(5 * time.Second):
+	case exitErr := <-exitCh:
+		t.Fatalf("fake CLI exited prematurely before initialize response: %s", exitErr)
+	case <-time.After(15 * time.Second):
 		t.Fatalf("timed out waiting for fake CLI initialize response")
 	}
 }

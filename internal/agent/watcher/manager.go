@@ -81,6 +81,7 @@ type cachedSession struct {
 	evaluatedSeq        int64
 	evaluatedHash       string
 	contentHash         string
+	pendingTurnEval     bool
 }
 
 type activeGrace struct {
@@ -266,11 +267,22 @@ func (m *Manager) AddBackgroundIdleListener(fn func(agentType, sessionID string)
 	m.lifeMu.Unlock()
 }
 
-func (m *Manager) isBackgroundRunningFresh(key string, rawUpdatedAt int64) bool {
+func (m *Manager) isBackgroundRunningFreshLocked(key string, rawUpdatedAt, turnStartedAt int64) bool {
+	if rawUpdatedAt == 0 {
+		return true
+	}
+	baseline := turnStartedAt
+	if baseline == 0 {
+		baseline = m.lastNativeTurnEndedAt[key]
+	}
+	return baseline == 0 || rawUpdatedAt >= baseline-2
+}
+
+func (m *Manager) isBackgroundRunningFresh(key string, rawUpdatedAt, turnStartedAt int64) bool {
 	m.mu.RLock()
-	lastEnded := m.lastNativeTurnEndedAt[key]
+	fresh := m.isBackgroundRunningFreshLocked(key, rawUpdatedAt, turnStartedAt)
 	m.mu.RUnlock()
-	return lastEnded == 0 || rawUpdatedAt == 0 || rawUpdatedAt >= lastEnded-2
+	return fresh
 }
 
 // IsAdapterBackgroundRunning reports whether agentType exposes out-of-band background
@@ -280,15 +292,22 @@ func (m *Manager) IsAdapterBackgroundRunning(agentType, sessionID string) bool {
 	if m == nil || !clidesc.HasBackgroundRunState(agentType) {
 		return false
 	}
+	var turnStartedAt int64
+	if rt := m.runtimeMgr(); rt != nil {
+		if ov, ok := rt.OverlaySummary(agentType, sessionID); ok {
+			turnStartedAt = ov.LastTurnStartedAt
+		}
+	}
 	key := m.runs.Key(agentType, sessionID)
 	m.mu.RLock()
 	cs, ok := m.sessions[key]
-	lastEnded := m.lastNativeTurnEndedAt[key]
-	m.mu.RUnlock()
 	if !ok || cs.rawAdapterStatus != "running" {
+		m.mu.RUnlock()
 		return false
 	}
-	return lastEnded == 0 || cs.rawAdapterUpdatedAt == 0 || cs.rawAdapterUpdatedAt >= lastEnded-2
+	fresh := m.isBackgroundRunningFreshLocked(key, cs.rawAdapterUpdatedAt, turnStartedAt)
+	m.mu.RUnlock()
+	return fresh
 }
 
 func (m *Manager) onAdapterBackgroundIdle(ctx context.Context, agentType, sessionID string) {
@@ -1295,7 +1314,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				case "idle":
 					if clidesc.HasBackgroundRunState(rec.AgentType) &&
 						rawAdapterStatus == "running" &&
-						m.isBackgroundRunningFresh(key, rawAdapterUpdatedAt) {
+						m.isBackgroundRunningFresh(key, rawAdapterUpdatedAt, ov.LastTurnStartedAt) {
 						rec.Status = "running"
 						rec.LastError = ""
 						rec.LastErrorAt = 0
@@ -1477,7 +1496,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				rec.LastErrorAt = 0
 			}
 
-			hasUnread := st.HasUnread() && !effectiveAutomated
+			hasUnread := st.HasUnread() && !effectiveAutomated && rec.Status != "running" && rec.Status != "waiting_input"
 			if !hasUnread {
 				m.cancelGraceTimer(key)
 			}
@@ -1525,7 +1544,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				!effectiveAutomated &&
 				rec.Status == "idle" &&
 				hasUnread &&
-				(hasNewContent || (hadPrev && prev.rec.Status == "running")) &&
+				(hasNewContent || (hadPrev && (prev.rec.Status == "running" || prev.rec.Status == "waiting_input" || prev.pendingTurnEval))) &&
 				turnProgressed
 			if shouldEvaluateTurn {
 				evaluatedSeq = st.LastContentSeq
@@ -1717,7 +1736,7 @@ func (m *Manager) startGraceTimer(
 				var found bool
 				m.mu.Lock()
 				if cur, ok := m.sessions[key]; ok {
-					cur.hasUnread = updatedSt.HasUnread()
+					cur.hasUnread = updatedSt.HasUnread() && !cur.effectiveAutomated && cur.rec.Status != "running" && cur.rec.Status != "waiting_input"
 					m.sessions[key] = cur
 					emitCS = cur
 					found = true
@@ -2081,7 +2100,7 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 					// External host (e.g. Orca) started a newer turn on disk; do not mask with stale idle overlay.
 				} else if clidesc.HasBackgroundRunState(cs.rec.AgentType) &&
 					cs.rawAdapterStatus == "running" &&
-					m.isBackgroundRunningFresh(key, cs.rawAdapterUpdatedAt) {
+					m.isBackgroundRunningFresh(key, cs.rawAdapterUpdatedAt, ov.LastTurnStartedAt) {
 					status = "running"
 					lastError = ""
 					lastErrorAt = 0
@@ -2130,7 +2149,7 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 	if isBot {
 		effectiveAutomated = true
 	}
-	if effectiveAutomated {
+	if effectiveAutomated || status == "running" || status == "waiting_input" {
 		hasUnread = false
 	}
 	var runningSince int64
@@ -2204,12 +2223,10 @@ func (m *Manager) NotifySessionStateChanged(ctx context.Context, agentType, sess
 	isBot := m.isBotSession(agentType, sessionID)
 	m.mu.Lock()
 	if cur, ok := m.sessions[key]; ok {
+		prevStatus := cur.rec.Status
 		cur.isBot = isBot
 		if isBot {
 			cur.effectiveAutomated = true
-		}
-		if st != nil {
-			cur.hasUnread = st.HasUnread() && !cur.effectiveAutomated
 		}
 		if hasOverlay && overlay.Status != "" {
 			switch overlay.Status {
@@ -2230,7 +2247,7 @@ func (m *Manager) NotifySessionStateChanged(ctx context.Context, agentType, sess
 			case "idle":
 				bgFresh := clidesc.HasBackgroundRunState(agentType) &&
 					cur.rawAdapterStatus == "running" &&
-					(m.lastNativeTurnEndedAt[key] == 0 || cur.rawAdapterUpdatedAt == 0 || cur.rawAdapterUpdatedAt >= m.lastNativeTurnEndedAt[key]-2)
+					m.isBackgroundRunningFreshLocked(key, cur.rawAdapterUpdatedAt, overlay.LastTurnStartedAt)
 				if bgFresh {
 					cur.rec.Status = "running"
 					cur.rec.LastError = ""
@@ -2254,6 +2271,14 @@ func (m *Manager) NotifySessionStateChanged(ctx context.Context, agentType, sess
 				cur.rec.LastError = ""
 				cur.rec.LastErrorAt = 0
 			}
+		}
+		if (prevStatus == "running" || prevStatus == "waiting_input") && cur.rec.Status == "idle" {
+			cur.pendingTurnEval = true
+		} else if cur.rec.Status == "running" || cur.rec.Status == "waiting_input" || cur.rec.Status == "error" {
+			cur.pendingTurnEval = false
+		}
+		if st != nil {
+			cur.hasUnread = st.HasUnread() && !cur.effectiveAutomated && cur.rec.Status != "running" && cur.rec.Status != "waiting_input"
 		}
 		m.sessions[key] = cur
 		emitCS = cur
@@ -2506,7 +2531,11 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 				live.LastError = cs.rec.LastError
 				live.LastErrorAt = cs.rec.LastErrorAt
 			}
-			if live.Config.RuntimeActive && live.Status != "" && live.Status != cs.rec.Status {
+			effectiveSummaryStatus := live.Status
+			if effectiveSummaryStatus == "background_running" || effectiveSummaryStatus == "cancelling" {
+				effectiveSummaryStatus = "running"
+			}
+			if live.Config.RuntimeActive && effectiveSummaryStatus != "" && effectiveSummaryStatus != cs.rec.Status {
 				m.NotifySessionStateChanged(ctx, agentType, sessionID)
 			}
 		}

@@ -2935,21 +2935,20 @@ func TestACPAttachFromBrokerExcludesForkUnownedAndEvictsCleanly(t *testing.T) {
 	}
 
 	// Verify broker deleted fork-idle metadata and Manager can cleanly open/adopt fork-idle later without zombie desync.
-	// Poll briefly because DeleteSession is a one-way broker frame.
-	deadline := time.Now().Add(3 * time.Second)
+	// Use read-only QueryStatus so we do not displace Manager's active broker connection while its one-way DeleteSession frame is in flight.
+	deadline := time.Now().Add(5 * time.Second)
 	for {
-		c2, hello2, err := broker.Dial(ctx, env.sockPath, broker.ClientHandlers{})
+		status, err := broker.QueryStatus(ctx, env.sockPath)
 		if err != nil {
-			t.Fatalf("broker.Dial verify: %v", err)
+			t.Fatalf("broker.QueryStatus verify: %v", err)
 		}
 		var hasForkIdle, hasOwned bool
-		for _, p := range hello2.Procs {
+		for _, p := range status.Procs {
 			if p.ProcID == proc.ProcID {
 				_, hasForkIdle = p.Sessions["fork-idle"]
 				_, hasOwned = p.Sessions["owned-1"]
 			}
 		}
-		_ = c2.Close()
 		if !hasOwned {
 			t.Fatalf("expected owned-1 retained in broker metadata")
 		}

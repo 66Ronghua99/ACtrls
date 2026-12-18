@@ -190,6 +190,51 @@ function initialConfigFromSummary(s: SessionSummary): SessionConfigState {
   };
 }
 
+export function projectSummaryStatus(effectiveStatus: string): SessionSummary["status"] {
+  if (
+    effectiveStatus === "running" ||
+    effectiveStatus === "waiting_input" ||
+    effectiveStatus === "error" ||
+    effectiveStatus === "idle"
+  ) {
+    return effectiveStatus;
+  }
+  if (effectiveStatus === "cancelling" || effectiveStatus === "background_running") {
+    return "running";
+  }
+  return "idle";
+}
+
+export function computeAutoMarkReadSeq(params: {
+  session: Pick<SessionSummary, "has_unread" | "status" | "last_content_seq" | "last_read_seq">;
+  summaryStatus: SessionSummary["status"];
+  messages: readonly ContentMessage[];
+}): number | null {
+  const { session, summaryStatus, messages } = params;
+  if (
+    !session.has_unread ||
+    session.status === "running" ||
+    session.status === "waiting_input" ||
+    summaryStatus === "running" ||
+    summaryStatus === "waiting_input"
+  ) {
+    return null;
+  }
+  let lastAssistant: ContentMessage | undefined;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (!messages[i].pending && messages[i].role === "assistant") {
+      lastAssistant = messages[i];
+      break;
+    }
+  }
+  if (!lastAssistant) return null;
+  const targetSeq = Math.min(lastAssistant.seq, session.last_content_seq);
+  if (targetSeq <= 0 || targetSeq <= session.last_read_seq) {
+    return null;
+  }
+  return targetSeq;
+}
+
 export function SessionChatView({
   client,
   vault,
@@ -315,15 +360,7 @@ export function SessionChatView({
     status: session.status,
   });
   const effectiveStatus: string = projection.hasLiveStatus ? projection.status : session.status;
-  const summaryStatus: SessionSummary["status"] =
-    effectiveStatus === "running" ||
-    effectiveStatus === "waiting_input" ||
-    effectiveStatus === "error" ||
-    effectiveStatus === "idle"
-      ? effectiveStatus
-      : effectiveStatus === "cancelling"
-        ? "running"
-        : "idle";
+  const summaryStatus = projectSummaryStatus(effectiveStatus);
   const prevEffectiveStatusRef = useRef<{ key: string; status: string }>({
     key: sessionKey,
     status: effectiveStatus,
@@ -957,17 +994,13 @@ export function SessionChatView({
   }, [input]);
 
   useEffect(() => {
-    if (!session.has_unread || messageState.key !== sessionKey) return;
-    let last: ContentMessage | undefined;
-    for (let i = messageState.list.length - 1; i >= 0; i -= 1) {
-      if (!messageState.list[i].pending) {
-        last = messageState.list[i];
-        break;
-      }
-    }
-    if (!last) return;
-    const targetSeq = Math.min(last.seq, session.last_content_seq);
-    if (targetSeq <= 0) return;
+    if (messageState.key !== sessionKey) return;
+    const targetSeq = computeAutoMarkReadSeq({
+      session,
+      summaryStatus,
+      messages: messageState.list,
+    });
+    if (targetSeq === null) return;
 
     const markKey = `${sessionKey}:${targetSeq}:${session.content_hash ?? ""}`;
     if (lastMarkedRef.current === markKey || markInFlightRef.current === markKey) {
@@ -1011,9 +1044,12 @@ export function SessionChatView({
     session.content_hash,
     session.has_unread,
     session.last_content_seq,
+    session.last_read_seq,
     session.machine_id,
     session.session_id,
+    session.status,
     sessionKey,
+    summaryStatus,
   ]);
 
   useEffect(() => {

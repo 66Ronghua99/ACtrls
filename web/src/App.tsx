@@ -26,6 +26,7 @@ import { ProjectDetailView } from "./views/ProjectDetailView.js";
 import { SessionChatView } from "./views/SessionChatView.js";
 import { TasksView } from "./views/TasksView.js";
 import {
+  countUnreadByMachine,
   filterActionableInbox,
   filterPinnedSessions,
   sessionCompositeKey,
@@ -358,19 +359,7 @@ export function App() {
     [sessionsByMachine, activeMachineId]
   );
 
-  const unreadByMachine = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const s of allSessions) {
-      if (
-        !s.is_bot &&
-        !s.is_automated &&
-        (s.has_unread || s.status === "waiting_input" || s.status === "error")
-      ) {
-        counts[s.machine_id] = (counts[s.machine_id] ?? 0) + 1;
-      }
-    }
-    return counts;
-  }, [allSessions]);
+  const unreadByMachine = useMemo(() => countUnreadByMachine(allSessions), [allSessions]);
 
   const actionableCount = useMemo(
     () => filterActionableInbox(machineSessions).length,
