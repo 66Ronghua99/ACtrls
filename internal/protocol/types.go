@@ -120,6 +120,23 @@ const (
 	ActionGetMachineNetworkConfig = "get_machine_network_config"
 	ActionSetMachineNetworkConfig = "set_machine_network_config"
 	ActionSetHubNetworkConfig     = "set_hub_network_config"
+
+	// CLI Account Manager read actions
+	ActionListCLIAccounts   = "list_cli_accounts"
+	ActionGetCLILoginStatus = "get_cli_login_status"
+
+	// CLI Account Manager signed write actions
+	ActionStartCLILogin      = "start_cli_login"
+	ActionSubmitCLILoginCode = "submit_cli_login_code"
+	ActionCancelCLILogin     = "cancel_cli_login"
+	ActionSwitchCLIAccount   = "switch_cli_account"
+	ActionRefreshCLIAccount  = "refresh_cli_account"
+	ActionUpdateCLIAccount   = "update_cli_account"
+	ActionDeleteCLIAccount   = "delete_cli_account"
+
+	// CLI Account Manager ephemeral live events
+	EventCLIAccountUpdated = "cli_account.updated"
+	EventCLILoginUpdated   = "cli_account.login_updated"
 )
 
 type RPCError struct {
@@ -600,7 +617,14 @@ func IsControlWriteAction(action string) bool {
 		ActionCancelTaskGroup,
 		ActionArchiveTaskGroup,
 		ActionSelfUpdate,
-		ActionSetMachineNetworkConfig:
+		ActionSetMachineNetworkConfig,
+		ActionStartCLILogin,
+		ActionSubmitCLILoginCode,
+		ActionCancelCLILogin,
+		ActionSwitchCLIAccount,
+		ActionRefreshCLIAccount,
+		ActionUpdateCLIAccount,
+		ActionDeleteCLIAccount:
 		return true
 	default:
 		return false

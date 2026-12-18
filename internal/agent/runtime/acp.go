@@ -903,6 +903,64 @@ func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 	}
 }
 
+// RecycleIdle invalidates cached model catalogs and, when no active turns,
+// pending interactions, or in-flight RPCs exist, gracefully closes all idle
+// ACP connections so the next operation spawns a fresh CLI process.
+func (d *ACPDriver) RecycleIdle(ctx context.Context) (bool, int) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var toClose []*jsonrpcConn
+	d.mu.Lock()
+	d.catalog = nil
+	d.catalogFetchedAt = time.Time{}
+
+	activeSessions := make(map[string]struct{})
+	for sid, meta := range d.sessions {
+		if meta != nil && meta.activeTurn {
+			activeSessions[sid] = struct{}{}
+		}
+	}
+	for _, pr := range d.pending {
+		if pr != nil {
+			if pr.sessionID != "" {
+				activeSessions[pr.sessionID] = struct{}{}
+			} else {
+				activeSessions["__pending__"] = struct{}{}
+			}
+		}
+	}
+	if len(activeSessions) > 0 {
+		d.mu.Unlock()
+		return false, len(activeSessions)
+	}
+	for _, entry := range d.conns {
+		if entry != nil && entry.inUse > 0 {
+			d.mu.Unlock()
+			return false, 0
+		}
+	}
+
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
+	for _, entry := range d.conns {
+		if entry != nil && entry.conn != nil {
+			toClose = append(toClose, entry.conn)
+		}
+	}
+	d.conns = make(map[acpConnKey]*acpConnEntry)
+	d.sessions = make(map[string]*acpSessionMeta)
+	d.sessionCommands = make(map[string][]protocol.SlashCommand)
+	d.projectCommands = make(map[string][]protocol.SlashCommand)
+	d.mu.Unlock()
+
+	for _, conn := range toClose {
+		unregisterBrokerConn(conn, humanUnreg, botUnreg)
+		_ = conn.Close(ctx)
+	}
+	return true, 0
+}
+
 // ListCatalog discovers available models/efforts/modes for this ACP CLI without creating stray sessions.
 func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, projectPath string) (*protocol.CLICatalog, error) {
 	now := time.Now()

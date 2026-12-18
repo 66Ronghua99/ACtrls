@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 )
@@ -90,7 +91,7 @@ func resolveSpawnSpec(configDir, geminiDir string, req EnsureProcRequest) (resol
 		return resolvedSpawnSpec{}, fmt.Errorf("proc_id %q does not match canonical %q", req.ProcID, canonicalID)
 	}
 
-	envOverrides, err := validateEnvOverrides(req.EnvOverrides)
+	envOverrides, err := validateEnvOverrides(agentType, req.EnvOverrides)
 	if err != nil {
 		return resolvedSpawnSpec{}, err
 	}
@@ -219,7 +220,9 @@ func rejectSymlinkComponentsAfterCommonPrefix(base, target string) error {
 	return nil
 }
 
-func validateEnvOverrides(overrides []string) ([]string, error) {
+const maxSSHConnectionEnvLen = 128
+
+func validateEnvOverrides(agentType string, overrides []string) ([]string, error) {
 	if len(overrides) == 0 {
 		return nil, nil
 	}
@@ -233,6 +236,22 @@ func validateEnvOverrides(overrides []string) ([]string, error) {
 			return nil, fmt.Errorf("invalid env_override format %q: expected KEY=VALUE", kv)
 		}
 		key := kv[:idx]
+		val := kv[idx+1:]
+		if key == "SSH_CONNECTION" {
+			if agentType != "agy" {
+				return nil, fmt.Errorf("disallowed env_override key %q for agent_type %q", key, agentType)
+			}
+			if len(val) > maxSSHConnectionEnvLen {
+				return nil, fmt.Errorf("env_override %q exceeds maximum length (%d bytes)", key, maxSSHConnectionEnvLen)
+			}
+			for _, r := range val {
+				if unicode.IsControl(r) {
+					return nil, fmt.Errorf("env_override %q contains control characters", key)
+				}
+			}
+			out = append(out, kv)
+			continue
+		}
 		if _, ok := allowedEnvOverrideKeys[key]; !ok {
 			return nil, fmt.Errorf("disallowed env_override key %q", key)
 		}

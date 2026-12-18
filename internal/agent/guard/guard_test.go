@@ -767,3 +767,114 @@ func TestControlGuardSelfUpdateVerificationAndAudit(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIAccountWriteActionsVerifyAndRedactedAudit(t *testing.T) {
+	ownerPub, ownerPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	_, wrongPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair wrong: %v", err)
+	}
+
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	g, err := New(&config.Config{
+		MachineID:   "m_acc",
+		OwnerPubKey: crypto.EncodePublicKey(ownerPub),
+		Mode:        config.ModeControl,
+	}, auditPath)
+	if err != nil {
+		t.Fatalf("New guard: %v", err)
+	}
+
+	now := time.Unix(1796220500, 0)
+	secretCode := "4/0A-SUPER-SECRET-OAUTH-CODE-XYZ987654"
+	cases := []struct {
+		action  string
+		payload any
+	}{
+		{protocol.ActionStartCLILogin, protocol.StartCLILoginRequest{CLI: "agy", Label: "work"}},
+		{protocol.ActionSubmitCLILoginCode, protocol.SubmitCLILoginCodeRequest{FlowID: "flow-1", Code: secretCode}},
+		{protocol.ActionCancelCLILogin, protocol.CancelCLILoginRequest{FlowID: "flow-1"}},
+		{protocol.ActionSwitchCLIAccount, protocol.SwitchCLIAccountRequest{CLI: "codex", AccountID: "acc-1"}},
+		{protocol.ActionRefreshCLIAccount, protocol.RefreshCLIAccountRequest{CLI: "codex", AccountID: "acc-1"}},
+		{protocol.ActionUpdateCLIAccount, protocol.UpdateCLIAccountRequest{CLI: "codex", AccountID: "acc-1"}},
+		{protocol.ActionDeleteCLIAccount, protocol.DeleteCLIAccountRequest{CLI: "codex", AccountID: "acc-1"}},
+	}
+
+	sign := func(priv []byte, action, nonce string, issuedAt int64, raw json.RawMessage) protocol.SignedWriteEnvelope {
+		env := protocol.SignedWriteEnvelope{
+			ReqID:     "req-" + nonce,
+			MachineID: "m_acc",
+			Action:    action,
+			IssuedAt:  issuedAt,
+			Nonce:     nonce,
+			Payload:   raw,
+		}
+		canon, err := protocol.CanonicalWriteBytes(env)
+		if err != nil {
+			t.Fatalf("CanonicalWriteBytes(%s): %v", action, err)
+		}
+		env.OwnerSig = crypto.SignBytes(priv, canon)
+		return env
+	}
+
+	for i, tc := range cases {
+		if !protocol.IsControlWriteAction(tc.action) {
+			t.Fatalf("expected %q to be a control write action", tc.action)
+		}
+		raw, err := json.Marshal(tc.payload)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", tc.action, err)
+		}
+
+		// Wrong signature rejected.
+		badSig := sign(wrongPriv, tc.action, fmt.Sprintf("bad-%d", i), now.Unix(), raw)
+		if rpcErr := g.VerifyWrite(badSig, now); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+			t.Fatalf("%s: expected ERR_INVALID_SIGNATURE, got %v", tc.action, rpcErr)
+		}
+
+		// Clock skew rejected.
+		stale := sign(ownerPriv, tc.action, fmt.Sprintf("stale-%d", i), now.Add(-65*time.Second).Unix(), raw)
+		if rpcErr := g.VerifyWrite(stale, now); rpcErr == nil || rpcErr.Code != protocol.ErrClockSkew {
+			t.Fatalf("%s: expected ERR_CLOCK_SKEW, got %v", tc.action, rpcErr)
+		}
+
+		// Valid signature accepted in control mode.
+		good := sign(ownerPriv, tc.action, fmt.Sprintf("ok-%d", i), now.Unix(), raw)
+		if rpcErr := g.VerifyWrite(good, now); rpcErr != nil {
+			t.Fatalf("%s: expected valid write accepted, got %v", tc.action, rpcErr)
+		}
+
+		// Replay rejected.
+		if rpcErr := g.VerifyWrite(good, now); rpcErr == nil || rpcErr.Code != protocol.ErrReplayNonce {
+			t.Fatalf("%s: expected ERR_REPLAY_NONCE, got %v", tc.action, rpcErr)
+		}
+	}
+
+	// Read-only kill switch blocks all 7 account write actions.
+	if err := g.SetMode(config.ModeReadOnly); err != nil {
+		t.Fatalf("SetMode readonly: %v", err)
+	}
+	for i, tc := range cases {
+		raw, _ := json.Marshal(tc.payload)
+		ro := sign(ownerPriv, tc.action, fmt.Sprintf("ro-%d", i), now.Unix(), raw)
+		if rpcErr := g.VerifyWrite(ro, now); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+			t.Fatalf("%s: expected ERR_MACHINE_READONLY in readonly mode, got %v", tc.action, rpcErr)
+		}
+	}
+
+	// Audit log must record req_id for submit_cli_login_code and MUST NEVER leak the auth code.
+	rawAudit, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit.jsonl: %v", err)
+	}
+	auditText := string(rawAudit)
+	if strings.Contains(auditText, secretCode) {
+		t.Fatalf("audit log leaked submit_cli_login_code secret code:\n%s", auditText)
+	}
+	if !strings.Contains(auditText, `"action":"submit_cli_login_code"`) || !strings.Contains(auditText, `"detail":"req_id=req-ok-1"`) {
+		t.Fatalf("expected redacted req_id audit entry for submit_cli_login_code, got:\n%s", auditText)
+	}
+}

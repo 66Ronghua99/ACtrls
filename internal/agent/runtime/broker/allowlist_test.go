@@ -173,3 +173,67 @@ func TestBotBrokerPathsWelcomeAndRunSockIsolation(t *testing.T) {
 		t.Fatalf("timed out waiting for fake CLI initialize response")
 	}
 }
+
+func TestAllowlistSSHConnectionOnlyForAgy(t *testing.T) {
+	root := makeShortTempDir(t)
+	cfgDir := filepath.Join(root, "cfg")
+	geminiDir := filepath.Join(root, ".gemini")
+	for _, d := range []string{cfgDir, geminiDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	fakeBin := writeFakeCLIWrapper(t, root, "fake-cli.sh")
+	writeTestBrokerConfig(t, cfgDir, fakeBin, func(cfg *config.Config) {
+		cfg.EnabledCLIs = []string{"agy", "codex", "omp", "kimi-code"}
+	})
+
+	// Valid SSH_CONNECTION is allowed for agy.
+	validEnv := []string{"SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22"}
+	spec, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{
+		AgentType:    "agy",
+		EnvOverrides: validEnv,
+	})
+	if err != nil {
+		t.Fatalf("expected SSH_CONNECTION to be allowed for agy, got %v", err)
+	}
+	if len(spec.EnvOverrides) != 1 || spec.EnvOverrides[0] != validEnv[0] {
+		t.Fatalf("unexpected EnvOverrides: %v", spec.EnvOverrides)
+	}
+
+	// SSH_CONNECTION must be rejected for all non-agy agent types.
+	for _, cli := range []string{"codex", "omp", "kimi-code"} {
+		if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{
+			AgentType:    cli,
+			EnvOverrides: validEnv,
+		}); err == nil {
+			t.Fatalf("expected SSH_CONNECTION to be rejected for %q", cli)
+		}
+	}
+
+	// Control characters and overlong values (> 128 bytes) must be rejected even for agy.
+	badValues := []string{
+		"SSH_CONNECTION=127.0.0.1\n127.0.0.1",
+		"SSH_CONNECTION=127.0.0.1\r127.0.0.1",
+		"SSH_CONNECTION=127.0.0.1\x1b[31m",
+		"SSH_CONNECTION=127.0.0.1\x7f",
+		"SSH_CONNECTION=" + strings.Repeat("a", 129),
+	}
+	for _, bad := range badValues {
+		if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{
+			AgentType:    "agy",
+			EnvOverrides: []string{bad},
+		}); err == nil {
+			t.Fatalf("expected invalid SSH_CONNECTION %q to be rejected", bad)
+		}
+	}
+
+	// Exactly 128 bytes without control chars is permitted for agy.
+	maxValid := "SSH_CONNECTION=" + strings.Repeat("a", 128)
+	if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{
+		AgentType:    "agy",
+		EnvOverrides: []string{maxValid},
+	}); err != nil {
+		t.Fatalf("expected 128-byte SSH_CONNECTION to be allowed for agy, got %v", err)
+	}
+}

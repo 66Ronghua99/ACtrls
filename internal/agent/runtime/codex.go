@@ -799,6 +799,65 @@ func (d *CodexDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duratio
 	}
 }
 
+// RecycleIdle invalidates cached model catalogs/skills and, when no active turns,
+// pending interactions, or in-flight RPCs exist, gracefully closes all idle
+// Codex app-server connections so the next operation spawns a fresh CLI process.
+func (d *CodexDriver) RecycleIdle(ctx context.Context) (bool, int) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var toClose []*jsonrpcConn
+	d.mu.Lock()
+	d.catalog = nil
+	d.catalogFetchedAt = time.Time{}
+	d.skillCache = make(map[string]codexSkillCacheEntry)
+
+	activeThreads := make(map[string]struct{})
+	for tid, meta := range d.threads {
+		if meta != nil && (meta.turnActive || meta.activeTurnID != "") {
+			activeThreads[tid] = struct{}{}
+		}
+	}
+	for _, pr := range d.pending {
+		if pr != nil {
+			if pr.threadID != "" {
+				activeThreads[pr.threadID] = struct{}{}
+			} else {
+				activeThreads["__pending__"] = struct{}{}
+			}
+		}
+	}
+	if len(activeThreads) > 0 {
+		d.mu.Unlock()
+		return false, len(activeThreads)
+	}
+	if d.connInUse > 0 || d.botConnInUse > 0 {
+		d.mu.Unlock()
+		return false, 0
+	}
+
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
+	if d.conn != nil {
+		toClose = append(toClose, d.conn)
+		d.conn = nil
+		d.connInUse = 0
+	}
+	if d.botConn != nil {
+		toClose = append(toClose, d.botConn)
+		d.botConn = nil
+		d.botConnInUse = 0
+	}
+	d.threads = make(map[string]*codexThreadMeta)
+	d.mu.Unlock()
+
+	for _, conn := range toClose {
+		unregisterBrokerConn(conn, humanUnreg, botUnreg)
+		_ = conn.Close(ctx)
+	}
+	return true, 0
+}
+
 func codexBuiltInCommands() []protocol.SlashCommand {
 	return []protocol.SlashCommand{
 		{
