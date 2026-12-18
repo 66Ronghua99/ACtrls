@@ -32,6 +32,7 @@ const (
 	defaultBackgroundPoll      = 2 * time.Second
 	defaultBackgroundWaitCap   = 30 * time.Minute
 	defaultMaxHops             = 16
+	hopLimitGrantIncrement     = 2
 	maxBotMemoryBytes          = 256 * 1024
 
 	runStateActive     = "active"
@@ -59,7 +60,7 @@ type LiveSessionChecker interface {
 }
 
 // RunTokenContext binds an in-memory short-lived HYDRA_RUN_TOKEN to a live Bot execution.
-// Mutable fields (State, SessionID, MaxHops, ReminderSent, ReminderInFlight, ReminderRetryPending, LastActivityKey, GateCancel)
+// Mutable fields (State, CompleteSeq, SessionID, MaxHops, ReminderSent, ReminderInFlight, ReminderRetryPending, LastActivityKey, GateCancel)
 // are strictly guarded by Manager.mu.
 type RunTokenContext struct {
 	Token              string
@@ -88,6 +89,7 @@ type RunTokenContext struct {
 	CLI                string
 	SessionID          string
 	State              string // active | completing | closed
+	CompleteSeq        uint64
 	GateCommands       []CommandGateSpec
 	ApprovalOnComplete bool
 	MaxRetries         int
@@ -178,6 +180,9 @@ type Manager struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 	wg         sync.WaitGroup
+
+	// testCompleteRunHook is an optional test-only synchronization point inside CompleteRun.
+	testCompleteRunHook func(stage, runID string, completeSeq uint64)
 }
 
 func NewManager(
@@ -1670,6 +1675,8 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 		Detail:  map[string]any{"decision": req.Decision, "note": req.Note},
 	})
 
+	reloadCtx := ctx
+
 	switch ask.Kind {
 	case AskKindApprovalStart:
 		if req.Decision == "approve" {
@@ -1713,17 +1720,31 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 		if req.Decision == "cancel" {
 			return m.CancelTask(ctx, task.ID, req.Note)
 		}
+		_, isHop := ask.Context["hop_limit"]
+		if isHop && req.Decision == "approve" {
+			if _, incErr := m.store.IncrementTaskExtraHops(ctx, task.ID, hopLimitGrantIncrement); incErr != nil {
+				return nil, mapStoreErr(incErr)
+			}
+		}
 		m.mu.Lock()
 		rc := m.runsByID[ask.RunID]
 		var sessID, cli, workDir, tokenFile string
+		newMaxHops := 0
 		persistHopBump := false
-		if rc != nil && rc.State == runStateActive {
-			if req.Decision == "approve" {
-				// If this question was a hop-limit escalation, grant +2 extra hops.
-				if _, isHop := ask.Context["hop_limit"]; isHop {
-					rc.MaxHops += 2
-					persistHopBump = true
+		if rc != nil && (rc.State == runStateActive || (rc.State == runStateCompleting && task.Status == TaskStatusNeedsYou)) {
+			if rc.State == runStateCompleting {
+				if rc.GateCancel != nil {
+					rc.GateCancel()
 				}
+				rc.State = runStateActive
+				rc.CompleteSeq++
+				rc.GateCancel = nil
+			}
+			if isHop && req.Decision == "approve" {
+				// If this question was a hop-limit escalation, grant +2 extra hops.
+				rc.MaxHops += hopLimitGrantIncrement
+				newMaxHops = rc.MaxHops
+				persistHopBump = true
 			}
 			sessID = rc.SessionID
 			cli = rc.CLI
@@ -1735,15 +1756,50 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 			m.persistRunCheckpointForContext(ctx, rc)
 		}
 
+		remainingOpen, remErr := m.store.CountOpenAsksForTask(ctx, task.ID)
+		if remErr != nil {
+			return nil, mapStoreErr(remErr)
+		}
+		if remainingOpen > 0 {
+			break
+		}
+
 		if sessID != "" && m.rt != nil {
 			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusRunning)
-			replyText := fmt.Sprintf("Owner replied to your ask (%s): decision=%s\n%s\nPlease continue and finalize with `%s task complete --summary \"...\"`.",
-				ask.Prompt, req.Decision, req.Note, m.runCLIPrefix(tokenFile))
-			_ = m.rt.SendPrompt(ctx, cli, sessID, workDir, runtime.PromptInput{Text: replyText}, runtime.ConfigPatch{UseBotBroker: true})
+			var replyText string
+			if isHop && req.Decision == "approve" {
+				noteSuffix := ""
+				if trimmedNote := strings.TrimSpace(req.Note); trimmedNote != "" {
+					noteSuffix = "\nOwner note: " + trimmedNote
+				}
+				replyText = fmt.Sprintf("Owner approved +%d extra hops (effective max_hops=%d).%s\nPlease re-run your `%s task emit ...` command and then finalize with `%s task complete --summary \"...\"`.",
+					hopLimitGrantIncrement, newMaxHops, noteSuffix, m.runCLIPrefix(tokenFile), m.runCLIPrefix(tokenFile))
+			} else {
+				replyText = fmt.Sprintf("Owner replied to your ask (%s): decision=%s\n%s\nPlease continue and finalize with `%s task complete --summary \"...\"`.",
+					ask.Prompt, req.Decision, req.Note, m.runCLIPrefix(tokenFile))
+			}
+			if sendErr := m.rt.SendPrompt(ctx, cli, sessID, workDir, runtime.PromptInput{Text: replyText}, runtime.ConfigPatch{UseBotBroker: true}); sendErr != nil {
+				cleanupCtx := context.WithoutCancel(ctx)
+				m.revokeRun(ask.RunID, true)
+				m.releaseBranchWorktreeIfClean(cleanupCtx, task.ID, ask.RunID)
+				_ = m.store.FinishRun(cleanupCtx, ask.RunID, RunStatusInterrupted, fmt.Sprintf("failed to resume session after ask resolution: %s", sendErr.Message))
+				_ = m.store.CancelStagedChildren(cleanupCtx, task.ID)
+				_ = m.store.UpdateTaskStatus(cleanupCtx, task.ID, TaskStatusReady)
+				m.triggerSchedule()
+				reloadCtx = cleanupCtx
+			}
 		} else {
-			_ = m.store.CancelStagedChildren(ctx, task.ID)
-			_ = m.store.UpdateTaskStatus(ctx, task.ID, TaskStatusReady)
+			cleanupCtx := context.WithoutCancel(ctx)
+			if ask.RunID != "" {
+				if _, _, existed, _ := m.revokeRunInternal(ask.RunID, true, false); existed {
+					m.releaseBranchWorktreeIfClean(cleanupCtx, task.ID, ask.RunID)
+					_ = m.store.FinishRun(cleanupCtx, ask.RunID, RunStatusInterrupted, "session unavailable after ask resolution; requeueing task")
+				}
+			}
+			_ = m.store.CancelStagedChildren(cleanupCtx, task.ID)
+			_ = m.store.UpdateTaskStatus(cleanupCtx, task.ID, TaskStatusReady)
 			m.triggerSchedule()
+			reloadCtx = cleanupCtx
 		}
 	case AskKindGateExhausted:
 		if req.Decision == "approve" || req.Decision == "retry" {
@@ -1774,7 +1830,7 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 		}
 	}
 
-	updated, _ := m.store.GetTask(ctx, task.ID)
+	updated, _ := m.store.GetTask(reloadCtx, task.ID)
 	if updated != nil {
 		m.emitTaskUpdated(*updated)
 	}
@@ -2284,10 +2340,15 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 	for _, e := range bot.Emits {
 		allowedEmits[e] = true
 	}
-	maxHops := bot.Budget.MaxHops
-	if maxHops <= 0 {
-		maxHops = defaultMaxHops
+	baseMaxHops := bot.Budget.MaxHops
+	if baseMaxHops <= 0 {
+		baseMaxHops = defaultMaxHops
 	}
+	extraHops := task.ExtraHops
+	if extraHops < 0 {
+		extraHops = 0
+	}
+	maxHops := baseMaxHops + extraHops
 
 	var (
 		runCtx        context.Context
@@ -3571,6 +3632,27 @@ func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protoc
 	}
 	nextHop := rc.HopCount + 1
 	if maxHops > 0 && nextHop > maxHops {
+		alreadyOpen := false
+		if existingAsks, listErr := m.store.ListAsksByTask(ctx, rc.TaskID); listErr == nil {
+			for _, a := range existingAsks {
+				if a.Status == AskStatusOpen && a.Kind == AskKindBotQuestion {
+					if _, isHop := a.Context["hop_limit"]; isHop {
+						alreadyOpen = true
+						break
+					}
+				}
+			}
+		}
+		if alreadyOpen {
+			_ = m.store.UpdateTaskStatus(ctx, rc.TaskID, TaskStatusNeedsYou)
+			if task, err := m.store.GetTask(ctx, rc.TaskID); err == nil {
+				m.emitTaskUpdated(*task)
+			}
+			return nil, &protocol.RPCError{
+				Code:    protocol.ErrBadRequest,
+				Message: fmt.Sprintf("max_hops (%d) exceeded; Owner approval is already pending in Needs You — wait for Owner response and do NOT call task complete", maxHops),
+			}
+		}
 		ask, _ := m.store.CreateAsk(ctx, TaskAsk{
 			TaskID:  rc.TaskID,
 			RunID:   rc.RunID,
@@ -3586,7 +3668,10 @@ func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protoc
 				m.emitAskOpened(*task, *ask, rc.CanNotify)
 			}
 		}
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("max_hops (%d) exceeded", maxHops)}
+		return nil, &protocol.RPCError{
+			Code:    protocol.ErrBadRequest,
+			Message: fmt.Sprintf("max_hops (%d) exceeded; awaiting Owner approval in Needs You — wait for Owner response and do NOT call task complete", maxHops),
+		}
 	}
 
 	stagedByParent, err := m.store.CountStagedChildrenByParent(ctx, rc.TaskID)
@@ -3666,10 +3751,16 @@ func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protoc
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 	}
 
+	childExtraHops := 0
+	if parentTask != nil && parentTask.ExtraHops > 0 {
+		childExtraHops = parentTask.ExtraHops
+	}
+
 	child, err := m.store.CreateTask(ctx, Task{
 		RootID:          rc.RootID,
 		ParentID:        rc.TaskID,
 		HopCount:        nextHop,
+		ExtraHops:       childExtraHops,
 		Type:            targetType,
 		Title:           strings.TrimSpace(req.Title),
 		ProjectRoot:     projRoot,
@@ -3763,6 +3854,8 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task completion already in progress or closed"}
 	}
 	rc.State = runStateCompleting
+	rc.CompleteSeq++
+	completeSeq := rc.CompleteSeq
 	rc.GateCancel = gateCancel
 	workDir := rc.WorkDir
 	wsMode := rc.WorkspaceMode
@@ -3770,10 +3863,15 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	baseHEAD := rc.BaselineGitHEAD
 	baseStatus := rc.BaselineGitStatus
 	gates := append([]CommandGateSpec(nil), rc.GateCommands...)
+	hook := m.testCompleteRunHook
 	m.wg.Add(1)
 	m.mu.Unlock()
 	defer m.wg.Done()
 	defer gateCancel()
+
+	if hook != nil {
+		hook("after_claim", rc.RunID, completeSeq)
+	}
 
 	task, err := m.store.GetTask(m.baseCtx, rc.TaskID)
 	if err != nil {
@@ -3789,6 +3887,71 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	if task.Status == TaskStatusCancelled {
 		m.revokeRun(rc.RunID, true)
 		return task, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task was cancelled"}
+	}
+
+	restoreActive := func() {
+		if hook != nil {
+			hook("before_restore", rc.RunID, completeSeq)
+		}
+		m.mu.Lock()
+		if m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting && rc.CompleteSeq == completeSeq {
+			rc.State = runStateActive
+			rc.GateCancel = nil
+		}
+		m.mu.Unlock()
+	}
+
+	openAsks, askErr := m.store.CountOpenAsksForTask(m.baseCtx, task.ID)
+	if askErr != nil {
+		if m.isShuttingDown() {
+			return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}
+		}
+		restoreActive()
+		return task, nil, mapStoreErr(askErr)
+	}
+	if task.Status == TaskStatusNeedsYou || openAsks > 0 {
+		restoreActive()
+		return task, nil, &protocol.RPCError{
+			Code:    protocol.ErrSessionBusy,
+			Message: "cannot complete task while awaiting Owner resolution (needs_you / open ask); stop and wait for Owner response instead of calling task complete",
+		}
+	}
+
+	if rc.CanEmit && len(rc.AllowedEmits) > 0 && !rc.AllowedEmits[DefaultTaskTypeFinish] {
+		stagedChildren, countErr := m.store.CountStagedChildrenByParent(m.baseCtx, task.ID)
+		if countErr != nil {
+			if m.isShuttingDown() {
+				return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}
+			}
+			restoreActive()
+			return task, nil, mapStoreErr(countErr)
+		}
+		if stagedChildren == 0 {
+			sortedEmits := make([]string, 0, len(rc.AllowedEmits))
+			for k := range rc.AllowedEmits {
+				sortedEmits = append(sortedEmits, k)
+			}
+			sort.Strings(sortedEmits)
+			restoreActive()
+			return task, nil, &protocol.RPCError{
+				Code:    protocol.ErrBadRequest,
+				Message: fmt.Sprintf("bot %q must emit a downstream task (%s) before completing, or escalate to Owner via task ask", rc.BotID, strings.Join(sortedEmits, ", ")),
+			}
+		}
+	}
+
+	m.mu.Lock()
+	shuttingDownPreGate := m.shuttingDown
+	stillCompletingPreGate := !shuttingDownPreGate && m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting && rc.CompleteSeq == completeSeq
+	m.mu.Unlock()
+	if shuttingDownPreGate {
+		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}
+	}
+	if !stillCompletingPreGate {
+		return task, nil, &protocol.RPCError{
+			Code:    protocol.ErrSessionBusy,
+			Message: "cannot complete task while awaiting Owner resolution (needs_you / open ask); stop and wait for Owner response instead of calling task complete",
+		}
 	}
 
 	_ = m.store.UpdateTaskStatus(m.baseCtx, task.ID, TaskStatusGateChecking)
@@ -3862,7 +4025,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 	// Re-check run state after gates finish: if cancelled/aborted/detaching mid-gate, do NOT overwrite status or revoke surviving run!
 	m.mu.Lock()
 	shuttingDown := m.shuttingDown
-	stillCompleting := !shuttingDown && m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting
+	stillCompleting := !shuttingDown && m.runsByID[rc.RunID] == rc && rc.State == runStateCompleting && rc.CompleteSeq == completeSeq
 	m.mu.Unlock()
 	if shuttingDown {
 		return nil, nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "agent-server is restarting; retry task complete"}
@@ -6880,21 +7043,30 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 			}
 		}
 
-		maxHops := botSpec.Budget.MaxHops
-		if maxHops <= 0 {
-			maxHops = defaultMaxHops
+		baseMaxHops := botSpec.Budget.MaxHops
+		if baseMaxHops <= 0 {
+			baseMaxHops = defaultMaxHops
 		}
+		extraHops := task.ExtraHops
+		if extraHops < 0 {
+			extraHops = 0
+		}
+		legacyApprovedHopAsks := 0
 		if asks, aErr := m.store.ListAsksByTask(ctx, task.ID); aErr == nil {
 			for _, ask := range asks {
 				if ask.RunID == run.ID && ask.Kind == AskKindBotQuestion && ask.Status == AskStatusResolved {
 					if _, isHop := ask.Context["hop_limit"]; isHop {
 						if dec, _ := ask.Resolution["decision"].(string); dec == "approve" {
-							maxHops += 2
+							legacyApprovedHopAsks++
 						}
 					}
 				}
 			}
 		}
+		if legacyExtra := legacyApprovedHopAsks * hopLimitGrantIncrement; legacyExtra > extraHops {
+			extraHops = legacyExtra
+		}
+		maxHops := baseMaxHops + extraHops
 
 		rootID := task.RootID
 		if rootID == "" {

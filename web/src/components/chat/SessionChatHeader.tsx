@@ -1,0 +1,360 @@
+import React, { useEffect, useState } from "react";
+import {
+  ArrowLeft,
+  Bell,
+  BellOff,
+  FileCode2,
+  GitBranch,
+  GitCompare,
+  Loader2,
+  MoreHorizontal,
+  Pin,
+  Square,
+  Terminal,
+} from "lucide-react";
+import type { SessionSummary } from "@hydra/protocol";
+import { AgentBadge, StatusIndicator } from "../AgentBadge.js";
+import { PinnedStrip } from "../PinnedStrip.js";
+
+export interface SessionChatHeaderProps {
+  session: SessionSummary;
+  effectiveSession: SessionSummary;
+  sessionKey: string;
+  pinnedSessions: SessionSummary[];
+  embeddedInTab: boolean;
+  externalSourceLabel: string;
+  isActiveTurn: boolean;
+  isNativeControl: boolean;
+  hasLocalTmux: boolean;
+  showTmux: boolean;
+  watchBusy: boolean;
+  forkBusySeq: number | null;
+  abortBusy: boolean;
+  onBack: () => void;
+  onSelectSession: (s: SessionSummary) => void;
+  onTogglePin: (s: SessionSummary) => void;
+  onToggleWatch: () => void;
+  onOpenFilesDesktop: () => void;
+  onOpenFilesMobile: () => void;
+  onOpenDiffDesktop: () => void;
+  onOpenDiffMobile: () => void;
+  onForkSession: () => void;
+  onToggleTmux: () => void;
+  onAbort: () => void;
+}
+
+export function SessionChatHeader({
+  session,
+  effectiveSession,
+  sessionKey,
+  pinnedSessions,
+  embeddedInTab,
+  externalSourceLabel,
+  isActiveTurn,
+  isNativeControl,
+  hasLocalTmux,
+  showTmux,
+  watchBusy,
+  forkBusySeq,
+  abortBusy,
+  onBack,
+  onSelectSession,
+  onTogglePin,
+  onToggleWatch,
+  onOpenFilesDesktop,
+  onOpenFilesMobile,
+  onOpenDiffDesktop,
+  onOpenDiffMobile,
+  onForkSession,
+  onToggleTmux,
+  onAbort,
+}: SessionChatHeaderProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  useEffect(() => {
+    setMenuOpen(false);
+  }, [sessionKey]);
+
+  return (
+    <>
+      {/* Single-row compact Header */}
+      <header className="relative z-20 h-11 md:h-9 shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle/95 backdrop-blur px-2.5 md:px-3">
+        <div className="flex items-center gap-2 min-w-0">
+          {!embeddedInTab && (
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="Back"
+              className="h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </button>
+          )}
+          {embeddedInTab ? (
+            <div className="flex items-center gap-2 min-w-0 overflow-hidden text-[11px]">
+              <AgentBadge agent={session.agent_type} compact />
+              {externalSourceLabel && (
+                <span className="rounded border border-info-line bg-info-subtle px-1.5 py-0.5 text-[10px] font-medium text-info shrink-0">
+                  {externalSourceLabel}
+                </span>
+              )}
+              <span className="truncate text-fg-muted font-medium">{session.project_name}</span>
+              <StatusIndicator session={effectiveSession} />
+            </div>
+          ) : (
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-[13px] font-semibold tracking-tight text-fg truncate">
+                  {session.title || session.session_id}
+                </span>
+                {externalSourceLabel && (
+                  <span className="rounded border border-info-line bg-info-subtle px-1.5 py-0.5 text-[10px] font-medium text-info shrink-0">
+                    {externalSourceLabel}
+                  </span>
+                )}
+                <StatusIndicator session={effectiveSession} />
+              </div>
+              <div className="flex items-center gap-1.5 text-[11px] text-fg-muted min-w-0">
+                <AgentBadge agent={session.agent_type} compact />
+                <span className="truncate">{session.project_name}</span>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Actions: Desktop inline, Mobile compact (Pin + Stop + overflow menu) */}
+        <div className="flex items-center gap-1 shrink-0 relative">
+          <button
+            type="button"
+            onClick={() => onTogglePin(session)}
+            title={session.pinned ? "Unpin session" : "Pin session"}
+            aria-label={session.pinned ? "Unpin session" : "Pin session"}
+            className={`h-7 w-7 inline-flex items-center justify-center rounded-lg transition ${
+              session.pinned
+                ? "bg-active text-fg"
+                : "text-fg-muted hover:bg-hover hover:text-fg"
+            }`}
+          >
+            <Pin className={`h-3.5 w-3.5 ${session.pinned ? "fill-current" : ""}`} />
+          </button>
+
+          {/* Desktop inline secondary buttons */}
+          <div className="hidden md:flex items-center gap-1">
+            <button
+              type="button"
+              disabled={watchBusy}
+              onClick={onToggleWatch}
+              title={session.watched ? "Watching alerts (click to mute)" : "Watch notifications"}
+              aria-label={session.watched ? "Stop watching" : "Watch notifications"}
+              className={`h-7 inline-flex items-center gap-1 rounded-lg border text-[11px] transition ${
+                embeddedInTab ? "w-7 justify-center px-0" : "px-2"
+              } ${
+                session.watched
+                  ? "border-accent-line bg-accent-subtle text-accent-text"
+                  : "border-line-subtle text-fg-muted hover:bg-hover hover:text-fg"
+              }`}
+            >
+              {session.watched ? (
+                <Bell className="h-3.5 w-3.5" />
+              ) : (
+                <BellOff className="h-3.5 w-3.5" />
+              )}
+              {!embeddedInTab && <span>{session.watched ? "Watching" : "Watch"}</span>}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenFilesDesktop}
+              title="Toggle Project File Tree"
+              aria-label="Files"
+              className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg transition ${
+                embeddedInTab ? "w-7 justify-center px-0" : "px-2"
+              }`}
+            >
+              <FileCode2 className="h-3.5 w-3.5" />
+              {!embeddedInTab && <span>Files</span>}
+            </button>
+            {session.is_git_repo && (
+              <button
+                type="button"
+                onClick={onOpenDiffDesktop}
+                title="Open Git Diff tab"
+                aria-label="Diff"
+                className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg transition ${
+                  embeddedInTab ? "w-7 justify-center px-0" : "px-2"
+                }`}
+              >
+                <GitCompare className="h-3.5 w-3.5" />
+                {!embeddedInTab && <span>Diff</span>}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={isActiveTurn || forkBusySeq !== null || !isNativeControl}
+              onClick={onForkSession}
+              title={
+                !isNativeControl
+                  ? "Switch to Native Takeover to fork session"
+                  : isActiveTurn
+                    ? "Wait for current turn to finish before forking"
+                    : "Fork new session from current conversation"
+              }
+              aria-label="Fork session"
+              className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition ${
+                embeddedInTab ? "w-7 justify-center px-0" : "px-2"
+              }`}
+            >
+              {forkBusySeq === -1 ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <GitBranch className="h-3.5 w-3.5" />
+              )}
+              {!embeddedInTab && <span>Fork</span>}
+            </button>
+            {hasLocalTmux && (
+              <button
+                type="button"
+                onClick={onToggleTmux}
+                title={`Local tmux ${session.pane_id}`}
+                aria-label={`tmux ${session.pane_id}`}
+                className={`h-7 inline-flex items-center gap-1 rounded-lg border px-2 text-[11px] font-mono transition ${
+                  showTmux
+                    ? "border-warning-line bg-warning-subtle text-warning"
+                    : "border-line-subtle text-fg-secondary hover:bg-hover hover:text-fg"
+                }`}
+              >
+                <Terminal className="h-3.5 w-3.5 shrink-0" />
+                <span>tmux {session.pane_id}</span>
+              </button>
+            )}
+          </div>
+
+          {isActiveTurn && (
+            <button
+              type="button"
+              data-testid="session-stop-button"
+              disabled={abortBusy}
+              onClick={onAbort}
+              className="h-8 min-w-[64px] inline-flex items-center justify-center gap-1 rounded-lg border border-danger-line bg-danger-subtle hover:bg-surface disabled:opacity-50 px-2.5 text-[11px] font-semibold text-danger transition"
+            >
+              <Square className="h-3 w-3 shrink-0 fill-current" />
+              <span>{abortBusy ? "..." : "Stop"}</span>
+            </button>
+          )}
+
+          {/* Mobile-only overflow menu (Watch, Files, Diff, local tmux) */}
+          <button
+            type="button"
+            onClick={() => setMenuOpen((v) => !v)}
+            aria-label="Session tools"
+            aria-expanded={menuOpen}
+            className="md:hidden h-8 w-8 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition"
+          >
+            <MoreHorizontal className="h-4 w-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* Mobile overflow menu */}
+      {menuOpen && (
+        <div className="md:hidden">
+          <div
+            className="fixed inset-0 z-40 bg-overlay/50"
+            onClick={() => setMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <div
+            role="menu"
+            aria-label="Session tools menu"
+            className="fixed right-2.5 top-[52px] z-50 w-52 rounded-xl border border-line bg-surface p-1.5 shadow-2xl space-y-0.5 text-xs"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              disabled={watchBusy}
+              onClick={() => {
+                setMenuOpen(false);
+                onToggleWatch();
+              }}
+              className="w-full min-h-10 flex items-center justify-between rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
+            >
+              <span className="flex items-center gap-2">
+                <Bell className="h-3.5 w-3.5 text-fg-muted" />
+                <span>Watch alerts</span>
+              </span>
+              <span className={session.watched ? "text-success" : "text-fg-muted"}>
+                {session.watched ? "On" : "Off"}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                onOpenFilesMobile();
+              }}
+              className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
+            >
+              <FileCode2 className="h-3.5 w-3.5 text-fg-muted" />
+              <span>Browse Files</span>
+            </button>
+            {session.is_git_repo && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenDiffMobile();
+                }}
+                className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
+              >
+                <GitCompare className="h-3.5 w-3.5 text-fg-muted" />
+                <span>Git Diff</span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              disabled={isActiveTurn || forkBusySeq !== null || !isNativeControl}
+              onClick={() => {
+                setMenuOpen(false);
+                onForkSession();
+              }}
+              className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-fg hover:bg-hover disabled:opacity-40 transition"
+            >
+              <GitBranch className="h-3.5 w-3.5 text-fg-muted" />
+              <span>Fork Session</span>
+            </button>
+            {hasLocalTmux && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onToggleTmux();
+                }}
+                className="w-full min-h-10 flex items-center justify-between rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
+              >
+                <span className="flex items-center gap-2">
+                  <Terminal className="h-3.5 w-3.5 text-fg-muted" />
+                  <span>tmux {session.pane_id}</span>
+                </span>
+                <span className="text-fg-muted">{showTmux ? "Hide" : "Show"}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Mobile quick-switcher across pinned sessions */}
+      {pinnedSessions.length >= 2 && (
+        <div className="md:hidden shrink-0 border-b border-line-subtle bg-surface-subtle px-2.5 py-1.5">
+          <PinnedStrip
+            pinnedSessions={pinnedSessions}
+            activeSessionKey={sessionKey}
+            onSelectSession={onSelectSession}
+          />
+        </div>
+      )}
+    </>
+  );
+}

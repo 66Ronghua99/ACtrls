@@ -266,6 +266,7 @@ type Task struct {
 	RootID          string                        `json:"root_id"`
 	ParentID        string                        `json:"parent_id,omitempty"`
 	HopCount        int                           `json:"hop_count"`
+	ExtraHops       int                           `json:"extra_hops,omitempty"`
 	Type            string                        `json:"type"`
 	Title           string                        `json:"title"`
 	ProjectRoot     string                        `json:"project_root"`
