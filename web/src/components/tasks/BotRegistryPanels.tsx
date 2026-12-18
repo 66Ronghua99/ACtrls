@@ -382,6 +382,131 @@ export function BotCard(props: BotCardProps) {
   );
 }
 
+export interface SignedActionItem {
+  action: string;
+  payload: unknown;
+}
+
+export function getTrustableBots(bots: BotSummary[]): BotSummary[] {
+  return bots.filter((b) => b.trust_status !== "trusted" && !b.validation_error);
+}
+
+export function buildTrustAllActions(bots: BotSummary[]): SignedActionItem[] {
+  return getTrustableBots(bots).map((b) => ({
+    action: "trust_bot",
+    payload: {
+      scope_root: b.scope_root,
+      bot_id: b.id,
+      config_hash: b.config_hash,
+      enabled: true,
+    },
+  }));
+}
+
+export function trustAllActionLabel(bots: BotSummary[]): {
+  buttonLabel: string;
+  confirmLabel: string;
+  verbGerund: string;
+} {
+  const allModified = bots.length > 0 && bots.every((b) => b.trust_status === "modified");
+  return allModified
+    ? {
+        buttonLabel: `Re-Trust All (${bots.length})`,
+        confirmLabel: `Confirm Re-Trust All (${bots.length})`,
+        verbGerund: "Re-Trusting",
+      }
+    : {
+        buttonLabel: `Trust All (${bots.length})`,
+        confirmLabel: `Confirm Trust All (${bots.length})`,
+        verbGerund: "Trusting",
+      };
+}
+
+export interface BulkTrustConfirmPanelProps {
+  bots: BotSummary[];
+  busyAction: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+  testId?: string;
+}
+
+export function BulkTrustConfirmPanel({
+  bots,
+  busyAction,
+  onCancel,
+  onConfirm,
+  testId = "bulk-trust-preview",
+}: BulkTrustConfirmPanelProps) {
+  if (bots.length === 0) return null;
+  const labels = trustAllActionLabel(bots);
+
+  return (
+    <div
+      data-testid={testId}
+      className="rounded-lg border border-warning-line bg-warning-subtle px-3 py-2.5 space-y-2"
+    >
+      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-warning">
+        <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+        <span>
+          Review {bots.length} {bots.length === 1 ? "bot" : "bots"} before {labels.verbGerund} all
+        </span>
+      </div>
+
+      <ul className="space-y-1.5 max-h-56 overflow-auto">
+        {bots.map((b) => (
+          <li
+            key={`${b.scope_root}|${b.id}`}
+            className="rounded border border-line-subtle bg-surface px-2.5 py-1.5 text-[11px] space-y-1"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="font-semibold text-fg truncate">{b.name}</span>
+                <span className="font-mono text-[10px] text-fg-muted">({b.id})</span>
+              </div>
+              <span className="rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] font-medium text-warning">
+                {b.trust_status}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[10.5px] text-fg-muted">
+              <span>
+                CLI: <span className="font-mono text-fg">{b.permissions.cli_permission || "default"}</span>
+              </span>
+              <span>
+                WS: <span className="font-mono text-fg">{b.workspace.mode}</span>
+              </span>
+              {b.gate_commands && b.gate_commands.length > 0 && (
+                <span>
+                  Gates: <span className="font-mono text-fg">{b.gate_commands.length}</span>
+                </span>
+              )}
+            </div>
+          </li>
+        ))}
+      </ul>
+
+      <div className="flex items-center justify-end gap-2 pt-0.5">
+        <button
+          type="button"
+          disabled={busyAction}
+          onClick={onCancel}
+          className="h-7 rounded-md border border-line bg-surface hover:bg-hover px-2.5 text-[11px] font-medium text-fg-secondary disabled:opacity-50"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={busyAction}
+          onClick={onConfirm}
+          className="h-7 inline-flex items-center gap-1 rounded-md bg-warning-solid hover:opacity-90 px-3 text-[11px] font-semibold text-accent-fg disabled:opacity-50"
+        >
+          <ShieldCheck className="h-3 w-3" />
+          <span>{labels.confirmLabel}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export interface GlobalBotsSectionProps {
   bots: BotSummary[];
   hasAnyTasksOrGroups: boolean;
@@ -392,6 +517,9 @@ export interface GlobalBotsSectionProps {
   onCopyInitPrompt: () => void;
   onOpenMemory: (target: { scopeRoot: string; botId: string }) => void;
   onSignedAction: (action: string, payload: unknown) => void | Promise<void>;
+  onSignedBatchAction?: (actions: SignedActionItem[]) => void | Promise<void>;
+  bulkTrustOpen?: boolean;
+  onBulkTrustOpenChange?: (open: boolean) => void;
 }
 
 export function GlobalBotsSection({
@@ -404,8 +532,13 @@ export function GlobalBotsSection({
   onCopyInitPrompt,
   onOpenMemory,
   onSignedAction,
+  onSignedBatchAction,
+  bulkTrustOpen = false,
+  onBulkTrustOpenChange,
 }: GlobalBotsSectionProps) {
   const health = summarizeBotsHealth(bots);
+  const trustableBots = getTrustableBots(bots);
+  const trustLabels = trustAllActionLabel(trustableBots);
   const defaultExpanded = health.needsAttention || (bots.length === 0 && !hasAnyTasksOrGroups);
   const expanded = expandedOverride ?? defaultExpanded;
 
@@ -415,18 +548,31 @@ export function GlobalBotsSection({
     ? "border-warning-line bg-warning-subtle"
     : "border-line-subtle bg-surface";
 
+  const handleConfirmTrustAll = async () => {
+    const actions = buildTrustAllActions(trustableBots);
+    onBulkTrustOpenChange?.(false);
+    if (actions.length === 0) return;
+    if (onSignedBatchAction) {
+      await onSignedBatchAction(actions);
+      return;
+    }
+    for (const item of actions) {
+      await onSignedAction(item.action, item.payload);
+    }
+  };
+
   return (
     <section
       data-testid="global-bots-section"
       className={`rounded-xl border overflow-hidden ${containerClass}`}
     >
-      <button
-        type="button"
-        aria-expanded={expanded}
-        onClick={() => onToggleExpanded(!expanded)}
-        className="w-full flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-left hover:bg-hover transition"
-      >
-        <span className="flex items-center gap-2 min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => onToggleExpanded(!expanded)}
+          className="flex-1 min-w-0 flex items-center gap-2 text-left hover:opacity-80 transition"
+        >
           {expanded ? (
             <ChevronDown className="h-3.5 w-3.5 text-fg-muted shrink-0" />
           ) : (
@@ -439,9 +585,9 @@ export function GlobalBotsSection({
           <span className="text-xs text-fg-muted tabular-nums">
             {health.total > 0 ? `(${health.total} · ${health.enabled} enabled)` : "(0)"}
           </span>
-        </span>
+        </button>
 
-        <span className="flex flex-wrap items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           {health.running > 0 && (
             <span className="rounded bg-info-subtle border border-info-line px-1.5 py-0.5 text-[10px] font-medium text-info tabular-nums">
               {health.running} running
@@ -457,11 +603,35 @@ export function GlobalBotsSection({
               {health.errored} {health.errored === 1 ? "error" : "errors"}
             </span>
           )}
-        </span>
-      </button>
+          {trustableBots.length > 0 && (
+            <button
+              type="button"
+              disabled={busyAction}
+              aria-expanded={bulkTrustOpen}
+              onClick={() => {
+                if (!expanded) onToggleExpanded(true);
+                onBulkTrustOpenChange?.(!bulkTrustOpen);
+              }}
+              className="h-6 inline-flex items-center gap-1 rounded bg-warning-solid hover:opacity-90 px-2 text-[10.5px] font-medium text-accent-fg disabled:opacity-50"
+            >
+              <ShieldCheck className="h-3 w-3" />
+              <span>{trustLabels.buttonLabel}</span>
+            </button>
+          )}
+        </div>
+      </div>
 
       {expanded && (
-        <div className="border-t border-line-subtle p-2.5">
+        <div className="border-t border-line-subtle p-2.5 space-y-2">
+          {bulkTrustOpen && trustableBots.length > 0 && (
+            <BulkTrustConfirmPanel
+              bots={trustableBots}
+              busyAction={busyAction}
+              testId="global-bulk-trust-preview"
+              onCancel={() => onBulkTrustOpenChange?.(false)}
+              onConfirm={() => void handleConfirmTrustAll()}
+            />
+          )}
           {bots.length === 0 ? (
             <ColdStartCard
               targetScope=""
@@ -497,6 +667,9 @@ export interface BotGroupCardProps {
   onDispatchEntry: (defaults: { scopeRoot: string; taskType: string }) => void;
   onOpenMemory: (target: { scopeRoot: string; botId: string }) => void;
   onSignedAction: (action: string, payload: unknown) => void | Promise<void>;
+  onSignedBatchAction?: (actions: SignedActionItem[]) => void | Promise<void>;
+  bulkTrustOpen?: boolean;
+  onBulkTrustOpenChange?: (open: boolean) => void;
 }
 
 export function BotGroupCard({
@@ -506,7 +679,29 @@ export function BotGroupCard({
   onDispatchEntry,
   onOpenMemory,
   onSignedAction,
+  onSignedBatchAction,
+  bulkTrustOpen = false,
+  onBulkTrustOpenChange,
 }: BotGroupCardProps) {
+  const memberBots = g.bot_ids
+    .map((bid) => botById.get(`${g.scope_root}|${bid}`))
+    .filter((b): b is BotSummary => Boolean(b));
+  const trustableBots = getTrustableBots(memberBots);
+  const trustLabels = trustAllActionLabel(trustableBots);
+
+  const handleConfirmTrustAll = async () => {
+    const actions = buildTrustAllActions(trustableBots);
+    onBulkTrustOpenChange?.(false);
+    if (actions.length === 0) return;
+    if (onSignedBatchAction) {
+      await onSignedBatchAction(actions);
+      return;
+    }
+    for (const item of actions) {
+      await onSignedAction(item.action, item.payload);
+    }
+  };
+
   return (
     <div className="rounded-xl border border-line bg-surface p-3 space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -519,22 +714,46 @@ export function BotGroupCard({
             </span>
           )}
         </div>
-        {g.entry_types.length > 0 && (
-          <button
-            type="button"
-            onClick={() =>
-              onDispatchEntry({
-                scopeRoot: g.scope_root,
-                taskType: g.entry_types[0],
-              })
-            }
-            className="h-6 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2 text-[11px] font-medium text-accent-fg"
-          >
-            <Plus className="h-3 w-3" />
-            <span>Dispatch {g.entry_types[0]}</span>
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {trustableBots.length > 0 && (
+            <button
+              type="button"
+              disabled={busyAction}
+              aria-expanded={bulkTrustOpen}
+              onClick={() => onBulkTrustOpenChange?.(!bulkTrustOpen)}
+              className="h-6 inline-flex items-center gap-1 rounded-md bg-warning-solid hover:opacity-90 px-2 text-[11px] font-medium text-accent-fg disabled:opacity-50"
+            >
+              <ShieldCheck className="h-3 w-3" />
+              <span>{trustLabels.buttonLabel}</span>
+            </button>
+          )}
+          {g.entry_types.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                onDispatchEntry({
+                  scopeRoot: g.scope_root,
+                  taskType: g.entry_types[0],
+                })
+              }
+              className="h-6 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2 text-[11px] font-medium text-accent-fg"
+            >
+              <Plus className="h-3 w-3" />
+              <span>Dispatch {g.entry_types[0]}</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {bulkTrustOpen && trustableBots.length > 0 && (
+        <BulkTrustConfirmPanel
+          bots={trustableBots}
+          busyAction={busyAction}
+          testId={`group-bulk-trust-preview-${g.id}`}
+          onCancel={() => onBulkTrustOpenChange?.(false)}
+          onConfirm={() => void handleConfirmTrustAll()}
+        />
+      )}
 
       {/* Phase 2 Visual I/O Flow Diagram */}
       {g.edges.length > 0 && (
