@@ -3403,3 +3403,104 @@ func TestACPDeterministicInteractionSupersededPendingNoSpuriousResolve(t *testin
 		}
 	})
 }
+
+func TestACPDriverReadOnlyDisablesAutoApproveTools(t *testing.T) {
+	drv := NewACPDriver(ACPDriverOptions{AgentType: "agy"})
+	var (
+		mu             sync.Mutex
+		autoApproved   bool
+		requestedItems []protocol.PendingInteraction
+	)
+	reqCh := make(chan protocol.PendingInteraction, 1)
+	drv.SetCallbacks(DriverCallbacks{
+		OnAutoApproved: func(_ SessionKey, _ string, _ string) {
+			mu.Lock()
+			autoApproved = true
+			mu.Unlock()
+		},
+		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
+			mu.Lock()
+			requestedItems = append(requestedItems, item)
+			mu.Unlock()
+			select {
+			case reqCh <- item:
+			default:
+			}
+		},
+	})
+
+	// Even if a session has autoApproveTools=true and toolApprovalMode=all,
+	// permissionMode="read-only" MUST suppress auto-approval and require explicit interaction.
+	drv.mu.Lock()
+	drv.sessions["s-ro"] = &acpSessionMeta{
+		sessionID:        "s-ro",
+		permissionMode:   "read-only",
+		allowFull:        true,
+		autoApproveTools: true,
+		toolApprovalMode: ToolApprovalAll,
+	}
+	drv.mu.Unlock()
+
+	params := json.RawMessage(`{
+		"sessionId": "s-ro",
+		"toolCall": {"toolCallId": "tc-1", "title": "Write file", "kind": "edit"},
+		"options": [
+			{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+			{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
+		]
+	}`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ctx = withServerRequestID(ctx, json.RawMessage(`"req-ro-1"`))
+
+	resCh := make(chan struct {
+		res any
+		err error
+	}, 1)
+	go func() {
+		res, err := drv.handlePermissionRequest(ctx, params)
+		resCh <- struct {
+			res any
+			err error
+		}{res: res, err: err}
+	}()
+
+	var pending protocol.PendingInteraction
+	select {
+	case pending = <-reqCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected read-only session to surface PendingInteraction instead of auto-approving")
+	}
+
+	mu.Lock()
+	wasAutoApproved := autoApproved
+	mu.Unlock()
+	if wasAutoApproved {
+		t.Fatal("ACPDriver auto-approved tool request despite permissionMode=read-only")
+	}
+
+	if err := drv.RespondInteraction(context.Background(), "s-ro", InteractionResponse{
+		InteractionID: pending.InteractionID,
+		Decision:      "reject_once",
+	}); err != nil {
+		t.Fatalf("RespondInteraction: %v", err)
+	}
+
+	select {
+	case r := <-resCh:
+		if r.err != nil {
+			t.Fatalf("handlePermissionRequest returned error: %v", r.err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for handlePermissionRequest to finish")
+	}
+
+	// Verify mergePatches preserves AdditionalDirs.
+	base := ConfigPatch{UseBotBroker: true}
+	override := ConfigPatch{AdditionalDirs: []string{"/repo/a", "/repo/b"}}
+	merged := mergePatches(base, override)
+	if len(merged.AdditionalDirs) != 2 || merged.AdditionalDirs[0] != "/repo/a" || merged.AdditionalDirs[1] != "/repo/b" {
+		t.Fatalf("mergePatches dropped AdditionalDirs: got %+v", merged.AdditionalDirs)
+	}
+}
