@@ -17,8 +17,10 @@ import {
   type TaskGroupSummary,
   type TaskSummary,
   type VaultKeyManager,
+  type WorktreeInfo,
 } from "@hydra/protocol";
 import {
+  filterActiveWorktrees,
   readStoredTasksViewMode,
   TASKS_VIEW_MODE_STORAGE_KEY,
   TasksView,
@@ -2027,5 +2029,38 @@ describe("Tasks & Bots mobile responsive layout regressions", () => {
     expect(taskDetailDrawerSource).toContain(
       '<span className="hidden sm:inline">Open Bot Session</span>'
     );
+  });
+
+  it("filters out cleaned worktrees (exists_on_disk: false) in Worktrees tab", () => {
+    const sample: WorktreeInfo[] = [
+      {
+        task_id: "tsk-active",
+        task_title: "Active worktree",
+        task_status: "completed",
+        bot_id: "dev-bot",
+        project_root: "/repo/actrls",
+        worktree_path: "/tmp/wt/tsk-active",
+        branch_name: "hydra/dev-bot/tsk-active",
+        exists_on_disk: true,
+        created_at: 1700000000,
+      },
+      {
+        task_id: "tsk-cleaned",
+        task_title: "Cleaned worktree",
+        task_status: "completed",
+        bot_id: "dev-bot",
+        project_root: "/repo/actrls",
+        worktree_path: "/tmp/wt/tsk-cleaned",
+        branch_name: "hydra/dev-bot/tsk-cleaned",
+        exists_on_disk: false,
+        created_at: 1699900000,
+      },
+    ];
+
+    expect(filterActiveWorktrees(sample)).toEqual([sample[0]]);
+    expect(filterActiveWorktrees([sample[1]])).toEqual([]);
+    expect(tasksViewSource).toContain("Worktrees (${activeWorktrees.length})");
+    expect(tasksViewSource).toContain("activeWorktrees.map((wt) =>");
+    expect(tasksViewSource).not.toContain("(cleaned)");
   });
 });
