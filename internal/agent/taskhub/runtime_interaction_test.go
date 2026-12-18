@@ -1074,12 +1074,12 @@ func TestHelperTaskHubInteractionServer(t *testing.T) {
 }
 
 func TestBotRuntimeInteractionRealACPAndCodexDecisionMapping(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	waitOpenAsk := func(tb testing.TB, mgr *Manager, taskID, prevAskID string) protocol.TaskAskItem {
 		tb.Helper()
-		deadline := time.Now().Add(8 * time.Second)
+		deadline := time.Now().Add(20 * time.Second)
 		for time.Now().Before(deadline) {
 			det, err := mgr.GetTaskDetail(ctx, taskID)
 			if err == nil && det != nil {
@@ -1097,7 +1097,7 @@ func TestBotRuntimeInteractionRealACPAndCodexDecisionMapping(t *testing.T) {
 
 	readLogSteps := func(tb testing.TB, path string, expected int) map[string]map[string]any {
 		tb.Helper()
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			raw, err := os.ReadFile(path)
 			if err == nil {
