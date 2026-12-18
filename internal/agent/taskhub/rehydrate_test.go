@@ -2745,7 +2745,7 @@ budget:
 		t.Fatalf("expected 1 hop_limit ask, got %d err=%v", len(asks), err)
 	}
 
-	// Owner approves -> persists extra_hops=2 and bumps rc1.MaxHops to 3 (base 1 + 2).
+	// Owner approves -> persists extra_hops=hopLimitGrantIncrement (+6) and bumps rc1.MaxHops to 7 (base 1 + 6).
 	if _, err := mgr1.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
 		AskID:    asks[0].ID,
 		Decision: "approve",
@@ -2757,7 +2757,7 @@ budget:
 		t.Fatalf("expected persisted ExtraHops=%d, got %+v err=%v", hopLimitGrantIncrement, gotTask, err)
 	}
 
-	// Hot-restart Manager #2 -> must rehydrate MaxHops = 1 + 2 = 3 (NOT 1 + 2 + 2 = 5!).
+	// Hot-restart Manager #2 -> must rehydrate MaxHops = 1 + 6 = 7 (NOT 1 + 6 + 6 = 13!).
 	mgr1.DetachShutdown()
 	mgr2 := NewManager(cfg, g, st, rt, opts)
 	mgr2.Start(ctx)
