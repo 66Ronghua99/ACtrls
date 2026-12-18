@@ -181,6 +181,19 @@ export function App() {
     onRefreshError: (message) => {
       setBannerErr(message);
     },
+    onPinError: (message) => {
+      setBannerErr(message);
+    },
+    onPinOptimistic: (session, pinned) => {
+      setFallbackActiveSession((prev) =>
+        prev &&
+        prev.machine_id === session.machine_id &&
+        prev.agent_type === session.agent_type &&
+        prev.session_id === session.session_id
+          ? { ...prev, pinned }
+          : prev
+      );
+    },
     onCleanupBeforeResync: () => {
       taskNotificationsRef.current?.clearNeedsYouTimers();
     },
@@ -194,6 +207,7 @@ export function App() {
     syncGeneration,
     reboundEvent,
     refreshAll,
+    togglePin,
     handleSessionChanged,
     handleSessionRebound,
     reset: resetFleetSync,
@@ -573,38 +587,13 @@ export function App() {
     }
   };
 
-  const handleTogglePin = async (session: SessionSummary) => {
-    const nextPinned = !session.pinned;
-    setBannerErr("");
-    setSessionsByMachine((prev) => {
-      const list = prev[session.machine_id];
-      if (!list) return prev;
-      return {
-        ...prev,
-        [session.machine_id]: list.map((item) =>
-          item.agent_type === session.agent_type && item.session_id === session.session_id
-            ? { ...item, pinned: nextPinned }
-            : item
-        ),
-      };
-    });
-    try {
-      const resp = await client.rpc(session.machine_id, "set_pin", {
-        agent: session.agent_type,
-        session_id: session.session_id,
-        pinned: nextPinned,
-      });
-      if (resp.error) {
-        setBannerErr(`${resp.error.code}: ${resp.error.message}`);
-        void refreshAll();
-      } else {
-        void refreshAll();
-      }
-    } catch (e) {
-      setBannerErr(e instanceof Error ? e.message : "Failed to update pin");
-      void refreshAll();
-    }
-  };
+  const handleTogglePin = useCallback(
+    async (session: SessionSummary) => {
+      setBannerErr("");
+      await togglePin(session);
+    },
+    [togglePin]
+  );
 
   const handleDismissError = useCallback(
     async (session: SessionSummary): Promise<string | null> => {

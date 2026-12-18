@@ -7,6 +7,8 @@ import {
 } from "@hydra/protocol";
 import { executeSessionTeardown } from "../App.js";
 import {
+  applyPendingPinOverridesToList,
+  createPinMutationController,
   isFullSessionSummary,
   mergeMachineCapabilities,
   reduceMachineStatus,
@@ -505,5 +507,180 @@ describe("executeSessionTeardown", () => {
       "lockVault:false",
       "clearLocalSessionState",
     ]);
+  });
+});
+
+describe("pending pin override shielding & createPinMutationController", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shields full and partial session.updated frames and streamSessions lists with pending pin overrides", () => {
+    const s1 = makeSession({ session_id: "sess-1", pinned: false });
+    const overrides = new Map<string, boolean>([["m-1:agy:sess-1", false]]);
+
+    // Stale full summary (e.g. from mark_read emitted before set_pin) must not flip pinned back to true.
+    const fullRes = reduceSessionUpdated(
+      { "m-1": [s1] },
+      "m-1",
+      makeSession({ session_id: "sess-1", pinned: true, has_unread: false }),
+      overrides
+    );
+    expect(fullRes.handled).toBe(true);
+    expect(fullRes.next["m-1"]?.[0]?.pinned).toBe(false);
+
+    // Stale partial patch must also respect the pending override.
+    const patchRes = reduceSessionUpdated(
+      { "m-1": [s1] },
+      "m-1",
+      { agent_type: "agy", session_id: "sess-1", pinned: true },
+      overrides
+    );
+    expect(patchRes.handled).toBe(true);
+    expect(patchRes.next["m-1"]?.[0]?.pinned).toBe(false);
+
+    // Stale streamSessions snapshot must preserve pending override without mutating unaffected items.
+    const s2 = makeSession({ session_id: "sess-2", pinned: true });
+    const list = [makeSession({ session_id: "sess-1", pinned: true }), s2];
+    const masked = applyPendingPinOverridesToList(list, overrides);
+    expect(masked[0]?.pinned).toBe(false);
+    expect(masked[1]).toBe(s2);
+  });
+
+  it("keeps unpin shielded across in-flight refreshAll even after grace timer expires, then prunes on refresh completion", async () => {
+    vi.useFakeTimers();
+
+    let currentRefreshSeq = 1;
+    let activeRefreshSeq: number | null = 1;
+    let resolveRpc!: (val: { error?: { code: string; message: string } }) => void;
+
+    const optimistic: boolean[] = [];
+    const controller = createPinMutationController({
+      getCurrentRefreshSeq: () => currentRefreshSeq,
+      getActiveRefreshSeq: () => activeRefreshSeq,
+      sendSetPin: () =>
+        new Promise((resolve) => {
+          resolveRpc = resolve;
+        }),
+      applyOptimistic: (_s, pinned) => optimistic.push(pinned),
+      onError: vi.fn(),
+      onRevert: vi.fn(),
+      graceMs: 1500,
+    });
+
+    const session = makeSession({ session_id: "sess-1", pinned: true });
+    const p = controller.toggle(session);
+    expect(optimistic).toEqual([false]);
+    expect(controller.getOverridesForEvent().get("m-1:agy:sess-1")).toBe(false);
+    expect(controller.getOverridesForRefresh(1).get("m-1:agy:sess-1")).toBe(false);
+
+    resolveRpc({});
+    await p;
+
+    // Still shielded for WS events during grace window.
+    expect(controller.getOverridesForEvent().get("m-1:agy:sess-1")).toBe(false);
+    // Still shielded for refresh #1 (started before settlement), not for a future refresh #2.
+    expect(controller.getOverridesForRefresh(1).get("m-1:agy:sess-1")).toBe(false);
+    expect(controller.getOverridesForRefresh(2).has("m-1:agy:sess-1")).toBe(false);
+
+    // Even if refresh #1 takes longer than graceMs, the override stays alive until refresh #1 completes.
+    vi.advanceTimersByTime(2000);
+    expect(controller.getOverridesForRefresh(1).get("m-1:agy:sess-1")).toBe(false);
+
+    activeRefreshSeq = null;
+    controller.onRefreshComplete(1);
+    expect(controller.getOverridesForEvent().size).toBe(0);
+    expect(controller.getOverridesForRefresh(1).size).toBe(0);
+  });
+
+  it("serializes rapid toggles for the same session and computes next state from latest desired value", async () => {
+    const sent: boolean[] = [];
+    const resolvers: Array<() => void> = [];
+    const optimistic: boolean[] = [];
+
+    const controller = createPinMutationController({
+      getCurrentRefreshSeq: () => 0,
+      getActiveRefreshSeq: () => null,
+      sendSetPin: (_s, pinned) => {
+        sent.push(pinned);
+        return new Promise((resolve) => {
+          resolvers.push(() => resolve({}));
+        });
+      },
+      applyOptimistic: (_s, pinned) => optimistic.push(pinned),
+      onError: vi.fn(),
+      onRevert: vi.fn(),
+      graceMs: 1500,
+    });
+
+    // Even if callers pass a stale session prop with pinned=true, rapid clicks toggle from latest desired state.
+    const stalePinnedSession = makeSession({ session_id: "sess-1", pinned: true });
+    const p1 = controller.toggle(stalePinnedSession);
+    const p2 = controller.toggle(stalePinnedSession);
+    const p3 = controller.toggle(stalePinnedSession);
+
+    expect(optimistic).toEqual([false, true, false]);
+    // Only the first RPC is sent while in flight; intermediate toggles coalesce.
+    expect(sent).toEqual([false]);
+
+    resolvers.shift()!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent).toEqual([false, false]);
+
+    resolvers.shift()!();
+    await Promise.all([p1, p2, p3]);
+    expect(controller.getOverridesForEvent().get("m-1:agy:sess-1")).toBe(false);
+  });
+
+  it("reverts optimistic pin state, reports error, and triggers onRevert when set_pin fails", async () => {
+    const optimistic: boolean[] = [];
+    const onError = vi.fn();
+    const onRevert = vi.fn();
+
+    const controller = createPinMutationController({
+      getCurrentRefreshSeq: () => 0,
+      getActiveRefreshSeq: () => null,
+      sendSetPin: async () => ({ error: { code: "ERR_MACHINE_OFFLINE", message: "machine is offline" } }),
+      applyOptimistic: (_s, pinned) => optimistic.push(pinned),
+      onError,
+      onRevert,
+    });
+
+    await controller.toggle(makeSession({ session_id: "sess-1", pinned: true }));
+
+    expect(optimistic).toEqual([false, true]);
+    expect(onError).toHaveBeenCalledWith("ERR_MACHINE_OFFLINE: machine is offline");
+    expect(onRevert).toHaveBeenCalledTimes(1);
+    expect(controller.getOverridesForEvent().size).toBe(0);
+  });
+
+  it("clears timers and ignores late RPC resolution after reset()", async () => {
+    vi.useFakeTimers();
+    let resolveRpc!: (val: { error?: { code: string; message: string } }) => void;
+    const onError = vi.fn();
+    const onRevert = vi.fn();
+
+    const controller = createPinMutationController({
+      getCurrentRefreshSeq: () => 0,
+      getActiveRefreshSeq: () => null,
+      sendSetPin: () =>
+        new Promise((resolve) => {
+          resolveRpc = resolve;
+        }),
+      applyOptimistic: vi.fn(),
+      onError,
+      onRevert,
+    });
+
+    const p = controller.toggle(makeSession({ session_id: "sess-1", pinned: true }));
+    controller.reset();
+
+    resolveRpc({ error: { code: "ERR_INTERNAL", message: "stale" } });
+    await p;
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(onRevert).not.toHaveBeenCalled();
+    expect(controller.getOverridesForEvent().size).toBe(0);
   });
 });

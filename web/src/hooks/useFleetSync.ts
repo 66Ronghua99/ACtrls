@@ -64,15 +64,224 @@ export function mergeMachineCapabilities(
   });
 }
 
+export interface PendingPinOverrides {
+  get(sessionKey: string): boolean | undefined;
+  has(sessionKey: string): boolean;
+  readonly size: number;
+}
+
+export function applyPendingPinOverridesToList(
+  list: SessionSummary[],
+  overrides?: PendingPinOverrides
+): SessionSummary[] {
+  if (!overrides || overrides.size === 0) return list;
+  let changed = false;
+  const next = list.map((item) => {
+    const key = sessionCompositeKey(item);
+    if (!overrides.has(key)) return item;
+    const desired = Boolean(overrides.get(key));
+    if (Boolean(item.pinned) === desired) return item;
+    changed = true;
+    return { ...item, pinned: desired };
+  });
+  return changed ? next : list;
+}
+
+export interface PinMutationControllerDeps {
+  getCurrentRefreshSeq: () => number;
+  getActiveRefreshSeq: () => number | null;
+  sendSetPin: (
+    session: SessionSummary,
+    pinned: boolean
+  ) => Promise<{ error?: { code: string; message: string } }>;
+  applyOptimistic: (session: SessionSummary, pinned: boolean) => void;
+  onError: (message: string) => void;
+  onRevert: () => void;
+  graceMs?: number;
+}
+
+interface PendingPinEntry {
+  pinned: boolean;
+  serverPinned: boolean;
+  inFlight: boolean;
+  settledAtRefreshSeq: number | null;
+  graceExpired: boolean;
+}
+
+export interface PinMutationController {
+  toggle: (session: SessionSummary) => Promise<void>;
+  getOverridesForEvent: () => PendingPinOverrides;
+  getOverridesForRefresh: (refreshSeq: number) => PendingPinOverrides;
+  onRefreshComplete: (refreshSeq: number) => void;
+  reset: () => void;
+}
+
+/**
+ * Serializes per-session `set_pin` mutations and shields optimistic pin state
+ * from stale WS `session.updated` events and in-flight `streamSessions` chunks
+ * that were captured before the pin change settled on the agent.
+ */
+export function createPinMutationController(
+  deps: PinMutationControllerDeps
+): PinMutationController {
+  const graceMs = deps.graceMs ?? 1500;
+  let generation = 0;
+  const entries = new Map<string, PendingPinEntry>();
+  const queued = new Map<string, { session: SessionSummary; pinned: boolean }>();
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const clearTimer = (key: string) => {
+    const t = timers.get(key);
+    if (t !== undefined) {
+      clearTimeout(t);
+      timers.delete(key);
+    }
+  };
+
+  const maybePruneEntry = (key: string) => {
+    const entry = entries.get(key);
+    if (!entry || entry.inFlight || !entry.graceExpired) return;
+    const activeRefreshSeq = deps.getActiveRefreshSeq();
+    if (
+      activeRefreshSeq !== null &&
+      entry.settledAtRefreshSeq !== null &&
+      activeRefreshSeq <= entry.settledAtRefreshSeq
+    ) {
+      return;
+    }
+    entries.delete(key);
+  };
+
+  const buildOverridesView = (predicate: (entry: PendingPinEntry) => boolean): PendingPinOverrides => {
+    const map = new Map<string, boolean>();
+    for (const [key, entry] of entries) {
+      if (predicate(entry)) {
+        map.set(key, entry.pinned);
+      }
+    }
+    return map;
+  };
+
+  const toggle = async (session: SessionSummary): Promise<void> => {
+    const key = sessionCompositeKey(session);
+    const existing = entries.get(key);
+    const currentPinned = existing ? existing.pinned : Boolean(session.pinned);
+    const serverPinned = existing ? existing.serverPinned : Boolean(session.pinned);
+    const nextPinned = !currentPinned;
+
+    clearTimer(key);
+    entries.set(key, {
+      pinned: nextPinned,
+      serverPinned,
+      inFlight: true,
+      settledAtRefreshSeq: null,
+      graceExpired: false,
+    });
+    queued.set(key, { session, pinned: nextPinned });
+    deps.applyOptimistic(session, nextPinned);
+
+    if (existing?.inFlight) {
+      return;
+    }
+
+    const myGen = generation;
+    let lastSession = session;
+    let lastError: string | null = null;
+    try {
+      while (myGen === generation && queued.has(key)) {
+        const target = queued.get(key)!;
+        queued.delete(key);
+        lastSession = target.session;
+        try {
+          const resp = await deps.sendSetPin(target.session, target.pinned);
+          if (myGen !== generation) return;
+          if (resp.error) {
+            lastError = `${resp.error.code}: ${resp.error.message}`;
+          } else {
+            lastError = null;
+            const cur = entries.get(key);
+            if (cur) {
+              cur.serverPinned = target.pinned;
+            }
+          }
+        } catch (e) {
+          if (myGen !== generation) return;
+          lastError = e instanceof Error ? e.message : "Failed to update pin";
+        }
+      }
+    } finally {
+      if (myGen !== generation) return;
+      const cur = entries.get(key);
+      if (cur) {
+        if (lastError !== null) {
+          clearTimer(key);
+          const revertTo = cur.serverPinned;
+          entries.delete(key);
+          deps.applyOptimistic(lastSession, revertTo);
+          deps.onError(lastError);
+          deps.onRevert();
+        } else {
+          cur.inFlight = false;
+          cur.settledAtRefreshSeq = deps.getCurrentRefreshSeq();
+          cur.graceExpired = false;
+          clearTimer(key);
+          const timer = setTimeout(() => {
+            if (myGen !== generation) return;
+            timers.delete(key);
+            const latest = entries.get(key);
+            if (latest && !latest.inFlight) {
+              latest.graceExpired = true;
+              maybePruneEntry(key);
+            }
+          }, graceMs);
+          timers.set(key, timer);
+        }
+      }
+    }
+  };
+
+  return {
+    toggle,
+    getOverridesForEvent: () => buildOverridesView(() => true),
+    getOverridesForRefresh: (refreshSeq: number) =>
+      buildOverridesView(
+        (entry) =>
+          entry.inFlight ||
+          (entry.settledAtRefreshSeq !== null && entry.settledAtRefreshSeq >= refreshSeq)
+      ),
+    onRefreshComplete: () => {
+      for (const key of Array.from(entries.keys())) {
+        maybePruneEntry(key);
+      }
+    },
+    reset: () => {
+      generation += 1;
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+      entries.clear();
+      queued.clear();
+    },
+  };
+}
+
 export function reduceSessionUpdated(
   prev: Record<string, SessionSummary[]>,
   frameMachineId: string | undefined,
-  payload: unknown
+  payload: unknown,
+  pendingPinOverrides?: PendingPinOverrides
 ): { next: Record<string, SessionSummary[]>; handled: boolean } {
   if (isFullSessionSummary(payload)) {
     const targetMachineId = payload.machine_id || frameMachineId;
     if (!targetMachineId) return { next: prev, handled: false };
-    const normalized: SessionSummary = { ...payload, machine_id: targetMachineId };
+    let normalized: SessionSummary = { ...payload, machine_id: targetMachineId };
+    if (pendingPinOverrides && pendingPinOverrides.size > 0) {
+      const key = sessionCompositeKey(normalized);
+      if (pendingPinOverrides.has(key)) {
+        normalized = { ...normalized, pinned: Boolean(pendingPinOverrides.get(key)) };
+      }
+    }
     const list = prev[targetMachineId] ?? [];
     const idx = list.findIndex(
       (item) =>
@@ -102,12 +311,17 @@ export function reduceSessionUpdated(
         )
       );
       if (!exists || !list) return { next: prev, handled: false };
+      const key = `${frameMachineId}:${patch.agent_type}:${patch.session_id}`;
+      const effectivePinned =
+        pendingPinOverrides && pendingPinOverrides.has(key)
+          ? Boolean(pendingPinOverrides.get(key))
+          : (patch.pinned as boolean);
       return {
         next: {
           ...prev,
           [frameMachineId]: list.map((item) =>
             item.agent_type === patch.agent_type && item.session_id === patch.session_id
-              ? { ...item, pinned: patch.pinned as boolean }
+              ? { ...item, pinned: effectivePinned }
               : item
           ),
         },
@@ -338,6 +552,8 @@ export interface UseFleetSyncOptions {
     nextSummary: SessionSummary
   ) => void;
   onRefreshError?: (message: string) => void;
+  onPinError?: (message: string) => void;
+  onPinOptimistic?: (session: SessionSummary, pinned: boolean) => void;
   onCleanupBeforeResync?: () => void;
 }
 
@@ -350,6 +566,7 @@ export interface UseFleetSyncResult {
   reboundEvent: ReboundEventState | null;
   refreshAll: () => Promise<void>;
   scheduleRefresh: () => void;
+  togglePin: (session: SessionSummary) => Promise<void>;
   handleSessionChanged: () => void;
   handleSessionRebound: (oldSessionKey: string, nextSummary: SessionSummary) => void;
   reset: () => void;
@@ -374,11 +591,60 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
 
   const reboundSeqRef = useRef(0);
   const refreshEpochRef = useRef(0);
+  const refreshSeqRef = useRef(0);
+  const activeRefreshSeqRef = useRef<number | null>(null);
   const refreshInFlightRef = useRef(false);
   const refreshQueuedEpochRef = useRef<number | null>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
   const stopActiveSyncRef = useRef<(() => void) | null>(null);
+  const refreshAllRef = useRef<() => Promise<void>>(async () => {});
+
+  const pinControllerRef = useRef<PinMutationController | null>(null);
+  if (pinControllerRef.current === null) {
+    pinControllerRef.current = createPinMutationController({
+      getCurrentRefreshSeq: () => refreshSeqRef.current,
+      getActiveRefreshSeq: () => activeRefreshSeqRef.current,
+      sendSetPin: (session, pinned) =>
+        callbacksRef.current.client.rpc(session.machine_id, "set_pin", {
+          agent: session.agent_type,
+          session_id: session.session_id,
+          pinned,
+        }),
+      applyOptimistic: (session, pinned) => {
+        const curList = sessionsRef.current[session.machine_id];
+        if (curList) {
+          sessionsRef.current = {
+            ...sessionsRef.current,
+            [session.machine_id]: curList.map((item) =>
+              item.agent_type === session.agent_type && item.session_id === session.session_id
+                ? { ...item, pinned }
+                : item
+            ),
+          };
+        }
+        setSessionsByMachine((prev) => {
+          const list = prev[session.machine_id];
+          if (!list) return prev;
+          return {
+            ...prev,
+            [session.machine_id]: list.map((item) =>
+              item.agent_type === session.agent_type && item.session_id === session.session_id
+                ? { ...item, pinned }
+                : item
+            ),
+          };
+        });
+        callbacksRef.current.onPinOptimistic?.(session, pinned);
+      },
+      onError: (message) => {
+        callbacksRef.current.onPinError?.(message);
+      },
+      onRevert: () => {
+        void refreshAllRef.current();
+      },
+    });
+  }
 
   const refreshAll = useCallback(async () => {
     const epoch = refreshEpochRef.current;
@@ -387,6 +653,8 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
       return;
     }
     refreshInFlightRef.current = true;
+    const myRefreshSeq = ++refreshSeqRef.current;
+    activeRefreshSeqRef.current = myRefreshSeq;
     const abortCtrl = new AbortController();
     streamAbortRef.current = abortCtrl;
 
@@ -394,23 +662,41 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
       const ms = await client.listMachines(abortCtrl.signal);
       if (abortCtrl.signal.aborted || epoch !== refreshEpochRef.current) return;
 
-      let latestMachines = mergeMachineCapabilities(ms, machinesRef.current);
-      const nextSessions: Record<string, SessionSummary[]> = { ...sessionsRef.current };
+      const latestMachines = mergeMachineCapabilities(ms, machinesRef.current);
       const validIds = new Set(ms.map((m) => m.machine_id));
-      for (const id of Object.keys(nextSessions)) {
-        if (!validIds.has(id)) {
-          delete nextSessions[id];
-        }
-      }
       callbacksRef.current.onMachinesPruned?.(validIds);
 
+      machinesRef.current = latestMachines;
       setMachines(latestMachines);
-      setSessionsByMachine(nextSessions);
+      const prunedSessionsRef: Record<string, SessionSummary[]> = {};
+      for (const [id, list] of Object.entries(sessionsRef.current)) {
+        if (validIds.has(id)) {
+          prunedSessionsRef[id] = list;
+        }
+      }
+      sessionsRef.current = prunedSessionsRef;
+      setSessionsByMachine((prev) => {
+        let changed = false;
+        const pruned: Record<string, SessionSummary[]> = {};
+        for (const [id, list] of Object.entries(prev)) {
+          if (validIds.has(id)) {
+            pruned[id] = list;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? pruned : prev;
+      });
 
       await client.streamSessions((machineId, mode, list, caps) => {
         if (abortCtrl.signal.aborted || epoch !== refreshEpochRef.current) return;
-        const normalizedMode = mode === "readonly" ? "readonly" : "control";
-        latestMachines = latestMachines.map((m) =>
+        const normalizedMode: "control" | "readonly" =
+          mode === "readonly" ? "readonly" : "control";
+        const mergedList = applyPendingPinOverridesToList(
+          list,
+          pinControllerRef.current?.getOverridesForRefresh(myRefreshSeq)
+        );
+        machinesRef.current = machinesRef.current.map((m) =>
           m.machine_id === machineId
             ? {
                 ...m,
@@ -419,9 +705,19 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
               }
             : m
         );
-        nextSessions[machineId] = list;
-        setMachines(latestMachines);
-        setSessionsByMachine({ ...nextSessions });
+        setMachines((prev) =>
+          prev.map((m) =>
+            m.machine_id === machineId
+              ? {
+                  ...m,
+                  mode: normalizedMode,
+                  tmux_available: caps?.tmux_available,
+                }
+              : m
+          )
+        );
+        sessionsRef.current = { ...sessionsRef.current, [machineId]: mergedList };
+        setSessionsByMachine((prev) => ({ ...prev, [machineId]: mergedList }));
         callbacksRef.current.onStreamMachineCaps?.(machineId, caps);
       }, abortCtrl.signal);
 
@@ -429,8 +725,8 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
         await client
           .saveCachedSnapshot({
             updated_at: Date.now(),
-            machines: latestMachines,
-            sessions_by_machine: nextSessions,
+            machines: machinesRef.current,
+            sessions_by_machine: sessionsRef.current,
           })
           .catch(() => {
             // IndexedDB unavailable or blocked
@@ -446,6 +742,10 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
       if (streamAbortRef.current === abortCtrl) {
         streamAbortRef.current = null;
       }
+      if (activeRefreshSeqRef.current === myRefreshSeq) {
+        activeRefreshSeqRef.current = null;
+      }
+      pinControllerRef.current?.onRefreshComplete(myRefreshSeq);
       refreshInFlightRef.current = false;
       const queuedEpoch = refreshQueuedEpochRef.current;
       if (queuedEpoch !== null) {
@@ -456,6 +756,11 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
       }
     }
   }, [client]);
+  refreshAllRef.current = refreshAll;
+
+  const togglePin = useCallback(async (session: SessionSummary) => {
+    await pinControllerRef.current?.toggle(session);
+  }, []);
 
   const scheduleRefresh = useCallback(() => {
     if (debounceTimerRef.current !== null) {
@@ -469,9 +774,19 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
 
   const applySessionUpdatedEvent = useCallback(
     (frameMachineId: string | undefined, payload: unknown): boolean => {
-      const check = reduceSessionUpdated(sessionsRef.current, frameMachineId, payload);
+      const overrides = pinControllerRef.current?.getOverridesForEvent();
+      const check = reduceSessionUpdated(sessionsRef.current, frameMachineId, payload, overrides);
       if (!check.handled) return false;
-      setSessionsByMachine((prev) => reduceSessionUpdated(prev, frameMachineId, payload).next);
+      sessionsRef.current = check.next;
+      setSessionsByMachine(
+        (prev) =>
+          reduceSessionUpdated(
+            prev,
+            frameMachineId,
+            payload,
+            pinControllerRef.current?.getOverridesForEvent()
+          ).next
+      );
       return true;
     },
     []
@@ -528,6 +843,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
 
   const reset = useCallback(() => {
     stopActiveSyncRef.current?.();
+    pinControllerRef.current?.reset();
     refreshEpochRef.current += 1;
     refreshQueuedEpochRef.current = null;
     if (debounceTimerRef.current !== null) {
@@ -566,6 +882,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
         callbacksRef.current.onTaskNeedsYouEvent?.(machineId, frame);
       },
       onStopCleanup: () => {
+        pinControllerRef.current?.reset();
         refreshEpochRef.current += 1;
         if (debounceTimerRef.current !== null) {
           clearTimeout(debounceTimerRef.current);
@@ -606,6 +923,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
     reboundEvent,
     refreshAll,
     scheduleRefresh,
+    togglePin,
     handleSessionChanged,
     handleSessionRebound,
     reset,
