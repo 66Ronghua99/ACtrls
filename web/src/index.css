@@ -116,6 +116,31 @@ body,
   background: var(--tab-scrollbar-thumb-hover);
 }
 
+.composer-textarea-scrollbar::-webkit-scrollbar {
+  width: 10px;
+}
+.composer-textarea-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+  margin-block: 8px;
+}
+.composer-textarea-scrollbar::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 9999px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+.composer-textarea-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+@supports not selector(::-webkit-scrollbar) {
+  .composer-textarea-scrollbar {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+}
+
 .edge-fade-r {
   mask-image: linear-gradient(to right, black calc(100% - 20px), transparent 100%);
   -webkit-mask-image: linear-gradient(to right, black calc(100% - 20px), transparent 100%);
