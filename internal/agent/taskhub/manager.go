@@ -30,7 +30,7 @@ const (
 	defaultBackgroundPoll      = 2 * time.Second
 	defaultBackgroundWaitCap   = 30 * time.Minute
 	defaultMaxHops             = 16
-	hopLimitGrantIncrement     = 2
+	hopLimitGrantIncrement     = 6
 	maxStageEmitPerRun         = 32
 
 	runStateActive     = "active"
@@ -1261,7 +1261,7 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 				rc.GateCancel = nil
 			}
 			if isHop && req.Decision == "approve" {
-				// If this question was a hop-limit escalation, grant +2 extra hops.
+				// If this question was a hop-limit escalation, grant extra hops.
 				rc.MaxHops += hopLimitGrantIncrement
 				newMaxHops = rc.MaxHops
 				persistHopBump = true

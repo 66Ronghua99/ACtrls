@@ -5545,9 +5545,14 @@ func TestMaxHopsApprovalLoopPersistenceActiveClosedAndSendPromptFailure(t *testi
 	ctx := context.Background()
 
 	// Case A: Active session hits max_hops -> deduped ask -> CompleteRun rejected with ERR_SESSION_BUSY ->
-	// ResolveAsk(approve) persists extra_hops+=2 and bumps rc.MaxHops -> retry StageEmit succeeds &
+	// ResolveAsk(approve) persists extra_hops+=hopLimitGrantIncrement and bumps rc.MaxHops -> retry StageEmit succeeds &
 	// propagates extra_hops to child -> child inherits extra_hops within new limit, then stops when exceeding it.
 	t.Run("CaseA_ActiveSessionAndDownstreamPropagation", func(t *testing.T) {
+		if hopLimitGrantIncrement != 6 {
+			t.Fatalf("expected hopLimitGrantIncrement=6, got %d", hopLimitGrantIncrement)
+		}
+		wantExtra := hopLimitGrantIncrement
+		wantMaxHops := 1 + wantExtra
 		repo := setupIssue45TestRepo(t, 1, 1)
 		globalDir := t.TempDir()
 		cfg, g := newTestGuard(t, []string{repo, globalDir})
@@ -5630,7 +5635,7 @@ func TestMaxHopsApprovalLoopPersistenceActiveClosedAndSendPromptFailure(t *testi
 			t.Fatalf("expected rc to remain active after ERR_SESSION_BUSY")
 		}
 
-		// Owner approves hop_limit ask -> persists extra_hops=2, bumps rc.MaxHops=3, sends guidance prompt.
+		// Owner approves hop_limit ask -> persists extra_hops=+6, bumps rc.MaxHops=7, sends guidance prompt.
 		if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
 			AskID:    asks[0].ID,
 			Decision: "approve",
@@ -5639,8 +5644,8 @@ func TestMaxHopsApprovalLoopPersistenceActiveClosedAndSendPromptFailure(t *testi
 			t.Fatalf("ResolveAsk(approve): %v", err)
 		}
 		reloadedDev, err := st.GetTask(ctx, devTask.ID)
-		if err != nil || reloadedDev.ExtraHops != 2 || reloadedDev.Status != TaskStatusRunning {
-			t.Fatalf("expected devTask ExtraHops=2 Status=running, got %+v err=%v", reloadedDev, err)
+		if err != nil || reloadedDev.ExtraHops != wantExtra || reloadedDev.Status != TaskStatusRunning {
+			t.Fatalf("expected devTask ExtraHops=%d Status=running, got %+v err=%v", wantExtra, reloadedDev, err)
 		}
 		mu.Lock()
 		promptCount := len(sentPrompts)
@@ -5649,11 +5654,12 @@ func TestMaxHopsApprovalLoopPersistenceActiveClosedAndSendPromptFailure(t *testi
 			lastPrompt = sentPrompts[promptCount-1]
 		}
 		mu.Unlock()
-		if promptCount == 0 || !strings.Contains(lastPrompt, "max_hops=3") || !strings.Contains(lastPrompt, "task emit") {
-			t.Fatalf("expected hop approval prompt with max_hops=3 and task emit guidance, got %q", lastPrompt)
+		wantMaxHopsText := fmt.Sprintf("max_hops=%d", wantMaxHops)
+		if promptCount == 0 || !strings.Contains(lastPrompt, wantMaxHopsText) || !strings.Contains(lastPrompt, "task emit") {
+			t.Fatalf("expected hop approval prompt with %s and task emit guidance, got %q", wantMaxHopsText, lastPrompt)
 		}
 
-		// Retry StageEmit now succeeds (nextHop=2 <= 3) and propagates ExtraHops=2 to child!
+		// Retry StageEmit now succeeds (nextHop=2 <= wantMaxHops) and propagates ExtraHops to child!
 		reviewChild, err := mgr.StageEmit(ctx, rc, protocol.CreateTaskRequest{
 			Type:  "code.review",
 			Title: "Review hop 2 approved",
@@ -5661,52 +5667,52 @@ func TestMaxHopsApprovalLoopPersistenceActiveClosedAndSendPromptFailure(t *testi
 		if err != nil {
 			t.Fatalf("StageEmit after approval: %v", err)
 		}
-		if reviewChild.HopCount != 2 || reviewChild.ExtraHops != 2 {
-			t.Fatalf("expected reviewChild HopCount=2 ExtraHops=2, got hop=%d extra=%d", reviewChild.HopCount, reviewChild.ExtraHops)
+		if reviewChild.HopCount != 2 || reviewChild.ExtraHops != wantExtra {
+			t.Fatalf("expected reviewChild HopCount=2 ExtraHops=%d, got hop=%d extra=%d", wantExtra, reviewChild.HopCount, reviewChild.ExtraHops)
 		}
 		if _, _, err := mgr.CompleteRun(ctx, rc, "dev done", nil); err != nil {
 			t.Fatalf("CompleteRun after approved StageEmit: %v", err)
 		}
 
-		// Downstream review-bot inherits ExtraHops=2 (effective max_hops = 1 + 2 = 3):
+		// Downstream review-bot inherits ExtraHops (effective max_hops = 1 + wantExtra):
 		// emitting hop 3 (branch.merge) succeeds!
 		revRC, _ := waitActiveRunTokenForTask(t, mgr, st, reviewChild.ID, 1)
-		if revRC.MaxHops != 3 {
-			t.Fatalf("expected review-bot MaxHops=3 (1+2), got %d", revRC.MaxHops)
+		if revRC.MaxHops != wantMaxHops {
+			t.Fatalf("expected review-bot MaxHops=%d (1+%d), got %d", wantMaxHops, wantExtra, revRC.MaxHops)
 		}
 		mergeChild, err := mgr.StageEmit(ctx, revRC, protocol.CreateTaskRequest{
 			Type:  "branch.merge",
 			Title: "Merge hop 3",
 		})
 		if err != nil {
-			t.Fatalf("review-bot StageEmit hop 3 should succeed under inherited ExtraHops=2: %v", err)
+			t.Fatalf("review-bot StageEmit hop 3 should succeed under inherited ExtraHops=%d: %v", wantExtra, err)
 		}
-		if mergeChild.HopCount != 3 || mergeChild.ExtraHops != 2 {
-			t.Fatalf("expected mergeChild HopCount=3 ExtraHops=2, got hop=%d extra=%d", mergeChild.HopCount, mergeChild.ExtraHops)
+		if mergeChild.HopCount != 3 || mergeChild.ExtraHops != wantExtra {
+			t.Fatalf("expected mergeChild HopCount=3 ExtraHops=%d, got hop=%d extra=%d", wantExtra, mergeChild.HopCount, mergeChild.ExtraHops)
 		}
 		if _, _, err := mgr.CompleteRun(ctx, revRC, "review done", nil); err != nil {
 			t.Fatalf("review-bot CompleteRun: %v", err)
 		}
 
-		// Verify a hop 3 review task still enforces the new limit (nextHop=4 > 1+2=3)!
-		revHop3, err := st.CreateTask(ctx, Task{
+		// Verify a review task at the new effective limit still enforces the cap (nextHop = wantMaxHops + 1 > wantMaxHops)!
+		revAtCap, err := st.CreateTask(ctx, Task{
 			Type:        "code.review",
-			Title:       "Review at hop 3 with extra_hops=2",
+			Title:       fmt.Sprintf("Review at hop %d with extra_hops=%d", wantMaxHops, wantExtra),
 			ProjectRoot: repo,
-			HopCount:    3,
-			ExtraHops:   2,
+			HopCount:    wantMaxHops,
+			ExtraHops:   wantExtra,
 			Status:      TaskStatusReady,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		mgr.triggerSchedule()
-		revHop3RC, _ := waitActiveRunTokenForTask(t, mgr, st, revHop3.ID, 1)
-		if _, err := mgr.StageEmit(ctx, revHop3RC, protocol.CreateTaskRequest{
+		revAtCapRC, _ := waitActiveRunTokenForTask(t, mgr, st, revAtCap.ID, 1)
+		if _, err := mgr.StageEmit(ctx, revAtCapRC, protocol.CreateTaskRequest{
 			Type:  "branch.merge",
-			Title: "Exceeds 3",
+			Title: fmt.Sprintf("Exceeds %d", wantMaxHops),
 		}); err == nil {
-			t.Fatalf("expected hop 4 emission to stop at new effective limit 3")
+			t.Fatalf("expected hop %d emission to stop at new effective limit %d", wantMaxHops+1, wantMaxHops)
 		}
 	})
 
@@ -5771,10 +5777,11 @@ func TestMaxHopsApprovalLoopPersistenceActiveClosedAndSendPromptFailure(t *testi
 			t.Fatalf("ResolveAsk(approve) with rc==nil: %v", err)
 		}
 
-		// Relaunched attempt 2 must honor MaxHops = 1 + 2 = 3 and succeed on StageEmit!
+		// Relaunched attempt 2 must honor MaxHops = 1 + hopLimitGrantIncrement and succeed on StageEmit!
 		rc2, _ := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 2)
-		if rc2.MaxHops != 3 {
-			t.Fatalf("expected relaunched run MaxHops=3, got %d", rc2.MaxHops)
+		wantMaxHops := 1 + hopLimitGrantIncrement
+		if rc2.MaxHops != wantMaxHops {
+			t.Fatalf("expected relaunched run MaxHops=%d, got %d", wantMaxHops, rc2.MaxHops)
 		}
 		if _, err := mgr.StageEmit(ctx, rc2, protocol.CreateTaskRequest{
 			Type:  "code.review",
@@ -5873,8 +5880,9 @@ func TestMaxHopsApprovalLoopPersistenceActiveClosedAndSendPromptFailure(t *testi
 			t.Fatalf("expected CloseSession to be called for run1 session %q on SendPrompt failure, got %v", run1.SessionID, closedSessions)
 		}
 		rc2, _ := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 2)
-		if rc2.MaxHops != 3 {
-			t.Fatalf("expected fallback attempt 2 MaxHops=3, got %d", rc2.MaxHops)
+		wantMaxHops := 1 + hopLimitGrantIncrement
+		if rc2.MaxHops != wantMaxHops {
+			t.Fatalf("expected fallback attempt 2 MaxHops=%d, got %d", wantMaxHops, rc2.MaxHops)
 		}
 		if _, err := mgr.StageEmit(ctx, rc2, protocol.CreateTaskRequest{
 			Type:  "code.review",
@@ -5967,8 +5975,9 @@ func TestMaxHopsApprovalLoopPersistenceActiveClosedAndSendPromptFailure(t *testi
 		if !stillTracked || gotState != runStateActive {
 			t.Fatalf("expected rc1 still tracked and active after ResolveAsk, tracked=%v state=%q", stillTracked, gotState)
 		}
-		if gotMaxHops != 3 {
-			t.Fatalf("expected rc1.MaxHops bumped to 3, got %d", gotMaxHops)
+		wantMaxHops := 1 + hopLimitGrantIncrement
+		if gotMaxHops != wantMaxHops {
+			t.Fatalf("expected rc1.MaxHops bumped to %d, got %d", wantMaxHops, gotMaxHops)
 		}
 
 		promptMu.Lock()
@@ -6084,8 +6093,9 @@ func TestMaxHopsApprovalLoopPersistenceActiveClosedAndSendPromptFailure(t *testi
 		if !stillTracked || gotState != runStateActive {
 			t.Fatalf("expected rc1 still tracked and active, tracked=%v state=%q", stillTracked, gotState)
 		}
-		if gotMaxHops != 3 {
-			t.Fatalf("expected rc1.MaxHops=3, got %d", gotMaxHops)
+		wantMaxHops := 1 + hopLimitGrantIncrement
+		if gotMaxHops != wantMaxHops {
+			t.Fatalf("expected rc1.MaxHops=%d, got %d", wantMaxHops, gotMaxHops)
 		}
 
 		time.Sleep(80 * time.Millisecond)
@@ -6182,8 +6192,9 @@ func TestMaxHopsApprovalLoopPersistenceActiveClosedAndSendPromptFailure(t *testi
 		}
 
 		rc2, _ := waitActiveRunTokenForTask(t, mgr, st, devTask.ID, 2)
-		if rc2.MaxHops != 3 {
-			t.Fatalf("expected attempt 2 MaxHops=3, got %d", rc2.MaxHops)
+		wantMaxHops := 1 + hopLimitGrantIncrement
+		if rc2.MaxHops != wantMaxHops {
+			t.Fatalf("expected attempt 2 MaxHops=%d, got %d", wantMaxHops, rc2.MaxHops)
 		}
 	})
 }
