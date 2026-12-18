@@ -235,6 +235,25 @@ export function computeAutoMarkReadSeq(params: {
   return targetSeq;
 }
 
+export const COMPOSER_TEXTAREA_MAX_HEIGHT = 112;
+
+export function syncComposerTextareaSize(
+  el: Pick<HTMLTextAreaElement, "style" | "scrollHeight">,
+  maxHeight = COMPOSER_TEXTAREA_MAX_HEIGHT
+): { height: number; overflowing: boolean } {
+  el.style.height = "auto";
+  el.style.overflowY = "hidden";
+  const contentHeight = el.scrollHeight;
+  if (contentHeight <= 0) {
+    return { height: 0, overflowing: false };
+  }
+  const overflowing = contentHeight > maxHeight;
+  const height = Math.min(contentHeight, maxHeight);
+  el.style.height = `${height}px`;
+  el.style.overflowY = overflowing ? "auto" : "hidden";
+  return { height, overflowing };
+}
+
 export function SessionChatView({
   client,
   vault,
@@ -985,13 +1004,30 @@ export function SessionChatView({
     }
   }, [messageState, visibleOptimisticUserMsgs, displayTail, sessionKey, scrollToBottom]);
 
-  // Auto-grow textarea up to 4 lines.
+  // Auto-grow textarea up to 4 lines and only enable vertical scroll when overflowing.
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
+    syncComposerTextareaSize(el);
   }, [input]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastWidth = el.offsetWidth;
+    const observer = new ResizeObserver(() => {
+      const nextWidth = el.offsetWidth;
+      if (nextWidth === 0) {
+        lastWidth = 0;
+        return;
+      }
+      if (nextWidth === lastWidth) return;
+      lastWidth = nextWidth;
+      syncComposerTextareaSize(el);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     if (messageState.key !== sessionKey) return;
@@ -2363,62 +2399,68 @@ export function SessionChatView({
             >
               <AtSign className="h-4 w-4" />
             </button>
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              value={input}
-              disabled={pendingInteractions.length > 0}
-              onChange={(e) => {
-                setInput(e.target.value);
-                syncComposerTriggers(e.target.value, e.target.selectionStart);
-              }}
-              onClick={(e) =>
-                syncComposerTriggers(e.currentTarget.value, e.currentTarget.selectionStart)
-              }
-              onKeyUp={(e) => {
-                if (
-                  e.key === "ArrowLeft" ||
-                  e.key === "ArrowRight" ||
-                  e.key === "Home" ||
-                  e.key === "End"
-                ) {
-                  syncComposerTriggers(e.currentTarget.value, e.currentTarget.selectionStart);
+            <div
+              className={`flex-1 min-w-0 flex rounded-xl border border-line bg-input overflow-hidden focus-within:border-line-strong ${
+                pendingInteractions.length > 0 ? "opacity-50" : ""
+              }`}
+            >
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={input}
+                disabled={pendingInteractions.length > 0}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  syncComposerTriggers(e.target.value, e.target.selectionStart);
+                }}
+                onClick={(e) =>
+                  syncComposerTriggers(e.currentTarget.value, e.currentTarget.selectionStart)
                 }
-              }}
-              onPaste={(e) => {
-                if (sending) return;
-                const items = Array.from(e.clipboardData?.files ?? []).filter((f) =>
-                  f.type.startsWith("image/")
-                );
-                if (items.length > 0) {
-                  e.preventDefault();
-                  void addImageFiles(items);
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing) return;
-                if (activeSlash && slashPopoverRef.current?.handleKeyDown(e)) {
-                  return;
-                }
-                if (activeMention && mentionPopoverRef.current?.handleKeyDown(e)) {
-                  return;
-                }
-                if (
-                  (e.metaKey || e.ctrlKey) &&
-                  e.key === "Enter" &&
-                  hasSendableContent &&
-                  !sending &&
-                  !processingImages &&
-                  !queueActionsDisabled &&
-                  pendingInteractions.length === 0
-                ) {
-                  e.preventDefault();
-                  void sendPrompt(input);
-                }
-              }}
-              placeholder={composerQueue.placeholder}
-              className="flex-1 min-w-0 resize-none rounded-xl border border-line bg-input px-3.5 py-2.5 text-sm text-fg placeholder:text-fg-faint disabled:opacity-50 focus:border-line-strong focus:outline-none leading-snug"
-            />
+                onKeyUp={(e) => {
+                  if (
+                    e.key === "ArrowLeft" ||
+                    e.key === "ArrowRight" ||
+                    e.key === "Home" ||
+                    e.key === "End"
+                  ) {
+                    syncComposerTriggers(e.currentTarget.value, e.currentTarget.selectionStart);
+                  }
+                }}
+                onPaste={(e) => {
+                  if (sending) return;
+                  const items = Array.from(e.clipboardData?.files ?? []).filter((f) =>
+                    f.type.startsWith("image/")
+                  );
+                  if (items.length > 0) {
+                    e.preventDefault();
+                    void addImageFiles(items);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (activeSlash && slashPopoverRef.current?.handleKeyDown(e)) {
+                    return;
+                  }
+                  if (activeMention && mentionPopoverRef.current?.handleKeyDown(e)) {
+                    return;
+                  }
+                  if (
+                    (e.metaKey || e.ctrlKey) &&
+                    e.key === "Enter" &&
+                    hasSendableContent &&
+                    !sending &&
+                    !processingImages &&
+                    !queueActionsDisabled &&
+                    pendingInteractions.length === 0
+                  ) {
+                    e.preventDefault();
+                    void sendPrompt(input);
+                  }
+                }}
+                placeholder={composerQueue.placeholder}
+                className="w-full min-w-0 resize-none border-0 bg-transparent px-3.5 py-2.5 text-sm text-fg placeholder:text-fg-faint focus:outline-none leading-snug overflow-y-hidden composer-textarea-scrollbar"
+              />
+            </div>
             <button
               type="button"
               data-testid="composer-submit-button"

@@ -7,7 +7,12 @@ import type {
   SessionSummary,
   VaultKeyManager,
 } from "@hydra/protocol";
-import { OptimisticUserMessageBubble, SessionChatView } from "./SessionChatView.js";
+import {
+  COMPOSER_TEXTAREA_MAX_HEIGHT,
+  OptimisticUserMessageBubble,
+  SessionChatView,
+  syncComposerTextareaSize,
+} from "./SessionChatView.js";
 import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
 import { QueuedPromptsDock } from "../components/QueuedPromptsDock.js";
 
@@ -493,5 +498,68 @@ describe("QueuedPromptsDock and SessionChatView busy composer UX", () => {
     );
     expect(readonlyMachineHtml).toContain('title="Machine is in read-only mode"');
     expect(readonlyMachineHtml).toContain("min-w-0");
+  });
+});
+
+describe("SessionChatView composer textarea sizing and scrollbar containment", () => {
+  it("hides vertical scrollbar until content exceeds max height and resets cleanly", () => {
+    const style = { height: "", overflowY: "" } as CSSStyleDeclaration;
+    const fakeEl = { style, scrollHeight: 39 };
+
+    // Single-line / empty input: grows to content height with overflowY hidden.
+    expect(syncComposerTextareaSize(fakeEl)).toEqual({ height: 39, overflowing: false });
+    expect(style.height).toBe("39px");
+    expect(style.overflowY).toBe("hidden");
+
+    // Multi-line within 4-line cap: still no vertical scrollbar.
+    fakeEl.scrollHeight = COMPOSER_TEXTAREA_MAX_HEIGHT;
+    expect(syncComposerTextareaSize(fakeEl)).toEqual({
+      height: COMPOSER_TEXTAREA_MAX_HEIGHT,
+      overflowing: false,
+    });
+    expect(style.height).toBe(`${COMPOSER_TEXTAREA_MAX_HEIGHT}px`);
+    expect(style.overflowY).toBe("hidden");
+
+    // Wrapped content exceeding max height: clamps height and enables scroll.
+    fakeEl.scrollHeight = 160;
+    expect(syncComposerTextareaSize(fakeEl)).toEqual({
+      height: COMPOSER_TEXTAREA_MAX_HEIGHT,
+      overflowing: true,
+    });
+    expect(style.height).toBe(`${COMPOSER_TEXTAREA_MAX_HEIGHT}px`);
+    expect(style.overflowY).toBe("auto");
+
+    // Deleting back to single line hides scrollbar again.
+    fakeEl.scrollHeight = 39;
+    expect(syncComposerTextareaSize(fakeEl)).toEqual({ height: 39, overflowing: false });
+    expect(style.height).toBe("39px");
+    expect(style.overflowY).toBe("hidden");
+
+    // Hidden element (scrollHeight === 0) preserves auto height instead of collapsing to 0px.
+    fakeEl.scrollHeight = 0;
+    expect(syncComposerTextareaSize(fakeEl)).toEqual({ height: 0, overflowing: false });
+    expect(style.height).toBe("auto");
+    expect(style.overflowY).toBe("hidden");
+  });
+
+  it("wraps borderless composer textarea in an overflow-hidden rounded container", () => {
+    const html = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({ status: "idle", control_mode: "native" })}
+        pinnedSessions={[]}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(html).toContain(
+      "flex-1 min-w-0 flex rounded-xl border border-line bg-input overflow-hidden focus-within:border-line-strong"
+    );
+    expect(html).toContain("border-0 bg-transparent");
+    expect(html).toContain("overflow-y-hidden composer-textarea-scrollbar");
   });
 });
