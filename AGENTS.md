@@ -49,40 +49,7 @@ pnpm --dir web test
 pnpm --dir web build
 ```
 
-## 5. Mandatory Kimi Code CLI Review Workflow
-
-Because Hydra is a security-sensitive, long-lived open-source codebase, **every non-trivial change, completed task, security-boundary edit, or PR candidate MUST be reviewed using Kimi Code CLI (`kimi`)** before being marked done.
-
-### Required Review Commands
-
-```bash
-# Review all staged, unstaged, and untracked changes in the working tree
-kimi -p "Review all uncommitted git changes (git diff and untracked files) for correctness, security, concurrency, and resource leaks. Do not modify any files."
-
-# Review changes on a feature branch against main
-kimi -p "Review git diff main...HEAD for correctness, security, concurrency, and resource leaks. Do not modify any files."
-
-# Review a specific commit
-kimi -p "Review git show <SHA> for correctness, security, concurrency, and resource leaks. Do not modify any files."
-```
-
-### Targeted Security / Domain Review Prompts
-
-When modifying auth, cryptography, `ControlGuard`, `TmuxBridge`, `files`, `runtime`, or `AgentAdapter` parsers, pass a focused security review prompt:
-
-```bash
-kimi -p "Review all uncommitted git changes for auth bypass, Ed25519 canonicalization/replay flaws, path traversal or symlink escape, base64/MIME spoofing, race conditions, and resource leaks. Do not modify any files."
-```
-
-### Review Gate Policy
-
-1. Run local tests (`go test -race ./...` / `pnpm test`) **first** so Kimi reviews working code.
-2. Run `kimi -p ...` on the uncommitted diff (or branch diff against `main`).
-3. Fix every blocking/high-severity finding (correctness, security, concurrency, contract mismatch) directly at the root cause.
-4. Re-run tests and re-run `kimi` review until no blocking issues remain.
-5. Do not silence warnings or bypass review findings without documenting a concrete technical justification.
-
-## 6. Remote Self-Hosting & Safe Hot-Update Workflow (`agent-server`)
+## 5. Remote Self-Hosting & Safe Hot-Update Workflow (`agent-server`)
 
 Coding agents frequently develop and debug Hydra remotely from inside a Hydra ACP / Codex session. Because native runtime CLIs (`agy acp`, `omp acp`, `kimi acp`, `codex app-server --stdio`) run as child process groups of `agent-server`, **never directly kill or synchronously restart `agent-server` from inside a remote session**—shutting down `agent-server` runs `rtMgr.Shutdown()`, which terminates its child ACP process group and will disconnect the machine before a naive shell restart command can launch the new binary.
 
@@ -121,7 +88,7 @@ Key safety guarantees of `scripts/update-agent.sh`:
 3. **Health check & auto-rollback**: After restart, the detached updater checks that the new PID remains stably alive across consecutive checks; if startup fails, it atomically restores `bin/agent-server.bak` and restarts the previous binary automatically.
 4. **Logs**: Inspect `~/.hydra/logs/update-agent.log` and `~/.hydra/logs/agent-server.log` (or `journalctl --user -u hydra-agent` on Linux) after reconnecting.
 
-## 7. Contributing a New CLI Adapter
+## 6. Contributing a New CLI Adapter
 
 To add support for a new coding agent CLI:
 
@@ -131,4 +98,4 @@ To add support for a new coding agent CLI:
    - `last_content_seq` does not advance when no new assistant `content` is written.
    - Corrupt/truncated transcript lines degrade only that session without crashing the daemon.
 3. Register the adapter behind `config.yaml` explicit allowlist opt-in.
-4. Run `go test -race ./internal/agent/adapters/...` and a `kimi -p` review on uncommitted changes.
+4. Run `go test -race ./internal/agent/adapters/...`.

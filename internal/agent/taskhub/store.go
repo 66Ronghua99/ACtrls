@@ -1796,9 +1796,10 @@ func (s *Store) PromoteDraftGroupTasks(ctx context.Context, groupID string) ([]T
 }
 
 // ClaimNextReady atomically finds the oldest ready task eligible for (scopeRoot, bot, accepts),
-// verifies Task Group status and per-group bot_limits, checks all depends_on tasks are completed,
-// verifies bot maxConcurrency and cross-bot resource locks, paginates without head-of-line
-// starvation, marks the task running, inserts TaskRun + task_run_locks rows, and commits.
+// verifies bot trust and enabled state (when bot.ConfigHash is populated), checks Task Group
+// status and per-group bot_limits, checks all depends_on tasks are completed, verifies bot
+// maxConcurrency and cross-bot resource locks, paginates without head-of-line starvation,
+// marks the task running, inserts TaskRun + task_run_locks rows, and commits.
 func (s *Store) ClaimNextReady(
 	ctx context.Context,
 	scopeRoot string,
@@ -1807,8 +1808,13 @@ func (s *Store) ClaimNextReady(
 	groupID string,
 	accepts []string,
 ) (*Task, *TaskRun, error) {
-	if len(accepts) == 0 {
+	if len(accepts) == 0 || !bot.DefaultEnabled() {
 		return nil, nil, nil
+	}
+	if bot.ConfigHash != "" {
+		if (isGlobalBot && bot.ScopeRoot != "") || (!isGlobalBot && bot.ScopeRoot != scopeRoot) {
+			return nil, nil, nil
+		}
 	}
 	maxConcurrency := bot.Budget.EffectiveConcurrency()
 
@@ -1817,6 +1823,31 @@ func (s *Store) ClaimNextReady(
 		return nil, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// Re-verify bot trust and enabled state atomically inside the claim transaction when
+	// ConfigHash is populated (always true for registry-loaded bots). This closes the
+	// TOCTOU race between Manager.trustStateForBot and ClaimNextReady (e.g. concurrent
+	// SetBotEnabled(false) or trust revocation).
+	if bot.ConfigHash != "" {
+		var (
+			trustedHash string
+			enabledInt  int
+		)
+		err = tx.QueryRowContext(ctx, `
+			SELECT trusted_hash, enabled FROM bot_trust
+			WHERE scope_root = ? AND bot_id = ?`,
+			bot.ScopeRoot, bot.ID,
+		).Scan(&trustedHash, &enabledInt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, nil
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if trustedHash != bot.ConfigHash || enabledInt == 0 {
+			return nil, nil, nil
+		}
+	}
 
 	// Check current active runs for this bot (within scope if project bot, or globally if global bot).
 	var activeCount int
