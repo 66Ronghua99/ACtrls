@@ -54,8 +54,8 @@ const (
 	MessageKindSystemNotice   = "system_notice"
 	MessageKindFallbackReply  = "fallback_reply"
 
-	DefaultMaxAutonomousTurns = 12
-	DefaultSoftEscalateTurns  = 6
+	DefaultMaxAutonomousTurns = 40
+	DefaultSoftEscalateTurns  = 10
 	DefaultMessagePageLimit   = 50
 	MaxMessagePageLimit       = 200
 	MaxSoulPreviewRunes       = 240

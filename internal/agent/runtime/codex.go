@@ -1166,6 +1166,9 @@ func codexPolicyArgs(permMode string, allowFull bool, autoApproveTools bool) (ap
 }
 
 func codexPolicyArgsForMode(permMode string, allowFull bool, toolApprovalMode string) (approvalPolicy string, sandboxMode string, sandboxPolicy map[string]any) {
+	if permMode == "read-only" {
+		return "on-request", "read-only", map[string]any{"type": "readOnly"}
+	}
 	if permMode == "full-access" && allowFull {
 		return "never", "danger-full-access", map[string]any{"type": "dangerFullAccess"}
 	}
@@ -1633,6 +1636,11 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 	}
 
 	approvalPolicy, _, sandboxPolicy := codexPolicyArgsForMode(permMode, policy.AllowFullAccess, toolApprovalMode)
+	if patch != nil && len(patch.AdditionalDirs) > 0 && sandboxPolicy["type"] == "workspaceWrite" {
+		roots := make([]string, len(patch.AdditionalDirs))
+		copy(roots, patch.AdditionalDirs)
+		sandboxPolicy["writableRoots"] = roots
+	}
 	params := map[string]any{
 		"threadId":       sessionID,
 		"input":          buildCodexInputItems(effectiveInput, matchedSkills),
