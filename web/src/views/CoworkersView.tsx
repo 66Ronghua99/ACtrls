@@ -175,6 +175,67 @@ export function appendUniqueWorkroomMessage(
   return [...prev, msg].sort((a, b) => a.id - b.id);
 }
 
+export interface HistoricalMemberSessionOption {
+  session: WorkroomMemberSession;
+  /** 1-based chronological session number (Session #1 = oldest). */
+  sessionNumber: number;
+}
+
+/**
+ * Extracts pre-refresh historical sessions for a workroom member.
+ * Backend `ListMemberSessions` returns all sessions ordered `started_at ASC`
+ * (oldest first), including the active live session (`session_id === member.session_id`).
+ * Excludes the active live session, assigns 1-based chronological numbers, and
+ * returns options newest-first for the dropdown.
+ */
+export function getHistoricalMemberSessions(
+  member?: Pick<WorkroomMember, "session_id" | "sessions"> | null
+): HistoricalMemberSessionOption[] {
+  const all = member?.sessions;
+  if (!all || all.length === 0) return [];
+  const activeSessionId = member.session_id;
+  const historicalAsc = all.filter((s) => !activeSessionId || s.session_id !== activeSessionId);
+  return historicalAsc
+    .map((session, idx) => ({
+      session,
+      sessionNumber: idx + 1,
+    }))
+    .reverse();
+}
+
+export function markRoomMessageSeen(
+  seenByRoom: Map<string, Set<number>>,
+  roomId: string,
+  messageId: number
+): boolean {
+  let seen = seenByRoom.get(roomId);
+  if (!seen) {
+    seen = new Set<number>();
+    seenByRoom.set(roomId, seen);
+  }
+  if (seen.has(messageId)) {
+    return false;
+  }
+  seen.add(messageId);
+  return true;
+}
+
+export function applyWorkroomMessageToList(
+  rooms: ReadonlyArray<WorkroomSummary>,
+  roomId: string,
+  message: Pick<WorkroomMessage, "created_at">,
+  isNewMessage: boolean
+): WorkroomSummary[] {
+  return rooms.map((r) => {
+    if (r.id !== roomId) return r;
+    return {
+      ...r,
+      message_count: isNewMessage ? r.message_count + 1 : r.message_count,
+      updated_at: Math.max(r.updated_at, message.created_at),
+    };
+  });
+}
+
 export interface CoworkersViewProps {
   client: HydraClient;
   vault: VaultKeyManager;
@@ -246,6 +307,7 @@ export function CoworkersView({
   const activeMachineId = activeMachine?.machine_id ?? "";
   const isOnline = Boolean(activeMachine?.online);
   const isReadOnly = activeMachine?.mode === "readonly";
+  const writesDisabled = !isOnline || isReadOnly;
 
   const [subView, setSubView] = useState<CoworkersSubView>(initialSubView);
   const [workrooms, setWorkrooms] = useState<WorkroomSummary[]>(initialWorkrooms ?? []);
@@ -314,6 +376,40 @@ export function CoworkersView({
   onNeedsBossCountChangeRef.current = onNeedsBossCountChange;
   const selectedWorkroomIdRef = useRef(selectedWorkroomId);
   selectedWorkroomIdRef.current = selectedWorkroomId;
+  const unmountedRef = useRef(false);
+  const loadAllSeqRef = useRef(0);
+  const loadRoomSeqRef = useRef(0);
+  const loadMoreSeqRef = useRef(0);
+  const workroomsInitializedForMachineRef = useRef<string | null>(
+    initialWorkrooms !== undefined ? activeMachineId : null
+  );
+  const seenMessageIdsByRoomRef = useRef<Map<string, Set<number>>>(
+    (() => {
+      const map = new Map<string, Set<number>>();
+      if (initialMessages) {
+        for (const msg of initialMessages) {
+          markRoomMessageSeen(map, msg.room_id, msg.id);
+        }
+      }
+      return map;
+    })()
+  );
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+
+  const recordSeenMessages = useCallback(
+    (roomId: string, list: ReadonlyArray<Pick<WorkroomMessage, "id">>) => {
+      for (const msg of list) {
+        markRoomMessageSeen(seenMessageIdsByRoomRef.current, roomId, msg.id);
+      }
+    },
+    []
+  );
 
   const groupedWorkrooms = useMemo(() => groupWorkroomsByAttention(workrooms), [workrooms]);
   const needsBossCount = useMemo(() => countNeedsBossWorkrooms(workrooms), [workrooms]);
@@ -339,12 +435,18 @@ export function CoworkersView({
     return selectedWorkroom.members[0] ?? null;
   }, [selectedWorkroom, inspectedMemberId]);
 
+  const historicalMemberSessions = useMemo(
+    () => getHistoricalMemberSessions(inspectedMember),
+    [inspectedMember]
+  );
+
   const selectedHistoricalSession = useMemo(() => {
     if (!inspectedMember || selectedHistorySessionId === "live") return null;
     return (
-      inspectedMember.sessions?.find((s) => s.session_id === selectedHistorySessionId) ?? null
+      historicalMemberSessions.find((item) => item.session.session_id === selectedHistorySessionId)
+        ?.session ?? null
     );
-  }, [inspectedMember, selectedHistorySessionId]);
+  }, [inspectedMember, historicalMemberSessions, selectedHistorySessionId]);
 
   const memberSessionSummary = useMemo(() => {
     if (!activeMachineId || !selectedWorkroom || !inspectedMember) return null;
@@ -361,15 +463,19 @@ export function CoworkersView({
     return coworkers.find((c) => coworkerCompositeKey(c) === selectedRosterKey) ?? null;
   }, [coworkers, selectedRosterKey]);
 
-  const syncNeedsBossCount = useCallback(
-    (machineId: string, list: ReadonlyArray<WorkroomSummary>) => {
-      if (!machineId) return;
-      onNeedsBossCountChangeRef.current?.(machineId, countNeedsBossWorkrooms(list), list);
-    },
-    []
-  );
+  // Notify parent of Needs Boss count outside state updaters (React 19 / StrictMode safe)
+  useEffect(() => {
+    if (!activeMachineId) return;
+    if (workroomsInitializedForMachineRef.current !== activeMachineId) return;
+    onNeedsBossCountChangeRef.current?.(
+      activeMachineId,
+      countNeedsBossWorkrooms(workrooms),
+      workrooms
+    );
+  }, [activeMachineId, workrooms]);
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadAllSeqRef.current;
     if (!activeMachineId || !isOnline) {
       setLoading(false);
       return;
@@ -381,12 +487,13 @@ export function CoworkersView({
         client.listWorkrooms(activeMachineId, { include_archived: true }),
         client.listCoworkers(activeMachineId, { include_templates: true }),
       ]);
+      if (unmountedRef.current || loadAllSeqRef.current !== seq) return;
       if (roomsResp.error) {
         setError(roomsResp.error.message);
       } else if (roomsResp.payload) {
         const nextRooms = roomsResp.payload.workrooms ?? [];
+        workroomsInitializedForMachineRef.current = activeMachineId;
         setWorkrooms(nextRooms);
-        syncNeedsBossCount(activeMachineId, nextRooms);
         setSelectedWorkroomId((prev) => {
           if (prev && nextRooms.some((r) => r.id === prev)) return prev;
           const ordered = groupWorkroomsByAttention(nextRooms);
@@ -405,55 +512,93 @@ export function CoworkersView({
         }
       }
     } catch (e: unknown) {
+      if (unmountedRef.current || loadAllSeqRef.current !== seq) return;
       setError(e instanceof Error ? e.message : "Failed to load coworkers");
     } finally {
-      setLoading(false);
+      if (!unmountedRef.current && loadAllSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
-  }, [client, activeMachineId, isOnline, syncNeedsBossCount]);
+  }, [client, activeMachineId, isOnline]);
 
   const loadWorkroomDetail = useCallback(
     async (roomId: string) => {
-      if (!activeMachineId || !isOnline || !roomId) return;
+      const seq = ++loadRoomSeqRef.current;
+      loadMoreSeqRef.current += 1;
+      setLoadingMoreMessages(false);
+      if (!activeMachineId || !isOnline || !roomId) {
+        setLoadingRoom(false);
+        return;
+      }
       setLoadingRoom(true);
       setRoomActionErr("");
       try {
         const resp = await client.getWorkroom(activeMachineId, { room_id: roomId, limit: 80 });
+        if (
+          unmountedRef.current ||
+          loadRoomSeqRef.current !== seq ||
+          selectedWorkroomIdRef.current !== roomId
+        ) {
+          return;
+        }
         if (resp.error) {
           setRoomActionErr(resp.error.message);
         } else if (resp.payload) {
+          const loadedMsgs = resp.payload.messages ?? [];
+          recordSeenMessages(roomId, loadedMsgs);
+          workroomsInitializedForMachineRef.current = activeMachineId;
           setSelectedWorkroomDetail(resp.payload.workroom);
-          setMessages(resp.payload.messages ?? []);
+          setMessages(loadedMsgs);
           setHasMoreMessages(Boolean(resp.payload.has_more));
-          setWorkrooms((prev) => {
-            const next = mergeWorkroomInList(prev, resp.payload!.workroom);
-            syncNeedsBossCount(activeMachineId, next);
-            return next;
-          });
+          setWorkrooms((prev) => mergeWorkroomInList(prev, resp.payload!.workroom));
         }
       } catch (e: unknown) {
+        if (
+          unmountedRef.current ||
+          loadRoomSeqRef.current !== seq ||
+          selectedWorkroomIdRef.current !== roomId
+        ) {
+          return;
+        }
         setRoomActionErr(e instanceof Error ? e.message : "Failed to load workroom");
       } finally {
-        setLoadingRoom(false);
+        if (
+          !unmountedRef.current &&
+          loadRoomSeqRef.current === seq &&
+          selectedWorkroomIdRef.current === roomId
+        ) {
+          setLoadingRoom(false);
+        }
       }
     },
-    [client, activeMachineId, isOnline, syncNeedsBossCount]
+    [client, activeMachineId, isOnline, recordSeenMessages]
   );
 
   const handleLoadMoreMessages = useCallback(async () => {
-    if (!activeMachineId || !selectedWorkroomId || loadingMoreMessages || messages.length === 0) {
+    const roomId = selectedWorkroomId;
+    if (!activeMachineId || !roomId || loadingMoreMessages || messages.length === 0) {
       return;
     }
     const oldestId = messages[0]?.id;
     if (!oldestId) return;
+    const seq = ++loadMoreSeqRef.current;
     setLoadingMoreMessages(true);
     try {
       const resp = await client.getWorkroom(activeMachineId, {
-        room_id: selectedWorkroomId,
+        room_id: roomId,
         before_msg_id: oldestId,
         limit: 80,
       });
+      if (
+        unmountedRef.current ||
+        loadMoreSeqRef.current !== seq ||
+        selectedWorkroomIdRef.current !== roomId
+      ) {
+        return;
+      }
       if (!resp.error && resp.payload) {
         const older = resp.payload.messages ?? [];
+        recordSeenMessages(roomId, older);
         setMessages((prev) => {
           const seen = new Set(prev.map((m) => m.id));
           const merged = [...older.filter((m) => !seen.has(m.id)), ...prev];
@@ -462,9 +607,15 @@ export function CoworkersView({
         setHasMoreMessages(Boolean(resp.payload.has_more));
       }
     } finally {
-      setLoadingMoreMessages(false);
+      if (
+        !unmountedRef.current &&
+        loadMoreSeqRef.current === seq &&
+        selectedWorkroomIdRef.current === roomId
+      ) {
+        setLoadingMoreMessages(false);
+      }
     }
-  }, [client, activeMachineId, selectedWorkroomId, loadingMoreMessages, messages]);
+  }, [client, activeMachineId, selectedWorkroomId, loadingMoreMessages, messages, recordSeenMessages]);
 
   // Initial load on machine change / reconnect
   useEffect(() => {
@@ -515,11 +666,8 @@ export function CoworkersView({
         const payload = frame.payload as WorkroomUpdatedEvent | undefined;
         if (!payload?.workroom) return;
         const updatedRoom = payload.workroom;
-        setWorkrooms((prev) => {
-          const next = mergeWorkroomInList(prev, updatedRoom);
-          syncNeedsBossCount(activeMachineId, next);
-          return next;
-        });
+        workroomsInitializedForMachineRef.current = activeMachineId;
+        setWorkrooms((prev) => mergeWorkroomInList(prev, updatedRoom));
         if (selectedWorkroomIdRef.current === updatedRoom.id) {
           setSelectedWorkroomDetail(updatedRoom);
         }
@@ -529,19 +677,16 @@ export function CoworkersView({
       if (frame.action === EventWorkroomMessage) {
         const payload = frame.payload as WorkroomMessageEvent | undefined;
         if (!payload?.message || !payload.room_id) return;
+        const isNewMessage = markRoomMessageSeen(
+          seenMessageIdsByRoomRef.current,
+          payload.room_id,
+          payload.message.id
+        );
         if (selectedWorkroomIdRef.current === payload.room_id) {
           setMessages((prev) => appendUniqueWorkroomMessage(prev, payload.message));
         }
         setWorkrooms((prev) =>
-          prev.map((r) =>
-            r.id === payload.room_id
-              ? {
-                  ...r,
-                  message_count: Math.max(r.message_count + 1, payload.message.id),
-                  updated_at: Math.max(r.updated_at, payload.message.created_at),
-                }
-              : r
-          )
+          applyWorkroomMessageToList(prev, payload.room_id, payload.message, isNewMessage)
         );
         return;
       }
@@ -555,26 +700,30 @@ export function CoworkersView({
         );
       }
     });
-  }, [client, activeMachineId, syncNeedsBossCount]);
+  }, [client, activeMachineId]);
 
   const handleWorkroomUpdated = useCallback(
     (updated: WorkroomSummary) => {
-      setWorkrooms((prev) => {
-        const next = mergeWorkroomInList(prev, updated);
-        syncNeedsBossCount(activeMachineId, next);
-        return next;
-      });
+      workroomsInitializedForMachineRef.current = activeMachineId;
+      setWorkrooms((prev) => mergeWorkroomInList(prev, updated));
       if (selectedWorkroomIdRef.current === updated.id) {
         setSelectedWorkroomDetail(updated);
       }
     },
-    [activeMachineId, syncNeedsBossCount]
+    [activeMachineId]
   );
 
   const handleMessagePosted = useCallback(
     (resp: PostWorkroomMessageResponse) => {
-      if (resp.message && selectedWorkroomIdRef.current === resp.message.room_id) {
-        setMessages((prev) => appendUniqueWorkroomMessage(prev, resp.message));
+      if (resp.message) {
+        markRoomMessageSeen(
+          seenMessageIdsByRoomRef.current,
+          resp.message.room_id,
+          resp.message.id
+        );
+        if (selectedWorkroomIdRef.current === resp.message.room_id) {
+          setMessages((prev) => appendUniqueWorkroomMessage(prev, resp.message));
+        }
       }
       if (resp.workroom) {
         handleWorkroomUpdated(resp.workroom);
@@ -584,6 +733,15 @@ export function CoworkersView({
   );
 
   const handleSelectWorkroom = useCallback((roomId: string) => {
+    if (roomId !== selectedWorkroomIdRef.current) {
+      loadRoomSeqRef.current += 1;
+      loadMoreSeqRef.current += 1;
+      setSelectedWorkroomDetail(null);
+      setMessages([]);
+      setHasMoreMessages(false);
+      setLoadingMoreMessages(false);
+      setRoomActionErr("");
+    }
     setSelectedWorkroomId(roomId);
     setPerspective("feed");
     setInspectedMemberId(null);
@@ -1254,7 +1412,7 @@ export function CoworkersView({
                     {selectedWorkroom.status === "active" && (
                       <button
                         type="button"
-                        disabled={roomActionBusy !== null || isReadOnly}
+                        disabled={roomActionBusy !== null || writesDisabled}
                         onClick={() =>
                           void runRoomLifecycleAction("pause", ActionPauseWorkroom, {
                             room_id: selectedWorkroom.id,
@@ -1271,7 +1429,7 @@ export function CoworkersView({
                       selectedWorkroom.status === "completed") && (
                       <button
                         type="button"
-                        disabled={roomActionBusy !== null || isReadOnly}
+                        disabled={roomActionBusy !== null || writesDisabled}
                         onClick={() =>
                           void runRoomLifecycleAction("resume", ActionResumeWorkroom, {
                             room_id: selectedWorkroom.id,
@@ -1287,7 +1445,7 @@ export function CoworkersView({
                     {selectedWorkroom.status !== "archived" && (
                       <button
                         type="button"
-                        disabled={roomActionBusy !== null || isReadOnly}
+                        disabled={roomActionBusy !== null || writesDisabled}
                         onClick={() =>
                           void runRoomLifecycleAction("archive", ActionArchiveWorkroom, {
                             room_id: selectedWorkroom.id,
@@ -1302,7 +1460,7 @@ export function CoworkersView({
                     )}
                     <button
                       type="button"
-                      disabled={isReadOnly}
+                      disabled={writesDisabled}
                       onClick={openRoomSettings}
                       title="Workroom settings"
                       aria-label="Workroom settings"
@@ -1405,7 +1563,7 @@ export function CoworkersView({
                       </button>
                       <button
                         type="submit"
-                        disabled={savingSettings}
+                        disabled={savingSettings || writesDisabled}
                         className="inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1 text-xs font-medium text-accent-fg"
                       >
                         {savingSettings && <Loader2 className="h-3 w-3 animate-spin" />}
@@ -1489,7 +1647,7 @@ export function CoworkersView({
 
                         <div className="flex items-center gap-1.5 flex-wrap">
                           {/* Session History Selector for Pre-Refresh Sessions */}
-                          {inspectedMember.sessions && inspectedMember.sessions.length > 0 && (
+                          {historicalMemberSessions.length > 0 && (
                             <label className="inline-flex items-center gap-1 text-[11px] text-fg-muted">
                               <History className="h-3 w-3 shrink-0" />
                               <select
@@ -1500,9 +1658,9 @@ export function CoworkersView({
                                 className="rounded-md border border-line bg-input px-2 py-1 text-[11px] text-fg focus:outline-none"
                               >
                                 <option value="live">Current live session</option>
-                                {inspectedMember.sessions.map((s, idx) => (
+                                {historicalMemberSessions.map(({ session: s, sessionNumber }) => (
                                   <option key={s.session_id} value={s.session_id}>
-                                    Session #{inspectedMember.sessions!.length - idx} ·{" "}
+                                    Session #{sessionNumber} ·{" "}
                                     {formatRelativeTime(s.ended_at || s.started_at)}
                                   </option>
                                 ))}
@@ -1514,7 +1672,7 @@ export function CoworkersView({
                             <button
                               type="button"
                               data-testid="member-view-abort-btn"
-                              disabled={roomActionBusy !== null || isReadOnly}
+                              disabled={roomActionBusy !== null || writesDisabled}
                               onClick={() =>
                                 void runRoomLifecycleAction(
                                   `abort:${inspectedMember.coworker_id}`,
@@ -1536,7 +1694,7 @@ export function CoworkersView({
                             <button
                               type="button"
                               data-testid="member-view-refresh-btn"
-                              disabled={roomActionBusy !== null || isReadOnly}
+                              disabled={roomActionBusy !== null || writesDisabled}
                               onClick={() =>
                                 void runRoomLifecycleAction(
                                   `refresh:${inspectedMember.coworker_id}`,
@@ -1604,14 +1762,18 @@ export function CoworkersView({
                           composerDisabled={
                             Boolean(selectedHistoricalSession) ||
                             selectedWorkroom.status === "archived" ||
-                            isReadOnly
+                            writesDisabled
                           }
                           composerPlaceholder={
                             selectedHistoricalSession
                               ? "Viewing archived pre-refresh session (read-only)"
                               : selectedWorkroom.status === "archived"
                                 ? "Workroom is archived"
-                                : `Message @${inspectedMember?.coworker_id ?? "member"} in this workroom… (⌘↵ / Ctrl↵ to send)`
+                                : !isOnline
+                                  ? "Machine is offline"
+                                  : isReadOnly
+                                    ? "Machine is in read-only mode"
+                                    : `Message @${inspectedMember?.coworker_id ?? "member"} in this workroom… (⌘↵ / Ctrl↵ to send)`
                           }
                         />
                       </div>
@@ -1647,7 +1809,7 @@ export function CoworkersView({
                               type="text"
                               value={memberWakeDraft}
                               onChange={(e) => setMemberWakeDraft(e.target.value)}
-                              disabled={selectedWorkroom.status === "archived" || isReadOnly}
+                              disabled={selectedWorkroom.status === "archived" || writesDisabled}
                               placeholder={`Send instructions to @${inspectedMember?.coworker_id}…`}
                               className="flex-1 rounded-lg border border-line bg-input px-3 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
                             />
@@ -1657,7 +1819,7 @@ export function CoworkersView({
                                 !memberWakeDraft.trim() ||
                                 memberWakeSending ||
                                 selectedWorkroom.status === "archived" ||
-                                isReadOnly
+                                writesDisabled
                               }
                               className="inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-accent-fg transition"
                             >
@@ -1784,13 +1946,17 @@ export function CoworkersView({
           onCreated={(resp) => {
             setShowNewWorkroomModal(false);
             if (resp.workroom) {
-              setWorkrooms((prev) => {
-                const next = mergeWorkroomInList(prev, resp.workroom);
-                syncNeedsBossCount(activeMachineId, next);
-                return next;
-              });
+              workroomsInitializedForMachineRef.current = activeMachineId;
+              setWorkrooms((prev) => mergeWorkroomInList(prev, resp.workroom));
               setSelectedWorkroomDetail(resp.workroom);
               setSelectedWorkroomId(resp.workroom.id);
+              if (resp.initial_message) {
+                markRoomMessageSeen(
+                  seenMessageIdsByRoomRef.current,
+                  resp.workroom.id,
+                  resp.initial_message.id
+                );
+              }
               setMessages(resp.initial_message ? [resp.initial_message] : []);
               setHasMoreMessages(false);
               setSubView("workrooms");

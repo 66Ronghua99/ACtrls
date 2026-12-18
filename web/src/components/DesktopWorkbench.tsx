@@ -69,7 +69,7 @@ import {
   openWorkbenchTab,
   projectTab,
   reorderOrMoveWorkbenchTab,
-  resolveActiveProjectContext,
+  resolveRightFileTreeProjectContext,
   selectWorkbenchTab,
   sessionTabFromSummary,
   splitActivePaneTab,
@@ -438,8 +438,10 @@ export function DesktopWorkbench({
     }));
   }, [machineSessions, activeMachineId]);
 
-  const derivedProjectCtx = useMemo(() => resolveActiveProjectContext(wb), [wb]);
-  const rightFileTreeProject = derivedProjectCtx ?? manualProjectCtx ?? availableProjects[0] ?? null;
+  const rightFileTreeProject = useMemo(
+    () => resolveRightFileTreeProjectContext(wb, manualProjectCtx, availableProjects[0] ?? null),
+    [wb, manualProjectCtx, availableProjects]
+  );
 
   const activeTab = useMemo(() => getActiveTab(wb), [wb]);
   const activeSessionKey =
@@ -649,7 +651,10 @@ export function DesktopWorkbench({
                 projectPath: effectivePath,
                 projectName: mount.label || effectivePath.split("/").filter(Boolean).pop() || "Workspace",
               });
-              setWb((prev) => ({ ...prev, rightSidebarOpen: true }));
+              setWb((prev) => ({
+                ...focusWorkbenchPane(prev, pane.id),
+                rightSidebarOpen: true,
+              }));
             }}
             onOpenWorkspaceDiff={({ machineId, mount, effectivePath }) => {
               openDiffInWorkbench(

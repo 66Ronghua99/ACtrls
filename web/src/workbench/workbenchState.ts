@@ -423,40 +423,62 @@ export function getActiveTab(state: WorkbenchState): WorkbenchTab | null {
   return pane.tabs.find((t) => t.id === pane.activeTabId) ?? null;
 }
 
+function projectContextFromTab(
+  tab: WorkbenchTab | null | undefined
+): ActiveProjectContext | null {
+  if (!tab || tab.kind === "inbox" || tab.kind === "tasks" || tab.kind === "coworkers") {
+    return null;
+  }
+  if (!tab.projectPath) return null;
+  return {
+    machineId: tab.machineId,
+    projectPath: tab.projectPath,
+    projectName: tab.projectName,
+    projectId: "projectId" in tab ? tab.projectId : undefined,
+  };
+}
+
+export function resolveFocusedTabProjectContext(
+  state: WorkbenchState
+): ActiveProjectContext | null {
+  return projectContextFromTab(getActiveTab(state));
+}
+
 export function resolveActiveProjectContext(
   state: WorkbenchState
 ): ActiveProjectContext | null {
-  const checkTab = (tab: WorkbenchTab | null | undefined): ActiveProjectContext | null => {
-    if (!tab || tab.kind === "inbox" || tab.kind === "tasks" || tab.kind === "coworkers") {
-      return null;
-    }
-    if (!tab.projectPath) return null;
-    return {
-      machineId: tab.machineId,
-      projectPath: tab.projectPath,
-      projectName: tab.projectName,
-      projectId: "projectId" in tab ? tab.projectId : undefined,
-    };
-  };
-
   // 1. Check active tab in focused pane
-  const active = checkTab(getActiveTab(state));
+  const active = projectContextFromTab(getActiveTab(state));
   if (active) return active;
 
   // 2. Check active tab in the other pane (if split)
   for (const pane of state.panes) {
     if (pane.id === state.activePaneId) continue;
     const t = pane.tabs.find((x) => x.id === pane.activeTabId);
-    const ctx = checkTab(t);
+    const ctx = projectContextFromTab(t);
     if (ctx) return ctx;
   }
 
   // 3. Fallback to any open project-scoped tab
   for (const pane of state.panes) {
     for (const t of pane.tabs) {
-      const ctx = checkTab(t);
+      const ctx = projectContextFromTab(t);
       if (ctx) return ctx;
     }
   }
   return null;
+}
+
+export function resolveRightFileTreeProjectContext(
+  state: WorkbenchState,
+  manualProjectCtx: ActiveProjectContext | null,
+  fallbackProject: ActiveProjectContext | null
+): ActiveProjectContext | null {
+  return (
+    resolveFocusedTabProjectContext(state) ??
+    manualProjectCtx ??
+    resolveActiveProjectContext(state) ??
+    fallbackProject ??
+    null
+  );
 }

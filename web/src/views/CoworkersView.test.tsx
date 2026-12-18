@@ -26,7 +26,10 @@ import {
   CoworkersView,
   appendUniqueWorkroomMessage,
   applyMemberStatusToWorkroom,
+  applyWorkroomMessageToList,
   buildMemberSessionSummary,
+  getHistoricalMemberSessions,
+  markRoomMessageSeen,
   mergeWorkroomInList,
 } from "./CoworkersView.js";
 
@@ -477,5 +480,260 @@ describe("CoworkersView state helpers", () => {
 
     const deduped = appendUniqueWorkroomMessage(mockMessages, mockMessages[0]!);
     expect(deduped).toHaveLength(2);
+  });
+
+  it("filters active live session from member history and numbers ASC sessions accurately", () => {
+    const memberWithAscSessions = {
+      session_id: "sess-live-3",
+      sessions: [
+        {
+          id: 10,
+          session_agent_type: "agy",
+          session_id: "sess-old-1",
+          started_at: 1700000100,
+          ended_at: 1700000200,
+        },
+        {
+          id: 11,
+          session_agent_type: "agy",
+          session_id: "sess-old-2",
+          started_at: 1700000200,
+          ended_at: 1700000300,
+        },
+        {
+          id: 12,
+          session_agent_type: "agy",
+          session_id: "sess-live-3",
+          started_at: 1700000300,
+          ended_at: 0,
+        },
+      ],
+    };
+
+    const historical = getHistoricalMemberSessions(memberWithAscSessions);
+    expect(historical).toHaveLength(2);
+    // Newest-first display with accurate 1-based chronological numbering
+    expect(historical[0]?.session.session_id).toBe("sess-old-2");
+    expect(historical[0]?.sessionNumber).toBe(2);
+    expect(historical[1]?.session.session_id).toBe("sess-old-1");
+    expect(historical[1]?.sessionNumber).toBe(1);
+    expect(historical.some((h) => h.session.session_id === "sess-live-3")).toBe(false);
+
+    // When only the live session is present, no historical options exist
+    const liveOnly = getHistoricalMemberSessions({
+      session_id: "sess-live-3",
+      sessions: [memberWithAscSessions.sessions[2]!],
+    });
+    expect(liveOnly).toHaveLength(0);
+  });
+
+  it("renders session history dropdown without live session duplicate and hides it when no pre-refresh sessions exist", () => {
+    const roomWithAscHistory: WorkroomSummary = {
+      ...mockWorkrooms[0]!,
+      members: [
+        {
+          ...mockWorkrooms[0]!.members[0]!,
+          session_id: "sess-live-3",
+          sessions: [
+            {
+              id: 1,
+              session_agent_type: "agy",
+              session_id: "sess-old-1",
+              started_at: 1699998000,
+              ended_at: 1699999000,
+            },
+            {
+              id: 2,
+              session_agent_type: "agy",
+              session_id: "sess-old-2",
+              started_at: 1699999000,
+              ended_at: 1700000000,
+            },
+            {
+              id: 3,
+              session_agent_type: "agy",
+              session_id: "sess-live-3",
+              started_at: 1700000000,
+              ended_at: 0,
+            },
+          ],
+        },
+      ],
+    };
+
+    const htmlWithHistory = renderToStaticMarkup(
+      <CoworkersView
+        client={createMockClient()}
+        vault={createMockVault()}
+        machines={[mockOnlineMachine]}
+        selectedMachineId="m1"
+        onRequestUnlock={vi.fn()}
+        initialWorkrooms={[roomWithAscHistory]}
+        initialCoworkers={mockCoworkers}
+        initialSelectedWorkroomId={roomWithAscHistory.id}
+        initialMessages={mockMessages}
+        initialPerspective="member"
+        initialInspectedMemberId="staff-eng"
+      />
+    );
+    expect(htmlWithHistory).toContain('data-testid="member-session-history-select"');
+    expect(htmlWithHistory).not.toContain('value="sess-live-3"');
+    const idx2 = htmlWithHistory.indexOf("Session #2");
+    const idx1 = htmlWithHistory.indexOf("Session #1");
+    expect(idx2).toBeGreaterThan(-1);
+    expect(idx1).toBeGreaterThan(idx2);
+
+    // Live-only session list hides the history selector completely
+    const roomLiveOnly: WorkroomSummary = {
+      ...mockWorkrooms[0]!,
+      members: [
+        {
+          ...mockWorkrooms[0]!.members[0]!,
+          session_id: "sess-live-3",
+          sessions: [
+            {
+              id: 3,
+              session_agent_type: "agy",
+              session_id: "sess-live-3",
+              started_at: 1700000000,
+              ended_at: 0,
+            },
+          ],
+        },
+      ],
+    };
+    const htmlLiveOnly = renderToStaticMarkup(
+      <CoworkersView
+        client={createMockClient()}
+        vault={createMockVault()}
+        machines={[mockOnlineMachine]}
+        selectedMachineId="m1"
+        onRequestUnlock={vi.fn()}
+        initialWorkrooms={[roomLiveOnly]}
+        initialCoworkers={mockCoworkers}
+        initialSelectedWorkroomId={roomLiveOnly.id}
+        initialMessages={mockMessages}
+        initialPerspective="member"
+        initialInspectedMemberId="staff-eng"
+      />
+    );
+    expect(htmlLiveOnly).not.toContain('data-testid="member-session-history-select"');
+  });
+
+  it("increments per-room message_count by 1 for unseen messages regardless of global SQLite id and avoids double counting", () => {
+    const seenByRoom = new Map<string, Set<number>>();
+    const freshRoom: WorkroomSummary = {
+      ...mockWorkrooms[1]!,
+      id: "wr-brand-new",
+      message_count: 0,
+      updated_at: 1700000000,
+    };
+
+    // First message has global SQLite AUTOINCREMENT id = 501
+    const isNew1 = markRoomMessageSeen(seenByRoom, "wr-brand-new", 501);
+    expect(isNew1).toBe(true);
+    const afterFirst = applyWorkroomMessageToList(
+      [freshRoom],
+      "wr-brand-new",
+      { created_at: 1700000100 },
+      isNew1
+    );
+    expect(afterFirst[0]?.message_count).toBe(1);
+    expect(afterFirst[0]?.updated_at).toBe(1700000100);
+
+    // WS echo for already-seen message id 501 must NOT double-increment message_count
+    const isNewEcho = markRoomMessageSeen(seenByRoom, "wr-brand-new", 501);
+    expect(isNewEcho).toBe(false);
+    const afterEcho = applyWorkroomMessageToList(
+      afterFirst,
+      "wr-brand-new",
+      { created_at: 1700000100 },
+      isNewEcho
+    );
+    expect(afterEcho[0]?.message_count).toBe(1);
+  });
+
+  it("disables room/member write controls and composer attachments appropriately when offline or using onCustomSendPrompt", () => {
+    const expectDisabledTag = (html: string, tag: "button" | "input", attrFragment: string) => {
+      const re = new RegExp(`<${tag}\\b[^>]*${attrFragment}[^>]*>`, "g");
+      const matches = html.match(re);
+      expect(matches && matches.length > 0).toBe(true);
+      expect(matches!.every((m) => /\bdisabled=""/.test(m))).toBe(true);
+    };
+
+    // 1. Offline machine disables Resume, Archive, Settings, Abort, Refresh Context, and composer controls
+    const offlineMemberHtml = renderToStaticMarkup(
+      <CoworkersView
+        client={createMockClient()}
+        vault={createMockVault()}
+        machines={[mockOfflineMachine]}
+        selectedMachineId="m2"
+        onRequestUnlock={vi.fn()}
+        initialWorkrooms={mockWorkrooms}
+        initialCoworkers={mockCoworkers}
+        initialSelectedWorkroomId="wr-needs-boss"
+        initialMessages={mockMessages}
+        initialPerspective="member"
+        initialInspectedMemberId="staff-eng"
+      />
+    );
+    expectDisabledTag(offlineMemberHtml, "button", 'title="Resume workroom"');
+    expectDisabledTag(offlineMemberHtml, "button", 'title="Archive workroom"');
+    expectDisabledTag(offlineMemberHtml, "button", 'aria-label="Workroom settings"');
+    expectDisabledTag(offlineMemberHtml, "button", 'data-testid="member-view-abort-btn"');
+    expectDisabledTag(offlineMemberHtml, "button", 'data-testid="member-view-refresh-btn"');
+    expectDisabledTag(offlineMemberHtml, "button", 'aria-label="Slash commands and skills"');
+    expectDisabledTag(offlineMemberHtml, "button", 'aria-label="Attach image"');
+    expectDisabledTag(offlineMemberHtml, "button", 'aria-label="Attach project file"');
+
+    // 2. Online Member View (with onCustomSendPrompt) still disables Attach Image and Attach File buttons
+    const onlineMemberHtml = renderToStaticMarkup(
+      <CoworkersView
+        client={createMockClient()}
+        vault={createMockVault()}
+        machines={[mockOnlineMachine]}
+        selectedMachineId="m1"
+        onRequestUnlock={vi.fn()}
+        initialWorkrooms={mockWorkrooms}
+        initialCoworkers={mockCoworkers}
+        initialSelectedWorkroomId="wr-needs-boss"
+        initialMessages={mockMessages}
+        initialPerspective="member"
+        initialInspectedMemberId="staff-eng"
+      />
+    );
+    expectDisabledTag(onlineMemberHtml, "button", 'aria-label="Attach image"');
+    expectDisabledTag(onlineMemberHtml, "button", 'aria-label="Attach project file"');
+
+    // 3. Offline member-wake form (when member has no session yet) disables input and send button
+    const roomNoSession: WorkroomSummary = {
+      ...mockWorkrooms[1]!,
+      members: [
+        {
+          ...mockWorkrooms[0]!.members[0]!,
+          room_id: "wr-active",
+          session_id: "",
+          status: "idle",
+          sessions: [],
+        },
+      ],
+    };
+    const offlineWakeHtml = renderToStaticMarkup(
+      <CoworkersView
+        client={createMockClient()}
+        vault={createMockVault()}
+        machines={[mockOfflineMachine]}
+        selectedMachineId="m2"
+        onRequestUnlock={vi.fn()}
+        initialWorkrooms={[roomNoSession]}
+        initialCoworkers={mockCoworkers}
+        initialSelectedWorkroomId="wr-active"
+        initialMessages={[]}
+        initialPerspective="member"
+        initialInspectedMemberId="staff-eng"
+      />
+    );
+    expectDisabledTag(offlineWakeHtml, "button", 'title="Pause autonomous turns"');
+    expectDisabledTag(offlineWakeHtml, "input", 'placeholder="Send instructions to @staff-eng…"');
   });
 });

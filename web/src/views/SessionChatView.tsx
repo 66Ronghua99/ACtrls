@@ -1499,8 +1499,10 @@ export function SessionChatView({
       ? "Machine is in read-only mode"
       : undefined;
 
-  const hasSendableContent =
-    input.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
+  const attachmentsDisabled = Boolean(composerDisabled) || Boolean(onCustomSendPrompt);
+  const hasSendableContent = onCustomSendPrompt
+    ? input.trim().length > 0
+    : input.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
 
   const sendPrompt = async (textToSend: string) => {
     if (composerDisabled) return;
@@ -2360,7 +2362,7 @@ export function SessionChatView({
                 onClose={() => setActiveSlash(null)}
               />
             )}
-            {!activeSlash && activeMention && supportsFileContext && (
+            {!activeSlash && activeMention && supportsFileContext && !attachmentsDisabled && (
               <FileMentionPopover
                 ref={mentionPopoverRef}
                 client={client}
@@ -2374,7 +2376,12 @@ export function SessionChatView({
             )}
             <button
               type="button"
-              disabled={!supportsSlashCommands || sending || pendingInteractions.length > 0}
+              disabled={
+                !supportsSlashCommands ||
+                Boolean(composerDisabled) ||
+                sending ||
+                pendingInteractions.length > 0
+              }
               onClick={triggerSlashMenu}
               title={
                 !isNativeControl
@@ -2394,6 +2401,7 @@ export function SessionChatView({
               type="button"
               disabled={
                 !supportsImages ||
+                attachmentsDisabled ||
                 sending ||
                 processingImages ||
                 pendingInteractions.length > 0 ||
@@ -2420,6 +2428,7 @@ export function SessionChatView({
               type="button"
               disabled={
                 !supportsFileContext ||
+                attachmentsDisabled ||
                 sending ||
                 pendingInteractions.length > 0 ||
                 attachedFiles.length >= MAX_PROMPT_FILES
@@ -2463,7 +2472,7 @@ export function SessionChatView({
                   }
                 }}
                 onPaste={(e) => {
-                  if (sending) return;
+                  if (sending || attachmentsDisabled) return;
                   const items = Array.from(e.clipboardData?.files ?? []).filter((f) =>
                     f.type.startsWith("image/")
                   );

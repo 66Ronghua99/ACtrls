@@ -14,6 +14,8 @@ import {
   projectTab,
   reorderOrMoveWorkbenchTab,
   resolveActiveProjectContext,
+  resolveFocusedTabProjectContext,
+  resolveRightFileTreeProjectContext,
   selectWorkbenchTab,
   sessionTabFromSummary,
   splitActivePaneTab,
@@ -328,5 +330,55 @@ describe("Desktop Workbench state machine", () => {
 
     st = closeWorkbenchTab(st, "primary", cTab.id);
     expect(st.panes[0].tabs.some((t) => t.kind === "coworkers")).toBe(false);
+  });
+
+  it("prioritizes manualProjectCtx over background project tabs when focused tab has no project context", () => {
+    let st = createInitialWorkbenchState();
+    const bgSession = sessionTabFromSummary(
+      mockSession({ project_name: "Hydra", project_path: "/Users/cory/codes/Hydra" })
+    );
+    const bgDiff = diffTab({
+      machineId: "m1",
+      projectPath: "/Users/cory/codes/Hydra",
+      projectName: "Hydra",
+    });
+    const manualWorkspace = {
+      machineId: "m1",
+      projectPath: "/Users/cory/codes/WorkroomRepo",
+      projectName: "WorkroomRepo",
+    };
+    const fallbackProject = {
+      machineId: "m1",
+      projectPath: "/Users/cory/codes/Fallback",
+      projectName: "Fallback",
+    };
+
+    // Open session in primary, diff in secondary, then focus coworkers tab in primary
+    st = openWorkbenchTab(st, bgSession, "active");
+    st = openWorkbenchTab(st, bgDiff, "side");
+    st = focusWorkbenchPane(st, "primary");
+    st = openWorkbenchTab(st, coworkersTab(), "active");
+
+    expect(getActiveTab(st)?.kind).toBe("coworkers");
+    expect(resolveFocusedTabProjectContext(st)).toBeNull();
+    // Background tabs still exist so resolveActiveProjectContext returns Hydra
+    expect(resolveActiveProjectContext(st)?.projectPath).toBe("/Users/cory/codes/Hydra");
+
+    // Explicit manualProjectCtx (e.g. clicking Browse in CoworkersView) MUST win over background tabs
+    expect(resolveRightFileTreeProjectContext(st, manualWorkspace, fallbackProject)).toEqual(
+      manualWorkspace
+    );
+
+    // Without manualProjectCtx, background/sibling tab context is used before fallbackProject
+    expect(resolveRightFileTreeProjectContext(st, null, fallbackProject)?.projectPath).toBe(
+      "/Users/cory/codes/Hydra"
+    );
+
+    // When a project-scoped tab is actively focused, it takes precedence over manualProjectCtx
+    st = focusWorkbenchPane(st, "secondary");
+    expect(resolveFocusedTabProjectContext(st)?.projectPath).toBe("/Users/cory/codes/Hydra");
+    expect(resolveRightFileTreeProjectContext(st, manualWorkspace, fallbackProject)?.projectPath).toBe(
+      "/Users/cory/codes/Hydra"
+    );
   });
 });
