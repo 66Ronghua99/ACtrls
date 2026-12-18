@@ -2625,4 +2625,155 @@ func TestRehydrateSurvivingRunsDedicatedBotBrokerAndHumanFallback(t *testing.T) 
 	}
 }
 
+func TestRehydrateHonorsPersistedExtraHopsWithoutDoubleCounting(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	worktreeDir := filepath.Join(globalDir, "worktrees")
+	tokenDir := filepath.Join(globalDir, "tokens")
+
+	// Set up a bot with max_hops=1 and emits=[work.next, finish] so we can test StageEmit + CompleteRun.
+	actrlDir := filepath.Join(repo, ".actrl")
+	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "hop-bot"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	taskTypesYAML := `version: 1
+types:
+  work.item:
+    description: "Hop test task"
+    fields: {}
+  work.next:
+    description: "Next hop task"
+    fields: {}
+  finish:
+    description: "Finish"
+    fields: {}
+`
+	if err := os.WriteFile(filepath.Join(actrlDir, "task-types.yaml"), []byte(taskTypesYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	botYAML := `id: hop-bot
+name: "Hop Bot"
+accepts: [work.item, work.next]
+emits: [work.next, finish]
+runtime:
+  cli: agy
+  timeout_sec: 300
+workspace:
+  mode: none
+permissions:
+  cli_permission: workspace-write
+  actions:
+    emit_tasks: true
+    notify_owner: true
+budget:
+  max_concurrency: 1
+  max_retries: 0
+  max_hops: 1
+`
+	if err := os.WriteFile(filepath.Join(actrlDir, "bots", "hop-bot", "bot.yaml"), []byte(botYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(actrlDir, "bots", "hop-bot", "SOUL.md"), []byte("# hop-bot\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(actrlDir, "bots", "hop-bot", "MEMORY.md"), []byte("# mem\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	rt := newBrokerFakeRuntime()
+	opts := ManagerOptions{
+		GlobalDir:           globalDir,
+		WorktreeDir:         worktreeDir,
+		RunSockPath:         filepath.Join(globalDir, "run.sock"),
+		TokenDir:            tokenDir,
+		SchedTick:           25 * time.Millisecond,
+		SessionDrainTimeout: -1,
+	}
+
+	mgr1 := NewManager(cfg, g, st, rt, opts)
+	if _, err := mgr1.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: repo, BotID: "hop-bot"}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	mgr1.Start(ctx)
+
+	// Create a task already at hop_count=1 (so nextHop=2 > max_hops=1).
+	task, err := st.CreateTask(ctx, Task{
+		Type:        "work.item",
+		Title:       "Rehydrate hop limit test",
+		ProjectRoot: repo,
+		HopCount:    1,
+		Status:      TaskStatusReady,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr1.triggerSchedule()
+	run := waitForRunBound(t, st, task.ID)
+
+	var cp RunCheckpoint
+	if err := json.Unmarshal([]byte(run.CheckpointJSON), &cp); err != nil {
+		t.Fatal(err)
+	}
+	rawBytes, err := os.ReadFile(cp.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawToken := strings.TrimSpace(string(rawBytes))
+
+	rc1, ok := mgr1.LookupRunToken(rawToken)
+	if !ok || rc1 == nil {
+		t.Fatalf("expected active run token before hop limit")
+	}
+
+	// Hit max_hops=1 -> creates hop_limit ask.
+	if _, emitErr := mgr1.StageEmit(ctx, rc1, protocol.CreateTaskRequest{
+		Type:  "work.next",
+		Title: "Exceeds max_hops=1",
+	}); emitErr == nil {
+		t.Fatalf("expected StageEmit to fail with max_hops exceeded")
+	}
+	asks, err := st.ListAsksByTask(ctx, task.ID)
+	if err != nil || len(asks) != 1 {
+		t.Fatalf("expected 1 hop_limit ask, got %d err=%v", len(asks), err)
+	}
+
+	// Owner approves -> persists extra_hops=2 and bumps rc1.MaxHops to 3 (base 1 + 2).
+	if _, err := mgr1.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+		AskID:    asks[0].ID,
+		Decision: "approve",
+	}, "owner"); err != nil {
+		t.Fatalf("ResolveAsk(approve): %v", err)
+	}
+	gotTask, err := st.GetTask(ctx, task.ID)
+	if err != nil || gotTask.ExtraHops != hopLimitGrantIncrement {
+		t.Fatalf("expected persisted ExtraHops=%d, got %+v err=%v", hopLimitGrantIncrement, gotTask, err)
+	}
+
+	// Hot-restart Manager #2 -> must rehydrate MaxHops = 1 + 2 = 3 (NOT 1 + 2 + 2 = 5!).
+	mgr1.DetachShutdown()
+	mgr2 := NewManager(cfg, g, st, rt, opts)
+	mgr2.Start(ctx)
+	defer mgr2.Shutdown()
+
+	rc2, ok := mgr2.LookupRunToken(rawToken)
+	if !ok || rc2 == nil {
+		t.Fatalf("expected surviving run to rehydrate cleanly")
+	}
+	wantMaxHops := 1 + hopLimitGrantIncrement
+	if rc2.MaxHops != wantMaxHops {
+		t.Fatalf("expected rehydrated MaxHops=%d (no double-counting), got %d", wantMaxHops, rc2.MaxHops)
+	}
+	if _, _, err := mgr2.CompleteRun(ctx, rc2, "rehydrated ok", nil); err != nil {
+		t.Fatalf("CompleteRun after rehydration: %v", err)
+	}
+}
+
 
