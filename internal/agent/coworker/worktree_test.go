@@ -136,3 +136,196 @@ func TestWorkroomWorktreeCreateAndRemove(t *testing.T) {
 		t.Fatalf("expected worktree path to be removed, stat err=%v", err)
 	}
 }
+
+func TestWorkroomWorktreeRoundTripWithSymlinkedGlobalDirAndLeafChecks(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available in PATH")
+	}
+
+	tmp := t.TempDir()
+	realGlobal := filepath.Join(tmp, "real-hydra-home")
+	if err := os.MkdirAll(realGlobal, 0o700); err != nil {
+		t.Fatalf("mkdir realGlobal: %v", err)
+	}
+	linkGlobal := filepath.Join(tmp, "link-hydra-home")
+	if err := os.Symlink(realGlobal, linkGlobal); err != nil {
+		t.Fatalf("symlink linkGlobal: %v", err)
+	}
+
+	allowedRoot := filepath.Join(tmp, "projects")
+	repoDir := filepath.Join(allowedRoot, "demo-repo")
+	initTestGitRepo(t, repoDir)
+
+	policy := fspolicy.New(fspolicy.Options{AllowedRoots: []string{allowedRoot}})
+	ctx := context.Background()
+
+	// Create via symlinked GlobalDir (also exercises /var -> /private/var on macOS).
+	res, err := CreateWorkroomWorktree(ctx, CreateWorktreeOptions{
+		GlobalDir: linkGlobal,
+		RoomID:    "rm-sym",
+		MountID:   "ws-main",
+		RepoPath:  repoDir,
+		Policy:    policy,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroomWorktree: %v", err)
+	}
+
+	wtRoot, err := WorkroomWorktreesRoot(linkGlobal)
+	if err != nil {
+		t.Fatalf("WorkroomWorktreesRoot: %v", err)
+	}
+
+	// Non-leaf paths (root, intermediate room dir, and nested subpath) must be rejected.
+	for _, badPath := range []string{
+		wtRoot,
+		filepath.Join(wtRoot, "rm-sym"),
+		filepath.Join(res.WorktreePath, "nested"),
+	} {
+		if err := RemoveWorkroomWorktree(ctx, RemoveWorktreeOptions{
+			GlobalDir:    linkGlobal,
+			RepoPath:     repoDir,
+			WorktreePath: badPath,
+			Force:        true,
+			Policy:       policy,
+		}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("RemoveWorkroomWorktree(%q) = %v, want ErrInvalidInput", badPath, err)
+		}
+	}
+
+	// Passing CreateWorkroomWorktree's returned WorktreePath directly to RemoveWorkroomWorktree must succeed.
+	if err := RemoveWorkroomWorktree(ctx, RemoveWorktreeOptions{
+		GlobalDir:    linkGlobal,
+		RepoPath:     repoDir,
+		WorktreePath: res.WorktreePath,
+		Force:        true,
+		Policy:       policy,
+	}); err != nil {
+		t.Fatalf("RemoveWorkroomWorktree(WorktreePath: res.WorktreePath): %v", err)
+	}
+	if _, err := os.Stat(res.WorktreePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected worktree path to be removed, stat err=%v", err)
+	}
+}
+
+func TestWorkroomWorktreeRejectsDanglingSymlink(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available in PATH")
+	}
+
+	tmp := t.TempDir()
+	globalDir := filepath.Join(tmp, "hydra-home")
+	allowedRoot := filepath.Join(tmp, "projects")
+	repoDir := filepath.Join(allowedRoot, "demo-repo")
+	initTestGitRepo(t, repoDir)
+
+	policy := fspolicy.New(fspolicy.Options{AllowedRoots: []string{allowedRoot}})
+	ctx := context.Background()
+
+	// Dangling symlink at leaf <roomID>/<mountID>.
+	roomDir := filepath.Join(globalDir, workroomWorktreesDirName, "rm-dang")
+	if err := os.MkdirAll(roomDir, 0o700); err != nil {
+		t.Fatalf("mkdir roomDir: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(tmp, "nonexistent-outside"), filepath.Join(roomDir, "ws-1")); err != nil {
+		t.Fatalf("symlink dangling leaf: %v", err)
+	}
+	if _, err := CreateWorkroomWorktree(ctx, CreateWorktreeOptions{
+		GlobalDir: globalDir,
+		RoomID:    "rm-dang",
+		MountID:   "ws-1",
+		RepoPath:  repoDir,
+		Policy:    policy,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("CreateWorkroomWorktree(dangling leaf) = %v, want ErrInvalidInput", err)
+	}
+
+	// Dangling symlink at intermediate <roomID>.
+	if err := os.Symlink(filepath.Join(tmp, "nonexistent-room"), filepath.Join(globalDir, workroomWorktreesDirName, "rm-dang2")); err != nil {
+		t.Fatalf("symlink dangling room dir: %v", err)
+	}
+	if _, err := CreateWorkroomWorktree(ctx, CreateWorktreeOptions{
+		GlobalDir: globalDir,
+		RoomID:    "rm-dang2",
+		MountID:   "ws-1",
+		RepoPath:  repoDir,
+		Policy:    policy,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("CreateWorkroomWorktree(dangling room) = %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestWorkroomWorktreeSafeGitParentTraversalAndMaliciousGitDir(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available in PATH")
+	}
+
+	tmp := t.TempDir()
+	globalDir := filepath.Join(tmp, "hydra-home")
+	ctx := context.Background()
+
+	// 1. Parent-repo traversal prevention via GIT_CEILING_DIRECTORIES:
+	//    outsideParent is a git repo, allowedSub is a plain subdir inside it.
+	outsideParent := filepath.Join(tmp, "outside-parent-repo")
+	initTestGitRepo(t, outsideParent)
+	allowedSub := filepath.Join(outsideParent, "allowed-sub")
+	if err := os.MkdirAll(allowedSub, 0o755); err != nil {
+		t.Fatalf("mkdir allowedSub: %v", err)
+	}
+	subPolicy := fspolicy.New(fspolicy.Options{AllowedRoots: []string{allowedSub}})
+
+	isRepo, err := IsGitRepo(ctx, allowedSub, subPolicy)
+	if err != nil || isRepo {
+		t.Fatalf("IsGitRepo(allowedSub) = (%v, %v), want (false, nil) due to GIT_CEILING_DIRECTORIES", isRepo, err)
+	}
+	if _, err := CreateWorkroomWorktree(ctx, CreateWorktreeOptions{
+		GlobalDir: globalDir,
+		RoomID:    "rm-ceil",
+		MountID:   "ws-1",
+		RepoPath:  allowedSub,
+		Policy:    subPolicy,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("CreateWorkroomWorktree(allowedSub) = %v, want ErrInvalidInput", err)
+	}
+
+	// 2. Malicious .git gitdir: pointer pointing outside allowed roots.
+	allowedRoot := filepath.Join(tmp, "projects")
+	evilRepo := filepath.Join(allowedRoot, "evil-gitdir-repo")
+	if err := os.MkdirAll(evilRepo, 0o755); err != nil {
+		t.Fatalf("mkdir evilRepo: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(evilRepo, ".git"), []byte("gitdir: "+filepath.Join(outsideParent, ".git")+"\n"), 0o600); err != nil {
+		t.Fatalf("write malicious .git: %v", err)
+	}
+	policy := fspolicy.New(fspolicy.Options{AllowedRoots: []string{allowedRoot}})
+
+	if _, err := IsGitRepo(ctx, evilRepo, policy); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("IsGitRepo(evilRepo) = %v, want ErrInvalidInput", err)
+	}
+	if _, err := CreateWorkroomWorktree(ctx, CreateWorktreeOptions{
+		GlobalDir: globalDir,
+		RoomID:    "rm-evil",
+		MountID:   "ws-1",
+		RepoPath:  evilRepo,
+		Policy:    policy,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("CreateWorkroomWorktree(evilRepo) = %v, want ErrInvalidInput", err)
+	}
+	if err := RemoveWorkroomWorktree(ctx, RemoveWorktreeOptions{
+		GlobalDir: globalDir,
+		RoomID:    "rm-evil",
+		MountID:   "ws-1",
+		RepoPath:  evilRepo,
+		Force:     true,
+		Policy:    policy,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RemoveWorkroomWorktree(evilRepo) = %v, want ErrInvalidInput", err)
+	}
+
+	// 3. Nil policy must still enforce host hard-deny on non-.git dirs (e.g. /etc).
+	if info, statErr := os.Stat("/etc"); statErr == nil && info.IsDir() {
+		if _, err := IsGitRepo(ctx, "/etc", nil); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("IsGitRepo(/etc, nil) = %v, want ErrInvalidInput", err)
+		}
+	}
+}

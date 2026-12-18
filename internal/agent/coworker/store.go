@@ -337,17 +337,19 @@ func (s *Store) CreateWorkroom(in CreateWorkroomInput) (protocol.WorkroomSummary
 		softTurns = maxTurns
 	}
 
+	leadID := strings.TrimSpace(in.LeadCoworkerID)
+	if leadID != "" {
+		if err := ValidateCoworkerID(leadID); err != nil {
+			return protocol.WorkroomSummary{}, err
+		}
+	}
+
 	workspaces := in.Workspaces
 	if workspaces == nil {
 		workspaces = []protocol.WorkroomWorkspaceMount{}
 	}
-	for _, ws := range workspaces {
-		if err := ValidateMountID(ws.ID); err != nil {
-			return protocol.WorkroomSummary{}, err
-		}
-		if err := ValidateWorkspaceAccess(ws.Access); err != nil {
-			return protocol.WorkroomSummary{}, err
-		}
+	if err := validateWorkspaces(workspaces); err != nil {
+		return protocol.WorkroomSummary{}, err
 	}
 	wsJSON, err := json.Marshal(workspaces)
 	if err != nil {
@@ -369,7 +371,7 @@ func (s *Store) CreateWorkroom(in CreateWorkroomInput) (protocol.WorkroomSummary
 			room_token, created_at, updated_at, archived_at
 		) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, 0, 0, '', ?, ?, ?, 0)`,
 		roomID, title, strings.TrimSpace(in.Goal), WorkroomStatusActive,
-		strings.TrimSpace(in.LeadCoworkerID), string(wsJSON),
+		leadID, string(wsJSON),
 		maxTurns, softTurns, roomToken, now, now,
 	)
 	if err != nil {
@@ -562,13 +564,8 @@ func (s *Store) UpdateWorkroom(roomID string, patch WorkroomPatch) (protocol.Wor
 		args = append(args, lead)
 	}
 	if patch.Workspaces != nil {
-		for _, ws := range *patch.Workspaces {
-			if err := ValidateMountID(ws.ID); err != nil {
-				return protocol.WorkroomSummary{}, err
-			}
-			if err := ValidateWorkspaceAccess(ws.Access); err != nil {
-				return protocol.WorkroomSummary{}, err
-			}
+		if err := validateWorkspaces(*patch.Workspaces); err != nil {
+			return protocol.WorkroomSummary{}, err
 		}
 		b, err := json.Marshal(*patch.Workspaces)
 		if err != nil {
@@ -1409,4 +1406,21 @@ func isForeignKeyError(err error) bool {
 		return false
 	}
 	return strings.Contains(strings.ToLower(err.Error()), "foreign key constraint failed")
+}
+
+func validateWorkspaces(workspaces []protocol.WorkroomWorkspaceMount) error {
+	seen := make(map[string]struct{}, len(workspaces))
+	for _, ws := range workspaces {
+		if err := ValidateMountID(ws.ID); err != nil {
+			return err
+		}
+		if _, dup := seen[ws.ID]; dup {
+			return fmt.Errorf("%w: duplicate workspace mount id %q", ErrInvalidInput, ws.ID)
+		}
+		seen[ws.ID] = struct{}{}
+		if err := ValidateWorkspaceAccess(ws.Access); err != nil {
+			return err
+		}
+	}
+	return nil
 }

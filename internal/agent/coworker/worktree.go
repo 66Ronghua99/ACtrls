@@ -58,7 +58,12 @@ func WorkroomWorktreesRoot(globalDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: resolve globalDir: %v", ErrInvalidInput, err)
 	}
-	return filepath.Join(filepath.Clean(abs), workroomWorktreesDirName), nil
+	cleanGlobal := filepath.Clean(abs)
+	wtRoot := filepath.Join(cleanGlobal, workroomWorktreesDirName)
+	if err := ensureContainedPath(cleanGlobal, wtRoot); err != nil {
+		return "", err
+	}
+	return wtRoot, nil
 }
 
 // WorkroomWorktreePath computes and validates `<globalDir>/workroom-worktrees/<roomID>/<mountID>`.
@@ -97,20 +102,12 @@ func IsGitRepo(ctx context.Context, dir string, policy *fspolicy.Policy) (bool, 
 		return false, nil
 	}
 
-	if _, err := os.Lstat(filepath.Join(cleanDir, ".git")); err == nil {
-		if policy != nil {
-			if err := policy.ValidateGitDir(cleanDir); err != nil {
-				return false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
-			}
-		} else {
-			if err := fspolicy.ValidateGitDir(cleanDir, ""); err != nil {
-				return false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
-			}
-		}
-	}
-
-	out, err := runSafeGit(ctx, cleanDir, "rev-parse", "--is-inside-work-tree")
+	out, err := runSafeGit(ctx, policy, cleanDir, "rev-parse", "--is-inside-work-tree")
 	if err != nil {
+		var valErr *gitValidationError
+		if errors.As(err, &valErr) {
+			return false, err
+		}
 		return false, nil
 	}
 	return strings.TrimSpace(out) == "true", nil
@@ -158,7 +155,10 @@ func CreateWorkroomWorktree(ctx context.Context, opts CreateWorktreeOptions) (Wo
 	if err != nil {
 		return WorktreeResult{}, err
 	}
-	if _, err := os.Stat(wtPath); err == nil {
+	if info, err := os.Lstat(wtPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return WorktreeResult{}, fmt.Errorf("%w: worktree path %q must not be a symlink", ErrInvalidInput, wtPath)
+		}
 		return WorktreeResult{}, fmt.Errorf("%w: worktree path %q already exists", ErrConflict, wtPath)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return WorktreeResult{}, err
@@ -169,13 +169,19 @@ func CreateWorkroomWorktree(ctx context.Context, opts CreateWorktreeOptions) (Wo
 	}
 
 	// Check whether branch already exists locally.
-	_, refErr := runSafeGit(ctx, repoPath, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	_, refErr := runSafeGit(ctx, opts.Policy, repoPath, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	if refErr != nil {
+		var valErr *gitValidationError
+		if errors.As(refErr, &valErr) {
+			return WorktreeResult{}, refErr
+		}
+	}
 	if refErr == nil {
-		if _, err := runSafeGit(ctx, repoPath, "worktree", "add", wtPath, branch); err != nil {
+		if _, err := runSafeGit(ctx, opts.Policy, repoPath, "worktree", "add", wtPath, branch); err != nil {
 			return WorktreeResult{}, fmt.Errorf("git worktree add existing branch: %w", err)
 		}
 	} else {
-		if _, err := runSafeGit(ctx, repoPath, "worktree", "add", "-b", branch, wtPath, baseRef); err != nil {
+		if _, err := runSafeGit(ctx, opts.Policy, repoPath, "worktree", "add", "-b", branch, wtPath, baseRef); err != nil {
 			return WorktreeResult{}, fmt.Errorf("git worktree add new branch: %w", err)
 		}
 	}
@@ -213,11 +219,22 @@ func RemoveWorkroomWorktree(ctx context.Context, opts RemoveWorktreeOptions) err
 		if err := ensureContainedPath(wtRoot, wtPath); err != nil {
 			return err
 		}
-		// Never allow removing the workroom-worktrees root itself.
-		resolvedRoot, _ := resolveExistingPrefix(wtRoot)
-		resolvedTarget, _ := resolveExistingPrefix(wtPath)
-		if resolvedTarget == resolvedRoot {
-			return fmt.Errorf("%w: refusing to remove worktree root", ErrInvalidInput)
+		// Require an explicit 2-level <room-id>/<mount-id> leaf under workroom-worktrees.
+		resolvedRoot, err := resolveExistingPrefix(wtRoot)
+		if err != nil {
+			return err
+		}
+		resolvedTarget, err := resolveExistingPrefix(wtPath)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(resolvedRoot, resolvedTarget)
+		if err != nil {
+			return fmt.Errorf("%w: invalid worktree_path %q", ErrInvalidInput, wtPath)
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if rel == "." || len(parts) != 2 || ValidateRoomID(parts[0]) != nil || ValidateMountID(parts[1]) != nil {
+			return fmt.Errorf("%w: worktree_path must be a <room-id>/<mount-id> leaf under %q", ErrInvalidInput, wtRoot)
 		}
 	}
 
@@ -231,15 +248,29 @@ func RemoveWorkroomWorktree(ctx context.Context, opts RemoveWorktreeOptions) err
 			args = append(args, "--force")
 		}
 		args = append(args, wtPath)
-		if _, err := runSafeGit(ctx, repoPath, args...); err != nil {
+		if _, err := runSafeGit(ctx, opts.Policy, repoPath, args...); err != nil {
+			var valErr *gitValidationError
+			if errors.As(err, &valErr) {
+				return err
+			}
 			// If directory is already gone, prune stale git worktree metadata.
 			if _, statErr := os.Stat(wtPath); errors.Is(statErr, os.ErrNotExist) {
-				_, _ = runSafeGit(ctx, repoPath, "worktree", "prune")
+				if _, pruneErr := runSafeGit(ctx, opts.Policy, repoPath, "worktree", "prune"); pruneErr != nil {
+					var pruneValErr *gitValidationError
+					if errors.As(pruneErr, &pruneValErr) {
+						return pruneErr
+					}
+				}
 			} else {
 				return fmt.Errorf("git worktree remove: %w", err)
 			}
 		}
-		_, _ = runSafeGit(ctx, repoPath, "worktree", "prune")
+		if _, pruneErr := runSafeGit(ctx, opts.Policy, repoPath, "worktree", "prune"); pruneErr != nil {
+			var pruneValErr *gitValidationError
+			if errors.As(pruneErr, &pruneValErr) {
+				return pruneErr
+			}
+		}
 	} else {
 		if err := os.RemoveAll(wtPath); err != nil {
 			return fmt.Errorf("remove worktree directory: %w", err)
@@ -307,10 +338,26 @@ func validateGitRefName(ref string) error {
 	return nil
 }
 
-func runSafeGit(ctx context.Context, dir string, args ...string) (string, error) {
-	fullArgs := append([]string{"-C", dir}, fspolicy.SafeGitArgs(args...)...)
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = fspolicy.SafeGitEnv(nil)
+type gitValidationError struct {
+	err error
+}
+
+func (e *gitValidationError) Error() string { return e.err.Error() }
+func (e *gitValidationError) Unwrap() error { return e.err }
+
+func runSafeGit(ctx context.Context, policy *fspolicy.Policy, dir string, args ...string) (string, error) {
+	var (
+		cmd *exec.Cmd
+		err error
+	)
+	if policy != nil {
+		cmd, err = policy.SafeGitCommand(ctx, dir, nil, args...)
+	} else {
+		cmd, err = fspolicy.SafeGitCommand(ctx, dir, "", nil, args...)
+	}
+	if err != nil {
+		return "", &gitValidationError{err: fmt.Errorf("%w: %v", ErrInvalidInput, err)}
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

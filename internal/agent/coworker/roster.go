@@ -82,28 +82,38 @@ func (r *Roster) GlobalCoworkersDir() string {
 	return filepath.Join(r.globalDir, "coworkers")
 }
 
-func (r *Roster) scopeBaseDir(scopeRoot string) (normScope string, baseDir string, err error) {
+func (r *Roster) scopeBaseDir(scopeRoot string) (normScope string, rootDir string, baseDir string, err error) {
 	normScope, err = NormalizeScopeRoot(scopeRoot, r.policy)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if normScope == "" {
-		return "", r.GlobalCoworkersDir(), nil
+		rootDir = r.globalDir
+		baseDir = r.GlobalCoworkersDir()
+	} else {
+		rootDir = normScope
+		baseDir = filepath.Join(normScope, ".hydra", "coworkers")
 	}
-	return normScope, filepath.Join(normScope, ".hydra", "coworkers"), nil
+	if err := ensureContainedPath(rootDir, baseDir); err != nil {
+		return "", "", "", err
+	}
+	return normScope, rootDir, baseDir, nil
 }
 
 // CoworkerDir resolves and validates the directory path for a coworker blueprint,
-// rejecting symlink escapes outside the scope's coworkers directory.
+// rejecting symlink escapes outside the scope root and its coworkers directory.
 func (r *Roster) CoworkerDir(scopeRoot, id string) (string, string, error) {
 	if err := ValidateCoworkerID(id); err != nil {
 		return "", "", err
 	}
-	normScope, baseDir, err := r.scopeBaseDir(scopeRoot)
+	normScope, rootDir, baseDir, err := r.scopeBaseDir(scopeRoot)
 	if err != nil {
 		return "", "", err
 	}
 	targetDir := filepath.Join(baseDir, id)
+	if err := ensureContainedPath(rootDir, targetDir); err != nil {
+		return "", "", err
+	}
 	if err := ensureContainedPath(baseDir, targetDir); err != nil {
 		return "", "", err
 	}
@@ -152,11 +162,17 @@ func (r *Roster) List(scopeRoots []string) ([]protocol.CoworkerSummary, error) {
 }
 
 func (r *Roster) listScopeLocked(normScope string) ([]protocol.CoworkerSummary, error) {
-	var baseDir string
+	var rootDir, baseDir string
 	if normScope == "" {
+		rootDir = r.globalDir
 		baseDir = r.GlobalCoworkersDir()
 	} else {
+		rootDir = normScope
 		baseDir = filepath.Join(normScope, ".hydra", "coworkers")
+	}
+
+	if err := ensureContainedPath(rootDir, baseDir); err != nil {
+		return nil, err
 	}
 
 	entries, err := os.ReadDir(baseDir)
@@ -174,11 +190,14 @@ func (r *Roster) listScopeLocked(normScope string) ([]protocol.CoworkerSummary, 
 			continue
 		}
 		dir := filepath.Join(baseDir, name)
-		info, statErr := os.Stat(dir)
-		if statErr != nil || !info.IsDir() {
+		if err := ensureContainedPath(rootDir, dir); err != nil {
 			continue
 		}
 		if err := ensureContainedPath(baseDir, dir); err != nil {
+			continue
+		}
+		info, statErr := os.Stat(dir)
+		if statErr != nil || !info.IsDir() {
 			continue
 		}
 		detail, loadErr := r.loadCoworkerLocked(normScope, name, dir)
@@ -349,7 +368,7 @@ func (r *Roster) Create(req protocol.CreateCoworkerRequest) (protocol.CoworkerDe
 	if err != nil {
 		return protocol.CoworkerDetail{}, err
 	}
-	if _, err := os.Stat(dir); err == nil {
+	if _, err := os.Lstat(dir); err == nil {
 		return protocol.CoworkerDetail{}, fmt.Errorf("%w: coworker %q already exists", ErrConflict, req.ID)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return protocol.CoworkerDetail{}, err
@@ -545,8 +564,14 @@ func (r *Roster) Trust(scopeRoot, id, expectedHash string, trusted bool) (protoc
 	if err != nil {
 		return protocol.CoworkerSummary{}, err
 	}
-	if trusted && strings.TrimSpace(expectedHash) != "" && detail.Summary.ConfigHash != strings.TrimSpace(expectedHash) {
-		return protocol.CoworkerSummary{}, fmt.Errorf("%w: config_hash mismatch (expected %s, current %s)", ErrConflict, expectedHash, detail.Summary.ConfigHash)
+	if trusted {
+		trimmedHash := strings.TrimSpace(expectedHash)
+		if trimmedHash == "" {
+			return protocol.CoworkerSummary{}, fmt.Errorf("%w: config_hash is required when granting trust", ErrInvalidInput)
+		}
+		if detail.Summary.ConfigHash != trimmedHash {
+			return protocol.CoworkerSummary{}, fmt.Errorf("%w: config_hash mismatch (expected %s, current %s)", ErrConflict, expectedHash, detail.Summary.ConfigHash)
+		}
 	}
 
 	if err := r.store.SetCoworkerTrust(normScope, id, detail.Summary.ConfigHash, trusted); err != nil {
@@ -942,9 +967,34 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
+func hasTraversalSegment(p string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isPathWithin(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
 // ensureContainedPath verifies that target does not escape baseDir via lexical
-// traversal or symlinks (checking existing components along the path).
+// traversal, escaping intermediate/leaf symlinks, or dangling symlinks.
+// It canonicalizes existing prefixes so callers may pass either raw or
+// EvalSymlinks-resolved paths (e.g. /var vs /private/var on macOS).
 func ensureContainedPath(baseDir, target string) error {
+	if strings.ContainsAny(baseDir, "\x00\r\n") || strings.ContainsAny(target, "\x00\r\n") {
+		return fmt.Errorf("%w: path contains control characters", ErrInvalidInput)
+	}
+	if hasTraversalSegment(target) {
+		return fmt.Errorf("%w: path %q must not contain traversal segments", ErrInvalidInput, target)
+	}
 	absBase, err := filepath.Abs(baseDir)
 	if err != nil {
 		return fmt.Errorf("%w: resolve base dir: %v", ErrInvalidInput, err)
@@ -956,11 +1006,6 @@ func ensureContainedPath(baseDir, target string) error {
 	cleanBase := filepath.Clean(absBase)
 	cleanTarget := filepath.Clean(absTarget)
 
-	rel, err := filepath.Rel(cleanBase, cleanTarget)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return fmt.Errorf("%w: path %q escapes base directory %q", ErrInvalidInput, target, baseDir)
-	}
-
 	resolvedBase, err := resolveExistingPrefix(cleanBase)
 	if err != nil {
 		return err
@@ -969,10 +1014,50 @@ func ensureContainedPath(baseDir, target string) error {
 	if err != nil {
 		return err
 	}
-	relResolved, err := filepath.Rel(resolvedBase, resolvedTarget)
-	if err != nil || relResolved == ".." || strings.HasPrefix(relResolved, ".."+string(os.PathSeparator)) {
-		return fmt.Errorf("%w: symlinked path %q escapes base directory %q", ErrInvalidInput, target, baseDir)
+	if !isPathWithin(resolvedBase, resolvedTarget) {
+		return fmt.Errorf("%w: path %q escapes base directory %q", ErrInvalidInput, target, baseDir)
 	}
+
+	// Walk every intermediate component between baseDir and target so an escaping
+	// intermediate symlink cannot be masked by a subsequent symlink bouncing back inside baseDir.
+	var walkRoot, walkRel string
+	if isPathWithin(cleanBase, cleanTarget) {
+		walkRoot = cleanBase
+		walkRel, _ = filepath.Rel(cleanBase, cleanTarget)
+	} else if isPathWithin(resolvedBase, cleanTarget) {
+		walkRoot = resolvedBase
+		walkRel, _ = filepath.Rel(resolvedBase, cleanTarget)
+	} else {
+		walkRoot = resolvedBase
+		walkRel, _ = filepath.Rel(resolvedBase, resolvedTarget)
+	}
+
+	if walkRel != "" && walkRel != "." {
+		cur := walkRoot
+		for _, seg := range strings.Split(filepath.ToSlash(walkRel), "/") {
+			if seg == "" || seg == "." {
+				continue
+			}
+			cur = filepath.Join(cur, seg)
+			info, lerr := os.Lstat(cur)
+			if lerr != nil {
+				if errors.Is(lerr, os.ErrNotExist) {
+					break
+				}
+				return fmt.Errorf("%w: lstat %q: %v", ErrInvalidInput, cur, lerr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				res, evalErr := filepath.EvalSymlinks(cur)
+				if evalErr != nil {
+					return fmt.Errorf("%w: dangling symlink %q: %v", ErrInvalidInput, cur, evalErr)
+				}
+				if !isPathWithin(resolvedBase, filepath.Clean(res)) {
+					return fmt.Errorf("%w: symlinked path %q escapes base directory %q", ErrInvalidInput, cur, baseDir)
+				}
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -984,22 +1069,33 @@ func resolveExistingPrefix(p string) (string, error) {
 		return "", fmt.Errorf("%w: eval symlinks %q: %v", ErrInvalidInput, clean, err)
 	}
 
-	// Walk up until we find an existing ancestor, resolve it, and re-append the suffix.
+	// Walk up until we find an existing ancestor, rejecting any dangling symlink
+	// along the path, resolve the existing ancestor, and re-append the non-existent suffix.
 	var tail []string
 	cur := clean
 	for {
+		info, lerr := os.Lstat(cur)
+		if lerr == nil {
+			resolved, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return "", fmt.Errorf("%w: dangling symlink %q: %v", ErrInvalidInput, cur, evalErr)
+				}
+				return "", fmt.Errorf("%w: eval symlinks %q: %v", ErrInvalidInput, cur, evalErr)
+			}
+			parts := append([]string{filepath.Clean(resolved)}, tail...)
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return "", fmt.Errorf("%w: lstat %q: %v", ErrInvalidInput, cur, lerr)
+		}
+
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return clean, nil
 		}
 		tail = append([]string{filepath.Base(cur)}, tail...)
 		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := append([]string{filepath.Clean(resolved)}, tail...)
-			return filepath.Clean(filepath.Join(parts...)), nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("%w: eval symlinks %q: %v", ErrInvalidInput, cur, err)
-		}
 	}
 }
 

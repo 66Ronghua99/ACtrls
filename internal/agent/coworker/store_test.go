@@ -247,3 +247,48 @@ func TestStoreMessagesPaginationWatermarksAndSessions(t *testing.T) {
 		t.Fatalf("expected only last unread msg %d, got %+v (err=%v)", ids[4], unread, err)
 	}
 }
+
+func TestStoreWorkroomValidationHardening(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenStore(:memory:): %v", err)
+	}
+	defer st.Close()
+
+	// Invalid LeadCoworkerID must be rejected in CreateWorkroom.
+	if _, err := st.CreateWorkroom(CreateWorkroomInput{
+		Title:          "Bad Lead",
+		LeadCoworkerID: "../evil",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("CreateWorkroom(invalid lead) = %v, want ErrInvalidInput", err)
+	}
+
+	// Duplicate workspace mount IDs must be rejected in CreateWorkroom.
+	if _, err := st.CreateWorkroom(CreateWorkroomInput{
+		Title: "Dup Mounts",
+		Workspaces: []protocol.WorkroomWorkspaceMount{
+			{ID: "app", Path: "/tmp/a", Access: WorkspaceAccessRW},
+			{ID: "app", Path: "/tmp/b", Access: WorkspaceAccessRO},
+		},
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("CreateWorkroom(duplicate mounts) = %v, want ErrInvalidInput", err)
+	}
+
+	// Duplicate workspace mount IDs must also be rejected in UpdateWorkroom.
+	room, err := st.CreateWorkroom(CreateWorkroomInput{
+		Title: "Valid Room",
+		Workspaces: []protocol.WorkroomWorkspaceMount{
+			{ID: "app", Path: "/tmp/a", Access: WorkspaceAccessRW},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom(valid): %v", err)
+	}
+	dupMounts := []protocol.WorkroomWorkspaceMount{
+		{ID: "ws-1", Path: "/tmp/a", Access: WorkspaceAccessRW},
+		{ID: "ws-1", Path: "/tmp/b", Access: WorkspaceAccessRO},
+	}
+	if _, err := st.UpdateWorkroom(room.ID, WorkroomPatch{Workspaces: &dupMounts}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpdateWorkroom(duplicate mounts) = %v, want ErrInvalidInput", err)
+	}
+}

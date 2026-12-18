@@ -210,6 +210,11 @@ func TestRosterRepoLocalTrustLifecycleAndPolicy(t *testing.T) {
 		t.Fatalf("repo-local coworker must start untrusted, got %q", created.Summary.TrustStatus)
 	}
 
+	// Empty hash when granting trust must be rejected with ErrInvalidInput.
+	if _, err := roster.Trust(repoRoot, "repo-reviewer", "", true); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput on empty hash when trusting, got %v", err)
+	}
+
 	// Mismatched hash must be rejected with ErrConflict.
 	if _, err := roster.Trust(repoRoot, "repo-reviewer", "deadbeef", true); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expected ErrConflict on mismatched hash, got %v", err)
@@ -298,5 +303,196 @@ func TestRosterRejectsPathTraversalAndSymlinkEscape(t *testing.T) {
 	}
 	if _, err := roster.Get("", "evil-link"); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for symlink escape, got %v", err)
+	}
+}
+
+func TestRosterRejectsRepoLocalAndGlobalSymlinkEscapes(t *testing.T) {
+	tmp := t.TempDir()
+	globalDir := filepath.Join(tmp, "hydra-home")
+	allowedRoot := filepath.Join(tmp, "workspaces")
+	outsideDir := filepath.Join(tmp, "outside-coworkers")
+	if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
+		t.Fatalf("mkdir allowedRoot: %v", err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("mkdir outsideDir: %v", err)
+	}
+
+	store, err := OpenStore(filepath.Join(tmp, "coworkers.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	policy := fspolicy.New(fspolicy.Options{AllowedRoots: []string{allowedRoot}})
+	roster := NewRoster(globalDir, store, policy)
+
+	// Seed a trusted global coworker so we can verify repo-local .hydra -> globalDir cannot touch it.
+	if _, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:       "global-lead",
+		Name:     "Global Lead",
+		Runtime:  protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		SoulMD:   "# Global Lead\n",
+		MemoryMD: "global secret\n",
+	}); err != nil {
+		t.Fatalf("seed global coworker: %v", err)
+	}
+
+	// Case 1: repo-local .hydra -> globalDir (trust-isolation bypass attempt).
+	repo1 := filepath.Join(allowedRoot, "repo-dot-hydra-link")
+	if err := os.MkdirAll(repo1, 0o755); err != nil {
+		t.Fatalf("mkdir repo1: %v", err)
+	}
+	if err := os.Symlink(globalDir, filepath.Join(repo1, ".hydra")); err != nil {
+		t.Fatalf("symlink .hydra: %v", err)
+	}
+
+	assertAllOpsRejected := func(t *testing.T, r *Roster, scope, existingID, newID string) {
+		t.Helper()
+		if scope != "" {
+			if _, err := r.List([]string{scope}); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("List(%q) = %v, want ErrInvalidInput", scope, err)
+			}
+		} else {
+			if _, err := r.List(nil); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("List(global) = %v, want ErrInvalidInput", err)
+			}
+		}
+		if _, err := r.Get(scope, existingID); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Get(%q, %q) = %v, want ErrInvalidInput", scope, existingID, err)
+		}
+		if _, err := r.Create(protocol.CreateCoworkerRequest{
+			ID:        newID,
+			ScopeRoot: scope,
+			Name:      "Injected",
+			Runtime:   protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Create(%q, %q) = %v, want ErrInvalidInput", scope, newID, err)
+		}
+		newName := "Tampered"
+		if _, err := r.Update(protocol.UpdateCoworkerRequest{
+			ID:        existingID,
+			ScopeRoot: scope,
+			Name:      &newName,
+		}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Update(%q, %q) = %v, want ErrInvalidInput", scope, existingID, err)
+		}
+		if err := r.Delete(scope, existingID); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Delete(%q, %q) = %v, want ErrInvalidInput", scope, existingID, err)
+		}
+		if _, err := r.ReadMemory(scope, existingID); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("ReadMemory(%q, %q) = %v, want ErrInvalidInput", scope, existingID, err)
+		}
+		if err := r.WriteMemory(scope, existingID, "pwned"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("WriteMemory(%q, %q) = %v, want ErrInvalidInput", scope, existingID, err)
+		}
+		if _, err := r.AppendMemory(scope, existingID, "pwned"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("AppendMemory(%q, %q) = %v, want ErrInvalidInput", scope, existingID, err)
+		}
+	}
+
+	assertAllOpsRejected(t, roster, repo1, "global-lead", "injected-bot")
+
+	// Confirm the global coworker was not touched or deleted.
+	stillThere, err := roster.Get("", "global-lead")
+	if err != nil || stillThere.MemoryMD != "global secret\n" {
+		t.Fatalf("global coworker unexpectedly altered: (%+v, %v)", stillThere, err)
+	}
+
+	// Case 2: repo-local .hydra/coworkers -> outsideDir.
+	repo2 := filepath.Join(allowedRoot, "repo-coworkers-link")
+	if err := os.MkdirAll(filepath.Join(repo2, ".hydra"), 0o755); err != nil {
+		t.Fatalf("mkdir repo2/.hydra: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(repo2, ".hydra", "coworkers")); err != nil {
+		t.Fatalf("symlink .hydra/coworkers: %v", err)
+	}
+	assertAllOpsRejected(t, roster, repo2, "ext-bot", "new-bot")
+
+	// Case 3: global <globalDir>/coworkers -> outsideDir.
+	evilGlobal := filepath.Join(tmp, "evil-global")
+	if err := os.MkdirAll(evilGlobal, 0o755); err != nil {
+		t.Fatalf("mkdir evilGlobal: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(evilGlobal, "coworkers")); err != nil {
+		t.Fatalf("symlink global coworkers: %v", err)
+	}
+	evilRoster := NewRoster(evilGlobal, store, policy)
+	assertAllOpsRejected(t, evilRoster, "", "ext-bot", "new-bot")
+}
+
+func TestRosterRejectsDanglingSymlinks(t *testing.T) {
+	tmp := t.TempDir()
+	globalDir := filepath.Join(tmp, "hydra-home")
+	allowedRoot := filepath.Join(tmp, "workspaces")
+	repoRoot := filepath.Join(allowedRoot, "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatalf("mkdir repoRoot: %v", err)
+	}
+
+	policy := fspolicy.New(fspolicy.Options{AllowedRoots: []string{allowedRoot}})
+	roster := NewRoster(globalDir, nil, policy)
+
+	// Dangling coworker directory symlink in global roster.
+	if err := os.MkdirAll(roster.GlobalCoworkersDir(), 0o700); err != nil {
+		t.Fatalf("mkdir global coworkers: %v", err)
+	}
+	danglingTarget := filepath.Join(tmp, "does-not-exist-outside")
+	if err := os.Symlink(danglingTarget, filepath.Join(roster.GlobalCoworkersDir(), "dangling-bot")); err != nil {
+		t.Fatalf("symlink dangling-bot: %v", err)
+	}
+	if _, err := roster.Get("", "dangling-bot"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Get(dangling-bot) = %v, want ErrInvalidInput", err)
+	}
+	if _, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:      "dangling-bot",
+		Name:    "Dangling",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"},
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Create(dangling-bot) = %v, want ErrInvalidInput", err)
+	}
+	if err := roster.Delete("", "dangling-bot"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Delete(dangling-bot) = %v, want ErrInvalidInput", err)
+	}
+
+	// Dangling MEMORY.md symlink inside a real coworker directory.
+	if _, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:      "real-bot",
+		Name:    "Real Bot",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"},
+	}); err != nil {
+		t.Fatalf("Create(real-bot): %v", err)
+	}
+	memPath := filepath.Join(roster.GlobalCoworkersDir(), "real-bot", coworkerMemoryFile)
+	if err := os.Remove(memPath); err != nil {
+		t.Fatalf("remove MEMORY.md: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(tmp, "nonexistent-mem.md"), memPath); err != nil {
+		t.Fatalf("symlink dangling MEMORY.md: %v", err)
+	}
+	if _, err := roster.ReadMemory("", "real-bot"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ReadMemory(dangling MEMORY.md) = %v, want ErrInvalidInput", err)
+	}
+	if err := roster.WriteMemory("", "real-bot", "hello"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("WriteMemory(dangling MEMORY.md) = %v, want ErrInvalidInput", err)
+	}
+	if _, err := roster.AppendMemory("", "real-bot", "hello"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("AppendMemory(dangling MEMORY.md) = %v, want ErrInvalidInput", err)
+	}
+
+	// Dangling repo-local .hydra symlink.
+	if err := os.Symlink(filepath.Join(tmp, "nonexistent-hydra"), filepath.Join(repoRoot, ".hydra")); err != nil {
+		t.Fatalf("symlink dangling .hydra: %v", err)
+	}
+	if _, err := roster.List([]string{repoRoot}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("List(dangling .hydra) = %v, want ErrInvalidInput", err)
+	}
+	if _, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:        "repo-bot",
+		ScopeRoot: repoRoot,
+		Name:      "Repo Bot",
+		Runtime:   protocol.CoworkerRuntimeSpec{CLI: "codex"},
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Create(dangling .hydra) = %v, want ErrInvalidInput", err)
 	}
 }
