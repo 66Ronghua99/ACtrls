@@ -263,8 +263,22 @@ func writeTestBrokerConfig(t *testing.T, cfgDir, fakeBin string, mutate func(cfg
 	}
 }
 
+func isolateBrokerTestEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		envBrokerRole,
+		envBrokerSocket,
+		envBrokerLock,
+		"HYDRA_SOCK",
+		"ACTRL_SOCK",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
 func startTestServer(t *testing.T, opts Options) (*Server, string, <-chan struct{}, func() error) {
 	t.Helper()
+	isolateBrokerTestEnv(t)
 	srv, err := NewServer(opts)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -2014,6 +2028,43 @@ func TestNewServerDetectsBotModeFromEnvSocket(t *testing.T) {
 	}
 	if wantLock := DefaultBotLockPath(cfgDir); srv.opts.LockPath != wantLock {
 		t.Fatalf("LockPath = %q, want %q", srv.opts.LockPath, wantLock)
+	}
+}
+
+func TestNewServerExplicitHumanSocketIgnoresBotRoleEnv(t *testing.T) {
+	root := makeShortTempDir(t)
+	cfgDir := filepath.Join(root, "cfg")
+	humanSock := DefaultSocketPath(cfgDir)
+	humanLock := DefaultLockPath(cfgDir)
+	t.Setenv(envBrokerRole, "bot")
+	t.Setenv(envBrokerSocket, "")
+	t.Setenv(envBrokerLock, "")
+
+	srv, err := NewServer(Options{
+		ConfigDir:  cfgDir,
+		SocketPath: humanSock,
+		LockPath:   humanLock,
+	})
+	if err != nil {
+		t.Fatalf("NewServer(explicit human socket): %v", err)
+	}
+	if srv.opts.BotMode {
+		t.Fatalf("expected BotMode=false when explicit human SocketPath %q is provided", humanSock)
+	}
+	if srv.opts.SocketPath != humanSock {
+		t.Fatalf("SocketPath = %q, want %q", srv.opts.SocketPath, humanSock)
+	}
+
+	// Empty SocketPath still honors HYDRA_RUNTIME_BROKER_ROLE=bot (used by `agent-server runtime-broker`).
+	botSrv, err := NewServer(Options{ConfigDir: cfgDir})
+	if err != nil {
+		t.Fatalf("NewServer(empty socket with bot role env): %v", err)
+	}
+	if !botSrv.opts.BotMode {
+		t.Fatalf("expected BotMode=true when SocketPath is empty and %s=bot", envBrokerRole)
+	}
+	if wantSock := DefaultBotSocketPath(cfgDir); botSrv.opts.SocketPath != wantSock {
+		t.Fatalf("SocketPath = %q, want %q", botSrv.opts.SocketPath, wantSock)
 	}
 }
 
