@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -30,11 +31,13 @@ type mockRuntimeBridge struct {
 	calls                []recordedPromptCall
 	closed               []runtime.SessionKey
 	liveSessions         map[runtime.SessionKey]bool
+	liveStatus           map[runtime.SessionKey]string
 	pendingInteractions  map[runtime.SessionKey][]protocol.PendingInteraction
 	assistantText        map[runtime.SessionKey]string
 	failNextCreate       *protocol.RPCError
 	failNextSend         *protocol.RPCError
 	autoFinishDraft      bool
+	syncFinishDraft      bool
 	draftOutputText      string
 	turnListeners        []func(key runtime.SessionKey, err error)
 	interactionListeners []func(key runtime.SessionKey, item protocol.PendingInteraction)
@@ -45,6 +48,7 @@ type mockRuntimeBridge struct {
 func newMockRuntimeBridge() *mockRuntimeBridge {
 	return &mockRuntimeBridge{
 		liveSessions:        make(map[runtime.SessionKey]bool),
+		liveStatus:          make(map[runtime.SessionKey]string),
 		pendingInteractions: make(map[runtime.SessionKey][]protocol.PendingInteraction),
 		assistantText:       make(map[runtime.SessionKey]string),
 		callNotify:          make(chan recordedPromptCall, 128),
@@ -73,6 +77,7 @@ func (m *mockRuntimeBridge) CreateSession(ctx context.Context, agentType, projec
 	}
 	m.calls = append(m.calls, call)
 	autoDraft := m.autoFinishDraft
+	syncDraft := m.syncFinishDraft
 	draftText := m.draftOutputText
 	m.mu.Unlock()
 
@@ -85,10 +90,15 @@ func (m *mockRuntimeBridge) CreateSession(ctx context.Context, agentType, projec
 		m.mu.Lock()
 		m.assistantText[key] = draftText
 		m.mu.Unlock()
-		go func() {
-			time.Sleep(10 * time.Millisecond)
+		if syncDraft {
+			// Emit turn finished synchronously BEFORE CreateSession returns (tests early buffer).
 			m.EmitTurnFinished(key, nil)
-		}()
+		} else {
+			go func() {
+				time.Sleep(10 * time.Millisecond)
+				m.EmitTurnFinished(key, nil)
+			}()
+		}
 	}
 
 	return sessID, &protocol.SessionConfigState{RuntimeActive: true}, nil
@@ -149,7 +159,9 @@ func (m *mockRuntimeBridge) PendingInteractions(agentType, sessionID string) []p
 
 func (m *mockRuntimeBridge) GetSessionLiveState(ctx context.Context, agentType, sessionID, projectPath string, openIfInactive bool) (*protocol.SessionLiveState, *protocol.RPCError) {
 	m.mu.Lock()
-	text := m.assistantText[runtime.SessionKey{AgentType: agentType, SessionID: sessionID}]
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
+	text := m.assistantText[key]
+	status := m.liveStatus[key]
 	m.mu.Unlock()
 	var segs []protocol.LiveSegment
 	if text != "" {
@@ -158,6 +170,7 @@ func (m *mockRuntimeBridge) GetSessionLiveState(ctx context.Context, agentType, 
 	return &protocol.SessionLiveState{
 		AgentType:    agentType,
 		SessionID:    sessionID,
+		Status:       status,
 		LiveSegments: segs,
 	}, nil
 }
@@ -315,6 +328,30 @@ func (h *testHarness) createCoworker(t *testing.T, id, cli, perm string) {
 	}
 }
 
+func (h *testHarness) createRoom(t *testing.T, title, leadID string, memberIDs []string, maxTurns, softTurns int, workspaces []protocol.WorkroomWorkspaceMount) protocol.WorkroomSummary {
+	t.Helper()
+	members := make([]protocol.WorkroomMember, 0, len(memberIDs))
+	for _, id := range memberIDs {
+		members = append(members, protocol.WorkroomMember{
+			CoworkerID:  id,
+			DisplayName: strings.ToUpper(id),
+		})
+	}
+	room, err := h.store.CreateWorkroom(CreateWorkroomInput{
+		Title:              title,
+		Goal:               title + " goal",
+		LeadCoworkerID:     leadID,
+		MaxAutonomousTurns: maxTurns,
+		SoftEscalateTurns:  softTurns,
+		Workspaces:         workspaces,
+		Members:            members,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom(%s): %v", title, err)
+	}
+	return room
+}
+
 func (h *testHarness) ownerNotifCount() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -368,10 +405,33 @@ func TestDispatcherPersistentSessionBootstrapIncrementalAndEnv(t *testing.T) {
 	if len(call1.Patch.AdditionalDirs) != 2 {
 		t.Fatalf("expected codex writableRoots for 2 rw mounts, got %+v", call1.Patch.AdditionalDirs)
 	}
-	envJoined := strings.Join(call1.Patch.ExtraEnv, "\n")
-	for _, k := range []string{"HYDRA_WORKROOM_ID=" + room.ID, "HYDRA_COWORKER_ID=lead", "HYDRA_ROOM_TOKEN=", "HYDRA_COWORKER_SOCK="} {
-		if !strings.Contains(envJoined, k) {
-			t.Fatalf("missing env %q in %v", k, call1.Patch.ExtraEnv)
+	tokenFile := filepath.Join(h.tmp, "workrooms", "_tokens", room.ID+".tok")
+	fi, err := os.Stat(tokenFile)
+	if err != nil {
+		t.Fatalf("expected 0600 room token file at %s: %v", tokenFile, err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected token file mode 0600, got %o", fi.Mode().Perm())
+	}
+	tokBytes, err := os.ReadFile(tokenFile)
+	if err != nil {
+		t.Fatalf("read token file: %v", err)
+	}
+	expectedToken, err := h.store.GetWorkroomToken(room.ID)
+	if err != nil {
+		t.Fatalf("GetWorkroomToken: %v", err)
+	}
+	if strings.TrimSpace(string(tokBytes)) != expectedToken {
+		t.Fatalf("token file mismatch: got %q, want %q", strings.TrimSpace(string(tokBytes)), expectedToken)
+	}
+	for _, flag := range []string{
+		fmt.Sprintf("--sock %q", h.mgr.SockPath()),
+		fmt.Sprintf("--room %q", room.ID),
+		`--coworker "lead"`,
+		fmt.Sprintf("--token-file %q", tokenFile),
+	} {
+		if !strings.Contains(call1.Prompt, flag) {
+			t.Fatalf("missing CLI flag %q in bootstrap prompt:\n%s", flag, call1.Prompt)
 		}
 	}
 
@@ -604,7 +664,10 @@ func TestDispatcherTwoLevelSoftEscalationAndHardFuseWithOwnerReset(t *testing.T)
 	if _, err := h.mgr.SendFromCoworker(context.Background(), room.ID, "dev", []string{"lead"}, MessageKindMessage, "pong 2", 0); err != nil {
 		t.Fatalf("send 2: %v", err)
 	}
-	_ = h.rt.WaitForCall(t, 2*time.Second) // lead wakes for pong 2
+	leadSoftCall := h.rt.WaitForCall(t, 2*time.Second) // lead wakes for pong 2 + soft escalation notice
+	if !strings.Contains(leadSoftCall.Prompt, "Soft escalation check") {
+		t.Fatalf("expected Lead to receive Soft escalation check on triggering turn 2, got:\n%s", leadSoftCall.Prompt)
+	}
 	h.rt.EmitTurnFinished(devKey, nil)
 	waitUntil(t, 2*time.Second, "dev idle", func() bool {
 		m, _ := h.store.GetWorkroomMember(room.ID, "dev")
@@ -637,6 +700,11 @@ func TestDispatcherTwoLevelSoftEscalationAndHardFuseWithOwnerReset(t *testing.T)
 		m, _ := h.store.GetWorkroomMember(room.ID, "lead")
 		return m.Status == MemberStatusIdle
 	})
+	// Room must STILL be active with turns == 3 (no phantom increment from undelivered soft notice!).
+	rAfter3, _ := h.store.GetWorkroom(room.ID)
+	if rAfter3.Status != WorkroomStatusActive || rAfter3.AutonomousTurnsSinceOwner != 3 {
+		t.Fatalf("expected active room with turns==3 after lead finishes turn 3, got status=%s turns=%d", rAfter3.Status, rAfter3.AutonomousTurnsSinceOwner)
+	}
 
 	// Autonomous turn 4 (hits max_autonomous_turns=4 -> HARD FUSE pauses room!).
 	if _, err := h.mgr.SendFromCoworker(context.Background(), room.ID, "dev", []string{"lead"}, MessageKindMessage, "pong 4", 0); err != nil {
@@ -879,5 +947,414 @@ func TestDispatcherRestartRehydrationAndAIDraft(t *testing.T) {
 	}
 	if _, err := roster.Get("", "qa-engineer"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("AIDraftCoworker must NOT persist draft to disk; got err=%v", err)
+	}
+}
+
+func TestMailboxPaginationAndWatchdogWithPrecedingUnaddressedMessages(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "lead", "codex", PermissionWorkspaceWrite)
+	h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+	h.createCoworker(t, "reviewer", "codex", PermissionWorkspaceWrite)
+
+	room := h.createRoom(t, "Mailbox Room", "lead", []string{"lead", "dev", "reviewer"}, 40, 10, nil)
+
+	// Repro A: Append unaddressed messages first, then an addressed message for reviewer.
+	for i := 0; i < 3; i++ {
+		if _, err := h.store.AppendMessage(protocol.WorkroomMessage{
+			RoomID:     room.ID,
+			SenderType: SenderTypeCoworker,
+			SenderID:   "lead",
+			Recipients: []string{"dev"},
+			Kind:       MessageKindMessage,
+			BodyMD:     fmt.Sprintf("chatter %d", i),
+		}); err != nil {
+			t.Fatalf("append chatter: %v", err)
+		}
+	}
+	targetMsg, err := h.store.AppendMessage(protocol.WorkroomMessage{
+		RoomID:     room.ID,
+		SenderType: SenderTypeCoworker,
+		SenderID:   "dev",
+		Recipients: []string{"reviewer"},
+		Kind:       MessageKindMessage,
+		BodyMD:     "please review this PR",
+	})
+	if err != nil {
+		t.Fatalf("append target: %v", err)
+	}
+
+	// unreadAddressedMessages with limit=1 must scan past the 3 unaddressed messages!
+	unread1, err := h.mgr.unreadAddressedMessages(room, "reviewer", 1)
+	if err != nil || len(unread1) != 1 || unread1[0].ID != targetMsg.ID {
+		t.Fatalf("expected 1 addressed unread msg #%d, got %+v (err=%v)", targetMsg.ID, unread1, err)
+	}
+
+	// Watchdog must NOT fire while reviewer has an unread addressed message behind unaddressed chatter.
+	h.mgr.maybeTriggerIdleWatchdog(room.ID)
+	rtState, _ := h.store.GetWorkroomRuntimeState(room.ID)
+	if rtState.WatchdogNudged {
+		t.Fatalf("watchdog falsely triggered despite unread addressed message for reviewer")
+	}
+
+	// Repro B: Append > MaxMessagePageLimit (205) unaddressed messages, then 1 addressed message.
+	if _, err := h.store.AdvanceMemberWatermark(room.ID, "reviewer", targetMsg.ID); err != nil {
+		t.Fatalf("advance watermark: %v", err)
+	}
+	for i := 0; i < MaxMessagePageLimit+5; i++ {
+		if _, err := h.store.AppendMessage(protocol.WorkroomMessage{
+			RoomID:     room.ID,
+			SenderType: SenderTypeCoworker,
+			SenderID:   "lead",
+			Recipients: []string{"dev"},
+			Kind:       MessageKindMessage,
+			BodyMD:     fmt.Sprintf("bulk chatter %d", i),
+		}); err != nil {
+			t.Fatalf("append bulk %d: %v", i, err)
+		}
+	}
+	lateMsg, err := h.store.AppendMessage(protocol.WorkroomMessage{
+		RoomID:     room.ID,
+		SenderType: SenderTypeCoworker,
+		SenderID:   "lead",
+		Recipients: []string{"reviewer"},
+		Kind:       MessageKindHandoff,
+		BodyMD:     "late message after >200 unaddressed messages",
+	})
+	if err != nil {
+		t.Fatalf("append late msg: %v", err)
+	}
+
+	inboxRes, err := h.mgr.InboxForCoworker(room.ID, "reviewer", false, 5)
+	if err != nil {
+		t.Fatalf("InboxForCoworker: %v", err)
+	}
+	if len(inboxRes.Messages) != 1 || inboxRes.Messages[0].ID != lateMsg.ID {
+		t.Fatalf("expected late addressed message #%d without starvation, got %+v", lateMsg.ID, inboxRes.Messages)
+	}
+	if inboxRes.LastReadMsgID != lateMsg.ID {
+		t.Fatalf("expected watermark advanced to #%d, got %d", lateMsg.ID, inboxRes.LastReadMsgID)
+	}
+}
+
+func TestOwnerMessageDuringRunningTurnDoesNotChargeAutonomousFuse(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "lead", "codex", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "Owner Drain Room", "lead", []string{"lead"}, 4, 2, nil)
+
+	// Start lead turn via Owner message.
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"lead"},
+		BodyMD:     "First instruction",
+	}); err != nil {
+		t.Fatalf("PostMessage 1: %v", err)
+	}
+	call1 := h.rt.WaitForCall(t, 2*time.Second)
+	leadKey := runtime.SessionKey{AgentType: "codex", SessionID: call1.SessionID}
+
+	// Owner sends a second message while lead is still running.
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"lead"},
+		BodyMD:     "Follow-up Owner instruction",
+	}); err != nil {
+		t.Fatalf("PostMessage 2: %v", err)
+	}
+
+	// Lead finishes turn 1 -> drains Owner follow-up message.
+	if err := h.mgr.MarkCoworkerIdle(room.ID, "lead"); err != nil {
+		t.Fatalf("MarkCoworkerIdle: %v", err)
+	}
+	h.rt.EmitTurnFinished(leadKey, nil)
+	call2 := h.rt.WaitForCall(t, 2*time.Second)
+	if !strings.Contains(call2.Prompt, "Follow-up Owner instruction") {
+		t.Fatalf("expected drained Owner message in turn 2 prompt, got:\n%s", call2.Prompt)
+	}
+
+	r, _ := h.store.GetWorkroom(room.ID)
+	if r.AutonomousTurnsSinceOwner != 0 {
+		t.Fatalf("Owner message drained during running turn must NOT increment autonomous_turns_since_owner; got %d", r.AutonomousTurnsSinceOwner)
+	}
+}
+
+func TestConcurrentHardFuseEmitsSingleNoticeAndNotification(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "lead", "codex", PermissionWorkspaceWrite)
+	h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+	h.createCoworker(t, "reviewer", "codex", PermissionWorkspaceWrite)
+
+	// max_autonomous_turns = 1 so @all from a coworker immediately crosses Hard Fuse concurrently.
+	room := h.createRoom(t, "Concurrent Fuse Room", "lead", []string{"lead", "dev", "reviewer"}, 1, 10, nil)
+
+	if _, err := h.store.AppendMessage(protocol.WorkroomMessage{
+		RoomID:     room.ID,
+		SenderType: SenderTypeCoworker,
+		SenderID:   "lead",
+		Recipients: []string{"@all"},
+		Kind:       MessageKindMessage,
+		BodyMD:     "Broadcast that hits hard fuse",
+	}); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for _, target := range []string{"dev", "reviewer"} {
+		wg.Add(1)
+		go func(cid string) {
+			defer wg.Done()
+			h.mgr.scheduleDelivery(room.ID, cid, true)
+		}(target)
+	}
+	wg.Wait()
+
+	r, _ := h.store.GetWorkroom(room.ID)
+	if r.Status != WorkroomStatusPaused || r.PauseReason != PauseReasonHardFuse {
+		t.Fatalf("expected paused/hard_fuse, got status=%s reason=%s", r.Status, r.PauseReason)
+	}
+	if got := h.ownerNotifCount(); got != 1 {
+		t.Fatalf("expected exactly 1 Owner notification on concurrent hard fuse, got %d", got)
+	}
+	msgs, _, _ := h.store.ListMessages(room.ID, 0, 0, 20)
+	fuseNotices := 0
+	for _, m := range msgs {
+		if m.Kind == MessageKindSystemNotice && strings.Contains(m.BodyMD, "Autonomous hard fuse reached") {
+			fuseNotices++
+		}
+	}
+	if fuseNotices != 1 {
+		t.Fatalf("expected exactly 1 Hard Fuse notice, got %d", fuseNotices)
+	}
+}
+
+func TestEarlyTurnFinishedNotSaturatedByUnrelatedSessions(t *testing.T) {
+	h := newTestHarness(t)
+	h.rt.autoFinishDraft = true
+	h.rt.syncFinishDraft = true
+	h.rt.draftOutputText = `{"id":"sec-auditor","name":"Security Auditor","title":"Auditor","cli_permission":"default","soul_md":"# Security Auditor\nAudit code."}`
+
+	// Emit >128 unrelated session completions and interactions while no CreateSession is in flight.
+	for i := 0; i < 160; i++ {
+		unrelated := runtime.SessionKey{AgentType: "codex", SessionID: fmt.Sprintf("human-%d", i)}
+		h.rt.EmitTurnFinished(unrelated, nil)
+		h.rt.EmitInteractionRequested(unrelated, protocol.PendingInteraction{InteractionID: fmt.Sprintf("int-%d", i)})
+	}
+
+	h.mgr.mu.Lock()
+	earlyTurns := len(h.mgr.earlyTurnFinished)
+	earlyInts := len(h.mgr.earlyInteractions)
+	h.mgr.mu.Unlock()
+	if earlyTurns != 0 || earlyInts != 0 {
+		t.Fatalf("unrelated sessions must not populate early buffers; got turns=%d ints=%d", earlyTurns, earlyInts)
+	}
+
+	// Now run AIDraftCoworker with synchronous TurnFinished inside CreateSession -> must NOT hang!
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	draft, err := h.mgr.AIDraftCoworker(ctx, protocol.AIDraftCoworkerRequest{
+		Prompt: "Create a security auditor",
+		CLI:    "codex",
+	})
+	if err != nil {
+		t.Fatalf("AIDraftCoworker failed after >128 unrelated completions: %v", err)
+	}
+	if draft.Summary.ID != "sec-auditor" {
+		t.Fatalf("unexpected draft ID: %q", draft.Summary.ID)
+	}
+}
+
+func TestAbortMemberSuppressesErrorEscalationAndAutoNudge(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "lead", "codex", PermissionWorkspaceWrite)
+	h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "Abort Room", "lead", []string{"lead", "dev"}, 40, 10, nil)
+
+	// Case 1: AbortMember followed by EmitTurnFinished(key, error) -> no error status, no escalation.
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Start task 1",
+	}); err != nil {
+		t.Fatalf("PostMessage 1: %v", err)
+	}
+	devCall1 := h.rt.WaitForCall(t, 2*time.Second)
+	devKey := runtime.SessionKey{AgentType: "codex", SessionID: devCall1.SessionID}
+
+	if _, err := h.mgr.AbortMember(context.Background(), room.ID, "dev"); err != nil {
+		t.Fatalf("AbortMember 1: %v", err)
+	}
+	h.rt.EmitTurnFinished(devKey, errors.New("turn cancelled"))
+
+	mem, _ := h.store.GetWorkroomMember(room.ID, "dev")
+	if mem.Status != MemberStatusIdle || mem.ConsecutiveFailures != 0 {
+		t.Fatalf("expected dev to remain idle with 0 failures after abort+err, got status=%s fails=%d", mem.Status, mem.ConsecutiveFailures)
+	}
+	if h.ownerNotifCount() != 0 {
+		t.Fatalf("expected 0 owner notifications after abort, got %d", h.ownerNotifCount())
+	}
+
+	// Case 2: AbortMember followed by EmitTurnFinished(key, nil) with sentCount==0 -> no auto-nudge re-wake.
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Start task 2",
+	}); err != nil {
+		t.Fatalf("PostMessage 2: %v", err)
+	}
+	_ = h.rt.WaitForCall(t, 2*time.Second)
+	callsBeforeAbort := h.rt.CallCount()
+
+	if _, err := h.mgr.AbortMember(context.Background(), room.ID, "dev"); err != nil {
+		t.Fatalf("AbortMember 2: %v", err)
+	}
+	h.rt.EmitTurnFinished(devKey, nil)
+	time.Sleep(50 * time.Millisecond)
+
+	if h.rt.CallCount() != callsBeforeAbort {
+		t.Fatalf("expected no auto-nudge re-wake after AbortMember, calls went %d -> %d", callsBeforeAbort, h.rt.CallCount())
+	}
+	mem2, _ := h.store.GetWorkroomMember(room.ID, "dev")
+	if mem2.Status != MemberStatusIdle {
+		t.Fatalf("expected dev idle after abort+nil, got %s", mem2.Status)
+	}
+}
+
+func TestDeferredRefreshPreservesHandoffOnDelayedWakeup(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "lead", "codex", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "Delayed Refresh Room", "lead", []string{"lead"}, 40, 10, nil)
+
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"lead"},
+		BodyMD:     "Initial work",
+	}); err != nil {
+		t.Fatalf("PostMessage 1: %v", err)
+	}
+	call1 := h.rt.WaitForCall(t, 2*time.Second)
+	key1 := runtime.SessionKey{AgentType: "codex", SessionID: call1.SessionID}
+
+	// RequestRefresh with EMPTY continuePrompt and EMPTY inbox.
+	if err := h.mgr.RequestRefresh(context.Background(), room.ID, "lead", "Handoff: finished parser, next is codegen", ""); err != nil {
+		t.Fatalf("RequestRefresh: %v", err)
+	}
+	h.rt.EmitTurnFinished(key1, nil)
+	waitUntil(t, 2*time.Second, "lead idle with cleared session_id", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "lead")
+		return m.Status == MemberStatusIdle && m.SessionID == ""
+	})
+	if h.rt.CallCount() != 1 {
+		t.Fatalf("expected no immediate wakeup when continuePrompt and inbox are empty; calls=%d", h.rt.CallCount())
+	}
+
+	// Later, a new Owner message wakes lead -> fresh session MUST include the preserved handoff summary!
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"lead"},
+		BodyMD:     "Now start codegen.",
+	}); err != nil {
+		t.Fatalf("PostMessage 2: %v", err)
+	}
+	call2 := h.rt.WaitForCall(t, 2*time.Second)
+	if call2.Kind != "create" || call2.SessionID == call1.SessionID {
+		t.Fatalf("expected fresh session on delayed wakeup, got %+v", call2)
+	}
+	if !strings.Contains(call2.Prompt, "Handoff: finished parser, next is codegen") {
+		t.Fatalf("delayed wakeup lost refresh handoff_summary! Prompt:\n%s", call2.Prompt)
+	}
+
+	// After bootstrap succeeds, pending_refresh_summary must be cleared.
+	waitUntil(t, 2*time.Second, "pending_refresh_summary cleared", func() bool {
+		rtSt, _ := h.store.GetMemberRuntimeState(room.ID, "lead")
+		return rtSt.BootstrapSent && rtSt.PendingRefreshSummary == ""
+	})
+}
+
+func TestEdgeCasesRehydrationSessionAgentTypeAndReadOnlyMemory(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "lead", "codex", PermissionWorkspaceWrite)
+	h.createCoworker(t, "crashed-early", "codex", PermissionWorkspaceWrite)
+	h.createCoworker(t, "finished-live", "codex", PermissionWorkspaceWrite)
+
+	room := h.createRoom(t, "Edge Cases Room", "lead", []string{"lead", "crashed-early", "finished-live"}, 40, 10, nil)
+
+	// 1. Set crashed-early to running with EMPTY SessionID (crash before RecordMemberSession).
+	running := MemberStatusRunning
+	if _, err := h.store.UpdateWorkroomMember(room.ID, "crashed-early", MemberPatch{Status: &running}); err != nil {
+		t.Fatalf("set crashed-early running: %v", err)
+	}
+	// 2. Set finished-live to running with a live session whose live status is already "idle".
+	if _, err := h.store.RecordMemberSession(room.ID, "finished-live", "codex", "live-done-sess", ""); err != nil {
+		t.Fatalf("RecordMemberSession finished-live: %v", err)
+	}
+	if _, err := h.store.UpdateWorkroomMember(room.ID, "finished-live", MemberPatch{Status: &running}); err != nil {
+		t.Fatalf("set finished-live running: %v", err)
+	}
+	finishedKey := runtime.SessionKey{AgentType: "codex", SessionID: "live-done-sess"}
+	h.rt.mu.Lock()
+	h.rt.liveSessions[finishedKey] = true
+	h.rt.liveStatus[finishedKey] = "idle"
+	h.rt.mu.Unlock()
+
+	if err := h.mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// crashed-early (empty SessionID) must be marked error and Lead notified!
+	crashedMem, _ := h.store.GetWorkroomMember(room.ID, "crashed-early")
+	if crashedMem.Status != MemberStatusError {
+		t.Fatalf("expected crashed-early marked error on Start, got %s", crashedMem.Status)
+	}
+	leadNotifyCall := h.rt.WaitForCall(t, 2*time.Second)
+	if !strings.Contains(leadNotifyCall.Prompt, "crashed-early") {
+		t.Fatalf("expected Lead to receive failure notice for crashed-early, got %+v", leadNotifyCall)
+	}
+	// finished-live must be reconciled to idle (not stuck inFlight=true)!
+	finishedMem, _ := h.store.GetWorkroomMember(room.ID, "finished-live")
+	if finishedMem.Status != MemberStatusIdle {
+		t.Fatalf("expected finished-live reconciled to idle on Start, got %s", finishedMem.Status)
+	}
+
+	// 3. SessionAgentType on resume: edit finished-live blueprint CLI to "agy", send message -> must still resume on "codex"!
+	bootTrue := true
+	_ = h.store.UpdateMemberRuntimeState(room.ID, "finished-live", &bootTrue, nil, nil)
+	if _, err := h.roster.Update(protocol.UpdateCoworkerRequest{
+		ID:      "finished-live",
+		Runtime: &protocol.CoworkerRuntimeSpec{CLI: "agy"},
+	}); err != nil {
+		t.Fatalf("update blueprint CLI: %v", err)
+	}
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"finished-live"},
+		BodyMD:     "Resume existing codex session",
+	}); err != nil {
+		t.Fatalf("PostMessage to finished-live: %v", err)
+	}
+	resumeCall := h.rt.WaitForCall(t, 2*time.Second)
+	if resumeCall.Kind != "send" || resumeCall.AgentType != "codex" || resumeCall.SessionID != "live-done-sess" {
+		t.Fatalf("expected resume on SessionAgentType=codex, got %+v", resumeCall)
+	}
+
+	// 4. CoworkerMemory append must return ErrReadOnly in readonly mode (while show still works).
+	h.mgr.OnModeChange(config.ModeReadOnly)
+	if _, err := h.mgr.CoworkerMemory(room.ID, "lead", "append", "blocked note"); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly on memory append in readonly mode, got %v", err)
+	}
+	if _, err := h.mgr.CoworkerMemory(room.ID, "lead", "show", ""); err != nil {
+		t.Fatalf("expected memory show to succeed in readonly mode, got %v", err)
 	}
 }

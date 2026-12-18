@@ -1259,6 +1259,50 @@ func (s *Store) UnreadMessagesForMember(roomID, coworkerID string, limit int) ([
 	return out, nil
 }
 
+// MessagesAfterID returns up to limit messages in roomID with id > afterID,
+// ordered ascending by id. Unlike ListMessages, afterID == 0 starts from the
+// beginning of the room timeline in ascending order.
+func (s *Store) MessagesAfterID(roomID string, afterID int64, limit int) ([]protocol.WorkroomMessage, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return nil, err
+	}
+	if afterID < 0 {
+		afterID = 0
+	}
+	if limit <= 0 {
+		limit = MaxMessagePageLimit
+	}
+	if limit > MaxMessagePageLimit {
+		limit = MaxMessagePageLimit
+	}
+
+	rows, err := s.db.Query(
+		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+		 FROM workroom_messages
+		 WHERE room_id = ? AND id > ?
+		 ORDER BY id ASC
+		 LIMIT ?`,
+		roomID, afterID, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query messages after id: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]protocol.WorkroomMessage, 0)
+	for rows.Next() {
+		m, err := scanWorkroomMessage(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan message after id: %w", err)
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate messages after id: %w", err)
+	}
+	return out, nil
+}
+
 // AdvanceMemberWatermark atomically advances a member's last_read_msg_id monotonically
 // (never moving backwards) and returns the resulting watermark.
 func (s *Store) AdvanceMemberWatermark(roomID, coworkerID string, lastReadMsgID int64) (int64, error) {
@@ -1412,6 +1456,49 @@ func (s *Store) IncrementAutonomousTurns(roomID string) (int, error) {
 	return turns, nil
 }
 
+// TransitionRoomToHardFuse atomically transitions an active workroom to paused/hard_fuse.
+// Returns transitioned=true only for the caller that performed the active -> paused transition,
+// preventing duplicate notices and notifications under concurrent deliveries.
+func (s *Store) TransitionRoomToHardFuse(roomID string) (protocol.WorkroomSummary, bool, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return protocol.WorkroomSummary{}, false, err
+	}
+	res, err := s.db.Exec(
+		`UPDATE workrooms
+		 SET status = ?, pause_reason = ?, needs_owner_attention = 1, updated_at = ?
+		 WHERE id = ? AND status = ?`,
+		WorkroomStatusPaused, PauseReasonHardFuse, time.Now().Unix(), roomID, WorkroomStatusActive,
+	)
+	if err != nil {
+		return protocol.WorkroomSummary{}, false, fmt.Errorf("transition workroom to hard fuse: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	room, err := s.GetWorkroom(roomID)
+	if err != nil {
+		return protocol.WorkroomSummary{}, false, err
+	}
+	return room, n > 0, nil
+}
+
+// TryMarkSoftEscalated atomically advances soft_escalated_at_turn to turn if turn is
+// strictly greater than the recorded value, returning true only for the winning caller.
+func (s *Store) TryMarkSoftEscalated(roomID string, turn int) (bool, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return false, err
+	}
+	res, err := s.db.Exec(
+		`UPDATE workrooms
+		 SET soft_escalated_at_turn = ?
+		 WHERE id = ? AND soft_escalated_at_turn < ?`,
+		turn, roomID, turn,
+	)
+	if err != nil {
+		return false, fmt.Errorf("mark soft escalated: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // GetMemberRuntimeState reads durable bootstrap and deferred-refresh state for a member.
 func (s *Store) GetMemberRuntimeState(roomID, coworkerID string) (MemberRuntimeState, error) {
 	if err := ValidateRoomID(roomID); err != nil {
@@ -1520,9 +1607,11 @@ func (s *Store) ArchiveActiveMemberSession(roomID, coworkerID, handoffSummary st
 		}
 	}
 
+	// Keep pending_refresh_summary intact until the fresh session is created &
+	// bootstrapped so delayed wakeups and retries never lose the handoff summary.
 	res, err := tx.Exec(
 		`UPDATE workroom_members
-		 SET session_id = '', bootstrap_sent = 0, pending_refresh_summary = '', pending_refresh_continue = ''
+		 SET session_id = '', bootstrap_sent = 0, pending_refresh_continue = ''
 		 WHERE room_id = ? AND coworker_id = ?`,
 		roomID, coworkerID,
 	)

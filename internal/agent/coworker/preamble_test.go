@@ -40,6 +40,7 @@ func TestBuildBootstrapPreambleFullAndTruncatedMemory(t *testing.T) {
 		MemoryPath:       "/home/owner/.hydra/coworkers/tech-lead/MEMORY.md",
 		HandoffSummary:   "Completed phase 1 API wiring; next step is UDS tests.",
 		CoworkerSockPath: "/home/owner/.hydra/coworker.sock",
+		TokenFilePath:    "/home/owner/.hydra/workrooms/_tokens/rm-alpha.tok",
 		EffectiveCLI:     "kimi-code",
 	})
 
@@ -55,9 +56,12 @@ func TestBuildBootstrapPreambleFullAndTruncatedMemory(t *testing.T) {
 		"[Context Refresh Handoff]",
 		"Completed phase 1 API wiring; next step is UDS tests.",
 		"ask_question",
-		"hydra coworker send --to @owner",
-		"hydra coworker complete",
-		"HYDRA_COWORKER_SOCK=/home/owner/.hydra/coworker.sock",
+		`--sock "/home/owner/.hydra/coworker.sock"`,
+		`--room "rm-alpha"`,
+		`--coworker "tech-lead"`,
+		`--token-file "/home/owner/.hydra/workrooms/_tokens/rm-alpha.tok"`,
+		"send --to @owner",
+		"complete --summary",
 	}
 	for _, want := range checks {
 		if !strings.Contains(out, want) {

@@ -24,6 +24,7 @@ type BootstrapPreambleInput struct {
 	ScratchDir       string
 	HandoffSummary   string
 	CoworkerSockPath string
+	TokenFilePath    string
 	EffectiveCLI     string
 }
 
@@ -139,29 +140,47 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 		b.WriteString("\n")
 	}
 
+	cliPrefix := coworkerCLIPrefix(in)
 	b.WriteString("\n## Hydra Coworker Communication Protocol (Mandatory)\n\n")
 	b.WriteString("You are participating in a persistent multi-agent Workroom. Normal assistant prose is **not** automatically delivered to teammates or the Owner unless you send a message via the `hydra coworker` CLI:\n\n")
-	b.WriteString("- Send a message: `hydra coworker send --to @<coworker_id>[,@<id2>|@all|@owner] [--kind message|handoff|escalation] --body \"...\"`\n")
-	b.WriteString("- Check unread inbox mid-turn: `hydra coworker inbox` (or `hydra coworker inbox --peek`)\n")
-	b.WriteString("- Explicitly end your turn with no message: `hydra coworker idle`\n")
-	b.WriteString("- Rotate context cleanly when long: `hydra coworker refresh --summary \"...\" [--continue \"...\"]`\n")
-	b.WriteString("- Read or append your persistent memory: `hydra coworker memory show` / `hydra coworker memory append \"...\"`\n")
+	fmt.Fprintf(&b, "- Send a message: `%s send --to @<coworker_id>[,@<id2>|@all|@owner] [--kind message|handoff|escalation] --body \"...\"`\n", cliPrefix)
+	fmt.Fprintf(&b, "- Check unread inbox mid-turn: `%s inbox` (or `%s inbox --peek`)\n", cliPrefix, cliPrefix)
+	fmt.Fprintf(&b, "- Explicitly end your turn with no message: `%s idle`\n", cliPrefix)
+	fmt.Fprintf(&b, "- Rotate context cleanly when long: `%s refresh --summary \"...\" [--continue \"...\"]`\n", cliPrefix)
+	fmt.Fprintf(&b, "- Read or append your persistent memory: `%s memory show` / `%s memory append \"...\"`\n", cliPrefix, cliPrefix)
 	if isLead || isSolo {
-		b.WriteString("- Mark the Workroom goal complete (Lead / solo only): `hydra coworker complete --summary \"...\"`\n")
+		fmt.Fprintf(&b, "- Mark the Workroom goal complete (Lead / solo only): `%s complete --summary \"...\"`\n", cliPrefix)
 	}
 	b.WriteString("\n### Non-Negotiable Escalation & Safety Rules\n")
 	b.WriteString("1. **NEVER** invoke CLI built-in interactive question tools (`ask_question`, `ask_user_question`, `requestUserInput`, etc.) — they block silently inside background sessions and cannot be seen in the Workroom.\n")
 	b.WriteString("2. Whenever Owner approval, clarification, or a decision is required, escalate explicitly via:\n")
-	b.WriteString("   `hydra coworker send --to @owner --kind escalation --body \"<concise question and options>\"`\n")
+	fmt.Fprintf(&b, "   `%s send --to @owner --kind escalation --body \"<concise question and options>\"`\n", cliPrefix)
 	if isLead {
 		b.WriteString("3. As **★ Lead**, coordinate teammates, break down work, mediate stalled loops, and only escalate to `@owner` when a real decision or blocker requires the Owner.\n")
 	}
-	if strings.TrimSpace(in.CoworkerSockPath) != "" {
-		fmt.Fprintf(&b, "\nEnvironment injected for `hydra coworker`: `HYDRA_WORKROOM_ID=%s`, `HYDRA_COWORKER_ID=%s`, `HYDRA_COWORKER_SOCK=%s` (plus `HYDRA_ROOM_TOKEN`).\n",
-			in.Room.ID, in.Member.CoworkerID, in.CoworkerSockPath)
-	}
 
 	return b.String()
+}
+
+func coworkerCLIPrefix(in BootstrapPreambleInput) string {
+	parts := []string{"hydra coworker"}
+	sock := strings.TrimSpace(in.CoworkerSockPath)
+	tokenFile := strings.TrimSpace(in.TokenFilePath)
+	if sock != "" {
+		parts = append(parts, fmt.Sprintf("--sock %q", sock))
+	}
+	if sock != "" || tokenFile != "" {
+		if roomID := strings.TrimSpace(in.Room.ID); roomID != "" {
+			parts = append(parts, fmt.Sprintf("--room %q", roomID))
+		}
+		if cowID := strings.TrimSpace(in.Member.CoworkerID); cowID != "" {
+			parts = append(parts, fmt.Sprintf("--coworker %q", cowID))
+		}
+	}
+	if tokenFile != "" {
+		parts = append(parts, fmt.Sprintf("--token-file %q", tokenFile))
+	}
+	return strings.Join(parts, " ")
 }
 
 // FormatInboxBatch formats one or more unread Workroom messages into a crisp

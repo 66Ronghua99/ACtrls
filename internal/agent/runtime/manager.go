@@ -2184,6 +2184,9 @@ func mergePatches(base, override ConfigPatch) ConfigPatch {
 	if override.UseBotBroker {
 		out.UseBotBroker = true
 	}
+	if len(override.AdditionalDirs) > 0 {
+		out.AdditionalDirs = append([]string(nil), override.AdditionalDirs...)
+	}
 	return out
 }
 

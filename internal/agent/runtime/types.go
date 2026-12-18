@@ -73,7 +73,6 @@ type ConfigPatch struct {
 	ToolApprovalMode string   `json:"-"`
 	UseBotBroker     bool     `json:"-"`
 	AdditionalDirs   []string `json:"-"`
-	ExtraEnv         []string `json:"-"`
 }
 
 func (p ConfigPatch) EffectiveToolApprovalMode() string {

@@ -93,7 +93,7 @@ type memberTurnState struct {
 	explicitIdle      bool
 	nudgeAttempted    bool
 	watchdogTurn      bool
-	pendingDelivery   bool
+	aborted           bool
 	sessionKey        runtime.SessionKey
 }
 
@@ -122,6 +122,7 @@ type Manager struct {
 	readOnly           bool
 	members            map[memberKey]*memberTurnState
 	sessionIndex       map[runtime.SessionKey]memberKey
+	pendingCreates     int
 	earlyTurnFinished  map[runtime.SessionKey]error
 	earlyInteractions  map[runtime.SessionKey][]protocol.PendingInteraction
 	draftSessions      map[runtime.SessionKey]chan draftTurnResult
@@ -201,14 +202,54 @@ func (m *Manager) Start(ctx context.Context) error {
 		return fmt.Errorf("rehydrate workrooms: %w", err)
 	}
 
+	type pendingFailure struct {
+		roomID string
+		member protocol.WorkroomMember
+		err    error
+	}
+	type pendingInteractionItem struct {
+		key  runtime.SessionKey
+		item protocol.PendingInteraction
+	}
+	type pendingDrain struct {
+		roomID     string
+		coworkerID string
+	}
+
+	activeRoomIDs := make(map[string]bool)
+	var (
+		failures     []pendingFailure
+		interactions []pendingInteractionItem
+		drains       []pendingDrain
+	)
+
+	// Pass 1: reattach live sessions, reconcile already-finished live turns, and mark
+	// dead/orphaned running members as error before emitting any cross-member notifications.
 	for _, room := range rooms {
 		if room.Status != WorkroomStatusActive {
 			continue
 		}
+		activeRoomIDs[room.ID] = true
 		for _, member := range room.Members {
+			wasActive := member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput
 			if member.SessionID == "" || member.SessionAgentType == "" {
+				if wasActive {
+					errStatus := MemberStatusError
+					lastErr := "session process lost after daemon restart"
+					fails := member.ConsecutiveFailures + 1
+					updated, uerr := m.store.UpdateWorkroomMember(room.ID, member.CoworkerID, MemberPatch{
+						Status:              &errStatus,
+						LastError:           &lastErr,
+						ConsecutiveFailures: &fails,
+					})
+					if uerr == nil {
+						m.emitMemberStatus(room.ID, updated)
+						failures = append(failures, pendingFailure{roomID: room.ID, member: updated, err: errors.New(lastErr)})
+					}
+				}
 				continue
 			}
+
 			key := runtime.SessionKey{
 				AgentType: member.SessionAgentType,
 				SessionID: member.SessionID,
@@ -220,19 +261,59 @@ func (m *Manager) Start(ctx context.Context) error {
 				m.sessionIndex[key] = mk
 				st := m.ensureMemberStateLocked(mk)
 				st.sessionKey = key
-				if member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput {
-					st.inFlight = true
-				}
 				m.mu.Unlock()
 
+				if wasActive {
+					primaryDir := primaryWorkspaceDir(room)
+					live, liveErr := m.rt.GetSessionLiveState(m.baseCtx(), member.SessionAgentType, member.SessionID, primaryDir, false)
+					if liveErr == nil && live != nil && live.Status == "idle" {
+						idle := MemberStatusIdle
+						zero := 0
+						emptyErr := ""
+						now := time.Now().Unix()
+						if updated, uerr := m.store.UpdateWorkroomMember(room.ID, member.CoworkerID, MemberPatch{
+							Status:              &idle,
+							LastError:           &emptyErr,
+							ConsecutiveFailures: &zero,
+							LastActiveAt:        &now,
+						}); uerr == nil {
+							m.emitMemberStatus(room.ID, updated)
+						}
+						drains = append(drains, pendingDrain{roomID: room.ID, coworkerID: member.CoworkerID})
+						continue
+					}
+					if liveErr == nil && live != nil && live.Status == "error" {
+						errStatus := MemberStatusError
+						lastErr := strings.TrimSpace(live.LastError)
+						if lastErr == "" {
+							lastErr = "session turn failed during daemon restart"
+						}
+						fails := member.ConsecutiveFailures + 1
+						if updated, uerr := m.store.UpdateWorkroomMember(room.ID, member.CoworkerID, MemberPatch{
+							Status:              &errStatus,
+							LastError:           &lastErr,
+							ConsecutiveFailures: &fails,
+						}); uerr == nil {
+							m.emitMemberStatus(room.ID, updated)
+							failures = append(failures, pendingFailure{roomID: room.ID, member: updated, err: errors.New(lastErr)})
+						}
+						continue
+					}
+
+					m.mu.Lock()
+					st := m.ensureMemberStateLocked(mk)
+					st.inFlight = true
+					m.mu.Unlock()
+				}
+
 				if pending := m.rt.PendingInteractions(member.SessionAgentType, member.SessionID); len(pending) > 0 {
-					m.handleInteractionRequested(key, pending[0])
+					interactions = append(interactions, pendingInteractionItem{key: key, item: pending[0]})
 				}
 				continue
 			}
 
 			// Broker session is gone: if member was running or waiting_input, mark error and notify Lead/Owner.
-			if member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput {
+			if wasActive {
 				errStatus := MemberStatusError
 				lastErr := "session process lost after daemon restart"
 				fails := member.ConsecutiveFailures + 1
@@ -243,7 +324,29 @@ func (m *Manager) Start(ctx context.Context) error {
 				})
 				if uerr == nil {
 					m.emitMemberStatus(room.ID, updated)
-					m.notifyMemberFailure(room, updated, errors.New(lastErr))
+					failures = append(failures, pendingFailure{roomID: room.ID, member: updated, err: errors.New(lastErr)})
+				}
+			}
+		}
+	}
+
+	m.cleanupStaleRoomTokenFiles(activeRoomIDs)
+
+	// Pass 2: emit pending interaction alerts, failure notifications, and unread drains
+	// after all member states are reconciled so notification order is independent of slice order.
+	for _, pi := range interactions {
+		m.handleInteractionRequested(pi.key, pi.item)
+	}
+	for _, f := range failures {
+		if freshRoom, rerr := m.store.GetWorkroom(f.roomID); rerr == nil {
+			m.notifyMemberFailure(freshRoom, f.member, f.err)
+		}
+	}
+	for _, d := range drains {
+		if !m.isReadOnly() {
+			if freshRoom, rerr := m.store.GetWorkroom(d.roomID); rerr == nil && freshRoom.Status == WorkroomStatusActive {
+				if unread, uerr := m.unreadAddressedMessages(freshRoom, d.coworkerID, MaxMessagePageLimit); uerr == nil && len(unread) > 0 {
+					m.scheduleDelivery(d.roomID, d.coworkerID, isCoworkerTriggeredBatch(unread))
 				}
 			}
 		}
@@ -527,10 +630,13 @@ func (m *Manager) RequestRefresh(ctx context.Context, roomID, coworkerID, summar
 	m.mu.Lock()
 	st := m.ensureMemberStateLocked(mk)
 	st.sentInCurrentTurn++
-	inFlight := st.inFlight
+	runImmediate := !st.inFlight
+	if runImmediate {
+		st.inFlight = true
+	}
 	m.mu.Unlock()
 
-	if !inFlight {
+	if runImmediate {
 		m.executeDeferredRefresh(roomID, coworkerID, summary, continuePrompt)
 	}
 	return nil
@@ -546,6 +652,9 @@ func (m *Manager) CoworkerMemory(roomID, coworkerID, action, entry string) (stri
 	case "", "show":
 		return m.roster.ReadMemory(member.ScopeRoot, member.CoworkerID)
 	case "append":
+		if m.isReadOnly() {
+			return "", fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
+		}
 		if strings.TrimSpace(entry) == "" {
 			return "", fmt.Errorf("%w: memory append entry is required", ErrInvalidInput)
 		}
@@ -617,6 +726,15 @@ func (m *Manager) AbortMember(ctx context.Context, roomID, coworkerID string) (p
 	if err != nil {
 		return protocol.WorkroomMember{}, err
 	}
+	mk := memberKey{roomID: roomID, coworkerID: coworkerID}
+	m.mu.Lock()
+	st := m.ensureMemberStateLocked(mk)
+	if st.inFlight || member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput {
+		st.aborted = true
+	}
+	st.inFlight = false
+	m.mu.Unlock()
+
 	if m.rt != nil && member.SessionID != "" && member.SessionAgentType != "" {
 		_ = m.rt.CancelTurn(ctx, member.SessionAgentType, member.SessionID)
 	}
@@ -625,11 +743,6 @@ func (m *Manager) AbortMember(ctx context.Context, roomID, coworkerID string) (p
 	if err != nil {
 		return protocol.WorkroomMember{}, err
 	}
-	mk := memberKey{roomID: roomID, coworkerID: coworkerID}
-	m.mu.Lock()
-	st := m.ensureMemberStateLocked(mk)
-	st.inFlight = false
-	m.mu.Unlock()
 	m.emitMemberStatus(roomID, updated)
 	return updated, nil
 }
@@ -674,7 +787,6 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 	}
 	st := m.ensureMemberStateLocked(mk)
 	if st.inFlight || member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput {
-		st.pendingDelivery = true
 		m.mu.Unlock()
 		return
 	}
@@ -685,16 +797,23 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 	st.explicitIdle = false
 	st.nudgeAttempted = false
 	st.watchdogTurn = watchdogTurn
-	st.pendingDelivery = false
+	st.aborted = false
 	m.mu.Unlock()
 
 	// Two-Level Autonomy Fuse check for coworker-triggered automatic wakeups.
 	if coworkerTriggered && !watchdogTurn {
-		if blocked := m.checkAndAdvanceFuse(room, coworkerID); blocked {
+		blocked, softNoticeForTarget := m.checkAndAdvanceFuse(room, coworkerID)
+		if blocked {
 			m.mu.Lock()
 			st.inFlight = false
 			m.mu.Unlock()
 			return
+		}
+		if softNoticeForTarget {
+			// Re-query unread so the Room Lead receives the soft-escalation notice on this turn.
+			if refreshed, rerr := m.unreadAddressedMessages(room, coworkerID, MaxMessagePageLimit); rerr == nil && len(refreshed) > 0 {
+				unread = refreshed
+			}
 		}
 	}
 
@@ -723,47 +842,42 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 
 // checkAndAdvanceFuse increments autonomous_turns_since_owner and enforces
 // Soft Escalation (default 10) and Hard Fuse (default 40, 0 = unlimited).
-// Returns true if the Hard Fuse paused the room and delivery must be aborted.
-func (m *Manager) checkAndAdvanceFuse(room protocol.WorkroomSummary, targetCoworkerID string) bool {
+// Returns (blocked, softNoticeForTarget):
+//   - blocked is true if the Hard Fuse paused the room and delivery must be aborted.
+//   - softNoticeForTarget is true if a soft-escalation system_notice was just appended
+//     addressed to targetCoworkerID (so the caller should re-query unread messages).
+func (m *Manager) checkAndAdvanceFuse(room protocol.WorkroomSummary, targetCoworkerID string) (bool, bool) {
 	turns, err := m.store.IncrementAutonomousTurns(room.ID)
 	if err != nil {
-		return false
+		return false, false
 	}
 
 	// Hard Fuse: 0 means unlimited.
 	if room.MaxAutonomousTurns > 0 && turns >= room.MaxAutonomousTurns {
-		paused := WorkroomStatusPaused
-		reason := PauseReasonHardFuse
-		needsOwner := true
-		updated, uerr := m.store.UpdateWorkroom(room.ID, WorkroomPatch{
-			Status:              &paused,
-			PauseReason:         &reason,
-			NeedsOwnerAttention: &needsOwner,
-		})
-		if uerr == nil {
+		updated, transitioned, uerr := m.store.TransitionRoomToHardFuse(room.ID)
+		if uerr == nil && transitioned {
 			m.emitWorkroomUpdated(updated)
+			notice, nerr := m.store.AppendMessage(protocol.WorkroomMessage{
+				RoomID:     room.ID,
+				SenderType: SenderTypeSystem,
+				SenderID:   "system",
+				Recipients: []string{"@owner"},
+				Kind:       MessageKindSystemNotice,
+				BodyMD:     fmt.Sprintf("Autonomous hard fuse reached (%d/%d turns since last Owner message). Workroom paused awaiting Owner review.", turns, room.MaxAutonomousTurns),
+			})
+			if nerr == nil {
+				m.emitWorkroomMessage(room.ID, notice)
+			}
+			m.notifyOwner(room.ID, fmt.Sprintf("[%s] Hard fuse paused room", room.Title),
+				fmt.Sprintf("Reached %d autonomous turns without Owner input.", turns))
 		}
-		notice, nerr := m.store.AppendMessage(protocol.WorkroomMessage{
-			RoomID:     room.ID,
-			SenderType: SenderTypeSystem,
-			SenderID:   "system",
-			Recipients: []string{"@owner"},
-			Kind:       MessageKindSystemNotice,
-			BodyMD:     fmt.Sprintf("Autonomous hard fuse reached (%d/%d turns since last Owner message). Workroom paused awaiting Owner review.", turns, room.MaxAutonomousTurns),
-		})
-		if nerr == nil {
-			m.emitWorkroomMessage(room.ID, notice)
-		}
-		m.notifyOwner(room.ID, fmt.Sprintf("[%s] Hard fuse paused room", room.Title),
-			fmt.Sprintf("Reached %d autonomous turns without Owner input.", turns))
-		return true
+		return true, false
 	}
 
 	// Soft Escalation at multiples of soft_escalate_turns.
 	if room.SoftEscalateTurns > 0 && turns%room.SoftEscalateTurns == 0 {
-		rtState, rerr := m.store.GetWorkroomRuntimeState(room.ID)
-		if rerr == nil && turns > rtState.SoftEscalatedAtTurn {
-			_ = m.store.UpdateWorkroomRuntimeState(room.ID, nil, &turns)
+		marked, merr := m.store.TryMarkSoftEscalated(room.ID, turns)
+		if merr == nil && marked {
 			if room.LeadCoworkerID != "" {
 				notice, nerr := m.store.AppendMessage(protocol.WorkroomMessage{
 					RoomID:     room.ID,
@@ -780,7 +894,9 @@ func (m *Manager) checkAndAdvanceFuse(room protocol.WorkroomSummary, targetCowor
 					m.emitWorkroomMessage(room.ID, notice)
 					if room.LeadCoworkerID != targetCoworkerID {
 						m.scheduleDelivery(room.ID, room.LeadCoworkerID, false)
+						return false, false
 					}
+					return false, true
 				}
 			} else {
 				needsOwner := true
@@ -806,13 +922,13 @@ func (m *Manager) checkAndAdvanceFuse(room protocol.WorkroomSummary, targetCowor
 		}
 	}
 
-	return false
+	return false, false
 }
 
 func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.WorkroomMember, unread []protocol.WorkroomMessage, handoffSummary, extraPrompt string) {
 	ctx := m.baseCtx()
 	if ctx.Err() != nil {
-		m.clearInFlight(room.ID, member.CoworkerID)
+		m.revertMemberIdle(room.ID, member.CoworkerID)
 		return
 	}
 
@@ -839,6 +955,9 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 	}
 
 	cli := strings.TrimSpace(detail.Summary.Runtime.CLI)
+	if member.SessionID != "" && strings.TrimSpace(member.SessionAgentType) != "" {
+		cli = strings.TrimSpace(member.SessionAgentType)
+	}
 	if cli == "" {
 		cli = "codex"
 	}
@@ -849,12 +968,20 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		return
 	}
 
-	patch := m.buildRuntimePatch(detail, cli, isMemberRO, additionalDirs, room.ID, member.CoworkerID, roomToken)
+	patch := m.buildRuntimePatch(detail, cli, isMemberRO, additionalDirs)
 
 	// Build prompt: one-time bootstrap preamble + unread batch, or incremental unread batch only.
 	var promptParts []string
 	needsBootstrap := !memberRT.BootstrapSent || member.SessionID == ""
+	if needsBootstrap && strings.TrimSpace(handoffSummary) == "" && strings.TrimSpace(memberRT.PendingRefreshSummary) != "" {
+		handoffSummary = strings.TrimSpace(memberRT.PendingRefreshSummary)
+	}
 	if needsBootstrap {
+		tokenFilePath, err := m.writeRoomTokenFile(room.ID, roomToken)
+		if err != nil {
+			m.handleDeliveryError(room, member, fmt.Errorf("write workroom token file: %w", err))
+			return
+		}
 		_, cowDir, _ := m.roster.CoworkerDir(member.ScopeRoot, member.CoworkerID)
 		memPath := ""
 		if cowDir != "" {
@@ -868,6 +995,7 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 			ScratchDir:       scratchDir,
 			HandoffSummary:   handoffSummary,
 			CoworkerSockPath: m.sockPath,
+			TokenFilePath:    tokenFilePath,
 			EffectiveCLI:     cli,
 		})
 		promptParts = append(promptParts, preamble)
@@ -880,17 +1008,25 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 	}
 	promptText := strings.Join(promptParts, "\n\n")
 	if strings.TrimSpace(promptText) == "" {
-		m.clearInFlight(room.ID, member.CoworkerID)
+		m.revertMemberIdle(room.ID, member.CoworkerID)
 		return
 	}
 
 	var (
-		sessionID string
-		rpcErr    *protocol.RPCError
+		sessionID       string
+		rpcErr          *protocol.RPCError
+		creatingSession bool
 	)
+	defer func() {
+		if creatingSession {
+			m.endPendingCreate()
+		}
+	}()
 
 	mk := memberKey{roomID: room.ID, coworkerID: member.CoworkerID}
 	if member.SessionID == "" {
+		m.beginPendingCreate()
+		creatingSession = true
 		sessionID, _, rpcErr = m.rt.CreateSession(ctx, cli, primaryDir, runtime.PromptInput{Text: promptText}, patch)
 		if rpcErr != nil {
 			// Watermark is intentionally NOT advanced on CreateSession failure.
@@ -898,6 +1034,7 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 			return
 		}
 		if _, err := m.store.RecordMemberSession(room.ID, member.CoworkerID, cli, sessionID, handoffSummary); err != nil {
+			m.rt.CloseSession(context.Background(), cli, sessionID)
 			m.handleDeliveryError(room, member, fmt.Errorf("record member session: %w", err))
 			return
 		}
@@ -918,10 +1055,12 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		}
 	}
 
-	// Mark bootstrap_sent = true and advance last_read_msg_id ONLY after CreateSession/SendPrompt succeeds!
+	// Mark bootstrap_sent = true (clearing consumed handoff summary) and advance
+	// last_read_msg_id ONLY after CreateSession/SendPrompt succeeds!
 	if needsBootstrap {
 		bootTrue := true
-		_ = m.store.UpdateMemberRuntimeState(room.ID, member.CoworkerID, &bootTrue, nil, nil)
+		emptySummary := ""
+		_ = m.store.UpdateMemberRuntimeState(room.ID, member.CoworkerID, &bootTrue, &emptySummary, nil)
 	}
 	if len(unread) > 0 {
 		_, _ = m.store.AdvanceMemberWatermark(room.ID, member.CoworkerID, unread[len(unread)-1].ID)
@@ -929,9 +1068,9 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 
 	key := runtime.SessionKey{AgentType: cli, SessionID: sessionID}
 	var (
-		earlyFinished   bool
-		earlyErr        error
-		earlyInteract   []protocol.PendingInteraction
+		earlyFinished bool
+		earlyErr      error
+		earlyInteract []protocol.PendingInteraction
 	)
 	m.mu.Lock()
 	m.sessionIndex[key] = mk
@@ -945,6 +1084,10 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 	if items, ok := m.earlyInteractions[key]; ok {
 		earlyInteract = items
 		delete(m.earlyInteractions, key)
+	}
+	if creatingSession {
+		creatingSession = false
+		m.endPendingCreateLocked()
 	}
 	m.mu.Unlock()
 
@@ -986,6 +1129,36 @@ func (m *Manager) clearInFlight(roomID, coworkerID string) {
 	m.mu.Unlock()
 }
 
+func (m *Manager) revertMemberIdle(roomID, coworkerID string) {
+	idle := MemberStatusIdle
+	if updated, err := m.store.UpdateWorkroomMember(roomID, coworkerID, MemberPatch{Status: &idle}); err == nil {
+		m.emitMemberStatus(roomID, updated)
+	}
+	m.clearInFlight(roomID, coworkerID)
+}
+
+func (m *Manager) beginPendingCreate() {
+	m.mu.Lock()
+	m.pendingCreates++
+	m.mu.Unlock()
+}
+
+func (m *Manager) endPendingCreate() {
+	m.mu.Lock()
+	m.endPendingCreateLocked()
+	m.mu.Unlock()
+}
+
+func (m *Manager) endPendingCreateLocked() {
+	if m.pendingCreates > 0 {
+		m.pendingCreates--
+	}
+	if m.pendingCreates == 0 {
+		clear(m.earlyTurnFinished)
+		clear(m.earlyInteractions)
+	}
+}
+
 func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 	m.mu.Lock()
 	if ch, isDraft := m.draftSessions[key]; isDraft {
@@ -999,8 +1172,9 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 	}
 	_, known := m.sessionIndex[key]
 	if !known {
-		// Buffer briefly in case CreateSession has not yet registered sessionIndex[key].
-		if len(m.earlyTurnFinished) < 128 {
+		// Buffer only while a CreateSession call is actively in flight so unrelated
+		// human/bot sessions can never permanently saturate or leak earlyTurnFinished.
+		if m.pendingCreates > 0 && len(m.earlyTurnFinished) < 128 {
 			m.earlyTurnFinished[key] = turnErr
 		}
 		m.mu.Unlock()
@@ -1019,6 +1193,12 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 		return
 	}
 	st := m.ensureMemberStateLocked(mk)
+	if st.aborted {
+		st.aborted = false
+		st.inFlight = false
+		m.mu.Unlock()
+		return
+	}
 	sentCount := st.sentInCurrentTurn
 	explicitIdle := st.explicitIdle
 	nudgeAttempted := st.nudgeAttempted
@@ -1117,9 +1297,9 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 	}
 
 	// Drain any newly arrived unread messages for this member.
-	if room.Status == WorkroomStatusActive && !m.isReadOnly() {
-		if unread, err := m.unreadAddressedMessages(room, mk.coworkerID, MaxMessagePageLimit); err == nil && len(unread) > 0 {
-			m.scheduleDelivery(mk.roomID, mk.coworkerID, true)
+	if freshRoom, rerr := m.store.GetWorkroom(mk.roomID); rerr == nil && freshRoom.Status == WorkroomStatusActive && !m.isReadOnly() {
+		if unread, err := m.unreadAddressedMessages(freshRoom, mk.coworkerID, MaxMessagePageLimit); err == nil && len(unread) > 0 {
+			m.scheduleDelivery(mk.roomID, mk.coworkerID, isCoworkerTriggeredBatch(unread))
 			return
 		}
 	}
@@ -1179,15 +1359,21 @@ func (m *Manager) executeDeferredRefresh(roomID, coworkerID, summary, continuePr
 func (m *Manager) sendSameSessionFollowup(room protocol.WorkroomSummary, member protocol.WorkroomMember, key runtime.SessionKey, prompt string) {
 	ctx := m.baseCtx()
 	if ctx.Err() != nil {
-		m.clearInFlight(room.ID, member.CoworkerID)
+		m.revertMemberIdle(room.ID, member.CoworkerID)
 		return
 	}
-	primaryDir, _, _, _, err := m.resolveRuntimeWorkspaces(room, member, key.AgentType)
+	detail, err := m.roster.Get(member.ScopeRoot, member.CoworkerID)
+	if err != nil {
+		m.handleDeliveryError(room, member, fmt.Errorf("load coworker blueprint: %w", err))
+		return
+	}
+	primaryDir, additionalDirs, isMemberRO, _, err := m.resolveRuntimeWorkspaces(room, member, key.AgentType)
 	if err != nil {
 		m.handleDeliveryError(room, member, err)
 		return
 	}
-	rpcErr := m.rt.SendPrompt(ctx, key.AgentType, key.SessionID, primaryDir, runtime.PromptInput{Text: prompt}, runtime.ConfigPatch{UseBotBroker: true})
+	patch := m.buildRuntimePatch(detail, key.AgentType, isMemberRO, additionalDirs)
+	rpcErr := m.rt.SendPrompt(ctx, key.AgentType, key.SessionID, primaryDir, runtime.PromptInput{Text: prompt}, patch)
 	if rpcErr != nil {
 		m.handleDeliveryError(room, member, errors.New(rpcErr.Message))
 	}
@@ -1289,7 +1475,7 @@ func (m *Manager) onRuntimeInteractionRequested(key runtime.SessionKey, item pro
 	m.mu.Lock()
 	_, known := m.sessionIndex[key]
 	if !known {
-		if len(m.earlyInteractions) < 128 {
+		if m.pendingCreates > 0 && len(m.earlyInteractions) < 128 {
 			m.earlyInteractions[key] = append(m.earlyInteractions[key], item)
 		}
 		m.mu.Unlock()
@@ -1399,6 +1585,13 @@ func (m *Manager) AIDraftCoworker(ctx context.Context, req protocol.AIDraftCowor
 	}
 
 	draftPrompt := buildAIDraftPrompt(prompt)
+	m.beginPendingCreate()
+	creatingDraft := true
+	defer func() {
+		if creatingDraft {
+			m.endPendingCreate()
+		}
+	}()
 	sessionID, _, rpcErr := m.rt.CreateSession(ctx, cli, draftDir, runtime.PromptInput{Text: draftPrompt}, patch)
 	if rpcErr != nil {
 		return protocol.CoworkerDetail{}, fmt.Errorf("start draft session: %s", rpcErr.Message)
@@ -1414,6 +1607,8 @@ func (m *Manager) AIDraftCoworker(ctx context.Context, req protocol.AIDraftCowor
 	} else {
 		m.draftSessions[key] = doneCh
 	}
+	creatingDraft = false
+	m.endPendingCreateLocked()
 	m.mu.Unlock()
 
 	defer func() {
@@ -1499,16 +1694,10 @@ func (m *Manager) resolveRuntimeWorkspaces(room protocol.WorkroomSummary, member
 	return primaryDir, additionalDirs, isMemberRO, "", nil
 }
 
-func (m *Manager) buildRuntimePatch(detail protocol.CoworkerDetail, cli string, isMemberRO bool, additionalDirs []string, roomID, coworkerID, roomToken string) runtime.ConfigPatch {
+func (m *Manager) buildRuntimePatch(detail protocol.CoworkerDetail, cli string, isMemberRO bool, additionalDirs []string) runtime.ConfigPatch {
 	patch := runtime.ConfigPatch{
 		UseBotBroker:   true,
 		AdditionalDirs: additionalDirs,
-		ExtraEnv: []string{
-			"HYDRA_WORKROOM_ID=" + roomID,
-			"HYDRA_COWORKER_ID=" + coworkerID,
-			"HYDRA_ROOM_TOKEN=" + roomToken,
-			"HYDRA_COWORKER_SOCK=" + m.sockPath,
-		},
 	}
 
 	if model := strings.TrimSpace(detail.Summary.Runtime.Model); model != "" {
@@ -1555,17 +1744,176 @@ func (m *Manager) buildRuntimePatch(detail protocol.CoworkerDetail, cli string, 
 }
 
 func (m *Manager) unreadAddressedMessages(room protocol.WorkroomSummary, coworkerID string, limit int) ([]protocol.WorkroomMessage, error) {
-	raw, err := m.store.UnreadMessagesForMember(room.ID, coworkerID, limit)
+	if limit <= 0 {
+		limit = MaxMessagePageLimit
+	}
+	member, err := m.store.GetWorkroomMember(room.ID, coworkerID)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]protocol.WorkroomMessage, 0, len(raw))
-	for _, msg := range raw {
-		if isMessageAddressedTo(room, msg, coworkerID) {
-			out = append(out, msg)
+	cursor := member.LastReadMsgID
+	out := make([]protocol.WorkroomMessage, 0, minInt(limit, MaxMessagePageLimit))
+	for {
+		batch, err := m.store.MessagesAfterID(room.ID, cursor, MaxMessagePageLimit)
+		if err != nil {
+			return nil, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, msg := range batch {
+			cursor = msg.ID
+			if isMessageAddressedTo(room, msg, coworkerID) {
+				out = append(out, msg)
+				if len(out) >= limit {
+					return out, nil
+				}
+			}
+		}
+		if len(batch) < MaxMessagePageLimit {
+			break
 		}
 	}
 	return out, nil
+}
+
+// isCoworkerTriggeredBatch returns true only when at least one message in the batch
+// came from a coworker and none came from the Owner (Owner and system messages must
+// not charge the autonomous turn fuse).
+func isCoworkerTriggeredBatch(msgs []protocol.WorkroomMessage) bool {
+	hasCoworker := false
+	for _, msg := range msgs {
+		switch msg.SenderType {
+		case SenderTypeOwner:
+			return false
+		case SenderTypeCoworker:
+			hasCoworker = true
+		}
+	}
+	return hasCoworker
+}
+
+func primaryWorkspaceDir(room protocol.WorkroomSummary) string {
+	if len(room.Workspaces) == 0 {
+		return ""
+	}
+	for _, ws := range room.Workspaces {
+		if ws.IsPrimary {
+			return effectiveMountPath(ws)
+		}
+	}
+	return effectiveMountPath(room.Workspaces[0])
+}
+
+func (m *Manager) roomTokenDir() string {
+	return filepath.Join(m.globalDir, "workrooms", "_tokens")
+}
+
+// writeRoomTokenFile writes a 0600 per-room token file inside a 0700 directory,
+// refusing symlinks at both the directory and leaf file level.
+func (m *Manager) writeRoomTokenFile(roomID, token string) (string, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return "", err
+	}
+	workroomsDir := filepath.Join(m.globalDir, "workrooms")
+	if err := ensureDirNoSymlink(workroomsDir); err != nil {
+		return "", err
+	}
+	tokenDir := m.roomTokenDir()
+	if err := ensureDirNoSymlink(tokenDir); err != nil {
+		return "", err
+	}
+	target := filepath.Join(tokenDir, roomID+".tok")
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", fmt.Errorf("symlink or non-regular token file not permitted at %q", target)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+
+	tmp, err := os.CreateTemp(tokenDir, ".tok-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if _, err := tmp.WriteString(token + "\n"); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	_ = os.Chmod(target, 0o600)
+	return target, nil
+}
+
+// CleanupRoomTokenFile removes a workroom's local UDS token file if present.
+func (m *Manager) CleanupRoomTokenFile(roomID string) {
+	if ValidateRoomID(roomID) != nil {
+		return
+	}
+	target := filepath.Join(m.roomTokenDir(), roomID+".tok")
+	if fi, err := os.Lstat(target); err == nil && fi.Mode().IsRegular() {
+		_ = os.Remove(target)
+	}
+}
+
+func (m *Manager) cleanupStaleRoomTokenFiles(keepRoomIDs map[string]bool) {
+	dir := m.roomTokenDir()
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".tok") {
+			continue
+		}
+		roomID := strings.TrimSuffix(name, ".tok")
+		if keepRoomIDs[roomID] {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		if fi, statErr := os.Lstat(full); statErr == nil && fi.Mode().IsRegular() {
+			_ = os.Remove(full)
+		}
+	}
+}
+
+func ensureDirNoSymlink(dir string) error {
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink directory not permitted at %q", dir)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("expected directory at %q", dir)
+		}
+		_ = os.Chmod(dir, 0o700)
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	_ = os.Chmod(dir, 0o700)
+	return nil
 }
 
 func (m *Manager) extractFinalAssistantText(key runtime.SessionKey, room protocol.WorkroomSummary, member protocol.WorkroomMember) string {
