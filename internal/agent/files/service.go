@@ -147,7 +147,10 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 	if !ok {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project outside allowed roots"}
 	}
-	_, isWorkroomProj := s.resolveWorkroomRoot(projReal)
+	workroomRoot, isWorkroomProj := s.resolveWorkroomRoot(projReal)
+	if isWorkroomProj && s.policy.IsHostHardDeniedWithinManagedRoot(projReal, workroomRoot) {
+		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive paths is blocked"}
+	}
 	if s.hasSecretProjectPath(absProj, projReal, matchedRoot) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing secret paths is blocked"}
 	}
@@ -172,7 +175,11 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 			return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
 		}
 	}
-	if !isWorkroomProj && s.policy.IsHostHardDenied(candidate) {
+	if isWorkroomProj {
+		if s.policy.IsHostHardDeniedWithinManagedRoot(candidate, workroomRoot) {
+			return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive paths is blocked"}
+		}
+	} else if s.policy.IsHostHardDenied(candidate) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive paths is blocked"}
 	}
 
@@ -315,7 +322,11 @@ func (s *Service) isSecretTarget(projectPath, projReal, reqPath, realTarget stri
 	if s.policy == nil {
 		return true
 	}
-	if s.policy.IsSecretFile(realTarget, projReal) {
+	if workroomRoot, ok := s.resolveWorkroomRoot(projReal); ok {
+		if s.policy.IsSecretFileWithinManagedRoot(realTarget, projReal, workroomRoot) {
+			return true
+		}
+	} else if s.policy.IsSecretFile(realTarget, projReal) {
 		return true
 	}
 	relReal, err := filepath.Rel(projReal, realTarget)

@@ -44,7 +44,7 @@ type CoworkerService interface {
 // Compile-time check that *coworker.Manager implements CoworkerService.
 var _ CoworkerService = (*coworker.Manager)(nil)
 
-var roomTokenRedactRe = regexp.MustCompile(`(?i)(room_token|x-hydra-room-token|HYDRA_ROOM_TOKEN)\s*[:=]\s*[^\s,;"]+`)
+var roomTokenRedactRe = regexp.MustCompile(`(?i)(room_token|x-hydra-room-token|HYDRA_ROOM_TOKEN)["']?\s*[:=]\s*["']?[^\s,;'"\}]+`)
 
 // redactCoworkerSecrets scrubs any accidental room_token material from error messages
 // before returning them over the Hub relay.
@@ -214,6 +214,10 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 			tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s model=%s", req.ID, req.Runtime.Model))
 			return nil, rpcErr, true
 		}
+		if rpcErr := tc.guard.ValidateAgentMode(req.Runtime.CLI, req.Runtime.AgentMode); rpcErr != nil {
+			tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s agent_mode=%s", req.ID, req.Runtime.AgentMode))
+			return nil, rpcErr, true
+		}
 		resp, err := cw.CreateCoworker(ctx, req)
 		if err != nil {
 			rpcErr := mapCoworkerError(err)
@@ -252,6 +256,10 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 		if req.Runtime != nil && cli != "" {
 			if rpcErr := tc.guard.ValidateModel(cli, req.Runtime.Model); rpcErr != nil {
 				tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s model=%s", req.ID, req.Runtime.Model))
+				return nil, rpcErr, true
+			}
+			if rpcErr := tc.guard.ValidateAgentMode(cli, req.Runtime.AgentMode); rpcErr != nil {
+				tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s agent_mode=%s", req.ID, req.Runtime.AgentMode))
 				return nil, rpcErr, true
 			}
 		}

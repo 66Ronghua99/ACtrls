@@ -449,18 +449,27 @@ func TestCoworkerRPC_GuardsAndSecretRedaction(t *testing.T) {
 		t.Fatalf("expected ERR_PATH_FORBIDDEN for workspace outside allowed_roots, got %+v", rpcErr)
 	}
 
-	// Error containing room_token must be scrubbed.
-	stub.errOverride = errors.New("failed auth with room_token=super-secret-hex-99999")
-	raw, _ := json.Marshal(protocol.GetWorkroomRequest{RoomID: "rm-1"})
-	_, rpcErr := tc.dispatch(ctx, protocol.ActionGetWorkroom, raw)
-	if rpcErr == nil {
-		t.Fatalf("expected error")
-	}
-	if strings.Contains(rpcErr.Message, "super-secret-hex-99999") {
-		t.Fatalf("room_token leaked in RPC error message: %q", rpcErr.Message)
-	}
-	if !strings.Contains(rpcErr.Message, "[REDACTED]") {
-		t.Fatalf("expected [REDACTED] in error message, got %q", rpcErr.Message)
+	// Error containing room_token (key=value and JSON-quoted forms) must be scrubbed.
+	for _, tcCase := range []struct {
+		raw    string
+		secret string
+	}{
+		{raw: "failed auth with room_token=super-secret-hex-99999", secret: "super-secret-hex-99999"},
+		{raw: `failed auth with {"room_token":"super-secret-json-11111"}`, secret: "super-secret-json-11111"},
+		{raw: `bad header "room_token": "super-secret-json-22222", retry`, secret: "super-secret-json-22222"},
+	} {
+		stub.errOverride = errors.New(tcCase.raw)
+		raw, _ := json.Marshal(protocol.GetWorkroomRequest{RoomID: "rm-1"})
+		_, rpcErr := tc.dispatch(ctx, protocol.ActionGetWorkroom, raw)
+		if rpcErr == nil {
+			t.Fatalf("expected error for %q", tcCase.raw)
+		}
+		if strings.Contains(rpcErr.Message, tcCase.secret) {
+			t.Fatalf("room_token leaked in RPC error message: %q", rpcErr.Message)
+		}
+		if !strings.Contains(rpcErr.Message, "[REDACTED]") {
+			t.Fatalf("expected [REDACTED] in error message, got %q", rpcErr.Message)
+		}
 	}
 }
 
@@ -581,5 +590,311 @@ func TestCoworkerRPC_RealManagerEndToEndAndZeroTokenLeak(t *testing.T) {
 	}
 	if _, dbErr := tc.files.ReadFile(globalDir, "coworkers.db"); dbErr == nil || dbErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected globalDir/coworkers.db blocked, got %+v", dbErr)
+	}
+}
+
+func TestCoworkerRPC_FileBrowsingUnderRealHomeHydra(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	globalDir := filepath.Join(fakeHome, ".hydra")
+
+	tc, g, ownerPriv, allowedDir, _ := newCoworkerTestTunnel(t, config.ModeControl)
+	if !g.FSPolicy().IsHostHardDenied(filepath.Join(globalDir, "coworkers.db")) {
+		t.Fatalf("expected %s to be host hard-denied under real $HOME/.hydra", globalDir)
+	}
+
+	cwStore, err := coworker.OpenStore(filepath.Join(globalDir, "coworkers.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer cwStore.Close()
+
+	roster := coworker.NewRoster(globalDir, cwStore, g.FSPolicy())
+	mgr, err := coworker.NewManager(coworker.ManagerConfig{
+		MachineID: "m1",
+		GlobalDir: globalDir,
+		Store:     cwStore,
+		Roster:    roster,
+		Guard:     g,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+
+	tc.SetCoworker(mgr)
+	tc.files.SetWorkroomRootResolver(mgr.ResolveAllowedWorkroomRoot)
+	ctx := context.Background()
+
+	// Create coworker + workroom.
+	createCW := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionCreateCoworker, 1, protocol.CreateCoworkerRequest{
+		ID:      "dev",
+		Name:    "Dev",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"},
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionCreateCoworker, createCW); rpcErr != nil {
+		t.Fatalf("create_coworker: %+v", rpcErr)
+	}
+	createRoom := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionCreateWorkroom, 2, protocol.CreateWorkroomRequest{
+		Title:          "Home Hydra Room",
+		LeadCoworkerID: "dev",
+		Workspaces: []protocol.WorkroomWorkspaceMount{
+			{ID: "repo", Path: allowedDir, Access: "rw", IsPrimary: true},
+		},
+		Members: []protocol.WorkroomMemberInviteSpec{{CoworkerID: "dev"}},
+	})
+	roomRes, rpcErr := tc.dispatch(ctx, protocol.ActionCreateWorkroom, createRoom)
+	if rpcErr != nil {
+		t.Fatalf("create_workroom: %+v", rpcErr)
+	}
+	roomID := roomRes.(*protocol.CreateWorkroomResponse).Workroom.ID
+
+	// Populate both $HOME/.hydra/workrooms/<roomID>/scratch and $HOME/.hydra/workroom-worktrees/<roomID>/repo.
+	scratchDir := filepath.Join(globalDir, "workrooms", roomID, "scratch")
+	wtDir := filepath.Join(globalDir, "workroom-worktrees", roomID, "repo")
+	for _, dir := range []string{
+		scratchDir,
+		filepath.Join(scratchDir, ".ssh"),
+		filepath.Join(scratchDir, ".hydra"),
+		wtDir,
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(globalDir, "machine.key"), []byte("SECRET_KEY"), 0o600); err != nil {
+		t.Fatalf("write machine.key: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(scratchDir, "notes.md"), []byte("# Scratch Notes\n"), 0o600); err != nil {
+		t.Fatalf("write notes.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(scratchDir, ".env"), []byte("TOKEN=1\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(scratchDir, ".ssh", "id_rsa"), []byte("SSHKEY"), 0o600); err != nil {
+		t.Fatalf("write nested .ssh/id_rsa: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(scratchDir, ".hydra", "nested.txt"), []byte("NESTED"), 0o600); err != nil {
+		t.Fatalf("write nested .hydra/nested.txt: %v", err)
+	}
+	_ = os.Symlink(filepath.Join(globalDir, "machine.key"), filepath.Join(scratchDir, "escape.txt"))
+
+	if err := os.WriteFile(filepath.Join(wtDir, "main.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatalf("write wt main.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".env"), []byte("WT_SECRET=1\n"), 0o600); err != nil {
+		t.Fatalf("write wt .env: %v", err)
+	}
+	_ = os.Symlink(filepath.Join(globalDir, "machine.key"), filepath.Join(wtDir, "escape.txt"))
+
+	// 1. Scratch dir: ListTree, ReadFile, SearchFiles, ResolveContextFile succeed on normal files.
+	tree, rpcErr := tc.files.ListTree(scratchDir, "", true)
+	if rpcErr != nil {
+		t.Fatalf("ListTree scratch under $HOME/.hydra failed: %+v", rpcErr)
+	}
+	foundNotes := false
+	for _, e := range tree {
+		if e.Name == "notes.md" {
+			foundNotes = true
+		}
+		if e.Name == ".env" || e.Name == ".ssh" || e.Name == ".hydra" || e.Name == "escape.txt" {
+			t.Fatalf("sensitive/escape entry %q leaked in scratch ListTree", e.Name)
+		}
+	}
+	if !foundNotes {
+		t.Fatalf("expected notes.md in scratch ListTree, got %+v", tree)
+	}
+	readScratch, rpcErr := tc.files.ReadFile(scratchDir, "notes.md")
+	if rpcErr != nil || readScratch.Content != "# Scratch Notes\n" {
+		t.Fatalf("ReadFile scratch notes.md failed: res=%+v err=%+v", readScratch, rpcErr)
+	}
+	searchScratch, rpcErr := tc.files.SearchFiles(scratchDir, "notes", 10)
+	if rpcErr != nil || len(searchScratch.Entries) != 1 || searchScratch.Entries[0].Path != "notes.md" {
+		t.Fatalf("SearchFiles scratch failed: res=%+v err=%+v", searchScratch, rpcErr)
+	}
+	ctxScratch, rpcErr := tc.files.ResolveContextFile(scratchDir, "notes.md", 0, 0, 4096)
+	if rpcErr != nil || ctxScratch.Content != "# Scratch Notes\n" {
+		t.Fatalf("ResolveContextFile scratch failed: res=%+v err=%+v", ctxScratch, rpcErr)
+	}
+
+	// 2. Worktree dir: ListTree, ReadFile, SearchFiles, ResolveContextFile succeed on normal files.
+	wtTree, rpcErr := tc.files.ListTree(wtDir, "", true)
+	if rpcErr != nil {
+		t.Fatalf("ListTree worktree under $HOME/.hydra failed: %+v", rpcErr)
+	}
+	if len(wtTree) != 1 || wtTree[0].Name != "main.go" {
+		t.Fatalf("expected only main.go in worktree ListTree, got %+v", wtTree)
+	}
+	readWT, rpcErr := tc.files.ReadFile(wtDir, "main.go")
+	if rpcErr != nil || readWT.Content != "package main\n" {
+		t.Fatalf("ReadFile worktree main.go failed: res=%+v err=%+v", readWT, rpcErr)
+	}
+	searchWT, rpcErr := tc.files.SearchFiles(wtDir, "main", 10)
+	if rpcErr != nil || len(searchWT.Entries) != 1 || searchWT.Entries[0].Path != "main.go" {
+		t.Fatalf("SearchFiles worktree failed: res=%+v err=%+v", searchWT, rpcErr)
+	}
+	ctxWT, rpcErr := tc.files.ResolveContextFile(wtDir, "main.go", 0, 0, 4096)
+	if rpcErr != nil || ctxWT.Content != "package main\n" {
+		t.Fatalf("ResolveContextFile worktree failed: res=%+v err=%+v", ctxWT, rpcErr)
+	}
+
+	// 3. All secret, nested sensitive dir, symlink escape, and coworkers.db targets must be ERR_PATH_FORBIDDEN.
+	blockedCases := []struct {
+		label  string
+		proj   string
+		target string
+	}{
+		{"scratch .env", scratchDir, ".env"},
+		{"scratch nested .ssh", scratchDir, ".ssh/id_rsa"},
+		{"scratch nested .hydra", scratchDir, ".hydra/nested.txt"},
+		{"scratch symlink escape", scratchDir, "escape.txt"},
+		{"worktree .env", wtDir, ".env"},
+		{"worktree symlink escape", wtDir, "escape.txt"},
+		{"globalDir coworkers.db", globalDir, "coworkers.db"},
+		{"scratch abs coworkers.db", scratchDir, filepath.Join(globalDir, "coworkers.db")},
+	}
+	for _, bc := range blockedCases {
+		if _, err := tc.files.ReadFile(bc.proj, bc.target); err == nil || err.Code != protocol.ErrPathForbidden {
+			t.Fatalf("%s: expected ERR_PATH_FORBIDDEN, got %+v", bc.label, err)
+		}
+	}
+}
+
+func TestCoworkerRPC_ValidateAgentModeEnforcement(t *testing.T) {
+	tc, g, ownerPriv, allowedDir, _ := newCoworkerTestTunnel(t, config.ModeControl)
+	globalDir := filepath.Join(t.TempDir(), ".hydra")
+	cwStore, err := coworker.OpenStore(filepath.Join(globalDir, "coworkers.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer cwStore.Close()
+
+	roster := coworker.NewRoster(globalDir, cwStore, g.FSPolicy())
+	mgr, err := coworker.NewManager(coworker.ManagerConfig{
+		MachineID: "m1",
+		GlobalDir: globalDir,
+		Store:     cwStore,
+		Roster:    roster,
+		Guard:     g,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+	tc.SetCoworker(mgr)
+	ctx := context.Background()
+
+	// 1. CreateCoworker with privileged agent_mode="auto" on agy (allow_full_access=false) must fail with ERR_PATH_FORBIDDEN.
+	badCreate := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionCreateCoworker, 1, protocol.CreateCoworkerRequest{
+		ID:      "priv-bot",
+		Name:    "Priv Bot",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "agy", AgentMode: "auto"},
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionCreateCoworker, badCreate); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for create_coworker agent_mode=auto, got %+v", rpcErr)
+	}
+
+	// 2. CreateCoworker with safe empty agent_mode succeeds, then UpdateCoworker trying to set agent_mode="auto" is rejected.
+	okCreate := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionCreateCoworker, 2, protocol.CreateCoworkerRequest{
+		ID:      "safe-agy",
+		Name:    "Safe Agy",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "agy"},
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionCreateCoworker, okCreate); rpcErr != nil {
+		t.Fatalf("expected safe agy create_coworker to succeed, got %+v", rpcErr)
+	}
+
+	badUpdate := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionUpdateCoworker, 3, protocol.UpdateCoworkerRequest{
+		ID:      "safe-agy",
+		Runtime: &protocol.CoworkerRuntimeSpec{CLI: "agy", AgentMode: "auto"},
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionUpdateCoworker, badUpdate); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for update_coworker agent_mode=auto, got %+v", rpcErr)
+	}
+
+	// 3. UpdateCoworker with empty CLI (inheriting existing agy) + agent_mode="auto" must also be rejected.
+	badUpdateInherit := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionUpdateCoworker, 4, protocol.UpdateCoworkerRequest{
+		ID:      "safe-agy",
+		Runtime: &protocol.CoworkerRuntimeSpec{AgentMode: "auto"},
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionUpdateCoworker, badUpdateInherit); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for update_coworker inherited CLI agent_mode=auto, got %+v", rpcErr)
+	}
+
+	// 4. Pre-existing blueprint on disk with agent_mode="auto" must be rejected when creating/inviting into a Workroom.
+	if _, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:      "disk-priv",
+		Name:    "Disk Priv",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "agy", AgentMode: "auto"},
+	}); err != nil {
+		t.Fatalf("seed disk blueprint: %v", err)
+	}
+	badRoom := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionCreateWorkroom, 5, protocol.CreateWorkroomRequest{
+		Title:          "Privileged Room",
+		LeadCoworkerID: "disk-priv",
+		Workspaces: []protocol.WorkroomWorkspaceMount{
+			{ID: "repo", Path: allowedDir, Access: "rw", IsPrimary: true},
+		},
+		Members: []protocol.WorkroomMemberInviteSpec{{CoworkerID: "disk-priv"}},
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionCreateWorkroom, badRoom); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN when inviting blueprint with privileged agent_mode, got %+v", rpcErr)
+	}
+}
+
+func TestCoworkerRPC_ModeChangeTransitionsConsistent(t *testing.T) {
+	_, g, _, _, _ := newCoworkerTestTunnel(t, config.ModeControl)
+	globalDir := filepath.Join(t.TempDir(), ".hydra")
+	cwStore, err := coworker.OpenStore(filepath.Join(globalDir, "coworkers.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer cwStore.Close()
+
+	roster := coworker.NewRoster(globalDir, cwStore, g.FSPolicy())
+	mgr, err := coworker.NewManager(coworker.ManagerConfig{
+		MachineID: "m1",
+		GlobalDir: globalDir,
+		Store:     cwStore,
+		Roster:    roster,
+		Guard:     g,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+
+	var observed []string
+	g.SetAfterModeChange(func(mode string) {
+		// Verify Guard.Mode() is already updated and does not deadlock.
+		if got := g.Mode(); got != mode {
+			t.Errorf("afterModeChange saw guard.Mode()=%q, want %q", got, mode)
+		}
+		observed = append(observed, mode)
+		mgr.OnModeChange(mode)
+	})
+
+	transitions := []string{
+		config.ModeReadOnly,
+		config.ModeControl,
+		config.ModeReadOnly,
+		config.ModeControl,
+		config.ModeReadOnly,
+	}
+	for _, mode := range transitions {
+		if err := g.SetMode(mode); err != nil {
+			t.Fatalf("SetMode(%q): %v", mode, err)
+		}
+		if got := g.Mode(); got != mode {
+			t.Fatalf("after SetMode(%q), guard.Mode()=%q", mode, got)
+		}
+	}
+	if len(observed) != len(transitions) {
+		t.Fatalf("expected %d post-commit notifications, got %d (%v)", len(transitions), len(observed), observed)
+	}
+	for i, want := range transitions {
+		if observed[i] != want {
+			t.Fatalf("transition[%d] = %q, want %q (all=%v)", i, observed[i], want, observed)
+		}
 	}
 }

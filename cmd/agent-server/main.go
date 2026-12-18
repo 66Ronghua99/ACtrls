@@ -280,26 +280,16 @@ func runServe(args []string) {
 		log.Fatalf("init guard: %v", err)
 	}
 	var cfgMu sync.Mutex
-	var cwMgr *coworker.Manager
 	persistedCfg := *cfg
 	g.SetOnModeChange(func(mode string) error {
 		cfgMu.Lock()
+		defer cfgMu.Unlock()
 		next := persistedCfg
 		next.Mode = mode
 		if err := config.Save(cfgPath, &next); err != nil {
-			cfgMu.Unlock()
 			return err
 		}
 		persistedCfg = next
-		mgrRef := cwMgr
-		cfgMu.Unlock()
-		if mgrRef != nil {
-			if mode == config.ModeReadOnly {
-				mgrRef.OnModeChange(mode)
-			} else {
-				go mgrRef.OnModeChange(mode)
-			}
-		}
 		return nil
 	})
 	upd := updater.New(updater.Options{
@@ -455,7 +445,7 @@ func runServe(args []string) {
 	defer cwStore.Close()
 	cwRoster := coworker.NewRoster(*dir, cwStore, g.FSPolicy())
 	cwSockPath := filepath.Join(*dir, "coworker.sock")
-	cwCreated, err := coworker.NewManager(coworker.ManagerConfig{
+	cwMgr, err := coworker.NewManager(coworker.ManagerConfig{
 		MachineID: cfg.MachineID,
 		GlobalDir: *dir,
 		SockPath:  cwSockPath,
@@ -480,9 +470,7 @@ func runServe(args []string) {
 	if err != nil {
 		log.Fatalf("init coworker manager: %v", err)
 	}
-	cfgMu.Lock()
-	cwMgr = cwCreated
-	cfgMu.Unlock()
+	g.SetAfterModeChange(cwMgr.OnModeChange)
 	fileSvc.SetWorkroomRootResolver(cwMgr.ResolveAllowedWorkroomRoot)
 	tc.SetCoworker(cwMgr)
 	cwUdsSrv := coworker.NewUDSServer(cwSockPath, cwMgr)

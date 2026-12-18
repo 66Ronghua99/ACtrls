@@ -574,6 +574,20 @@ func matchSecretGlob(pat string, segs []string, caseInsensitive bool) bool {
 // file or traverses a secret path or host hard-deny path, following symlink chains
 // up to 16 hops. Dangling symlink hop overflow (>16 hops) fails closed returning true.
 func (p *Policy) IsSecretFile(absPath, root string) bool {
+	return p.isSecretFile(absPath, root, "")
+}
+
+// IsSecretFileWithinManagedRoot behaves like IsSecretFile while exempting ONLY
+// $HOME/.hydra and $HOME/.actrl hard-deny prefixes when the target lives
+// strictly inside a verified managed root (such as a Workroom worktree or
+// scratch directory). All other host hard-denies, nested sensitive directory
+// segments (.ssh, .hydra, .config/gh), secret deny globs (.env*, *.key, etc.),
+// symlink escapes, and >16-hop symlink caps remain enforced.
+func (p *Policy) IsSecretFileWithinManagedRoot(absPath, root, managedRoot string) bool {
+	return p.isSecretFile(absPath, root, managedRoot)
+}
+
+func (p *Policy) isSecretFile(absPath, root, managedRoot string) bool {
 	if p == nil {
 		return true
 	}
@@ -586,7 +600,24 @@ func (p *Policy) IsSecretFile(absPath, root string) bool {
 		return true
 	}
 	abs = filepath.Clean(abs)
-	if p.IsHostHardDenied(abs) {
+
+	var cleanManaged string
+	if mr := strings.TrimSpace(managedRoot); mr != "" {
+		if amr, err := filepath.Abs(mr); err == nil {
+			cleanManaged = filepath.Clean(amr)
+			if rmr, err := resolveRootPath(cleanManaged); err == nil && rmr != "" {
+				cleanManaged = rmr
+			}
+		} else {
+			return true
+		}
+	}
+
+	if cleanManaged != "" {
+		if p.isHardDeniedForWorktreeTarget(abs, cleanManaged) {
+			return true
+		}
+	} else if p.IsHostHardDenied(abs) {
 		return true
 	}
 
@@ -603,7 +634,11 @@ func (p *Policy) IsSecretFile(absPath, root string) bool {
 	}
 
 	checkCandidate := func(cand string) bool {
-		if p.matchesHardDeny(cand) {
+		if cleanManaged != "" {
+			if p.isHardDeniedForWorktreeTarget(cand, cleanManaged) {
+				return true
+			}
+		} else if p.matchesHardDeny(cand) {
 			return true
 		}
 		underRoot := false
@@ -961,6 +996,40 @@ func (p *Policy) isExemptWorktreeHardDenyPrefix(deny, cleanWT string) bool {
 	return false
 }
 
+// IsHostHardDeniedWithinManagedRoot behaves like IsHostHardDenied while
+// exempting ONLY $HOME/.hydra and $HOME/.actrl prefixes when absPath lives
+// strictly inside a verified managed root (such as a Workroom worktree or
+// scratch directory). All other host hard-denies, nested sensitive directory
+// segments (.ssh, .hydra, .config/gh), symlink escapes, and >16-hop symlink
+// caps remain enforced.
+func (p *Policy) IsHostHardDeniedWithinManagedRoot(absPath, managedRoot string) bool {
+	if p == nil {
+		return true
+	}
+	trimmed := strings.TrimSpace(absPath)
+	if trimmed == "" {
+		return true
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return true
+	}
+	abs = filepath.Clean(abs)
+	mr := strings.TrimSpace(managedRoot)
+	if mr == "" {
+		return p.IsHostHardDenied(abs)
+	}
+	absMR, err := filepath.Abs(mr)
+	if err != nil {
+		return true
+	}
+	cleanMR := filepath.Clean(absMR)
+	if resolvedMR, err := resolveRootPath(cleanMR); err == nil && resolvedMR != "" {
+		cleanMR = resolvedMR
+	}
+	return p.isHardDeniedForWorktreeTarget(abs, cleanMR)
+}
+
 // isHardDeniedForWorktreeTarget reports whether resolved is host hard-denied,
 // granting the managed worktree exemption only when realWT is neither a
 // filesystem root nor under any system hard-deny prefix, and only exempting
@@ -1043,8 +1112,30 @@ func (p *Policy) isHardDeniedForWorktreeTarget(resolved, realWT string) bool {
 	if overflow {
 		return true
 	}
-	if next != "" && next != cleanResolved && checkCand(next) {
-		return true
+	if next != "" && next != cleanResolved {
+		if !isSameOrUnder(next, cleanWT, p.caseInsensitive) {
+			if p.IsHostHardDenied(next) {
+				return true
+			}
+		} else {
+			if relNext, ok := relUnderRoot(cleanWT, next, p.caseInsensitive); ok && relNext != "." {
+				for _, seg := range strings.Split(filepath.ToSlash(relNext), "/") {
+					if IsSensitiveDirName(seg) {
+						return true
+					}
+				}
+				lowerRelNext := "/" + strings.ToLower(filepath.ToSlash(relNext))
+				for _, sub := range defaultDeniedSubpathList {
+					needle := "/" + strings.ToLower(strings.TrimPrefix(sub, "/"))
+					if strings.HasSuffix(lowerRelNext, needle) || strings.Contains(lowerRelNext, needle+"/") {
+						return true
+					}
+				}
+			}
+			if checkCand(next) {
+				return true
+			}
+		}
 	}
 	return false
 }

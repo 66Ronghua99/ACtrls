@@ -129,6 +129,22 @@ func (m *Manager) CreateCoworker(_ context.Context, req protocol.CreateCoworkerR
 }
 
 func (m *Manager) UpdateCoworker(_ context.Context, req protocol.UpdateCoworkerRequest) (*protocol.UpdateCoworkerResponse, error) {
+	if m.guard != nil && req.Runtime != nil {
+		cli := strings.TrimSpace(req.Runtime.CLI)
+		if cli == "" {
+			if existing, err := m.roster.Get(req.ScopeRoot, req.ID); err == nil {
+				cli = strings.TrimSpace(existing.Summary.Runtime.CLI)
+			}
+		}
+		if cli != "" {
+			if rpcErr := m.guard.ValidateModel(cli, req.Runtime.Model); rpcErr != nil {
+				return nil, rpcErr
+			}
+			if rpcErr := m.guard.ValidateAgentMode(cli, req.Runtime.AgentMode); rpcErr != nil {
+				return nil, rpcErr
+			}
+		}
+	}
 	detail, err := m.roster.Update(req)
 	if err != nil {
 		return nil, err
@@ -299,6 +315,12 @@ func (m *Manager) validateAndBuildMember(roomID string, spec protocol.WorkroomMe
 	}
 	if m.guard != nil {
 		if rpcErr := m.guard.ValidateCLIAndPath(detail.Summary.Runtime.CLI, ""); rpcErr != nil {
+			return protocol.WorkroomMember{}, rpcErr
+		}
+		if rpcErr := m.guard.ValidateModel(detail.Summary.Runtime.CLI, detail.Summary.Runtime.Model); rpcErr != nil {
+			return protocol.WorkroomMember{}, rpcErr
+		}
+		if rpcErr := m.guard.ValidateAgentMode(detail.Summary.Runtime.CLI, detail.Summary.Runtime.AgentMode); rpcErr != nil {
 			return protocol.WorkroomMember{}, rpcErr
 		}
 	}
@@ -554,6 +576,24 @@ func (m *Manager) ArchiveWorkroom(ctx context.Context, req protocol.ArchiveWorkr
 		return nil, err
 	}
 
+	// Mark archived in SQLite FIRST so concurrent UDS sends, PostWorkroomMessage,
+	// or in-flight turn completions immediately observe the archived state and
+	// cannot append messages, recreate the token file, or schedule new deliveries
+	// while cleanup is in progress.
+	status := WorkroomStatusArchived
+	noReason := PauseReasonNone
+	noAttention := false
+	now := time.Now().Unix()
+	updated, err := m.store.UpdateWorkroom(room.ID, WorkroomPatch{
+		Status:              &status,
+		PauseReason:         &noReason,
+		NeedsOwnerAttention: &noAttention,
+		ArchivedAt:          &now,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	for _, member := range room.Members {
 		_, _ = m.AbortMember(ctx, room.ID, member.CoworkerID)
 		if m.rt != nil && member.SessionID != "" && member.SessionAgentType != "" {
@@ -587,20 +627,9 @@ func (m *Manager) ArchiveWorkroom(ctx context.Context, req protocol.ArchiveWorkr
 		}
 	}
 
-	status := WorkroomStatusArchived
-	noReason := PauseReasonNone
-	noAttention := false
-	now := time.Now().Unix()
-	updated, err := m.store.UpdateWorkroom(room.ID, WorkroomPatch{
-		Status:              &status,
-		PauseReason:         &noReason,
-		NeedsOwnerAttention: &noAttention,
-		ArchivedAt:          &now,
-	})
-	if err != nil {
-		return nil, err
+	if latest, err := m.store.GetWorkroom(room.ID); err == nil {
+		updated = latest
 	}
-
 	m.emitWorkroomUpdated(updated)
 	return &protocol.ArchiveWorkroomResponse{
 		OK:       true,

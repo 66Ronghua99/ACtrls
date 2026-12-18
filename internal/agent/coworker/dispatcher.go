@@ -1754,13 +1754,17 @@ func (m *Manager) buildRuntimePatch(detail protocol.CoworkerDetail, cli string, 
 	}
 
 	if model := strings.TrimSpace(detail.Summary.Runtime.Model); model != "" {
-		patch.Model = &model
+		if m.guard == nil || m.guard.ValidateModel(cli, model) == nil {
+			patch.Model = &model
+		}
 	}
 	if effort := strings.TrimSpace(detail.Summary.Runtime.Effort); effort != "" {
 		patch.Effort = &effort
 	}
 	if agentMode := strings.TrimSpace(detail.Summary.Runtime.AgentMode); agentMode != "" {
-		patch.AgentMode = &agentMode
+		if m.guard == nil || m.guard.ValidateAgentMode(cli, agentMode) == nil {
+			patch.AgentMode = &agentMode
+		}
 	}
 
 	if isMemberRO {
