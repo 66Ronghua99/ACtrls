@@ -1871,3 +1871,244 @@ func TestArchiveStandaloneTasksProtectsLinkedChainsAndDependencies(t *testing.T)
 		t.Fatalf("expected 0 unarchived tasks remaining, got %d err=%v", len(rem), err)
 	}
 }
+
+func TestStoreExtraHopsMigrationIncrementAndOpenAskCount(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-tasks.db")
+
+	// 1. Seed a pre-migration tasks table without the extra_hops column.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	_, err = rawDB.Exec(`CREATE TABLE tasks (
+		id TEXT PRIMARY KEY,
+		root_id TEXT NOT NULL,
+		parent_id TEXT NOT NULL DEFAULT '',
+		hop_count INTEGER NOT NULL DEFAULT 0,
+		type TEXT NOT NULL,
+		title TEXT NOT NULL,
+		project_root TEXT NOT NULL DEFAULT '',
+		group_id TEXT NOT NULL DEFAULT '',
+		task_group_id TEXT NOT NULL DEFAULT '',
+		target_bot_id TEXT NOT NULL DEFAULT '',
+		assigned_bot_id TEXT NOT NULL DEFAULT '',
+		assigned_cli TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL,
+		fields_json TEXT NOT NULL DEFAULT '{}',
+		body_md TEXT NOT NULL DEFAULT '',
+		permission_grant_json TEXT NOT NULL DEFAULT '',
+		runtime_override_json TEXT NOT NULL DEFAULT '',
+		depends_on_json TEXT NOT NULL DEFAULT '[]',
+		depends_mode TEXT NOT NULL DEFAULT 'task',
+		next_attempt_mode TEXT NOT NULL DEFAULT '',
+		resume_note TEXT NOT NULL DEFAULT '',
+		superseded INTEGER NOT NULL DEFAULT 0,
+		result_summary TEXT NOT NULL DEFAULT '',
+		deliverables_json TEXT NOT NULL DEFAULT '{}',
+		active_run_id TEXT NOT NULL DEFAULT '',
+		active_session_id TEXT NOT NULL DEFAULT '',
+		branch_name TEXT NOT NULL DEFAULT '',
+		created_by TEXT NOT NULL DEFAULT 'owner',
+		archived INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+	INSERT INTO tasks (id, root_id, hop_count, type, title, status, created_at, updated_at)
+	VALUES ('tsk-legacy', 'tsk-legacy', 2, 'dev.code', 'Legacy task', 'ready', 1000, 1000);`)
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy table: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	// 2. OpenStore must idempotently add extra_hops with default 0 and scan existing rows cleanly.
+	st, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenStore (1st): %v", err)
+	}
+	legacy, err := st.GetTask(ctx, "tsk-legacy")
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("GetTask(tsk-legacy): %v", err)
+	}
+	if legacy.ExtraHops != 0 {
+		_ = st.Close()
+		t.Fatalf("expected legacy ExtraHops=0, got %d", legacy.ExtraHops)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close st (1st): %v", err)
+	}
+
+	// Re-open to verify migration idempotency.
+	st, err = OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenStore (2nd): %v", err)
+	}
+	defer st.Close()
+
+	// 3. IncrementTaskExtraHops atomically persists increments and rejects missing task IDs.
+	got, err := st.IncrementTaskExtraHops(ctx, "tsk-legacy", 2)
+	if err != nil || got != 2 {
+		t.Fatalf("IncrementTaskExtraHops(+2): got (%d, %v), want (2, nil)", got, err)
+	}
+	got, err = st.IncrementTaskExtraHops(ctx, "tsk-legacy", 2)
+	if err != nil || got != 4 {
+		t.Fatalf("IncrementTaskExtraHops(+2 again): got (%d, %v), want (4, nil)", got, err)
+	}
+	reloaded, err := st.GetTask(ctx, "tsk-legacy")
+	if err != nil || reloaded.ExtraHops != 4 {
+		t.Fatalf("reloaded ExtraHops: got (%+v, %v), want ExtraHops=4", reloaded, err)
+	}
+	if _, err := st.IncrementTaskExtraHops(ctx, "tsk-does-not-exist", 2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing task, got %v", err)
+	}
+
+	// 4. CountOpenAsksForTask counts only open asks.
+	cnt, err := st.CountOpenAsksForTask(ctx, "tsk-legacy")
+	if err != nil || cnt != 0 {
+		t.Fatalf("initial CountOpenAsksForTask: got (%d, %v), want (0, nil)", cnt, err)
+	}
+	ask1, err := st.CreateAsk(ctx, TaskAsk{TaskID: "tsk-legacy", Kind: AskKindBotQuestion, Prompt: "Q1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask2, err := st.CreateAsk(ctx, TaskAsk{TaskID: "tsk-legacy", Kind: AskKindBotQuestion, Prompt: "Q2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnt, err = st.CountOpenAsksForTask(ctx, "tsk-legacy")
+	if err != nil || cnt != 2 {
+		t.Fatalf("CountOpenAsksForTask after 2 creates: got (%d, %v), want (2, nil)", cnt, err)
+	}
+	if _, err := st.ResolveAsk(ctx, ask1.ID, "owner", map[string]any{"decision": "approve"}); err != nil {
+		t.Fatal(err)
+	}
+	cnt, err = st.CountOpenAsksForTask(ctx, "tsk-legacy")
+	if err != nil || cnt != 1 {
+		t.Fatalf("CountOpenAsksForTask after 1 resolve: got (%d, %v), want (1, nil)", cnt, err)
+	}
+	if err := st.ExpireAsk(ctx, ask2.ID); err != nil {
+		t.Fatal(err)
+	}
+	cnt, err = st.CountOpenAsksForTask(ctx, "tsk-legacy")
+	if err != nil || cnt != 0 {
+		t.Fatalf("CountOpenAsksForTask after expire: got (%d, %v), want (0, nil)", cnt, err)
+	}
+}
+
+func TestStoreAreDependenciesCompletedChainRequiresZeroOpenAsks(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	root, err := st.CreateTask(ctx, Task{
+		Type:   "dev.code",
+		Title:  "Root dev task",
+		Status: TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := st.CreateTask(ctx, Task{
+		RootID:   root.ID,
+		ParentID: root.ID,
+		HopCount: 1,
+		Type:     "code.review",
+		Title:    "Review child",
+		Status:   TaskStatusCompleted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Superseded cancelled child should be ignored when it has no open asks.
+	_, err = st.CreateTask(ctx, Task{
+		RootID:     root.ID,
+		ParentID:   root.ID,
+		HopCount:   1,
+		Type:       "code.review",
+		Title:      "Superseded review child",
+		Status:     TaskStatusCancelled,
+		Superseded: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean completed subtree -> true.
+	ok, err := st.AreDependenciesCompleted(ctx, []string{root.ID}, DependsModeChain)
+	if err != nil || !ok {
+		t.Fatalf("expected clean completed chain to return true, got (%v, %v)", ok, err)
+	}
+
+	// 1. Open ask on root (even with status=completed) -> false.
+	rootAsk, err := st.CreateAsk(ctx, TaskAsk{
+		TaskID: root.ID,
+		Kind:   AskKindBotQuestion,
+		Prompt: "Hop limit exceeded on root",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err = st.AreDependenciesCompleted(ctx, []string{root.ID}, DependsModeChain)
+	if err != nil || ok {
+		t.Fatalf("expected chain with open ask on root to return false, got (%v, %v)", ok, err)
+	}
+	if _, err := st.ResolveAsk(ctx, rootAsk.ID, "owner", map[string]any{"decision": "approve"}); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = st.AreDependenciesCompleted(ctx, []string{root.ID}, DependsModeChain)
+	if err != nil || !ok {
+		t.Fatalf("expected chain to return true after root ask resolved, got (%v, %v)", ok, err)
+	}
+
+	// 2. Open ask on completed descendant -> false.
+	childAsk, err := st.CreateAsk(ctx, TaskAsk{
+		TaskID: child.ID,
+		Kind:   AskKindBotQuestion,
+		Prompt: "Hop limit exceeded on child",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err = st.AreDependenciesCompleted(ctx, []string{root.ID}, DependsModeChain)
+	if err != nil || ok {
+		t.Fatalf("expected chain with open ask on descendant to return false, got (%v, %v)", ok, err)
+	}
+	if err := st.ExpireAsk(ctx, childAsk.ID); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = st.AreDependenciesCompleted(ctx, []string{root.ID}, DependsModeChain)
+	if err != nil || !ok {
+		t.Fatalf("expected chain to return true after child ask expired, got (%v, %v)", ok, err)
+	}
+
+	// 3. Non-superseded incomplete descendant -> false.
+	grandchild, err := st.CreateTask(ctx, Task{
+		RootID:   root.ID,
+		ParentID: child.ID,
+		HopCount: 2,
+		Type:     "branch.merge",
+		Title:    "Merge grandchild",
+		Status:   TaskStatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err = st.AreDependenciesCompleted(ctx, []string{root.ID}, DependsModeChain)
+	if err != nil || ok {
+		t.Fatalf("expected chain with running grandchild to return false, got (%v, %v)", ok, err)
+	}
+	if err := st.UpdateTaskStatus(ctx, grandchild.ID, TaskStatusCompleted); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = st.AreDependenciesCompleted(ctx, []string{root.ID}, DependsModeChain)
+	if err != nil || !ok {
+		t.Fatalf("expected chain to return true once grandchild completes, got (%v, %v)", ok, err)
+	}
+}
