@@ -174,6 +174,11 @@ interface Props {
   onOpenDiffTab?: () => void;
   pendingExternalFile?: ExternalFileAttachmentRequest | null;
   onConsumeExternalFile?: () => void;
+  onCustomSendPrompt?: (
+    text: string
+  ) => Promise<{ ok: boolean; error?: string; locked?: boolean }>;
+  composerDisabled?: boolean;
+  composerPlaceholder?: string;
 }
 
 function initialConfigFromSummary(s: SessionSummary): SessionConfigState {
@@ -274,6 +279,9 @@ export function SessionChatView({
   onOpenDiffTab,
   pendingExternalFile,
   onConsumeExternalFile,
+  onCustomSendPrompt,
+  composerDisabled = false,
+  composerPlaceholder,
 }: Props) {
   const sessionKey = sessionCompositeKey(session);
   const [messageState, setMessageState] = useState<{ key: string; list: ContentMessage[] }>({
@@ -1495,7 +1503,35 @@ export function SessionChatView({
     input.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
 
   const sendPrompt = async (textToSend: string) => {
+    if (composerDisabled) return;
     const trimmed = textToSend.trim();
+    if (onCustomSendPrompt) {
+      if (!trimmed) return;
+      setSending(true);
+      setErr("");
+      try {
+        const res = await onCustomSendPrompt(trimmed);
+        if (unmountedRef.current) return;
+        if (res.locked) {
+          return;
+        }
+        if (!res.ok) {
+          setErr(res.error ?? "Failed to send message");
+          return;
+        }
+        setInput((prev) => (prev === textToSend ? "" : prev));
+        setActiveMention(null);
+        setActiveSlash(null);
+        onSessionChanged();
+      } catch (e: unknown) {
+        if (!unmountedRef.current) {
+          setErr(e instanceof Error ? e.message : "Failed to send message");
+        }
+      } finally {
+        if (!unmountedRef.current) setSending(false);
+      }
+      return;
+    }
     const sentImages = attachedImagesRef.current;
     const sentFiles = attachedFilesRef.current;
     const attachments = toProtocolAttachments(sentImages, sentFiles);
@@ -2401,14 +2437,14 @@ export function SessionChatView({
             </button>
             <div
               className={`flex-1 min-w-0 flex rounded-xl border border-line bg-input overflow-hidden focus-within:border-line-strong ${
-                pendingInteractions.length > 0 ? "opacity-50" : ""
+                pendingInteractions.length > 0 || composerDisabled ? "opacity-50" : ""
               }`}
             >
               <textarea
                 ref={textareaRef}
                 rows={1}
                 value={input}
-                disabled={pendingInteractions.length > 0}
+                disabled={pendingInteractions.length > 0 || composerDisabled}
                 onChange={(e) => {
                   setInput(e.target.value);
                   syncComposerTriggers(e.target.value, e.target.selectionStart);
@@ -2451,13 +2487,14 @@ export function SessionChatView({
                     !sending &&
                     !processingImages &&
                     !queueActionsDisabled &&
+                    !composerDisabled &&
                     pendingInteractions.length === 0
                   ) {
                     e.preventDefault();
                     void sendPrompt(input);
                   }
                 }}
-                placeholder={composerQueue.placeholder}
+                placeholder={composerPlaceholder ?? composerQueue.placeholder}
                 className="w-full min-w-0 resize-none border-0 bg-transparent px-3.5 py-2.5 text-sm text-fg placeholder:text-fg-faint focus:outline-none leading-snug overflow-y-hidden composer-textarea-scrollbar"
               />
             </div>
@@ -2469,6 +2506,7 @@ export function SessionChatView({
                 processingImages ||
                 !hasSendableContent ||
                 queueActionsDisabled ||
+                composerDisabled ||
                 pendingInteractions.length > 0
               }
               onClick={() => void sendPrompt(input)}

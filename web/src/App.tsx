@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut, Workflow } from "lucide-react";
+import { FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut, Users, Workflow } from "lucide-react";
 import {
   HydraClient,
   VaultKeyManager,
@@ -19,8 +19,13 @@ import {
   useTaskNotifications,
   type UseTaskNotificationsResult,
 } from "./hooks/useTaskNotifications.js";
+import {
+  useCoworkerNotifications,
+  type UseCoworkerNotificationsResult,
+} from "./hooks/useCoworkerNotifications.js";
 import { hasFleetUpdateAvailable } from "./utils/systemUpdates.js";
 import { InboxView } from "./views/InboxView.js";
+import { CoworkersView } from "./views/CoworkersView.js";
 import { WorkspaceView } from "./views/WorkspaceView.js";
 import { ProjectDetailView } from "./views/ProjectDetailView.js";
 import { SessionChatView } from "./views/SessionChatView.js";
@@ -137,6 +142,7 @@ export function App() {
   const activeMachineIdRef = useRef<string | null>(null);
   const syncedActiveSessionRef = useRef<SessionSummary | null>(null);
   const taskNotificationsRef = useRef<UseTaskNotificationsResult | null>(null);
+  const coworkerNotificationsRef = useRef<UseCoworkerNotificationsResult | null>(null);
 
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef<Record<string, number>>({});
@@ -149,6 +155,7 @@ export function App() {
     authenticated: Boolean(authMeta),
     onMachinesPruned: (validIds) => {
       taskNotificationsRef.current?.pruneRemovedMachines(validIds);
+      coworkerNotificationsRef.current?.pruneRemovedMachines(validIds);
     },
     onStreamMachineCaps: (machineId, caps) => {
       taskNotificationsRef.current?.syncStreamNeedsYou(machineId, caps?.tasks_needs_you);
@@ -278,6 +285,7 @@ export function App() {
           resetFleetSync,
           resetTaskNotifications: () => {
             taskNotificationsRef.current?.reset();
+            coworkerNotificationsRef.current?.reset();
           },
           clearLocalSessionState,
           logout: () => client.logout(),
@@ -366,6 +374,24 @@ export function App() {
 
   const activeTasksNeedsYouCount = activeMachineId
     ? (tasksNeedsYouByMachine[activeMachineId] ?? 0)
+    : 0;
+
+  const coworkerNotifications = useCoworkerNotifications({
+    client,
+    authenticated: Boolean(authMeta),
+    activeMachineId,
+    activeMachineOnline: Boolean(activeMachine?.online),
+    syncGeneration,
+  });
+  coworkerNotificationsRef.current = coworkerNotifications;
+
+  const {
+    coworkersNeedsBossByMachine,
+    handleCoworkersNeedsBossCountChange,
+  } = coworkerNotifications;
+
+  const activeCoworkersNeedsBossCount = activeMachineId
+    ? (coworkersNeedsBossByMachine[activeMachineId] ?? 0)
     : 0;
 
   const machineSessions = useMemo(
@@ -494,7 +520,9 @@ export function App() {
       ? `inbox:${activeMachineId ?? "default"}`
       : nav.section === "tasks"
         ? `tasks:${activeMachineId ?? "default"}`
-        : nav.focusedProject
+        : nav.section === "coworkers"
+          ? `coworkers:${activeMachineId ?? "default"}`
+          : nav.focusedProject
           ? `project:${nav.focusedProject.machineId}:${nav.focusedProject.projectId}`
           : `workspace:${activeMachineId ?? "default"}`;
 
@@ -761,6 +789,8 @@ export function App() {
           onTasksNeedsYouCountChange={handleTasksNeedsYouCountChange}
           onTasksVisibleChange={handleDesktopTasksVisibleChange}
           externalOpenTasksSeq={externalOpenTasksSeq}
+          coworkersNeedsBossCount={activeCoworkersNeedsBossCount}
+          onCoworkersNeedsBossCountChange={handleCoworkersNeedsBossCountChange}
         />
       ) : (
         /* Mobile (< 1024px): Global Header + Standalone Full-Screen Pages */
@@ -859,7 +889,9 @@ export function App() {
             <main
               ref={mainScrollRef}
               className={`flex-1 min-h-0 ${
-                nav.section === "tasks" ? "overflow-hidden" : "overflow-y-auto pb-20"
+                nav.section === "tasks" || nav.section === "coworkers"
+                  ? "overflow-hidden"
+                  : "overflow-y-auto pb-20"
               }`}
             >
               {nav.section === "inbox" ? (
@@ -908,6 +940,18 @@ export function App() {
                     setFallbackActiveSession(target);
                     handleSelectSession(target, "tasks");
                   }}
+                />
+              ) : nav.section === "coworkers" ? (
+                <CoworkersView
+                  key={activeMachineId ?? "none"}
+                  client={client}
+                  vault={vault}
+                  machines={machines}
+                  selectedMachineId={activeMachineId}
+                  onRequestUnlock={() => setShowUnlock(true)}
+                  onNeedsBossCountChange={handleCoworkersNeedsBossCountChange}
+                  syncGeneration={syncGeneration}
+                  mobileBottomPad={true}
                 />
               ) : nav.focusedProject ? (
                 <ProjectDetailView
@@ -960,7 +1004,7 @@ export function App() {
               aria-label="Primary navigation"
               className="fixed bottom-0 left-0 right-0 z-30 border-t border-line-subtle bg-surface-subtle/95 backdrop-blur safe-nav-pb"
             >
-              <div className="grid grid-cols-3 px-2 pt-1.5">
+              <div className="grid grid-cols-4 px-2 pt-1.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -1013,6 +1057,26 @@ export function App() {
                     )}
                   </span>
                   <span>Workflow</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    saveCurrentScroll();
+                    setNav((prev) => ({ ...prev, section: "coworkers" }));
+                  }}
+                  className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
+                    nav.section === "coworkers" ? "text-fg" : "text-fg-muted"
+                  }`}
+                >
+                  <span className="relative">
+                    <Users className="h-4 w-4" />
+                    {activeCoworkersNeedsBossCount > 0 && (
+                      <span className="absolute -top-1.5 -right-3 min-w-[16px] h-4 rounded-full bg-warning-solid px-1 text-[9.5px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
+                        {activeCoworkersNeedsBossCount > 99 ? "99+" : activeCoworkersNeedsBossCount}
+                      </span>
+                    )}
+                  </span>
+                  <span>Coworkers</span>
                 </button>
               </div>
             </nav>

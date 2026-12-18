@@ -3,6 +3,7 @@ import type { SessionSummary } from "@hydra/protocol";
 import {
   clampSplitRatio,
   closeWorkbenchTab,
+  coworkersTab,
   createInitialWorkbenchState,
   diffTab,
   fileTab,
@@ -310,5 +311,22 @@ describe("Desktop Workbench state machine", () => {
 
     st = closeWorkbenchTab(st, "primary", tTab.id);
     expect(st.panes[0].tabs.some((t) => t.kind === "tasks")).toBe(false);
+  });
+
+  it("opens, deduplicates, and closes standalone coworkers tab cleanly", () => {
+    let st = createInitialWorkbenchState();
+    const cTab = coworkersTab();
+    expect(cTab).toEqual({ id: "coworkers", kind: "coworkers", title: "Coworkers" });
+    st = openWorkbenchTab(st, cTab, "active");
+    expect(getActiveTab(st)?.kind).toBe("coworkers");
+    expect(st.panes[0].tabs.filter((t) => t.kind === "coworkers")).toHaveLength(1);
+    expect(resolveActiveProjectContext(st)).toBeNull();
+
+    // Re-opening coworkersTab focuses without duplicating.
+    st = openWorkbenchTab(st, coworkersTab(), "active");
+    expect(st.panes[0].tabs.filter((t) => t.kind === "coworkers")).toHaveLength(1);
+
+    st = closeWorkbenchTab(st, "primary", cTab.id);
+    expect(st.panes[0].tabs.some((t) => t.kind === "coworkers")).toBe(false);
   });
 });
