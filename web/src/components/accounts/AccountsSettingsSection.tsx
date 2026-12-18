@@ -818,7 +818,7 @@ export function AccountsSettingsSection({
                       }`}
                     >
                       {/* Top row: identity + status + primary actions */}
-                      <div className="flex flex-wrap items-start justify-between gap-2.5">
+                      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5">
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex flex-wrap items-center gap-1.5">
                             {isRenaming ? (
@@ -865,7 +865,7 @@ export function AccountsSettingsSection({
                                 </button>
                               </div>
                             ) : (
-                              <span className="text-xs font-semibold text-fg truncate">
+                              <span className="text-xs font-semibold text-fg truncate max-w-full">
                                 {acc.label || acc.email || acc.account_id}
                               </span>
                             )}
@@ -884,7 +884,7 @@ export function AccountsSettingsSection({
                           </div>
 
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-fg-muted">
-                            {acc.email && <span className="font-mono truncate">{acc.email}</span>}
+                            {acc.email && <span className="font-mono truncate max-w-full">{acc.email}</span>}
                             {acc.auth_method && (
                               <span className="text-[10.5px] text-fg-faint">{acc.auth_method}</span>
                             )}
@@ -907,7 +907,7 @@ export function AccountsSettingsSection({
                         </div>
 
                         {/* Action buttons */}
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
                           {!isActive && (
                             <button
                               type="button"

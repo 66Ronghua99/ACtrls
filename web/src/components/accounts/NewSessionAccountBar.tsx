@@ -396,7 +396,7 @@ export function NewSessionAccountBar({
       {/* Compact quota summary for active account */}
       {activeAccount?.quota && (
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-          <span className="text-[10.5px] text-fg-muted truncate">
+          <span className="text-[10.5px] text-fg-muted truncate max-w-full">
             {activeAccount.email || activeAccount.label}
           </span>
           <AccountQuotaBadges quota={activeAccount.quota} compact />
