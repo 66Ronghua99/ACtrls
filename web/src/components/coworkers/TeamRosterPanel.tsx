@@ -1,0 +1,346 @@
+import React, { useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Cpu,
+  Globe,
+  FolderGit2,
+  MessageSquarePlus,
+  Plus,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Users,
+} from "lucide-react";
+import type { CoworkerSummary } from "@hydra/protocol";
+import {
+  coworkerCompositeKey,
+  coworkerPermissionBadgeClass,
+  coworkerTrustBadgeClass,
+  formatCoworkerScopeLabel,
+  getCoworkerColorToken,
+  getCoworkerInitials,
+} from "./coworkerUtils.js";
+
+export type RosterScopeFilter = "all" | "global" | "repo";
+
+export function filterRosterCoworkers(
+  coworkers: ReadonlyArray<CoworkerSummary>,
+  scopeFilter: RosterScopeFilter,
+  query: string
+): CoworkerSummary[] {
+  const q = query.trim().toLowerCase();
+  return coworkers.filter((c) => {
+    if (scopeFilter === "global" && c.scope_root) return false;
+    if (scopeFilter === "repo" && !c.scope_root) return false;
+    if (!q) return true;
+    const haystack = [
+      c.name,
+      c.id,
+      c.title,
+      c.description ?? "",
+      c.runtime.cli,
+      c.runtime.model ?? "",
+      ...(c.skills ?? []),
+    ]
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(q);
+  });
+}
+
+export interface TeamRosterPanelProps {
+  coworkers: ReadonlyArray<CoworkerSummary>;
+  loading?: boolean;
+  error?: string;
+  selectedCoworkerKey?: string | null;
+  onSelectCoworker: (coworker: CoworkerSummary) => void;
+  onRecruitClick: () => void;
+  onStartWorkroomWith?: (coworker: CoworkerSummary) => void;
+}
+
+export function TeamRosterPanel({
+  coworkers,
+  loading = false,
+  error,
+  selectedCoworkerKey,
+  onSelectCoworker,
+  onRecruitClick,
+  onStartWorkroomWith,
+}: TeamRosterPanelProps) {
+  const [scopeFilter, setScopeFilter] = useState<RosterScopeFilter>("all");
+  const [search, setSearch] = useState("");
+
+  const untrustedCount = useMemo(
+    () => coworkers.filter((c) => c.trust_status !== "trusted").length,
+    [coworkers]
+  );
+
+  const visibleCoworkers = useMemo(
+    () => filterRosterCoworkers(coworkers, scopeFilter, search),
+    [coworkers, scopeFilter, search]
+  );
+
+  return (
+    <section
+      aria-label="Team Roster"
+      className="flex flex-col gap-3 rounded-2xl border border-line bg-surface p-4"
+    >
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <Users className="h-4 w-4 text-accent-text shrink-0" />
+          <h2 className="text-sm font-semibold text-fg truncate">Team Roster</h2>
+          <span className="rounded-full border border-line bg-elevated px-2 py-0.5 text-[11px] font-medium text-fg-secondary">
+            {coworkers.length}
+          </span>
+          {untrustedCount > 0 && (
+            <span
+              data-testid="roster-untrusted-count"
+              className="inline-flex items-center gap-1 rounded-full border border-warning-line bg-warning-subtle px-2 py-0.5 text-[11px] font-medium text-warning"
+            >
+              <ShieldAlert className="h-3 w-3" />
+              {untrustedCount} Needs Trust
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={onRecruitClick}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-xs font-medium text-accent-fg transition shrink-0"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          <span>Recruit Coworker</span>
+        </button>
+      </div>
+
+      {/* Filters */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="inline-flex items-center rounded-lg border border-line-subtle bg-surface-subtle p-0.5">
+          {(
+            [
+              { id: "all", label: "All" },
+              { id: "global", label: "Global" },
+              { id: "repo", label: "Repo-local" },
+            ] as const
+          ).map((tab) => {
+            const active = scopeFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setScopeFilter(tab.id)}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                  active
+                    ? "bg-surface text-fg shadow-xs border border-line-subtle"
+                    : "text-fg-muted hover:text-fg"
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="relative flex-1 min-w-[160px] max-w-xs">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-fg-faint" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter by name, skill, CLI..."
+            aria-label="Filter coworkers"
+            className="w-full rounded-lg border border-line bg-input pl-8 pr-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
+          />
+        </div>
+      </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger"
+        >
+          {error}
+        </div>
+      )}
+
+      {loading && coworkers.length === 0 ? (
+        <div className="rounded-xl border border-line-subtle bg-surface-subtle px-4 py-8 text-center text-xs text-fg-muted">
+          Loading coworkers...
+        </div>
+      ) : visibleCoworkers.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-line bg-surface-subtle px-4 py-8 flex flex-col items-center gap-2 text-center">
+          <Sparkles className="h-5 w-5 text-fg-faint" />
+          <p className="text-xs font-medium text-fg-secondary">
+            {coworkers.length === 0
+              ? "No coworkers recruited yet"
+              : "No coworkers match the current filter"}
+          </p>
+          <p className="text-[11px] text-fg-muted max-w-sm">
+            Recruit persistent AI coworkers with editable SOUL.md &amp; MEMORY.md blueprints to collaborate inside Workrooms.
+          </p>
+          {coworkers.length === 0 && (
+            <button
+              type="button"
+              onClick={onRecruitClick}
+              className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-xs font-medium text-accent-fg transition"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Recruit Coworker</span>
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          {visibleCoworkers.map((coworker) => {
+            const key = coworkerCompositeKey(coworker);
+            const selected = selectedCoworkerKey === key;
+            const colorToken = getCoworkerColorToken(coworker.color, coworker.id);
+            const isRepoLocal = Boolean(coworker.scope_root);
+            const needsTrust = coworker.trust_status !== "trusted";
+            const skills = coworker.skills ?? [];
+
+            return (
+              <div
+                key={key}
+                data-testid={`coworker-card-${coworker.id}`}
+                className={`group rounded-xl border p-3.5 transition flex flex-col gap-2.5 bg-canvas ${
+                  selected
+                    ? "border-accent-line ring-1 ring-accent-line"
+                    : needsTrust
+                      ? "border-warning-line hover:bg-hover"
+                      : "border-line hover:border-line-strong hover:bg-hover"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onSelectCoworker(coworker)}
+                    className="flex items-start gap-2.5 min-w-0 text-left flex-1"
+                  >
+                    <div
+                      className={`h-9 w-9 rounded-xl border flex items-center justify-center text-sm font-semibold shrink-0 ${colorToken.avatar}`}
+                    >
+                      {coworker.avatar?.trim() ||
+                        getCoworkerInitials(coworker.name, coworker.id)}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-xs font-semibold text-fg truncate">
+                          {coworker.name}
+                        </span>
+                        <span className="font-mono text-[10px] text-fg-faint truncate">
+                          @{coworker.id}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-fg-secondary truncate">
+                        {coworker.title}
+                      </p>
+                    </div>
+                  </button>
+
+                  {onStartWorkroomWith && !needsTrust && (
+                    <button
+                      type="button"
+                      title={`Start workroom with ${coworker.name}`}
+                      aria-label={`Start workroom with ${coworker.name}`}
+                      onClick={() => onStartWorkroomWith(coworker)}
+                      className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line-subtle bg-surface text-fg-muted hover:text-fg hover:bg-elevated transition shrink-0"
+                    >
+                      <MessageSquarePlus className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {coworker.description && (
+                  <p className="text-[11px] text-fg-muted line-clamp-2 leading-relaxed">
+                    {coworker.description}
+                  </p>
+                )}
+
+                {/* Badges row: Scope, CLI/Model, Permission, Trust */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface-subtle px-1.5 py-0.5 text-[10px] text-fg-secondary">
+                    {isRepoLocal ? (
+                      <FolderGit2 className="h-2.5 w-2.5 text-fg-muted" />
+                    ) : (
+                      <Globe className="h-2.5 w-2.5 text-fg-muted" />
+                    )}
+                    <span className="truncate max-w-[110px]">
+                      {formatCoworkerScopeLabel(coworker.scope_root)}
+                    </span>
+                  </span>
+
+                  <span className="inline-flex items-center gap-1 rounded-md border border-line bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary">
+                    <Cpu className="h-2.5 w-2.5 text-fg-muted" />
+                    <span>
+                      {coworker.runtime.cli}
+                      {coworker.runtime.model ? ` · ${coworker.runtime.model}` : ""}
+                    </span>
+                  </span>
+
+                  <span
+                    className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${coworkerPermissionBadgeClass(
+                      coworker.permissions.cli_permission
+                    )}`}
+                  >
+                    {coworker.permissions.cli_permission}
+                  </span>
+
+                  {needsTrust ? (
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${coworkerTrustBadgeClass(
+                        coworker.trust_status
+                      )}`}
+                    >
+                      <ShieldAlert className="h-2.5 w-2.5" />
+                      <span>
+                        {coworker.trust_status === "modified"
+                          ? "Needs Re-Trust"
+                          : "Needs Trust"}
+                      </span>
+                    </span>
+                  ) : (
+                    isRepoLocal && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-success-line bg-success-subtle px-1.5 py-0.5 text-[10px] font-medium text-success">
+                        <ShieldCheck className="h-2.5 w-2.5" />
+                        <span>Trusted</span>
+                      </span>
+                    )
+                  )}
+                </div>
+
+                {/* Skills */}
+                {skills.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                    {skills.slice(0, 4).map((skill) => (
+                      <span
+                        key={skill}
+                        className="rounded-full border border-line-subtle bg-surface px-2 py-0.5 text-[10px] text-fg-muted"
+                      >
+                        {skill}
+                      </span>
+                    ))}
+                    {skills.length > 4 && (
+                      <span className="text-[10px] text-fg-faint">
+                        +{skills.length - 4}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {coworker.validation_error && (
+                  <div className="flex items-start gap-1.5 rounded-lg border border-danger-line bg-danger-subtle px-2 py-1.5 text-[10.5px] text-danger">
+                    <AlertTriangle className="h-3 w-3 shrink-0 mt-0.5" />
+                    <span className="line-clamp-2">{coworker.validation_error}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}

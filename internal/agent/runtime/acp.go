@@ -1389,6 +1389,13 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 	cfg, configIDs, hasConfigOpts := parseACPSessionConfig(res, permMode, req.Policy.AllowFullAccess)
 	cfg.PromptCapabilities = d.promptCapabilitiesCopy()
 
+	autoApproveTools := req.Patch.AutoApproveTools
+	toolApprovalMode := req.Patch.EffectiveToolApprovalMode()
+	if permMode == "read-only" {
+		autoApproveTools = false
+		toolApprovalMode = ToolApprovalNone
+	}
+
 	meta := &acpSessionMeta{
 		sessionID:        sid,
 		projectPath:      req.ProjectPath,
@@ -1397,8 +1404,8 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 		conn:             conn,
 		permissionMode:   permMode,
 		allowFull:        req.Policy.AllowFullAccess,
-		autoApproveTools: req.Patch.AutoApproveTools,
-		toolApprovalMode: req.Patch.EffectiveToolApprovalMode(),
+		autoApproveTools: autoApproveTools,
+		toolApprovalMode: toolApprovalMode,
 		config:           cfg,
 		configIDs:        configIDs,
 		hasConfigOpts:    hasConfigOpts,
@@ -1530,6 +1537,8 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		configIDs[k] = v
 	}
 	hasConfigOpts := meta.hasConfigOpts
+	currentPermMode := meta.permissionMode
+	currentAgentMode := meta.config.CurrentAgentMode
 	availableModes := append([]protocol.ModeOption(nil), meta.config.AvailableAgentModes...)
 	d.mu.Unlock()
 	if conn == nil {
@@ -1586,17 +1595,34 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		}
 	}
 
+	effectivePermMode := currentPermMode
+	if patch.PermissionMode != nil {
+		effectivePermMode = normalizePermissionMode(*patch.PermissionMode, policy)
+	}
+
 	desiredAgentMode := ""
 	if patch.AgentMode != nil && strings.TrimSpace(*patch.AgentMode) != "" {
 		desiredAgentMode = strings.TrimSpace(*patch.AgentMode)
-	} else if patch.PermissionMode != nil {
+	}
+	if effectivePermMode == "read-only" {
+		// Never allow CLI-native "auto" mode when permissionMode is read-only.
+		if strings.EqualFold(desiredAgentMode, "auto") {
+			desiredAgentMode = ""
+		}
+		if desiredAgentMode == "" && (patch.PermissionMode != nil || strings.EqualFold(strings.TrimSpace(currentAgentMode), "auto")) {
+			if hasModeID(availableModes, "read-only") {
+				desiredAgentMode = "read-only"
+			} else if hasModeID(availableModes, "default") {
+				desiredAgentMode = "default"
+			}
+		}
+	} else if desiredAgentMode == "" && patch.PermissionMode != nil {
 		// Sync CLI-native mode cleanly when switching default <-> full-access if supported by CLI.
-		pm := normalizePermissionMode(*patch.PermissionMode, policy)
-		if pm == "full-access" {
+		if effectivePermMode == "full-access" {
 			if hasModeID(availableModes, "auto") {
 				desiredAgentMode = "auto"
 			}
-		} else if pm == "default" {
+		} else if effectivePermMode == "default" {
 			if hasModeID(availableModes, "default") {
 				desiredAgentMode = "default"
 			}
@@ -1616,15 +1642,20 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 	}
 	meta.forkUnowned = false
 	meta.allowFull = policy.AllowFullAccess
-	if patch.AutoApproveTools {
-		meta.autoApproveTools = true
-	}
-	if mode := patch.EffectiveToolApprovalMode(); mode != ToolApprovalNone {
-		meta.toolApprovalMode = mode
-	}
 	if patch.PermissionMode != nil {
 		meta.permissionMode = normalizePermissionMode(*patch.PermissionMode, policy)
 		meta.config.PermissionMode = meta.permissionMode
+	}
+	if meta.permissionMode == "read-only" {
+		meta.autoApproveTools = false
+		meta.toolApprovalMode = ToolApprovalNone
+	} else {
+		if patch.AutoApproveTools {
+			meta.autoApproveTools = true
+		}
+		if mode := patch.EffectiveToolApprovalMode(); mode != ToolApprovalNone {
+			meta.toolApprovalMode = mode
+		}
 	}
 	meta.config.AllowFullAccess = policy.AllowFullAccess
 	if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
@@ -3009,8 +3040,9 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 		emitDecision(cb, "cancelled", "", "turn_cancelled")
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
+	isReadOnly := meta != nil && meta.permissionMode == "read-only"
 	isFullAccess := meta != nil && meta.permissionMode == "full-access" && meta.allowFull
-	autoApproveAll := !isQuestion && meta != nil && (meta.autoApproveTools || meta.toolApprovalMode == ToolApprovalAll || isFullAccess)
+	autoApproveAll := !isQuestion && !isReadOnly && meta != nil && (meta.autoApproveTools || meta.toolApprovalMode == ToolApprovalAll || isFullAccess)
 	d.mu.Unlock()
 
 	if autoApproveAll {

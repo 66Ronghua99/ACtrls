@@ -6,6 +6,7 @@ import {
   Folder,
   Inbox as InboxIcon,
   Pin,
+  Users,
   Workflow,
 } from "lucide-react";
 import type { MachineInfo, SessionSummary } from "@hydra/protocol";
@@ -34,6 +35,8 @@ interface Props {
   onOpenInbox: () => void;
   onOpenTasks: () => void;
   tasksNeedsYouCount?: number;
+  onOpenCoworkers?: () => void;
+  coworkersNeedsBossCount?: number;
   onToggleExpandProject: (machineId: string, projectId: string) => void;
   onOpenProjectHistory: (machineId: string, projectId: string) => void;
   onSelectSession: (s: SessionSummary) => void;
@@ -52,6 +55,8 @@ export function DesktopSidebar({
   onOpenInbox,
   onOpenTasks,
   tasksNeedsYouCount = 0,
+  onOpenCoworkers,
+  coworkersNeedsBossCount = 0,
   onToggleExpandProject,
   onOpenProjectHistory,
   onSelectSession,
@@ -254,6 +259,7 @@ export function DesktopSidebar({
 
   const inboxActive = section === "inbox" && !activeSessionKey;
   const tasksActive = section === "tasks" && !activeSessionKey;
+  const coworkersActive = section === "coworkers" && !activeSessionKey;
 
   if (collapsed) {
     return (
@@ -297,6 +303,26 @@ export function DesktopSidebar({
             </span>
           )}
         </button>
+        {onOpenCoworkers && (
+          <button
+            type="button"
+            onClick={onOpenCoworkers}
+            title="Coworkers"
+            aria-label="Coworkers"
+            className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
+              coworkersActive
+                ? "bg-active text-fg"
+                : "text-fg-muted hover:bg-hover hover:text-fg"
+            }`}
+          >
+            <Users className="h-4 w-4" />
+            {coworkersNeedsBossCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-warning-solid px-1 text-[9px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
+                {coworkersNeedsBossCount > 9 ? "9+" : coworkersNeedsBossCount}
+              </span>
+            )}
+          </button>
+        )}
       </aside>
     );
   }
@@ -354,6 +380,30 @@ export function DesktopSidebar({
               </span>
             )}
           </button>
+          {onOpenCoworkers && (
+            <button
+              type="button"
+              onClick={onOpenCoworkers}
+              className={`relative w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                coworkersActive
+                  ? "bg-active text-fg"
+                  : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
+              }`}
+            >
+              {coworkersActive && (
+                <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-accent" />
+              )}
+              <span className="flex items-center gap-2">
+                <Users className="h-3.5 w-3.5" />
+                <span>Coworkers</span>
+              </span>
+              {coworkersNeedsBossCount > 0 && (
+                <span className="tabular-nums rounded-md bg-warning-subtle px-1.5 py-0.5 text-[10.5px] font-semibold text-warning">
+                  {coworkersNeedsBossCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         {/* Pinned / Resident Sessions */}

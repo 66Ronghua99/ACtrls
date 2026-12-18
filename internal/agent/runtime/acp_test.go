@@ -3403,3 +3403,185 @@ func TestACPDeterministicInteractionSupersededPendingNoSpuriousResolve(t *testin
 		}
 	})
 }
+
+func TestACPDriverReadOnlyDisablesAutoApproveTools(t *testing.T) {
+	drv := NewACPDriver(ACPDriverOptions{AgentType: "agy"})
+	var (
+		mu             sync.Mutex
+		autoApproved   bool
+		requestedItems []protocol.PendingInteraction
+	)
+	reqCh := make(chan protocol.PendingInteraction, 1)
+	drv.SetCallbacks(DriverCallbacks{
+		OnAutoApproved: func(_ SessionKey, _ string, _ string) {
+			mu.Lock()
+			autoApproved = true
+			mu.Unlock()
+		},
+		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
+			mu.Lock()
+			requestedItems = append(requestedItems, item)
+			mu.Unlock()
+			select {
+			case reqCh <- item:
+			default:
+			}
+		},
+	})
+
+	// Even if a session has autoApproveTools=true and toolApprovalMode=all,
+	// permissionMode="read-only" MUST suppress auto-approval and require explicit interaction.
+	drv.mu.Lock()
+	drv.sessions["s-ro"] = &acpSessionMeta{
+		sessionID:        "s-ro",
+		permissionMode:   "read-only",
+		allowFull:        true,
+		autoApproveTools: true,
+		toolApprovalMode: ToolApprovalAll,
+	}
+	drv.mu.Unlock()
+
+	params := json.RawMessage(`{
+		"sessionId": "s-ro",
+		"toolCall": {"toolCallId": "tc-1", "title": "Write file", "kind": "edit"},
+		"options": [
+			{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+			{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
+		]
+	}`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ctx = withServerRequestID(ctx, json.RawMessage(`"req-ro-1"`))
+
+	resCh := make(chan struct {
+		res any
+		err error
+	}, 1)
+	go func() {
+		res, err := drv.handlePermissionRequest(ctx, params)
+		resCh <- struct {
+			res any
+			err error
+		}{res: res, err: err}
+	}()
+
+	var pending protocol.PendingInteraction
+	select {
+	case pending = <-reqCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected read-only session to surface PendingInteraction instead of auto-approving")
+	}
+
+	mu.Lock()
+	wasAutoApproved := autoApproved
+	mu.Unlock()
+	if wasAutoApproved {
+		t.Fatal("ACPDriver auto-approved tool request despite permissionMode=read-only")
+	}
+
+	if err := drv.RespondInteraction(context.Background(), "s-ro", InteractionResponse{
+		InteractionID: pending.InteractionID,
+		Decision:      "reject_once",
+	}); err != nil {
+		t.Fatalf("RespondInteraction: %v", err)
+	}
+
+	select {
+	case r := <-resCh:
+		if r.err != nil {
+			t.Fatalf("handlePermissionRequest returned error: %v", r.err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for handlePermissionRequest to finish")
+	}
+
+	// Verify mergePatches preserves AdditionalDirs.
+	base := ConfigPatch{UseBotBroker: true}
+	override := ConfigPatch{AdditionalDirs: []string{"/repo/a", "/repo/b"}}
+	merged := mergePatches(base, override)
+	if len(merged.AdditionalDirs) != 2 || merged.AdditionalDirs[0] != "/repo/a" || merged.AdditionalDirs[1] != "/repo/b" {
+		t.Fatalf("mergePatches dropped AdditionalDirs: got %+v", merged.AdditionalDirs)
+	}
+}
+
+func TestACPDriverUpdateConfigReadOnlyBlocksAndRevertsAutoMode(t *testing.T) {
+	drv := NewACPDriver(ACPDriverOptions{
+		AgentType:     "agy",
+		DefaultBinary: os.Args[0],
+		ACPArgs:       []string{"-test.run=^TestHelperACPServer$"},
+		ExtraEnv:      []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy"},
+	})
+	defer drv.Shutdown(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	policy := config.CLIPolicy{AllowFullAccess: true}
+
+	// 1. Open session in full-access -> CLI-native mode enters "auto".
+	fullPerm := "full-access"
+	snap, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "agy",
+		ProjectPath: "/tmp",
+		CreateNew:   true,
+		Policy:      policy,
+		Patch:       ConfigPatch{PermissionMode: &fullPerm},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession(full-access): %v", err)
+	}
+	if snap.Config.CurrentAgentMode != "auto" {
+		t.Fatalf("expected full-access session to enter CLI mode=auto, got %q", snap.Config.CurrentAgentMode)
+	}
+
+	// 2. Transition full-access -> read-only: CLI-native mode MUST revert out of "auto" to "default".
+	roPerm := "read-only"
+	cfg, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{
+		PermissionMode: &roPerm,
+	}, policy)
+	if err != nil {
+		t.Fatalf("UpdateConfig(read-only): %v", err)
+	}
+	if cfg.PermissionMode != "read-only" {
+		t.Fatalf("expected PermissionMode=read-only, got %q", cfg.PermissionMode)
+	}
+	if cfg.CurrentAgentMode != "default" {
+		t.Fatalf("expected read-only transition to revert CLI mode from auto to default, got %q", cfg.CurrentAgentMode)
+	}
+
+	// 3. Explicitly passing AgentMode="auto" alongside PermissionMode="read-only" MUST NOT enter "auto".
+	autoMode := "auto"
+	cfg, err = drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{
+		PermissionMode: &roPerm,
+		AgentMode:      &autoMode,
+	}, policy)
+	if err != nil {
+		t.Fatalf("UpdateConfig(read-only + auto): %v", err)
+	}
+	if strings.EqualFold(cfg.CurrentAgentMode, "auto") {
+		t.Fatalf("expected read-only session to reject AgentMode=auto, got %q", cfg.CurrentAgentMode)
+	}
+
+	// 4. Passing ONLY AgentMode="auto" on an already read-only session (nil PermissionMode) MUST NOT enter "auto".
+	cfg, err = drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{
+		AgentMode: &autoMode,
+	}, policy)
+	if err != nil {
+		t.Fatalf("UpdateConfig(auto on already read-only): %v", err)
+	}
+	if strings.EqualFold(cfg.CurrentAgentMode, "auto") {
+		t.Fatalf("expected already read-only session to reject AgentMode=auto, got %q", cfg.CurrentAgentMode)
+	}
+
+	// 5. Non-auto mode like "plan" is still permitted in read-only mode.
+	planMode := "plan"
+	cfg, err = drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{
+		AgentMode: &planMode,
+	}, policy)
+	if err != nil {
+		t.Fatalf("UpdateConfig(plan on read-only): %v", err)
+	}
+	if cfg.CurrentAgentMode != "plan" {
+		t.Fatalf("expected plan mode to remain allowed in read-only, got %q", cfg.CurrentAgentMode)
+	}
+}

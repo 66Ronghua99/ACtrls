@@ -4,39 +4,64 @@ import { HydraClient } from "./client.js";
 import { parseProjectFileLink } from "./markdownLinks.js";
 import { VaultKeyManager } from "./signer.js";
 import {
+  ActionAbortWorkroomMember,
+  ActionAIDraftCoworker,
   ActionApproveTaskGroup,
   ActionArchiveTaskGroup,
+  ActionArchiveWorkroom,
   ActionCancelCLILogin,
   ActionCancelQueuedPrompt,
   ActionCancelTaskGroup,
+  ActionCreateCoworker,
   ActionCreateTaskGroup,
+  ActionCreateWorkroom,
   ActionDeleteCLIAccount,
+  ActionDeleteCoworker,
   ActionDismissError,
   ActionGetBotSchema,
   ActionGetCLILoginStatus,
+  ActionGetCoworker,
   ActionGetMachineNetworkConfig,
   ActionGetTaskGroupDetail,
+  ActionGetWorkroom,
   ActionHubSelfUpdate,
   ActionInsertQueuedPrompt,
+  ActionInviteWorkroomMember,
   ActionListCLIAccounts,
+  ActionListCoworkers,
   ActionListTaskGroups,
+  ActionListWorkrooms,
+  ActionPauseWorkroom,
+  ActionPostWorkroomMessage,
   ActionRefreshCLIAccount,
+  ActionRefreshWorkroomMember,
+  ActionRemoveWorkroomMember,
+  ActionResumeWorkroom,
   ActionSelfUpdate,
   ActionSetHubNetworkConfig,
   ActionSetMachineNetworkConfig,
+  ActionSetWorkroomLead,
   ActionStartCLILogin,
   ActionSubmitCLILoginCode,
   ActionSwitchCLIAccount,
+  ActionTrustCoworker,
   ActionUpdateCLIAccount,
+  ActionUpdateCoworker,
   ActionUpdateTaskGroup,
+  ActionUpdateWorkroom,
   AskKindRuntimeInteraction,
   ErrUpdateInProgress,
   EventCLIAccountUpdated,
   EventCLILoginUpdated,
+  EventCoworkerRosterUpdated,
   EventFleetUpdateProgress,
   EventSessionQueueUpdated,
   EventTaskAskOpened,
   EventTaskGroupUpdated,
+  EventWorkroomMemberStatus,
+  EventWorkroomMessage,
+  EventWorkroomUpdated,
+  type AIDraftCoworkerRequest,
   type ApproveTaskGroupRequest,
   type BotCLIPermission,
   type BotPermissionsSummary,
@@ -47,26 +72,37 @@ import {
   type CLILoginFlowView,
   type CLILoginUpdatedEvent,
   type CancelCLILoginRequest,
+  type CoworkerDetail,
+  type CoworkerRosterUpdatedEvent,
+  type CoworkerSummary,
+  type CreateCoworkerRequest,
   type CreateTaskGroupRequest,
   type CreateTaskRequest,
+  type CreateWorkroomRequest,
   type DeleteCLIAccountRequest,
   type DirListResponse,
   type FleetUpdateRequest,
   type FleetUpdateSnapshot,
+  type GetCoworkerResponse,
+  type GetWorkroomResponse,
   type InitBotPackRequest,
   type InteractionOption,
   type InteractionOptionScope,
   type InteractionRequestedEvent,
   type InteractionResolvedEvent,
   type ListCLIAccountsResponse,
+  type ListCoworkersResponse,
   type ListTasksRequest,
+  type ListWorkroomsResponse,
   type LiveSegment,
   type NetworkAccelConfigView,
+  type PostWorkroomMessageRequest,
   type QueuedPromptActionRequest,
   type QueuedPromptActionResponse,
   type QueuedPromptState,
   type QueuedPromptView,
   type RefreshCLIAccountRequest,
+  type RefreshWorkroomMemberRequest,
   type ResolveTaskAskRequest,
   type SelfUpdateRequest,
   type SendPromptResponse,
@@ -86,8 +122,15 @@ import {
   type TaskGroupDetailResponse,
   type TaskGroupSummary,
   type TaskPermissionGrant,
+  type TrustCoworkerRequest,
   type TurnOutcome,
   type UpdateCLIAccountRequest,
+  type WorkroomMember,
+  type WorkroomMemberStatusEvent,
+  type WorkroomMessage,
+  type WorkroomMessageEvent,
+  type WorkroomSummary,
+  type WorkroomUpdatedEvent,
 } from "./index.js";
 
 // Cross-check vectors generated directly from Go internal/crypto/ed25519.go
@@ -2568,6 +2611,400 @@ describe("Pending prompt queue contracts", () => {
       ActionRefreshCLIAccount,
       ActionUpdateCLIAccount,
       ActionDeleteCLIAccount,
+    ]);
+    fetchSpy.mockRestore();
+  });
+
+  it("exports coworker/workroom constants, canonicalizes and signs writes, and routes HydraClient read RPCs", async () => {
+    // 4 read actions
+    expect(ActionListCoworkers).toBe("list_coworkers");
+    expect(ActionGetCoworker).toBe("get_coworker");
+    expect(ActionListWorkrooms).toBe("list_workrooms");
+    expect(ActionGetWorkroom).toBe("get_workroom");
+
+    // 16 write actions
+    expect(ActionCreateCoworker).toBe("create_coworker");
+    expect(ActionUpdateCoworker).toBe("update_coworker");
+    expect(ActionDeleteCoworker).toBe("delete_coworker");
+    expect(ActionTrustCoworker).toBe("trust_coworker");
+    expect(ActionAIDraftCoworker).toBe("ai_draft_coworker");
+    expect(ActionCreateWorkroom).toBe("create_workroom");
+    expect(ActionUpdateWorkroom).toBe("update_workroom");
+    expect(ActionPostWorkroomMessage).toBe("post_workroom_message");
+    expect(ActionPauseWorkroom).toBe("pause_workroom");
+    expect(ActionResumeWorkroom).toBe("resume_workroom");
+    expect(ActionArchiveWorkroom).toBe("archive_workroom");
+    expect(ActionInviteWorkroomMember).toBe("invite_workroom_member");
+    expect(ActionRemoveWorkroomMember).toBe("remove_workroom_member");
+    expect(ActionSetWorkroomLead).toBe("set_workroom_lead");
+    expect(ActionRefreshWorkroomMember).toBe("refresh_workroom_member");
+    expect(ActionAbortWorkroomMember).toBe("abort_workroom_member");
+
+    // 4 WS events
+    expect(EventCoworkerRosterUpdated).toBe("coworker.roster_updated");
+    expect(EventWorkroomUpdated).toBe("workroom.updated");
+    expect(EventWorkroomMessage).toBe("workroom.message");
+    expect(EventWorkroomMemberStatus).toBe("workroom.member_status");
+
+    // Deterministic canonicalWriteBytes checks for key signed write payloads
+    const createCoworkerPayload: CreateCoworkerRequest = {
+      id: "video-editor",
+      name: "Mia",
+      title: "Video Editor",
+      avatar: "film",
+      color: "amber",
+      runtime: { cli: "agy", model: "gemini-4-neon", effort: "high" },
+      permissions: { cli_permission: "workspace-write" },
+      skills: ["auto-motion"],
+      soul_md: "# Mia\nTurns scripts into edits.",
+    };
+    const createCoworkerCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-cw-1",
+        machine_id: "m-01",
+        action: ActionCreateCoworker,
+        issued_at: 1796220200,
+        nonce: "nonce-cw-1",
+        payload: createCoworkerPayload,
+      })
+    );
+    expect(createCoworkerCanon).toBe(
+      `{"action":"create_coworker","issued_at":1796220200,"machine_id":"m-01","nonce":"nonce-cw-1","payload":{"avatar":"film","color":"amber","id":"video-editor","name":"Mia","permissions":{"cli_permission":"workspace-write"},"runtime":{"cli":"agy","effort":"high","model":"gemini-4-neon"},"skills":["auto-motion"],"soul_md":"# Mia\\nTurns scripts into edits.","title":"Video Editor"},"req_id":"req-cw-1"}`
+    );
+
+    const createWorkroomPayload: CreateWorkroomRequest = {
+      title: "Episode 12 Launch",
+      goal: "Finalize edit and brand review",
+      lead_coworker_id: "video-editor",
+      workspaces: [
+        {
+          id: "ws-1",
+          path: "/Users/cory/Videos/ep12",
+          label: "ep12",
+          access: "rw",
+          is_primary: true,
+          git_worktree: null,
+        },
+      ],
+      members: [
+        { coworker_id: "video-editor", workspace_access: "rw" },
+        { coworker_id: "reviewer", scope_root: "/Users/cory/Videos/ep12", workspace_access: "ro" },
+      ],
+      max_autonomous_turns: 40,
+      soft_escalate_turns: 10,
+    };
+    const createWorkroomCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-wr-1",
+        machine_id: "m-01",
+        action: ActionCreateWorkroom,
+        issued_at: 1796220201,
+        nonce: "nonce-wr-1",
+        payload: createWorkroomPayload,
+      })
+    );
+    expect(createWorkroomCanon).toBe(
+      `{"action":"create_workroom","issued_at":1796220201,"machine_id":"m-01","nonce":"nonce-wr-1","payload":{"goal":"Finalize edit and brand review","lead_coworker_id":"video-editor","max_autonomous_turns":40,"members":[{"coworker_id":"video-editor","workspace_access":"rw"},{"coworker_id":"reviewer","scope_root":"/Users/cory/Videos/ep12","workspace_access":"ro"}],"soft_escalate_turns":10,"title":"Episode 12 Launch","workspaces":[{"access":"rw","git_worktree":null,"id":"ws-1","is_primary":true,"label":"ep12","path":"/Users/cory/Videos/ep12"}]},"req_id":"req-wr-1"}`
+    );
+
+    const postMsgPayload: PostWorkroomMessageRequest = {
+      room_id: "rm-1a2b3c4d",
+      recipients: ["video-editor"],
+      body_md: "Please tighten the intro pacing.",
+      ref_msg_id: 3,
+    };
+    const postMsgCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-msg-1",
+        machine_id: "m-01",
+        action: ActionPostWorkroomMessage,
+        issued_at: 1796220202,
+        nonce: "nonce-msg-1",
+        payload: postMsgPayload,
+      })
+    );
+    expect(postMsgCanon).toBe(
+      `{"action":"post_workroom_message","issued_at":1796220202,"machine_id":"m-01","nonce":"nonce-msg-1","payload":{"body_md":"Please tighten the intro pacing.","recipients":["video-editor"],"ref_msg_id":3,"room_id":"rm-1a2b3c4d"},"req_id":"req-msg-1"}`
+    );
+
+    const trustPayload: TrustCoworkerRequest = {
+      coworker_id: "reviewer",
+      scope_root: "/Users/cory/repo",
+      config_hash: "sha256:abcdef0123456789",
+    };
+    const trustCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-trust-1",
+        machine_id: "m-01",
+        action: ActionTrustCoworker,
+        issued_at: 1796220203,
+        nonce: "nonce-trust-1",
+        payload: trustPayload,
+      })
+    );
+    expect(trustCanon).toBe(
+      `{"action":"trust_coworker","issued_at":1796220203,"machine_id":"m-01","nonce":"nonce-trust-1","payload":{"config_hash":"sha256:abcdef0123456789","coworker_id":"reviewer","scope_root":"/Users/cory/repo"},"req_id":"req-trust-1"}`
+    );
+
+    const aiDraftPayload: AIDraftCoworkerRequest = {
+      prompt: "Recruit a sharp legal contract reviewer",
+      cli: "agy",
+      model: "gemini-4-neon",
+    };
+    const aiDraftCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-draft-1",
+        machine_id: "m-01",
+        action: ActionAIDraftCoworker,
+        issued_at: 1796220204,
+        nonce: "nonce-draft-1",
+        payload: aiDraftPayload,
+      })
+    );
+    expect(aiDraftCanon).toBe(
+      `{"action":"ai_draft_coworker","issued_at":1796220204,"machine_id":"m-01","nonce":"nonce-draft-1","payload":{"cli":"agy","model":"gemini-4-neon","prompt":"Recruit a sharp legal contract reviewer"},"req_id":"req-draft-1"}`
+    );
+
+    const refreshMemberPayload: RefreshWorkroomMemberRequest = {
+      room_id: "rm-1a2b3c4d",
+      coworker_id: "video-editor",
+      summary: "Phase 1 cut approved",
+      continue_prompt: "Start color grading pass",
+    };
+    const refreshMemberCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-ref-1",
+        machine_id: "m-01",
+        action: ActionRefreshWorkroomMember,
+        issued_at: 1796220205,
+        nonce: "nonce-ref-1",
+        payload: refreshMemberPayload,
+      })
+    );
+    expect(refreshMemberCanon).toBe(
+      `{"action":"refresh_workroom_member","issued_at":1796220205,"machine_id":"m-01","nonce":"nonce-ref-1","payload":{"continue_prompt":"Start color grading pass","coworker_id":"video-editor","room_id":"rm-1a2b3c4d","summary":"Phase 1 cut approved"},"req_id":"req-ref-1"}`
+    );
+
+    // VaultKeyManager.signWriteEnvelope Ed25519 verification for all 6 key write actions
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+
+    const signedCases: Array<[string, unknown]> = [
+      [ActionCreateCoworker, createCoworkerPayload],
+      [ActionCreateWorkroom, createWorkroomPayload],
+      [ActionPostWorkroomMessage, postMsgPayload],
+      [ActionTrustCoworker, trustPayload],
+      [ActionAIDraftCoworker, aiDraftPayload],
+      [ActionRefreshWorkroomMember, refreshMemberPayload],
+    ];
+    for (const [action, payload] of signedCases) {
+      const env = await vm.signWriteEnvelope("m-01", action, payload);
+      expect(env.action).toBe(action);
+      expect(env.machine_id).toBe("m-01");
+      expect(env.owner_sig.length).toBeGreaterThan(0);
+      const { owner_sig, ...unsigned } = env;
+      const valid = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        pubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(valid).toBe(true);
+    }
+
+    // Typed DTO & WS event smoke checks
+    const sampleCoworker: CoworkerSummary = {
+      id: "video-editor",
+      scope_root: "",
+      name: "Mia",
+      title: "Video Editor",
+      avatar: "film",
+      color: "amber",
+      runtime: { cli: "agy", model: "gemini-4-neon" },
+      permissions: { cli_permission: "workspace-write" },
+      skills: ["auto-motion"],
+      trust_status: "trusted",
+      config_hash: "sha256:1234",
+      updated_at: 1796220000,
+    };
+    const sampleDetail: CoworkerDetail = {
+      summary: sampleCoworker,
+      soul_md: "# Mia",
+      memory_md: "# Memory",
+    };
+    const sampleMember: WorkroomMember = {
+      room_id: "rm-1a2b3c4d",
+      coworker_id: "video-editor",
+      scope_root: "",
+      display_name: "Mia",
+      title: "Video Editor",
+      workspace_access: "rw",
+      session_agent_type: "agy",
+      session_id: "sess-1",
+      status: "idle",
+      consecutive_failures: 0,
+      last_read_msg_id: 2,
+      joined_at: 1796220000,
+      last_active_at: 1796220100,
+      sessions: [
+        {
+          id: 1,
+          session_agent_type: "agy",
+          session_id: "sess-1",
+          started_at: 1796220000,
+        },
+      ],
+    };
+    const sampleWorkroom: WorkroomSummary = {
+      id: "rm-1a2b3c4d",
+      title: "Episode 12 Launch",
+      goal: "Finalize edit",
+      status: "active",
+      pause_reason: "",
+      lead_coworker_id: "video-editor",
+      workspaces: [
+        {
+          id: "ws-1",
+          path: "/Users/cory/Videos/ep12",
+          label: "ep12",
+          access: "rw",
+          is_primary: true,
+          git_worktree: null,
+        },
+      ],
+      max_autonomous_turns: 40,
+      soft_escalate_turns: 10,
+      autonomous_turns_since_owner: 2,
+      needs_owner_attention: false,
+      members: [sampleMember],
+      message_count: 1,
+      created_at: 1796220000,
+      updated_at: 1796220100,
+    };
+    const sampleMsg: WorkroomMessage = {
+      id: 1,
+      room_id: "rm-1a2b3c4d",
+      sender_type: "owner",
+      sender_id: "owner",
+      recipients: ["video-editor"],
+      kind: "message",
+      body_md: "Let's ship ep12.",
+      created_at: 1796220001,
+    };
+
+    const rosterEv: CoworkerRosterUpdatedEvent = {
+      machine_id: "m-01",
+      coworkers: [sampleCoworker],
+    };
+    const roomEv: WorkroomUpdatedEvent = {
+      machine_id: "m-01",
+      workroom: sampleWorkroom,
+    };
+    const msgEv: WorkroomMessageEvent = {
+      machine_id: "m-01",
+      room_id: "rm-1a2b3c4d",
+      message: sampleMsg,
+    };
+    const statusEv: WorkroomMemberStatusEvent = {
+      machine_id: "m-01",
+      room_id: "rm-1a2b3c4d",
+      coworker_id: "video-editor",
+      status: "running",
+      session_agent_type: "agy",
+      session_id: "sess-1",
+    };
+    expect(rosterEv.coworkers).toHaveLength(1);
+    expect(roomEv.workroom.id).toBe("rm-1a2b3c4d");
+    expect(msgEv.message.kind).toBe("message");
+    expect(statusEv.status).toBe("running");
+
+    // HydraClient read RPC helper tests
+    const seenCalls: Array<{ action: string; payload: unknown }> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        action: string;
+        payload: unknown;
+      };
+      seenCalls.push(body);
+      if (body.action === ActionListCoworkers) {
+        const resp: ListCoworkersResponse = {
+          machine_id: "m-01",
+          coworkers: [sampleCoworker],
+          templates: [],
+        };
+        return new Response(
+          JSON.stringify({ type: "rpc_response", machine_id: "m-01", action: body.action, payload: resp }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (body.action === ActionGetCoworker) {
+        const resp: GetCoworkerResponse = {
+          machine_id: "m-01",
+          coworker: sampleDetail,
+        };
+        return new Response(
+          JSON.stringify({ type: "rpc_response", machine_id: "m-01", action: body.action, payload: resp }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (body.action === ActionListWorkrooms) {
+        const resp: ListWorkroomsResponse = {
+          machine_id: "m-01",
+          workrooms: [sampleWorkroom],
+          needs_owner_count: 0,
+        };
+        return new Response(
+          JSON.stringify({ type: "rpc_response", machine_id: "m-01", action: body.action, payload: resp }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      const resp: GetWorkroomResponse = {
+        machine_id: "m-01",
+        workroom: sampleWorkroom,
+        messages: [sampleMsg],
+        has_more: false,
+      };
+      return new Response(
+        JSON.stringify({ type: "rpc_response", machine_id: "m-01", action: body.action, payload: resp }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const client = new HydraClient("https://hub.example.com");
+
+    const listedCoworkers = await client.listCoworkers("m-01", { include_templates: true });
+    expect(listedCoworkers.payload?.coworkers).toHaveLength(1);
+    expect(listedCoworkers.payload?.coworkers[0].id).toBe("video-editor");
+
+    const gotCoworker = await client.getCoworker("m-01", { coworker_id: "video-editor" });
+    expect(gotCoworker.payload?.coworker.soul_md).toBe("# Mia");
+
+    const listedWorkrooms = await client.listWorkrooms("m-01", { include_archived: false });
+    expect(listedWorkrooms.payload?.workrooms).toHaveLength(1);
+    expect(listedWorkrooms.payload?.needs_owner_count).toBe(0);
+
+    const gotWorkroom = await client.getWorkroom("m-01", { room_id: "rm-1a2b3c4d", limit: 50 });
+    expect(gotWorkroom.payload?.workroom.id).toBe("rm-1a2b3c4d");
+    expect(gotWorkroom.payload?.messages).toHaveLength(1);
+    expect(gotWorkroom.payload?.has_more).toBe(false);
+
+    expect(seenCalls).toEqual([
+      { action: ActionListCoworkers, payload: { include_templates: true } },
+      { action: ActionGetCoworker, payload: { coworker_id: "video-editor" } },
+      { action: ActionListWorkrooms, payload: { include_archived: false } },
+      { action: ActionGetWorkroom, payload: { room_id: "rm-1a2b3c4d", limit: 50 } },
     ]);
     fetchSpy.mockRestore();
   });

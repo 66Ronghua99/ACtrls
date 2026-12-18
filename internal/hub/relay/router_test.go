@@ -2503,3 +2503,159 @@ func TestIsKnownActionCoversCLIAccountRPCs(t *testing.T) {
 		}
 	}
 }
+
+func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
+	allowed := []string{
+		// Read RPCs (4)
+		protocol.ActionListCoworkers,
+		protocol.ActionGetCoworker,
+		protocol.ActionListWorkrooms,
+		protocol.ActionGetWorkroom,
+		// Signed Write RPCs (16)
+		protocol.ActionCreateCoworker,
+		protocol.ActionUpdateCoworker,
+		protocol.ActionDeleteCoworker,
+		protocol.ActionTrustCoworker,
+		protocol.ActionAIDraftCoworker,
+		protocol.ActionCreateWorkroom,
+		protocol.ActionUpdateWorkroom,
+		protocol.ActionPostWorkroomMessage,
+		protocol.ActionPauseWorkroom,
+		protocol.ActionResumeWorkroom,
+		protocol.ActionArchiveWorkroom,
+		protocol.ActionInviteWorkroomMember,
+		protocol.ActionRemoveWorkroomMember,
+		protocol.ActionSetWorkroomLead,
+		protocol.ActionRefreshWorkroomMember,
+		protocol.ActionAbortWorkroomMember,
+	}
+	if len(allowed) != 20 {
+		t.Fatalf("expected 20 coworker actions, got %d", len(allowed))
+	}
+	for _, action := range allowed {
+		if !isKnownAction(action) {
+			t.Fatalf("expected Hub relay isKnownAction(%q) == true", action)
+		}
+	}
+
+	disallowed := []string{
+		protocol.EventCoworkerRosterUpdated,
+		protocol.EventWorkroomUpdated,
+		protocol.EventWorkroomMessage,
+		protocol.EventWorkroomMemberStatus,
+		protocol.EventWorkroomNeedsAttention,
+		"unknown_coworker_action",
+	}
+	for _, action := range disallowed {
+		if isKnownAction(action) {
+			t.Fatalf("expected Hub relay isKnownAction(%q) == false", action)
+		}
+	}
+}
+
+func TestWorkroomNeedsAttentionOfflinePushAndSilentWhenOnline(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "coworker-box")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	defer agentConn.CloseNow()
+
+	sendAttention := func(ev protocol.WorkroomNeedsAttentionEvent) {
+		t.Helper()
+		payload, _ := json.Marshal(ev)
+		frameBytes, _ := json.Marshal(protocol.WireFrame{
+			Type:      protocol.FrameTypeEvent,
+			Action:    protocol.EventWorkroomNeedsAttention,
+			MachineID: machineID,
+			Payload:   payload,
+		})
+		if err := agentConn.Write(ctx, websocket.MessageText, frameBytes); err != nil {
+			t.Fatalf("write workroom.needs_attention event: %v", err)
+		}
+	}
+
+	// 1. Offline client + Notify=true -> triggers push notification.
+	sendAttention(protocol.WorkroomNeedsAttentionEvent{
+		MachineID:   machineID,
+		MachineName: "coworker-box",
+		RoomID:      "rm-1",
+		Title:       "Workroom needs decision",
+		Body:        "@owner please approve API shape",
+		Notify:      true,
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && env.pushHits.Load() < 1 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := env.pushHits.Load(); got != 1 {
+		t.Fatalf("expected 1 offline push for workroom.needs_attention, got %d", got)
+	}
+
+	// 2. Offline client + Notify=false -> suppressed.
+	sendAttention(protocol.WorkroomNeedsAttentionEvent{
+		MachineID:   machineID,
+		MachineName: "coworker-box",
+		RoomID:      "rm-1",
+		Title:       "Silent update",
+		Body:        "Should not push",
+		Notify:      false,
+	})
+	time.Sleep(150 * time.Millisecond)
+	if got := env.pushHits.Load(); got != 1 {
+		t.Fatalf("expected Notify=false to suppress push, got %d hits", got)
+	}
+
+	// 3. Connect an authenticated client WS -> event relayed to client, offline push suppressed.
+	clientWSURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/client"
+	header := http.Header{}
+	for _, c := range cookies {
+		header.Add("Cookie", c.Name+"="+c.Value)
+	}
+	clientConn, _, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{HTTPHeader: header})
+	if err != nil {
+		t.Fatalf("dial /ws/client: %v", err)
+	}
+	defer clientConn.CloseNow()
+
+	regDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(regDeadline) {
+		env.rt.mu.RLock()
+		n := len(env.rt.clients)
+		env.rt.mu.RUnlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	sendAttention(protocol.WorkroomNeedsAttentionEvent{
+		MachineID:   machineID,
+		MachineName: "coworker-box",
+		RoomID:      "rm-1",
+		Title:       "While client online",
+		Body:        "@owner check live UI",
+		Notify:      true,
+	})
+	_, rawClientFrame, err := clientConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read client frame: %v", err)
+	}
+	var gotFrame protocol.WireFrame
+	if err := json.Unmarshal(rawClientFrame, &gotFrame); err != nil {
+		t.Fatalf("unmarshal client frame: %v", err)
+	}
+	if gotFrame.Action != protocol.EventWorkroomNeedsAttention {
+		t.Fatalf("expected relayed %s, got %+v", protocol.EventWorkroomNeedsAttention, gotFrame)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := env.pushHits.Load(); got != 1 {
+		t.Fatalf("expected offline push suppressed while client online, got %d hits", got)
+	}
+}

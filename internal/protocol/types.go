@@ -137,6 +137,37 @@ const (
 	// CLI Account Manager ephemeral live events
 	EventCLIAccountUpdated = "cli_account.updated"
 	EventCLILoginUpdated   = "cli_account.login_updated"
+
+	// Coworkers & Workrooms read actions
+	ActionListCoworkers = "list_coworkers"
+	ActionGetCoworker   = "get_coworker"
+	ActionListWorkrooms = "list_workrooms"
+	ActionGetWorkroom   = "get_workroom"
+
+	// Coworkers & Workrooms signed write actions
+	ActionCreateCoworker        = "create_coworker"
+	ActionUpdateCoworker        = "update_coworker"
+	ActionDeleteCoworker        = "delete_coworker"
+	ActionTrustCoworker         = "trust_coworker"
+	ActionAIDraftCoworker       = "ai_draft_coworker"
+	ActionCreateWorkroom        = "create_workroom"
+	ActionUpdateWorkroom        = "update_workroom"
+	ActionPostWorkroomMessage   = "post_workroom_message"
+	ActionPauseWorkroom         = "pause_workroom"
+	ActionResumeWorkroom        = "resume_workroom"
+	ActionArchiveWorkroom       = "archive_workroom"
+	ActionInviteWorkroomMember  = "invite_workroom_member"
+	ActionRemoveWorkroomMember  = "remove_workroom_member"
+	ActionSetWorkroomLead       = "set_workroom_lead"
+	ActionRefreshWorkroomMember = "refresh_workroom_member"
+	ActionAbortWorkroomMember   = "abort_workroom_member"
+
+	// Coworkers & Workrooms ephemeral live events
+	EventCoworkerRosterUpdated  = "coworker.roster_updated"
+	EventWorkroomUpdated        = "workroom.updated"
+	EventWorkroomMessage        = "workroom.message"
+	EventWorkroomMemberStatus   = "workroom.member_status"
+	EventWorkroomNeedsAttention = "workroom.needs_attention"
 )
 
 type RPCError struct {
@@ -624,7 +655,23 @@ func IsControlWriteAction(action string) bool {
 		ActionSwitchCLIAccount,
 		ActionRefreshCLIAccount,
 		ActionUpdateCLIAccount,
-		ActionDeleteCLIAccount:
+		ActionDeleteCLIAccount,
+		ActionCreateCoworker,
+		ActionUpdateCoworker,
+		ActionDeleteCoworker,
+		ActionTrustCoworker,
+		ActionAIDraftCoworker,
+		ActionCreateWorkroom,
+		ActionUpdateWorkroom,
+		ActionPostWorkroomMessage,
+		ActionPauseWorkroom,
+		ActionResumeWorkroom,
+		ActionArchiveWorkroom,
+		ActionInviteWorkroomMember,
+		ActionRemoveWorkroomMember,
+		ActionSetWorkroomLead,
+		ActionRefreshWorkroomMember,
+		ActionAbortWorkroomMember:
 		return true
 	default:
 		return false
