@@ -63,8 +63,41 @@ func isDefaultIgnoredDir(name string) bool {
 }
 
 type Service struct {
-	guard  *guard.Guard
-	policy *fspolicy.Policy
+	guard                *guard.Guard
+	policy               *fspolicy.Policy
+	workroomRootResolver func(resolvedPath string) (string, bool)
+}
+
+// SetWorkroomRootResolver registers an optional resolver that allows read-only
+// file browsing within managed Workroom worktree or scratch directories.
+func (s *Service) SetWorkroomRootResolver(fn func(resolvedPath string) (string, bool)) {
+	s.workroomRootResolver = fn
+}
+
+func (s *Service) resolveWorkroomRoot(target string) (string, bool) {
+	if s.workroomRootResolver == nil || s.policy == nil {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(trimmed))
+	if err != nil {
+		return "", false
+	}
+	return s.workroomRootResolver(filepath.Clean(resolved))
+}
+
+func (s *Service) isPathAllowed(target string) bool {
+	if s.policy == nil {
+		return false
+	}
+	if s.policy.IsPathAllowed(target) {
+		return true
+	}
+	_, ok := s.resolveWorkroomRoot(target)
+	return ok
 }
 
 func NewService(g *guard.Guard, secretGlobs []string) *Service {
@@ -94,7 +127,7 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 	if !filepath.IsAbs(strings.TrimSpace(projectPath)) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project path must be absolute"}
 	}
-	if !s.policy.IsPathAllowed(projectPath) {
+	if !s.isPathAllowed(projectPath) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project outside allowed roots"}
 	}
 	absProj := filepath.Clean(strings.TrimSpace(projectPath))
@@ -107,13 +140,14 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 	if fspolicy.IsFilesystemRoot(projReal) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "filesystem root cannot be opened as a project"}
 	}
-	if !s.policy.IsPathAllowed(projReal) {
+	if !s.isPathAllowed(projReal) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project outside allowed roots"}
 	}
 	matchedRoot, ok := s.matchingAllowedRoot(projReal)
 	if !ok {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project outside allowed roots"}
 	}
+	_, isWorkroomProj := s.resolveWorkroomRoot(projReal)
 	if s.hasSecretProjectPath(absProj, projReal, matchedRoot) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing secret paths is blocked"}
 	}
@@ -138,7 +172,7 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 			return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
 		}
 	}
-	if s.policy.IsHostHardDenied(candidate) {
+	if !isWorkroomProj && s.policy.IsHostHardDenied(candidate) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive paths is blocked"}
 	}
 
@@ -156,7 +190,7 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 	if !isWithinDir(realTarget, projReal) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
 	}
-	if !s.policy.IsPathAllowed(realTarget) {
+	if !s.isPathAllowed(realTarget) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path outside allowed roots"}
 	}
 	return projReal, realTarget, nil
@@ -183,7 +217,10 @@ func (s *Service) matchingAllowedRoot(resolved string) (string, bool) {
 			best = root
 		}
 	}
-	return best, best != ""
+	if best != "" {
+		return best, true
+	}
+	return s.resolveWorkroomRoot(resolved)
 }
 
 // hasSecretProjectPath checks whether any path segment between the matching
@@ -1295,7 +1332,7 @@ func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.Gi
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "git repository root invalid"}
 	}
 	topReal = filepath.Clean(topReal)
-	if topReal != projReal || !s.policy.IsPathAllowed(topReal) {
+	if topReal != projReal || !s.isPathAllowed(topReal) {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "git repository escapes project directory"}
 	}
 

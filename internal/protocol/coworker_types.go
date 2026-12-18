@@ -464,3 +464,14 @@ type WorkroomMemberStatusEvent struct {
 	RoomID    string         `json:"room_id"`
 	Member    WorkroomMember `json:"member"`
 }
+
+// WorkroomNeedsAttentionEvent is a transient in-memory notification event emitted when
+// a Workroom requires Owner attention (escalation, fuse pause, completion, member error, or interaction).
+type WorkroomNeedsAttentionEvent struct {
+	MachineID   string `json:"machine_id"`
+	MachineName string `json:"machine_name,omitempty"`
+	RoomID      string `json:"room_id"`
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	Notify      bool   `json:"notify"`
+}

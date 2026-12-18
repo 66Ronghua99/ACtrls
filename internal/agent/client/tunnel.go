@@ -35,9 +35,10 @@ const (
 	dialTimeout          = 15 * time.Second
 	handshakeTimeout     = 10 * time.Second
 	writeTimeout         = 20 * time.Second
-	rpcTimeout           = 25 * time.Second
+	rpcTimeout            = 25 * time.Second
 	refreshAccountTimeout = 60 * time.Second
-	selfUpdateRPCTimeout = 6 * time.Minute
+	aiDraftCoworkerTimeout = 90 * time.Second
+	selfUpdateRPCTimeout  = 6 * time.Minute
 	pingInterval         = 25 * time.Second
 	pingTimeout          = 20 * time.Second
 	rpcDrainTimeout      = 100 * time.Millisecond
@@ -154,9 +155,10 @@ type TunnelClient struct {
 	spMu     sync.RWMutex
 	sessions SessionProvider
 	tasks    *taskhub.Manager
-	skills   *skillsmgr.Manager
-	accounts AccountsService
-	updater  SelfUpdater
+	skills    *skillsmgr.Manager
+	accounts  AccountsService
+	coworkers CoworkerService
+	updater   SelfUpdater
 	netGet   NetworkConfigGetter
 	netSet   NetworkConfigSetter
 
@@ -295,6 +297,20 @@ func (tc *TunnelClient) accountsManager() AccountsService {
 	am := tc.accounts
 	tc.spMu.RUnlock()
 	return am
+}
+
+// SetCoworker binds or replaces the local Coworker & Workroom service safely at runtime.
+func (tc *TunnelClient) SetCoworker(cw CoworkerService) {
+	tc.spMu.Lock()
+	tc.coworkers = cw
+	tc.spMu.Unlock()
+}
+
+func (tc *TunnelClient) coworkerService() CoworkerService {
+	tc.spMu.RLock()
+	cw := tc.coworkers
+	tc.spMu.RUnlock()
+	return cw
 }
 
 // SetUpdater binds or replaces the local self-updater safely at runtime.
@@ -637,6 +653,8 @@ func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req p
 		timeout = selfUpdateRPCTimeout
 	} else if req.Action == protocol.ActionRefreshCLIAccount && tc.rpcTimeoutOverride <= 0 {
 		timeout = refreshAccountTimeout
+	} else if req.Action == protocol.ActionAIDraftCoworker && tc.rpcTimeoutOverride <= 0 {
+		timeout = aiDraftCoworkerTimeout
 	}
 	rpcCtx, rpcCancel := context.WithTimeout(connCtx, timeout)
 	defer rpcCancel()
@@ -702,6 +720,9 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 	if res, rpcErr, handled := tc.dispatchAccountsRead(ctx, action, rawPayload); handled {
 		return res, rpcErr
 	}
+	if res, rpcErr, handled := tc.dispatchCoworkerRead(ctx, action, rawPayload); handled {
+		return res, rpcErr
+	}
 	return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "unknown action: " + action}
 }
 
@@ -716,6 +737,9 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 		return res, rpcErr
 	}
 	if res, rpcErr, handled := tc.dispatchAccountsWrite(ctx, env); handled {
+		return res, rpcErr
+	}
+	if res, rpcErr, handled := tc.dispatchCoworkerWrite(ctx, env); handled {
 		return res, rpcErr
 	}
 	return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "unsupported write action"}

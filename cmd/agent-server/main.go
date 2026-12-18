@@ -22,6 +22,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/checkpoint"
 	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/coworker"
 	"github.com/66Ronghua99/Hydra/internal/agent/files"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
@@ -279,16 +280,26 @@ func runServe(args []string) {
 		log.Fatalf("init guard: %v", err)
 	}
 	var cfgMu sync.Mutex
+	var cwMgr *coworker.Manager
 	persistedCfg := *cfg
 	g.SetOnModeChange(func(mode string) error {
 		cfgMu.Lock()
-		defer cfgMu.Unlock()
 		next := persistedCfg
 		next.Mode = mode
 		if err := config.Save(cfgPath, &next); err != nil {
+			cfgMu.Unlock()
 			return err
 		}
 		persistedCfg = next
+		mgrRef := cwMgr
+		cfgMu.Unlock()
+		if mgrRef != nil {
+			if mode == config.ModeReadOnly {
+				mgrRef.OnModeChange(mode)
+			} else {
+				go mgrRef.OnModeChange(mode)
+			}
+		}
 		return nil
 	})
 	upd := updater.New(updater.Options{
@@ -436,6 +447,46 @@ func runServe(args []string) {
 		EmitEvent: tc.EmitEvent,
 	})
 	tc.SetAccountsManager(accMgr)
+
+	cwStore, err := coworker.OpenStore(filepath.Join(*dir, "coworkers.db"))
+	if err != nil {
+		log.Fatalf("open coworkers db: %v", err)
+	}
+	defer cwStore.Close()
+	cwRoster := coworker.NewRoster(*dir, cwStore, g.FSPolicy())
+	cwSockPath := filepath.Join(*dir, "coworker.sock")
+	cwCreated, err := coworker.NewManager(coworker.ManagerConfig{
+		MachineID: cfg.MachineID,
+		GlobalDir: *dir,
+		SockPath:  cwSockPath,
+		Store:     cwStore,
+		Roster:    cwRoster,
+		Runtime:   rtMgr,
+		Guard:     g,
+		OnEvent: func(action string, payload any) {
+			_ = tc.EmitEvent(context.Background(), action, payload)
+		},
+		OnNotifyOwner: func(roomID, title, body string) {
+			_ = tc.EmitEvent(context.Background(), protocol.EventWorkroomNeedsAttention, protocol.WorkroomNeedsAttentionEvent{
+				MachineID:   cfg.MachineID,
+				MachineName: cfg.MachineName,
+				RoomID:      roomID,
+				Title:       title,
+				Body:        body,
+				Notify:      true,
+			})
+		},
+	})
+	if err != nil {
+		log.Fatalf("init coworker manager: %v", err)
+	}
+	cfgMu.Lock()
+	cwMgr = cwCreated
+	cfgMu.Unlock()
+	fileSvc.SetWorkroomRootResolver(cwMgr.ResolveAllowedWorkroomRoot)
+	tc.SetCoworker(cwMgr)
+	cwUdsSrv := coworker.NewUDSServer(cwSockPath, cwMgr)
+
 	udsSrv := taskhub.NewUDSServer(sockPath, thMgr)
 	runUdsSrv := taskhub.NewRunUDSServer(runSockPath, thMgr)
 
@@ -472,22 +523,28 @@ func runServe(args []string) {
 	// 3. Start runtime background idle-eviction loop and CLI account keep-alive loop.
 	rtMgr.Start(ctx)
 	accMgr.Start(ctx)
-	// 4. Start TaskHub: rehydrates surviving Bot runs, tokens, active worktrees,
-	//    and resource locks (or aborts live Bot runs if ModeReadOnly).
+	// 4. Start TaskHub & Coworker Manager: rehydrates surviving Bot runs, tokens,
+	//    active worktrees, and Workroom sessions (or aborts/freezes if ModeReadOnly).
 	thMgr.Start(ctx)
-	// 5. Replay buffered broker frames & pending interactions now that TaskHub
-	//    and watcher listeners are active.
+	if err := cwMgr.Start(ctx); err != nil {
+		log.Printf("warning: coworker manager start: %v", err)
+	}
+	// 5. Replay buffered broker frames & pending interactions now that TaskHub,
+	//    Coworker Manager, and watcher listeners are active.
 	rtMgr.ReplayBuffered(ctx)
 	// 5b. Reconcile any open runtime_interaction asks whose runtime interactions
 	//     no longer exist after broker attach & replay.
 	thMgr.ReconcilePendingRuntimeAsks(ctx)
-	// 6. Open UDS servers ONLY AFTER rehydration so retrying actrl calls never
+	// 6. Open UDS servers ONLY AFTER rehydration so retrying CLI calls never
 	//    hit unhydrated run tokens.
 	if err := udsSrv.Start(ctx); err != nil {
 		log.Printf("warning: taskhub control UDS server failed to start (%s): %v", sockPath, err)
 	}
 	if err := runUdsSrv.Start(ctx); err != nil {
 		log.Printf("warning: taskhub run UDS server failed to start (%s): %v", runSockPath, err)
+	}
+	if err := cwUdsSrv.Start(ctx); err != nil {
+		log.Printf("warning: coworker UDS server failed to start (%s): %v", cwSockPath, err)
 	}
 
 	// 7. Start watcher & Hub tunnel client.
@@ -504,8 +561,10 @@ func runServe(args []string) {
 	runErr := tc.Run(ctx)
 	cancel()
 	accMgr.Stop()
+	_ = cwUdsSrv.Close()
 	_ = runUdsSrv.Close()
 	_ = udsSrv.Close()
+	cwMgr.Shutdown()
 	if g.Mode() == config.ModeReadOnly {
 		thMgr.Shutdown()
 		mgr.Stop()
