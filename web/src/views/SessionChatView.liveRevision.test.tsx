@@ -9,7 +9,12 @@ import type {
   SessionLiveState,
   SessionLiveUpdateEvent,
 } from "@hydra/protocol";
-import { LiveStreamTail } from "./SessionChatView.js";
+import {
+  computeAutoMarkReadSeq,
+  LiveStreamTail,
+  projectSummaryStatus,
+} from "./SessionChatView.js";
+import { StatusIndicator } from "../components/AgentBadge.js";
 import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
 import { InteractionCard } from "../components/InteractionCard.js";
 import {
@@ -622,5 +627,78 @@ describe("SessionChatView live_revision & segmented streaming projection", () =>
     const afterLateAbortHtml = renderProjectedConversation(baseMessages, afterLateAbortRPC);
     expect(afterLateAbortHtml).not.toContain("Fresh turn-2 output after restart");
     expect(afterLateAbortHtml).not.toContain('data-testid="session-error-banner"');
+  });
+
+  it("maps background_running to running status indicator (no Unread flash) and skips auto mark_read while active or stale", () => {
+    expect(projectSummaryStatus("background_running")).toBe("running");
+    expect(projectSummaryStatus("cancelling")).toBe("running");
+    expect(projectSummaryStatus("running")).toBe("running");
+    expect(projectSummaryStatus("waiting_input")).toBe("waiting_input");
+    expect(projectSummaryStatus("error")).toBe("error");
+    expect(projectSummaryStatus("idle")).toBe("idle");
+
+    // Even if summary carries has_unread=true, background_running projects to Running, not Unread.
+    const indicatorHtml = renderToStaticMarkup(
+      <StatusIndicator
+        session={{
+          status: projectSummaryStatus("background_running"),
+          has_unread: true,
+        }}
+      />
+    );
+    expect(indicatorHtml).toContain("Running");
+    expect(indicatorHtml).not.toContain("Unread");
+
+    const priorMessages: ContentMessage[] = [
+      { seq: 1, role: "user", markdown: "Prompt", timestamp: 100, origin: "remote" },
+      { seq: 2, role: "assistant", markdown: "Prior reply", timestamp: 101, origin: "local" },
+      { seq: 3, role: "user", markdown: "Follow-up", timestamp: 102, origin: "remote" },
+    ];
+    const finalMessages: ContentMessage[] = [
+      ...priorMessages,
+      { seq: 4, role: "assistant", markdown: "Final reply", timestamp: 103, origin: "local" },
+    ];
+
+    // Active running / waiting_input / background_running must skip auto mark_read.
+    expect(
+      computeAutoMarkReadSeq({
+        session: { status: "running", has_unread: true, last_content_seq: 4, last_read_seq: 2 },
+        summaryStatus: "running",
+        messages: finalMessages,
+      })
+    ).toBeNull();
+    expect(
+      computeAutoMarkReadSeq({
+        session: { status: "idle", has_unread: true, last_content_seq: 4, last_read_seq: 2 },
+        summaryStatus: projectSummaryStatus("background_running"),
+        messages: finalMessages,
+      })
+    ).toBeNull();
+    expect(
+      computeAutoMarkReadSeq({
+        session: { status: "waiting_input", has_unread: true, last_content_seq: 4, last_read_seq: 2 },
+        summaryStatus: "waiting_input",
+        messages: finalMessages,
+      })
+    ).toBeNull();
+
+    // Even once idle with last_read_seq=2, if loaded messages only have up to user seq=3
+    // (assistant seq=4 has not loaded yet), skip premature mark_read(seq=3).
+    expect(
+      computeAutoMarkReadSeq({
+        session: { status: "idle", has_unread: true, last_content_seq: 4, last_read_seq: 2 },
+        summaryStatus: "idle",
+        messages: priorMessages,
+      })
+    ).toBeNull();
+
+    // Once idle and final assistant message is loaded, auto mark_read advances cleanly to seq=4.
+    expect(
+      computeAutoMarkReadSeq({
+        session: { status: "idle", has_unread: true, last_content_seq: 4, last_read_seq: 2 },
+        summaryStatus: "idle",
+        messages: finalMessages,
+      })
+    ).toBe(4);
   });
 });

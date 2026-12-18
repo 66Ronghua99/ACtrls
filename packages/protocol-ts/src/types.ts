@@ -223,7 +223,7 @@ export interface TurnOutcome {
 export interface SessionLiveState {
   agent_type: string;
   session_id: string;
-  status: "idle" | "running" | "waiting_input" | "error";
+  status: "idle" | "running" | "waiting_input" | "error" | "cancelling" | "background_running";
   config: SessionConfigState;
   activity?: LiveActivity;
   streaming_markdown?: string;

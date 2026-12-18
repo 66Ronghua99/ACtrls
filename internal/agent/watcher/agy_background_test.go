@@ -160,8 +160,8 @@ func TestAgyBackgroundRunningStatusWakeupAndPromptQueueDeferral(t *testing.T) {
 		t.Fatalf("expected agy session status preserved as running while background task is active, got %q", sessions[0].Status)
 	}
 	live, liveErr := mgr.GetSessionLiveState(ctx, "agy", sid)
-	if liveErr != nil || live == nil || live.Status != "running" {
-		t.Fatalf("expected GetSessionLiveState status=running, got live=%+v err=%+v", live, liveErr)
+	if liveErr != nil || live == nil || (live.Status != "background_running" && live.Status != "running") {
+		t.Fatalf("expected GetSessionLiveState status=background_running|running, got live=%+v err=%+v", live, liveErr)
 	}
 
 	// Queued prompt MUST NOT have fired early!
@@ -443,5 +443,391 @@ func TestPromptQueueTOCTOURecoveryOnBackgroundIdleSettlement(t *testing.T) {
 				t.Fatalf("queued prompt stranded in waitingBackgroundIdle=true after TOCTOU race in %s", tc.name)
 			}
 		})
+	}
+}
+
+func (a *agyBgFakeAdapter) SetRecord(sessionID string, fn func(*adapters.SessionRecord)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i := range a.records {
+		if a.records[i].SessionID == sessionID {
+			fn(&a.records[i])
+		}
+	}
+}
+
+func TestStreamingMidTurnSuppressesHasUnreadUntilTurnSettlesIdle(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "proj")
+	nowUnix := time.Now().Unix()
+
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := &config.Config{
+		MachineID:    "m-unread-suppress",
+		Mode:         config.ModeControl,
+		EnabledCLIs:  []string{"agy"},
+		AllowedRoots: []string{projDir},
+	}
+
+	const sid = "agy-streaming-unread-1"
+	adp := &agyBgFakeAdapter{
+		records: []adapters.SessionRecord{
+			{
+				AgentType:               "agy",
+				SessionID:               sid,
+				ProjectPath:             projDir,
+				Title:                   "Streaming Session",
+				Status:                  "idle",
+				UpdatedAt:               nowUnix,
+				LatestUserSeq:           1,
+				LatestAssistantSeq:      2,
+				LatestAssistantMarkdown: "Initial reply",
+			},
+		},
+	}
+
+	var evMu sync.Mutex
+	var updatedSummaries []protocol.SessionSummary
+	var turnCompletedCount int
+	emit := func(_ context.Context, action string, payload any) error {
+		evMu.Lock()
+		defer evMu.Unlock()
+		switch action {
+		case "session.updated":
+			if sum, ok := payload.(protocol.SessionSummary); ok {
+				updatedSummaries = append(updatedSummaries, sum)
+			}
+		case "session.turn_completed":
+			turnCompletedCount++
+		}
+		return nil
+	}
+
+	drv := newQueueTestDriver("agy")
+	var mgr *Manager
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{
+		OnSessionUpdated: func(evCtx context.Context, agentType, sessionID string) {
+			if mgr != nil {
+				mgr.NotifySessionStateChanged(evCtx, agentType, sessionID)
+			}
+		},
+		OnTurnFinished: func(evCtx context.Context, agentType, sessionID string, turnErr error) {
+			if mgr != nil {
+				mgr.OnNativeTurnFinished(evCtx, agentType, sessionID, turnErr)
+			}
+		},
+	})
+	t.Cleanup(func() { rtMgr.Shutdown(context.Background()) })
+
+	mgr = NewManager(cfg, st, nil, []adapters.AgentAdapter{adp}, emit)
+	mgr.SetRuntime(rtMgr)
+	t.Cleanup(func() { mgr.Stop() })
+
+	mgr.InitBaseline(ctx)
+	if err := st.MarkRemoteOrigin("agy", sid, true); err != nil {
+		t.Fatalf("MarkRemoteOrigin: %v", err)
+	}
+
+	// 1. Start a native streaming turn.
+	if rpcErr := rtMgr.SendPrompt(ctx, "agy", sid, projDir, runtime.PromptInput{Text: "do long streaming task"}, runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("rtMgr.SendPrompt: %+v", rpcErr)
+	}
+	select {
+	case <-drv.sendCh:
+	case <-time.After(time.Second):
+		t.Fatalf("expected prompt dispatched")
+	}
+
+	// 2. CLI flushes intermediate assistant prose to disk mid-turn while still running.
+	adp.SetRecord(sid, func(r *adapters.SessionRecord) {
+		r.Status = "running"
+		r.LatestUserSeq = 3
+		r.LatestAssistantSeq = 4
+		r.LatestAssistantMarkdown = "Working on step 1..."
+		r.UpdatedAt = time.Now().Unix()
+	})
+	mgr.scanAll(ctx, false)
+
+	// state.db must preserve unread watermark (LastContentSeq=4 > LastReadSeq=2),
+	// while emitted SessionSummary and ListSessions suppress HasUnread while running.
+	dbSt, err := st.Get("agy", sid)
+	if err != nil || dbSt == nil || !dbSt.HasUnread() || dbSt.LastContentSeq != 4 || dbSt.LastReadSeq != 2 {
+		t.Fatalf("expected state.db to preserve unread watermark during running, got %+v err=%v", dbSt, err)
+	}
+	list, err := mgr.ListSessions(ctx)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListSessions: len=%d err=%v", len(list), err)
+	}
+	if list[0].Status != "running" || list[0].HasUnread {
+		t.Fatalf("expected Status=running HasUnread=false mid-turn, got %+v", list[0])
+	}
+	if !mgr.NotifySessionStateChanged(ctx, "agy", sid) {
+		t.Fatalf("expected NotifySessionStateChanged to find cached session")
+	}
+	evMu.Lock()
+	for _, s := range updatedSummaries {
+		if s.Status == "running" && s.HasUnread {
+			evMu.Unlock()
+			t.Fatalf("emitted session.updated with HasUnread=true while running: %+v", s)
+		}
+	}
+	if turnCompletedCount != 0 {
+		evMu.Unlock()
+		t.Fatalf("expected 0 turn_completed events while running, got %d", turnCompletedCount)
+	}
+	evMu.Unlock()
+
+	// 3. Turn finishes cleanly and disk transitions to idle -> HasUnread flips true & turn_completed fires.
+	adp.SetRecord(sid, func(r *adapters.SessionRecord) {
+		r.Status = "idle"
+		r.UpdatedAt = time.Now().Unix()
+	})
+	drv.mu.Lock()
+	cb := drv.cb
+	drv.mu.Unlock()
+	cb.OnTurnFinished(runtime.SessionKey{AgentType: "agy", SessionID: sid}, protocol.TurnOutcome{
+		TurnID: "turn-stream-1",
+		State:  "completed",
+	})
+	mgr.scanAll(ctx, false)
+
+	listAfter, err := mgr.ListSessions(ctx)
+	if err != nil || len(listAfter) != 1 {
+		t.Fatalf("ListSessions after idle: len=%d err=%v", len(listAfter), err)
+	}
+	if listAfter[0].Status != "idle" || !listAfter[0].HasUnread {
+		t.Fatalf("expected Status=idle HasUnread=true once settled, got %+v", listAfter[0])
+	}
+	evMu.Lock()
+	gotTC := turnCompletedCount
+	evMu.Unlock()
+	if gotTC != 1 {
+		t.Fatalf("expected 1 turn_completed after settling idle, got %d", gotTC)
+	}
+}
+
+func TestAgyBackgroundRunningNoIdleFlickerBeyondTwoSecondGapAndSilentSettlement(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "proj")
+	baseTime := time.Now().Truncate(time.Second)
+
+	var clockMu sync.Mutex
+	curTime := baseTime
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := &config.Config{
+		MachineID:    "m-agy-no-flicker",
+		Mode:         config.ModeControl,
+		EnabledCLIs:  []string{"agy"},
+		AllowedRoots: []string{projDir},
+	}
+
+	const sid = "agy-bg-gap-1"
+	adp := &agyBgFakeAdapter{
+		records: []adapters.SessionRecord{
+			{
+				AgentType:               "agy",
+				SessionID:               sid,
+				ProjectPath:             projDir,
+				Title:                   "Background Gap Session",
+				Status:                  "idle",
+				UpdatedAt:               baseTime.Unix() - 30,
+				LatestUserSeq:           1,
+				LatestAssistantSeq:      2,
+				LatestAssistantMarkdown: "Prior turn",
+			},
+		},
+	}
+
+	var evMu sync.Mutex
+	var updatedSummaries []protocol.SessionSummary
+	var liveEvents []protocol.SessionLiveUpdateEvent
+	emit := func(_ context.Context, action string, payload any) error {
+		evMu.Lock()
+		defer evMu.Unlock()
+		if action == "session.updated" {
+			if sum, ok := payload.(protocol.SessionSummary); ok {
+				updatedSummaries = append(updatedSummaries, sum)
+			}
+		}
+		return nil
+	}
+
+	drv := newQueueTestDriver("agy")
+	var mgr *Manager
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			evMu.Lock()
+			liveEvents = append(liveEvents, ev)
+			evMu.Unlock()
+		},
+		OnSessionUpdated: func(evCtx context.Context, agentType, sessionID string) {
+			if mgr != nil {
+				mgr.NotifySessionStateChanged(evCtx, agentType, sessionID)
+			}
+		},
+		OnTurnFinished: func(evCtx context.Context, agentType, sessionID string, turnErr error) {
+			if mgr != nil {
+				mgr.OnNativeTurnFinished(evCtx, agentType, sessionID, turnErr)
+			}
+		},
+	})
+	t.Cleanup(func() { rtMgr.Shutdown(context.Background()) })
+
+	mgr = NewManager(cfg, st, nil, []adapters.AgentAdapter{adp}, emit)
+	mgr.nowFunc = nowFn
+	mgr.SetRuntime(rtMgr)
+	t.Cleanup(func() { mgr.Stop() })
+
+	mgr.InitBaseline(ctx)
+
+	// 1. Start ACP turn at T=0.
+	if rpcErr := rtMgr.SendPrompt(ctx, "agy", sid, projDir, runtime.PromptInput{Text: "run slow bg task"}, runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("rtMgr.SendPrompt: %+v", rpcErr)
+	}
+	select {
+	case <-drv.sendCh:
+	case <-time.After(time.Second):
+		t.Fatalf("expected prompt dispatched")
+	}
+
+	// 2. At T=+1s, agy writes intermediate output and sets DB status=RUNNING (UpdatedAt = T+1).
+	advance(1 * time.Second)
+	adp.SetRecord(sid, func(r *adapters.SessionRecord) {
+		r.Status = "running"
+		r.LatestUserSeq = 3
+		r.LatestAssistantSeq = 4
+		r.LatestAssistantMarkdown = "Started background command..."
+		r.UpdatedAt = nowFn().Unix()
+	})
+	mgr.scanAll(ctx, false)
+
+	// 3. Advance 15 seconds (> 2s!) without new DB writes, then ACP session/prompt returns
+	//    while DB is still RUNNING. Must NOT flicker to idle/unread!
+	advance(15 * time.Second)
+	evMu.Lock()
+	updatedSummaries = nil
+	liveEvents = nil
+	evMu.Unlock()
+
+	drv.mu.Lock()
+	cb := drv.cb
+	drv.mu.Unlock()
+	cb.OnTurnFinished(runtime.SessionKey{AgentType: "agy", SessionID: sid}, protocol.TurnOutcome{
+		TurnID: "turn-bg-1",
+		State:  "completed",
+	})
+	mgr.scanAll(ctx, false)
+
+	evMu.Lock()
+	for _, sum := range updatedSummaries {
+		if sum.Status != "running" || sum.HasUnread {
+			evMu.Unlock()
+			t.Fatalf("unexpected idle/unread flicker while agy background task is still RUNNING (>2s after DB write): %+v", sum)
+		}
+	}
+	sawBgRunningLive := false
+	for _, ev := range liveEvents {
+		if ev.Status == "idle" {
+			evMu.Unlock()
+			t.Fatalf("runtime emitted status=idle live_update while agy background task is still running: %+v", ev)
+		}
+		if ev.Status == "background_running" {
+			sawBgRunningLive = true
+		}
+	}
+	evMu.Unlock()
+	if !sawBgRunningLive {
+		t.Fatalf("expected session.live_update with status=background_running when ACP turn returns with active DB RUNNING")
+	}
+	liveDuringBg, liveErr := mgr.GetSessionLiveState(ctx, "agy", sid)
+	if liveErr != nil || liveDuringBg == nil || liveDuringBg.Status != "background_running" {
+		t.Fatalf("expected GetSessionLiveState status=background_running during silent background run, got live=%+v err=%+v", liveDuringBg, liveErr)
+	}
+
+	// 4. Silent background completion (no reactive wakeup delta): DB transitions RUNNING -> idle.
+	//    FinishBackgroundWakeup must settle live projection from background_running -> idle,
+	//    and watcher must expose Status=idle, HasUnread=true.
+	advance(5 * time.Second)
+	evMu.Lock()
+	liveEvents = nil
+	evMu.Unlock()
+	adp.SetRecord(sid, func(r *adapters.SessionRecord) {
+		r.Status = "idle"
+		r.UpdatedAt = nowFn().Unix()
+	})
+	mgr.scanAll(ctx, false)
+
+	evMu.Lock()
+	sawIdleLive := false
+	for _, ev := range liveEvents {
+		if ev.Status == "idle" {
+			sawIdleLive = true
+		}
+	}
+	evMu.Unlock()
+	if !sawIdleLive {
+		t.Fatalf("expected silent background completion to emit status=idle live_update")
+	}
+	liveAfterBg, liveErr := mgr.GetSessionLiveState(ctx, "agy", sid)
+	if liveErr != nil || liveAfterBg == nil || liveAfterBg.Status != "idle" {
+		t.Fatalf("expected GetSessionLiveState status=idle after silent background completion, got live=%+v err=%+v", liveAfterBg, liveErr)
+	}
+	listFinal, err := mgr.ListSessions(ctx)
+	if err != nil || len(listFinal) != 1 {
+		t.Fatalf("ListSessions final: len=%d err=%v", len(listFinal), err)
+	}
+	if listFinal[0].Status != "idle" || !listFinal[0].HasUnread {
+		t.Fatalf("expected Status=idle HasUnread=true after background settled, got %+v", listFinal[0])
+	}
+
+	// 5. Stale pre-turn RUNNING row (UpdatedAt < turnStartedAt - 2) must still be rejected as idle.
+	staleUpdatedAt := time.Now().Unix() - 20
+	adp.SetRecord(sid, func(r *adapters.SessionRecord) {
+		r.Status = "running"
+		r.UpdatedAt = staleUpdatedAt
+	})
+	if rpcErr := rtMgr.SendPrompt(ctx, "agy", sid, projDir, runtime.PromptInput{Text: "new turn over stale DB"}, runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("rtMgr.SendPrompt 2: %+v", rpcErr)
+	}
+	select {
+	case <-drv.sendCh:
+	case <-time.After(time.Second):
+		t.Fatalf("expected second prompt dispatched")
+	}
+	advance(2 * time.Second)
+	cb.OnTurnFinished(runtime.SessionKey{AgentType: "agy", SessionID: sid}, protocol.TurnOutcome{
+		TurnID: "turn-stale-check",
+		State:  "completed",
+	})
+	mgr.scanAll(ctx, false)
+	listStale, err := mgr.ListSessions(ctx)
+	if err != nil || len(listStale) != 1 {
+		t.Fatalf("ListSessions stale check: len=%d err=%v", len(listStale), err)
+	}
+	if listStale[0].Status != "idle" {
+		t.Fatalf("expected stale pre-turn RUNNING (UpdatedAt < turnStartedAt-2) to settle idle, got %+v", listStale[0])
 	}
 }

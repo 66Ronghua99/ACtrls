@@ -37,6 +37,7 @@ import { ProjectDetailView } from "../views/ProjectDetailView.js";
 import { SessionChatView, type ExternalFileAttachmentRequest } from "../views/SessionChatView.js";
 import { TasksView } from "../views/TasksView.js";
 import {
+  countUnreadByMachine,
   filterPinnedSessions,
   groupProjectsForMachine,
   sessionCompositeKey,
@@ -369,19 +370,7 @@ export function DesktopWorkbench({
     [machineSessions]
   );
 
-  const unreadByMachine = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const s of sessions) {
-      if (
-        !s.is_bot &&
-        !s.is_automated &&
-        (s.has_unread || s.status === "waiting_input" || s.status === "error")
-      ) {
-        counts[s.machine_id] = (counts[s.machine_id] ?? 0) + 1;
-      }
-    }
-    return counts;
-  }, [sessions]);
+  const unreadByMachine = useMemo(() => countUnreadByMachine(sessions), [sessions]);
 
   // Reset manual right-sidebar project override when switching the global machine.
   useEffect(() => {
