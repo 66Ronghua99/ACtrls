@@ -258,6 +258,9 @@ func (d *AgyDriver) buildSubprocessEnv(extra ...string) []string {
 }
 
 func (d *AgyDriver) runSubprocess(ctx context.Context, env []string, args ...string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	opCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
 	defer cancel()
 
@@ -436,7 +439,6 @@ func (d *AgyDriver) StartLogin(ctx context.Context, opts LoginStartOptions) (*Ru
 			close(cancelled)
 			cancel()
 			_ = stdinPipe.Close()
-			killProcessGroup(cmd)
 		})
 	}
 

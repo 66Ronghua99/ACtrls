@@ -47,6 +47,9 @@ func validateKeychainIdent(service, account string) error {
 }
 
 func (s *SecurityKeychainStore) Read(ctx context.Context, service, account string) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	if err := validateKeychainIdent(service, account); err != nil {
 		return nil, false, err
 	}
@@ -98,6 +101,9 @@ func (s *SecurityKeychainStore) Read(ctx context.Context, service, account strin
 }
 
 func (s *SecurityKeychainStore) Write(ctx context.Context, service, account string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := validateKeychainIdent(service, account); err != nil {
 		return err
 	}
@@ -137,6 +143,9 @@ func (s *SecurityKeychainStore) Write(ctx context.Context, service, account stri
 }
 
 func (s *SecurityKeychainStore) Delete(ctx context.Context, service, account string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := validateKeychainIdent(service, account); err != nil {
 		return err
 	}

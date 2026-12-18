@@ -28,6 +28,8 @@ type ManagerOptions struct {
 	ProxyEnvProvider func() []string
 	RecycleIdle      func(ctx context.Context, cli string) (bool, int)
 	HasActiveTurns   func(cli string) bool
+	IsCLIAllowed     func(cli string) bool
+	IsReadOnly       func() bool
 	EmitEvent        func(ctx context.Context, action string, payload any) error
 	Drivers          map[string]CLIDriver // optional override for testing
 	LoginTTL         time.Duration        // optional override for testing
@@ -55,12 +57,15 @@ type Manager struct {
 	cliMu          map[string]*sync.Mutex
 	recycleIdle    func(ctx context.Context, cli string) (bool, int)
 	hasActiveTurns func(cli string) bool
+	isCLIAllowed   func(cli string) bool
+	isReadOnly     func() bool
 	emitEvent      func(ctx context.Context, action string, payload any) error
 	loginTTL       time.Duration
 	keepAliveTick  time.Duration
 	now            func() time.Time
 
 	flowMu          sync.Mutex
+	stopped         bool
 	flows           map[string]*loginFlowSession
 	activeFlowByCLI map[string]string
 
@@ -128,6 +133,8 @@ func NewManager(opts ManagerOptions) *Manager {
 		cliMu:           cliMu,
 		recycleIdle:     opts.RecycleIdle,
 		hasActiveTurns:  opts.HasActiveTurns,
+		isCLIAllowed:    opts.IsCLIAllowed,
+		isReadOnly:      opts.IsReadOnly,
 		emitEvent:       opts.EmitEvent,
 		loginTTL:        loginTTL,
 		keepAliveTick:   keepAliveTick,
@@ -144,7 +151,13 @@ func (m *Manager) Start(ctx context.Context) {
 		return
 	}
 	m.startOnce.Do(func() {
+		m.flowMu.Lock()
+		if m.stopped {
+			m.flowMu.Unlock()
+			return
+		}
 		m.bgWG.Add(1)
+		m.flowMu.Unlock()
 		go func() {
 			defer m.bgWG.Done()
 			ticker := time.NewTicker(m.keepAliveTick)
@@ -169,10 +182,22 @@ func (m *Manager) Stop() {
 	m.stopOnce.Do(func() {
 		close(m.stopCh)
 		m.flowMu.Lock()
+		m.stopped = true
+		now := m.now()
+		nowUnix := now.Unix()
 		cancels := make([]func(), 0, len(m.activeFlowByCLI))
 		for _, flowID := range m.activeFlowByCLI {
-			if sess, ok := m.flows[flowID]; ok && sess.running != nil && sess.running.Cancel != nil {
-				cancels = append(cancels, sess.running.Cancel)
+			if sess, ok := m.flows[flowID]; ok {
+				if !isTerminalLoginState(sess.view.State) {
+					sess.view.State = LoginStateCancelled
+					sess.view.NeedsCodeInput = false
+					sess.view.Message = "Login cancelled"
+					sess.view.UpdatedAt = nowUnix
+					sess.finishedAt = now
+				}
+				if sess.running != nil && sess.running.Cancel != nil {
+					cancels = append(cancels, sess.running.Cancel)
+				}
 			}
 		}
 		m.flowMu.Unlock()
@@ -183,10 +208,27 @@ func (m *Manager) Stop() {
 	})
 }
 
+func (m *Manager) cliAllowed(cli string) bool {
+	if m.isCLIAllowed == nil {
+		return true
+	}
+	return m.isCLIAllowed(cli)
+}
+
+func (m *Manager) readOnly() bool {
+	if m.isReadOnly == nil {
+		return false
+	}
+	return m.isReadOnly()
+}
+
 func (m *Manager) driverFor(cli string) (CLIDriver, *sync.Mutex, error) {
 	cli = strings.TrimSpace(cli)
 	if err := ValidateCLI(cli); err != nil {
 		return nil, nil, err
+	}
+	if !m.cliAllowed(cli) {
+		return nil, nil, fmt.Errorf("%w: %s is not enabled", ErrUnsupportedCLI, cli)
 	}
 	drv, ok := m.drivers[cli]
 	if !ok || drv == nil {
@@ -197,6 +239,21 @@ func (m *Manager) driverFor(cli string) (CLIDriver, *sync.Mutex, error) {
 		return nil, nil, fmt.Errorf("%w: %s", ErrUnsupportedCLI, cli)
 	}
 	return drv, mu, nil
+}
+
+func restoreSharedActive(drv CLIDriver, prev *CredentialPayload) {
+	if !drv.SharedActiveStore() {
+		return
+	}
+	if prev != nil {
+		if rErr := drv.WriteActive(context.Background(), *prev); rErr != nil {
+			log.Printf("accounts: restore previous macOS Keychain account for %s failed: %v", drv.CLI(), RedactSecrets(rErr.Error()))
+		}
+		return
+	}
+	if cErr := drv.ClearActive(context.Background()); cErr != nil {
+		log.Printf("accounts: clear macOS Keychain account for %s failed: %v", drv.CLI(), RedactSecrets(cErr.Error()))
+	}
 }
 
 func (m *Manager) hasActiveLoginForCLI(cli string) bool {
@@ -283,6 +340,9 @@ func (m *Manager) List(ctx context.Context, cliFilter string) (*protocol.ListCLI
 	for _, cli := range targetCLIs {
 		drv, mu, err := m.driverFor(cli)
 		if err != nil {
+			if cliFilter != "" {
+				return nil, err
+			}
 			continue
 		}
 		mu.Lock()
@@ -347,6 +407,19 @@ func (m *Manager) StartLogin(ctx context.Context, req protocol.StartCLILoginRequ
 	}
 
 	mu.Lock()
+	m.flowMu.Lock()
+	if m.stopped {
+		m.flowMu.Unlock()
+		mu.Unlock()
+		return nil, fmt.Errorf("%w: account manager is stopped", ErrDisabled)
+	}
+	if _, exists := m.activeFlowByCLI[req.CLI]; exists {
+		m.flowMu.Unlock()
+		mu.Unlock()
+		return nil, fmt.Errorf("%w: a login flow is already in progress for %s", ErrConflict, req.CLI)
+	}
+	m.flowMu.Unlock()
+
 	if targetAccountID != "" {
 		existingMeta, mErr := m.vault.LoadMetadata(req.CLI, targetAccountID)
 		if mErr != nil {
@@ -373,7 +446,6 @@ func (m *Manager) StartLogin(ctx context.Context, req protocol.StartCLILoginRequ
 			prevActivePayload = &cp
 		}
 	}
-	mu.Unlock()
 
 	flowID := generateFlowID()
 	now := m.now()
@@ -405,14 +477,23 @@ func (m *Manager) StartLogin(ctx context.Context, req protocol.StartCLILoginRequ
 		prevActivePayload: prevActivePayload,
 	}
 
+	// Register activeFlowByCLI while still holding mu (strict mu -> flowMu order)
+	// so concurrent Switch/Refresh/Delete/keep-alive cannot interleave on shared Keychain.
 	m.flowMu.Lock()
+	if m.stopped {
+		m.flowMu.Unlock()
+		mu.Unlock()
+		return nil, fmt.Errorf("%w: account manager is stopped", ErrDisabled)
+	}
 	if _, exists := m.activeFlowByCLI[req.CLI]; exists {
 		m.flowMu.Unlock()
+		mu.Unlock()
 		return nil, fmt.Errorf("%w: a login flow is already in progress for %s", ErrConflict, req.CLI)
 	}
 	m.flows[flowID] = sess
 	m.activeFlowByCLI[req.CLI] = flowID
 	m.flowMu.Unlock()
+	mu.Unlock()
 
 	running, err := drv.StartLogin(context.Background(), LoginStartOptions{
 		Timeout: m.loginTTL,
@@ -444,22 +525,51 @@ func (m *Manager) StartLogin(ctx context.Context, req protocol.StartCLILoginRequ
 	})
 	if err != nil {
 		m.flowMu.Lock()
+		if m.activeFlowByCLI[req.CLI] == flowID {
+			delete(m.activeFlowByCLI, req.CLI)
+		}
 		delete(m.flows, flowID)
-		delete(m.activeFlowByCLI, req.CLI)
 		m.flowMu.Unlock()
 		return nil, fmt.Errorf("start %s login: %s", req.CLI, RedactSecrets(err.Error()))
 	}
 
 	m.flowMu.Lock()
+	if m.stopped || isTerminalLoginState(sess.view.State) {
+		wasStopped := m.stopped
+		m.flowMu.Unlock()
+
+		if running.Cancel != nil {
+			running.Cancel()
+		}
+		if running.Done != nil {
+			<-running.Done
+		}
+		if drv.SharedActiveStore() {
+			mu.Lock()
+			restoreSharedActive(drv, prevActivePayload)
+			mu.Unlock()
+		}
+		m.flowMu.Lock()
+		if m.activeFlowByCLI[req.CLI] == flowID {
+			delete(m.activeFlowByCLI, req.CLI)
+		}
+		m.flowMu.Unlock()
+		if wasStopped {
+			return nil, fmt.Errorf("%w: account manager is stopped", ErrDisabled)
+		}
+		return nil, fmt.Errorf("%w: login flow was cancelled", ErrConflict)
+	}
 	sess.running = running
 	sess.view.Mode = running.Mode
 	sess.view.NeedsCodeInput = running.NeedsCodeInput
 	viewSnapshot := sess.view
+	// Add to bgWG while holding flowMu so Stop() (which sets stopped=true under flowMu
+	// before calling bgWG.Wait()) can never race with bgWG.Add(1).
+	m.bgWG.Add(1)
 	m.flowMu.Unlock()
 
 	m.emitLoginUpdated(viewSnapshot)
 
-	m.bgWG.Add(1)
 	go func() {
 		defer m.bgWG.Done()
 		m.awaitLoginCompletion(flowID, req.CLI, drv, mu, running)
@@ -484,6 +594,7 @@ func (m *Manager) awaitLoginCompletion(flowID, cli string, drv CLIDriver, mu *sy
 
 	m.flowMu.Lock()
 	sess, ok := m.flows[flowID]
+	alreadyTerminal := !ok || isTerminalLoginState(sess.view.State)
 	if ok {
 		prevPayload = sess.prevActivePayload
 		targetAccountID = sess.targetAccountID
@@ -492,8 +603,30 @@ func (m *Manager) awaitLoginCompletion(flowID, cli string, drv CLIDriver, mu *sy
 	}
 	m.flowMu.Unlock()
 
+	if alreadyTerminal {
+		res.State = LoginStateCancelled
+		res.Payload = nil
+	}
+
+	restored := false
 	if res.State == LoginStateSucceeded && res.Payload != nil {
 		mu.Lock()
+		// Re-check under flowMu (strict mu -> flowMu order) so a concurrent CancelLogin
+		// cannot race with credential save/activation.
+		m.flowMu.Lock()
+		sCheck, existsCheck := m.flows[flowID]
+		cancelledNow := !existsCheck || isTerminalLoginState(sCheck.view.State)
+		m.flowMu.Unlock()
+		if cancelledNow {
+			restoreSharedActive(drv, prevPayload)
+			restored = true
+			mu.Unlock()
+			res.State = LoginStateCancelled
+			res.Payload = nil
+		}
+	}
+
+	if res.State == LoginStateSucceeded && res.Payload != nil {
 		nowUnix := m.now().Unix()
 		extracted := drv.ExtractMetadata(*res.Payload)
 		state, _ := m.vault.LoadState(cli)
@@ -545,9 +678,8 @@ func (m *Manager) awaitLoginCompletion(flowID, cli string, drv CLIDriver, mu *sy
 
 		saveErr := m.vault.SaveAccount(cli, meta, res.Payload)
 		if saveErr != nil {
-			if drv.SharedActiveStore() && prevPayload != nil {
-				_ = drv.WriteActive(context.Background(), *prevPayload)
-			}
+			restoreSharedActive(drv, prevPayload)
+			restored = true
 			mu.Unlock()
 			res.State = LoginStateFailed
 			res.Message = RedactSecrets("failed to save account: " + saveErr.Error())
@@ -562,11 +694,9 @@ func (m *Manager) awaitLoginCompletion(flowID, cli string, drv CLIDriver, mu *sy
 				state.ActiveAccountID = meta.AccountID
 				state.UpdatedAt = nowUnix
 				_ = m.vault.SaveState(cli, state)
-			} else if drv.SharedActiveStore() && prevPayload != nil {
-				// Restore previously active account in shared macOS Keychain.
-				if rErr := drv.WriteActive(context.Background(), *prevPayload); rErr != nil {
-					log.Printf("accounts: restore previous macOS Keychain account for %s failed: %v", cli, RedactSecrets(rErr.Error()))
-				}
+			} else if drv.SharedActiveStore() {
+				// Restore previously active account (or clear if none) in shared macOS Keychain.
+				restoreSharedActive(drv, prevPayload)
 			}
 
 			activeID = state.ActiveAccountID
@@ -580,11 +710,13 @@ func (m *Manager) awaitLoginCompletion(flowID, cli string, drv CLIDriver, mu *sy
 
 			m.flowMu.Lock()
 			if s, exists := m.flows[flowID]; exists {
-				s.view.State = LoginStateSucceeded
-				s.view.AccountID = meta.AccountID
-				s.view.NeedsCodeInput = false
-				s.view.Message = "Login succeeded"
-				s.view.UpdatedAt = nowUnix
+				if !isTerminalLoginState(s.view.State) {
+					s.view.State = LoginStateSucceeded
+					s.view.AccountID = meta.AccountID
+					s.view.NeedsCodeInput = false
+					s.view.Message = "Login succeeded"
+					s.view.UpdatedAt = nowUnix
+				}
 				s.finishedAt = m.now()
 				finalView = s.view
 				if m.activeFlowByCLI[cli] == flowID {
@@ -596,9 +728,9 @@ func (m *Manager) awaitLoginCompletion(flowID, cli string, drv CLIDriver, mu *sy
 	}
 
 	if res.State != LoginStateSucceeded {
-		if drv.SharedActiveStore() && prevPayload != nil {
+		if drv.SharedActiveStore() && !restored {
 			mu.Lock()
-			_ = drv.WriteActive(context.Background(), *prevPayload)
+			restoreSharedActive(drv, prevPayload)
 			mu.Unlock()
 		}
 		nowUnix := m.now().Unix()
@@ -697,9 +829,10 @@ func (m *Manager) CancelLogin(_ context.Context, req protocol.CancelCLILoginRequ
 		sess.finishedAt = m.now()
 		if sess.running != nil {
 			cancelFn = sess.running.Cancel
-		} else if m.activeFlowByCLI[sess.view.CLI] == flowID {
-			delete(m.activeFlowByCLI, sess.view.CLI)
 		}
+		// Do not delete activeFlowByCLI here: StartLogin (when running == nil) or
+		// awaitLoginCompletion (when running != nil) clears it only after the subprocess
+		// exits and shared Keychain state is restored.
 	}
 	viewCopy := sess.view
 	m.flowMu.Unlock()
@@ -745,11 +878,11 @@ func (m *Manager) Switch(ctx context.Context, req protocol.SwitchCLIAccountReque
 	if err := ValidateAccountID(accountID); err != nil {
 		return nil, err
 	}
+	mu.Lock()
 	if drv.SharedActiveStore() && m.hasActiveLoginForCLI(req.CLI) {
+		mu.Unlock()
 		return nil, fmt.Errorf("%w: cannot switch %s account while a login flow is in progress", ErrConflict, req.CLI)
 	}
-
-	mu.Lock()
 	// ActiveBackfill: save any rotated tokens from the outgoing active account before switching.
 	_, _ = m.vault.SyncActiveToVault(ctx, drv, m.cfg.DefaultKeepAlive, m.now())
 
@@ -817,11 +950,11 @@ func (m *Manager) Refresh(ctx context.Context, req protocol.RefreshCLIAccountReq
 			return nil, err
 		}
 	}
+	mu.Lock()
 	if drv.SharedActiveStore() && m.hasActiveLoginForCLI(req.CLI) {
+		mu.Unlock()
 		return nil, fmt.Errorf("%w: cannot refresh %s while a login flow is in progress", ErrConflict, req.CLI)
 	}
-
-	mu.Lock()
 	state, _ := m.vault.SyncActiveToVault(ctx, drv, m.cfg.DefaultKeepAlive, m.now())
 	allAccounts, err := m.vault.ListAccounts(req.CLI)
 	if err != nil {
@@ -857,7 +990,7 @@ func (m *Manager) Refresh(ctx context.Context, req protocol.RefreshCLIAccountReq
 
 	for _, meta := range targets {
 		isActive := meta.AccountID == state.ActiveAccountID
-		m.probeOneLocked(ctx, drv, meta, isActive, origActivePayload)
+		m.probeOneLocked(ctx, drv, meta, isActive, &origActivePayload)
 	}
 
 	summaries, _ := m.buildSummariesLocked(req.CLI, state.ActiveAccountID)
@@ -870,7 +1003,7 @@ func (m *Manager) Refresh(ctx context.Context, req protocol.RefreshCLIAccountReq
 	}, nil
 }
 
-func (m *Manager) probeOneLocked(ctx context.Context, drv CLIDriver, meta AccountMetadata, isActive bool, origActivePayload *CredentialPayload) {
+func (m *Manager) probeOneLocked(ctx context.Context, drv CLIDriver, meta AccountMetadata, isActive bool, origActivePayload **CredentialPayload) {
 	cli := drv.CLI()
 	_, payload, err := m.vault.LoadAccount(cli, meta.AccountID)
 	if err != nil || payload == nil {
@@ -885,13 +1018,11 @@ func (m *Manager) probeOneLocked(ctx context.Context, drv CLIDriver, meta Accoun
 			_ = m.vault.SaveAccount(cli, meta, nil)
 			return
 		}
+		var restore *CredentialPayload
 		if origActivePayload != nil {
-			defer func() {
-				if rErr := drv.WriteActive(context.Background(), *origActivePayload); rErr != nil {
-					log.Printf("accounts: restore active %s keychain after probe failed: %v", cli, RedactSecrets(rErr.Error()))
-				}
-			}()
+			restore = *origActivePayload
 		}
+		defer restoreSharedActive(drv, restore)
 		if wErr := drv.WriteActive(ctx, *payload); wErr != nil {
 			meta.Status = StatusError
 			meta.StatusMessage = RedactSecrets("failed to stage account for refresh: " + wErr.Error())
@@ -943,10 +1074,21 @@ func (m *Manager) probeOneLocked(ctx context.Context, drv CLIDriver, meta Accoun
 	}
 	_ = m.vault.SaveAccount(cli, meta, res.UpdatedPayload)
 
-	// If this is the active account on an isolated backend and the token rotated during probe,
-	// atomically sync the refreshed credential back to the active file.
-	if isActive && !drv.SharedActiveStore() && res.UpdatedPayload != nil {
-		_ = drv.WriteActive(ctx, *res.UpdatedPayload)
+	if isActive && res.UpdatedPayload != nil {
+		if drv.SharedActiveStore() {
+			// Keep origActivePayload updated with the freshly rotated active token so
+			// subsequent standby probes in this pass restore the newest credential.
+			if origActivePayload != nil {
+				cp := CredentialPayload{
+					Format: res.UpdatedPayload.Format,
+					Data:   append([]byte(nil), res.UpdatedPayload.Data...),
+				}
+				*origActivePayload = &cp
+			}
+		} else {
+			// On isolated backends, atomically sync the refreshed credential back to the active file.
+			_ = drv.WriteActive(ctx, *res.UpdatedPayload)
+		}
 	}
 }
 
@@ -1030,6 +1172,10 @@ func (m *Manager) Delete(ctx context.Context, req protocol.DeleteCLIAccountReque
 			mu.Unlock()
 			return nil, ErrActiveAccountDelete
 		}
+		if drv.SharedActiveStore() && m.hasActiveLoginForCLI(req.CLI) {
+			mu.Unlock()
+			return nil, fmt.Errorf("%w: cannot delete active %s account while a login flow is in progress", ErrConflict, req.CLI)
+		}
 		if err := drv.ClearActive(ctx); err != nil {
 			mu.Unlock()
 			return nil, fmt.Errorf("clear active %s credential: %s", req.CLI, RedactSecrets(err.Error()))
@@ -1053,19 +1199,23 @@ func (m *Manager) Delete(ctx context.Context, req protocol.DeleteCLIAccountReque
 }
 
 func (m *Manager) runKeepAlivePass(ctx context.Context) {
+	if m.readOnly() {
+		return
+	}
 	for _, cli := range m.cliOrder {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || m.readOnly() {
 			return
 		}
 		drv, mu, err := m.driverFor(cli)
 		if err != nil || !drv.Supported() {
 			continue
 		}
-		if drv.SharedActiveStore() && m.hasActiveLoginForCLI(cli) {
-			continue
-		}
 
 		mu.Lock()
+		if drv.SharedActiveStore() && m.hasActiveLoginForCLI(cli) {
+			mu.Unlock()
+			continue
+		}
 		state, _ := m.vault.SyncActiveToVault(ctx, drv, m.cfg.DefaultKeepAlive, m.now())
 		allAccounts, err := m.vault.ListAccounts(cli)
 		if err != nil || len(allAccounts) == 0 {
@@ -1083,14 +1233,14 @@ func (m *Manager) runKeepAlivePass(ctx context.Context) {
 
 		refreshedAny := false
 		for _, meta := range allAccounts {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || m.readOnly() {
 				break
 			}
 			if !meta.KeepAliveEnabled {
 				continue
 			}
 			isActive := meta.AccountID == state.ActiveAccountID
-			m.probeOneLocked(ctx, drv, meta, isActive, origActivePayload)
+			m.probeOneLocked(ctx, drv, meta, isActive, &origActivePayload)
 			refreshedAny = true
 		}
 

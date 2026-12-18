@@ -427,7 +427,13 @@ func runServe(args []string) {
 		ProxyEnvProvider: netMgr.RuntimeProxyEnv,
 		RecycleIdle:      rtMgr.RecycleIdleDriver,
 		HasActiveTurns:   rtMgr.HasActiveTurns,
-		EmitEvent:        tc.EmitEvent,
+		IsCLIAllowed: func(cli string) bool {
+			return g.ValidateCLIAndPath(cli, "") == nil
+		},
+		IsReadOnly: func() bool {
+			return g.Mode() == config.ModeReadOnly
+		},
+		EmitEvent: tc.EmitEvent,
 	})
 	tc.SetAccountsManager(accMgr)
 	udsSrv := taskhub.NewUDSServer(sockPath, thMgr)

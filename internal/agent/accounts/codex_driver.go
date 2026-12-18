@@ -298,6 +298,9 @@ func (d *CodexDriver) ProbeAndRefresh(ctx context.Context, payload CredentialPay
 		return nil, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
 	defer cancel()
 
@@ -416,7 +419,6 @@ func (d *CodexDriver) StartLogin(ctx context.Context, opts LoginStartOptions) (*
 		cancelOnce.Do(func() {
 			close(cancelled)
 			cancel()
-			killProcessGroup(cmd)
 		})
 	}
 

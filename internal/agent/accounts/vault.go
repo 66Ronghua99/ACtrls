@@ -363,19 +363,13 @@ func (v *Vault) SyncActiveToVault(ctx context.Context, driver CLIDriver, default
 	}
 
 	var matched *AccountMetadata
-	// 1. Check if currently tracked ActiveAccountID matches (same fingerprint, or same email, or unknown email).
+	// 1. Exact fingerprint match (prefer ActiveAccountID, then search all vault accounts).
 	if state.ActiveAccountID != "" {
-		if cur, ok := byID[state.ActiveAccountID]; ok {
-			emailMatches := extracted.Email != "" && cur.Email != "" && strings.EqualFold(extracted.Email, cur.Email)
-			noEmailConflict := extracted.Email == "" || cur.Email == ""
-			if cur.Fingerprint == fp || emailMatches || noEmailConflict {
-				cp := cur
-				matched = &cp
-			}
+		if cur, ok := byID[state.ActiveAccountID]; ok && cur.Fingerprint == fp {
+			cp := cur
+			matched = &cp
 		}
 	}
-
-	// 2. Otherwise search vault by fingerprint or email.
 	if matched == nil {
 		for _, a := range accounts {
 			if a.Fingerprint == fp {
@@ -385,12 +379,34 @@ func (v *Vault) SyncActiveToVault(ctx context.Context, driver CLIDriver, default
 			}
 		}
 	}
+
+	// 2. Exact email match when extracted email is present (prefer ActiveAccountID, then all accounts).
+	if matched == nil && extracted.Email != "" {
+		if state.ActiveAccountID != "" {
+			if cur, ok := byID[state.ActiveAccountID]; ok && cur.Email != "" && strings.EqualFold(cur.Email, extracted.Email) {
+				cp := cur
+				matched = &cp
+			}
+		}
+	}
 	if matched == nil && extracted.Email != "" {
 		for _, a := range accounts {
 			if a.Email != "" && strings.EqualFold(a.Email, extracted.Email) {
 				cp := a
 				matched = &cp
 				break
+			}
+		}
+	}
+
+	// 3. Fallback to ActiveAccountID only when no vault account matched by fingerprint/email
+	// and there is no email conflict (to backfill token rotation for email-less accounts).
+	if matched == nil && state.ActiveAccountID != "" {
+		if cur, ok := byID[state.ActiveAccountID]; ok {
+			noEmailConflict := extracted.Email == "" || cur.Email == ""
+			if noEmailConflict {
+				cp := cur
+				matched = &cp
 			}
 		}
 	}
