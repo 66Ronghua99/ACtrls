@@ -201,6 +201,34 @@ func (d *ACPDriver) spawnEnv() []string {
 	return extra
 }
 
+func stripEnvOverrideKey(entries []string, dropKey string) ([]string, bool) {
+	if len(entries) == 0 || dropKey == "" {
+		return entries, false
+	}
+	prefix := dropKey + "="
+	stripped := false
+	out := make([]string, 0, len(entries))
+	for _, kv := range entries {
+		if strings.HasPrefix(kv, prefix) {
+			stripped = true
+			continue
+		}
+		out = append(out, kv)
+	}
+	if !stripped {
+		return entries, false
+	}
+	return out, true
+}
+
+func isLegacyBrokerDisallowedSSHConnectionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, `disallowed env_override key "SSH_CONNECTION"`)
+}
+
 func (d *ACPDriver) resolveBinary(policy config.CLIPolicy) string {
 	if p := strings.TrimSpace(policy.BinaryPath); p != "" {
 		return p
@@ -592,12 +620,27 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 			return nil, nil, err
 		}
 		procID := broker.ProcID(d.opts.AgentType, dirKey)
+		envOverrides := d.spawnEnv()
+		droppedSSH := false
+		if d.opts.AgentType == "agy" && !client.HasCapability(broker.CapabilityAgySSHConnectionEnv) {
+			envOverrides, droppedSSH = stripEnvOverrideKey(envOverrides, "SSH_CONNECTION")
+		}
 		snap, err := client.EnsureProc(ctx, broker.EnsureProcRequest{
 			ProcID:       procID,
 			AgentType:    d.opts.AgentType,
 			AppDataDir:   dirKey,
-			EnvOverrides: d.spawnEnv(),
+			EnvOverrides: envOverrides,
 		})
+		if err != nil && !droppedSSH && d.opts.AgentType == "agy" && isLegacyBrokerDisallowedSSHConnectionErr(err) {
+			if retryEnv, stripped := stripEnvOverrideKey(envOverrides, "SSH_CONNECTION"); stripped {
+				snap, err = client.EnsureProc(ctx, broker.EnsureProcRequest{
+					ProcID:       procID,
+					AgentType:    d.opts.AgentType,
+					AppDataDir:   dirKey,
+					EnvOverrides: retryEnv,
+				})
+			}
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("%s broker ensure proc: %w", d.opts.AgentType, err)
 		}

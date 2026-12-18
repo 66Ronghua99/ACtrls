@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/agent/store"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 const (
@@ -723,11 +725,28 @@ func (m *Manager) ensureBrokerClient(ctx context.Context) (*broker.Client, error
 	gen := m.brokerGen.Add(1)
 	m.brokerMu.Lock()
 	m.brokerClientGen = gen
+	sockPath := m.brokerSocketPathLocked()
 	m.brokerMu.Unlock()
 
-	client, _, err := broker.DialOrSpawn(ctx, opts, m.brokerClientHandlers(gen))
+	client, welcome, err := broker.DialOrSpawn(ctx, opts, m.brokerClientHandlers(gen))
 	if err != nil {
 		return nil, err
+	}
+	ver := version.Current()
+	if !m.isStopping() && broker.IsStaleWelcome(welcome, ver.Version, ver.Commit) && len(welcome.Procs) == 0 && len(welcome.ExitedTombstones) == 0 {
+		log.Printf("runtime: rolling over idle stale runtime-broker (pid=%d version=%q commit=%q)", welcome.BrokerPID, welcome.BinaryVersion, welcome.BinaryCommit)
+		gen = m.brokerGen.Add(1)
+		m.brokerMu.Lock()
+		m.brokerClientGen = gen
+		m.brokerMu.Unlock()
+		stopAndCloseStaleBroker(ctx, client, sockPath)
+		if m.isStopping() {
+			return nil, fmt.Errorf("runtime manager is stopping")
+		}
+		client, _, err = broker.DialOrSpawn(ctx, opts, m.brokerClientHandlers(gen))
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	m.mu.Lock()
@@ -927,11 +946,28 @@ func (m *Manager) ensureBotBrokerClient(ctx context.Context) (*broker.Client, er
 	gen := m.brokerGen.Add(1)
 	m.brokerMu.Lock()
 	m.botBroker.clientGen = gen
+	sockPath := m.botBrokerSocketPathLocked()
 	m.brokerMu.Unlock()
 
-	client, _, err := broker.DialOrSpawn(ctx, opts, m.botBrokerClientHandlers(gen))
+	client, welcome, err := broker.DialOrSpawn(ctx, opts, m.botBrokerClientHandlers(gen))
 	if err != nil {
 		return nil, err
+	}
+	ver := version.Current()
+	if !m.isStopping() && broker.IsStaleWelcome(welcome, ver.Version, ver.Commit) && len(welcome.Procs) == 0 && len(welcome.ExitedTombstones) == 0 {
+		log.Printf("runtime: rolling over idle stale bot runtime-broker (pid=%d version=%q commit=%q)", welcome.BrokerPID, welcome.BinaryVersion, welcome.BinaryCommit)
+		gen = m.brokerGen.Add(1)
+		m.brokerMu.Lock()
+		m.botBroker.clientGen = gen
+		m.brokerMu.Unlock()
+		stopAndCloseStaleBroker(ctx, client, sockPath)
+		if m.isStopping() {
+			return nil, fmt.Errorf("runtime manager is stopping")
+		}
+		client, _, err = broker.DialOrSpawn(ctx, opts, m.botBrokerClientHandlers(gen))
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	m.mu.Lock()
@@ -1006,6 +1042,28 @@ func (m *Manager) attachExistingHuman(ctx context.Context) error {
 	m.mu.Lock()
 	stopping = m.stopping
 	m.mu.Unlock()
+	ver := version.Current()
+	if !stopping && broker.IsStaleWelcome(welcome, ver.Version, ver.Commit) && len(welcome.Procs) == 0 && len(welcome.ExitedTombstones) == 0 {
+		m.brokerMu.Lock()
+		genValid := m.brokerClientGen == gen
+		if genValid {
+			m.brokerClientGen = m.brokerGen.Add(1)
+			m.brokerDialHolding = false
+			m.brokerHoldingProcs = nil
+			m.brokerQueuedByProc = nil
+		}
+		m.brokerMu.Unlock()
+		if !genValid {
+			_ = client.Close()
+			return nil
+		}
+		log.Printf("runtime: stopping idle stale runtime-broker during attach (pid=%d version=%q commit=%q)", welcome.BrokerPID, welcome.BinaryVersion, welcome.BinaryCommit)
+		stopAndCloseStaleBroker(ctx, client, sockPath)
+		return nil
+	}
+	if broker.IsStaleWelcome(welcome, ver.Version, ver.Commit) {
+		log.Printf("runtime: attached to older runtime-broker (pid=%d version=%q commit=%q) with %d live proc(s); will roll over once idle", welcome.BrokerPID, welcome.BinaryVersion, welcome.BinaryCommit, len(welcome.Procs))
+	}
 	m.brokerMu.Lock()
 	if stopping || m.brokerClientGen != gen {
 		if m.brokerClientGen == gen {
@@ -1223,6 +1281,28 @@ func (m *Manager) attachExistingBot(ctx context.Context) error {
 	m.mu.Lock()
 	stopping = m.stopping
 	m.mu.Unlock()
+	ver := version.Current()
+	if !stopping && broker.IsStaleWelcome(welcome, ver.Version, ver.Commit) && len(welcome.Procs) == 0 && len(welcome.ExitedTombstones) == 0 {
+		m.brokerMu.Lock()
+		genValid := m.botBroker.clientGen == gen
+		if genValid {
+			m.botBroker.clientGen = m.brokerGen.Add(1)
+			m.botBroker.dialHolding = false
+			m.botBroker.holdingProcs = nil
+			m.botBroker.queuedByProc = nil
+		}
+		m.brokerMu.Unlock()
+		if !genValid {
+			_ = client.Close()
+			return nil
+		}
+		log.Printf("runtime: stopping idle stale bot runtime-broker during attach (pid=%d version=%q commit=%q)", welcome.BrokerPID, welcome.BinaryVersion, welcome.BinaryCommit)
+		stopAndCloseStaleBroker(ctx, client, sockPath)
+		return nil
+	}
+	if broker.IsStaleWelcome(welcome, ver.Version, ver.Commit) {
+		log.Printf("runtime: attached to older bot runtime-broker (pid=%d version=%q commit=%q) with %d live proc(s); will roll over once idle", welcome.BrokerPID, welcome.BinaryVersion, welcome.BinaryCommit, len(welcome.Procs))
+	}
 	m.brokerMu.Lock()
 	if stopping || m.botBroker.clientGen != gen {
 		if m.botBroker.clientGen == gen {
@@ -3354,6 +3434,7 @@ func (m *Manager) EvictIdleSessions(ctx context.Context) int {
 	for _, d := range allDrivers {
 		d.EvictIdleProcess(ctx, 60*time.Second)
 	}
+	m.rolloverIdleStaleBrokers(ctx)
 	return len(victims)
 }
 
@@ -3449,8 +3530,145 @@ func (m *Manager) RecycleIdleDriver(ctx context.Context, agentType string) (bool
 			delete(m.sessions, key)
 		}
 		m.mu.Unlock()
+		m.rolloverIdleStaleBrokers(ctx)
 	}
 	return recycled, activeTurns
+}
+
+const (
+	staleBrokerKillTimeout = 2 * time.Second
+	staleBrokerWaitTimeout = 2 * time.Second
+)
+
+func stopAndCloseStaleBroker(ctx context.Context, client *broker.Client, sockPath string) {
+	if client == nil {
+		return
+	}
+	killCtx, cancel := context.WithTimeout(ctx, staleBrokerKillTimeout)
+	_ = client.KillAll(killCtx, true)
+	cancel()
+	_ = client.Close()
+	if strings.TrimSpace(sockPath) != "" {
+		_ = broker.WaitUnavailable(ctx, sockPath, staleBrokerWaitTimeout)
+	}
+}
+
+func (m *Manager) rolloverIdleStaleBrokers(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.rolloverIdleStaleHumanBroker(ctx)
+	m.rolloverIdleStaleBotBroker(ctx)
+}
+
+func (m *Manager) rolloverIdleStaleHumanBroker(ctx context.Context) {
+	ver := version.Current()
+	m.brokerMu.Lock()
+	if m.brokerClient == nil || !m.brokerClient.IsStale(ver.Version, ver.Commit) || len(m.brokerConns) > 0 {
+		m.brokerMu.Unlock()
+		return
+	}
+	m.brokerMu.Unlock()
+
+	m.brokerDialMu.Lock()
+	defer m.brokerDialMu.Unlock()
+
+	m.mu.Lock()
+	busy := m.stopping || len(m.opening) > 0
+	m.mu.Unlock()
+	if busy {
+		return
+	}
+
+	m.brokerMu.Lock()
+	client := m.brokerClient
+	if client == nil || !client.IsStale(ver.Version, ver.Commit) || len(m.brokerConns) > 0 {
+		m.brokerMu.Unlock()
+		return
+	}
+	sockPath := m.brokerSocketPathLocked()
+	m.brokerMu.Unlock()
+
+	statusCtx, cancel := context.WithTimeout(ctx, time.Second)
+	status, err := client.Status(statusCtx)
+	cancel()
+	if err != nil || status == nil || len(status.Procs) > 0 {
+		return
+	}
+
+	m.mu.Lock()
+	busy = m.stopping || len(m.opening) > 0
+	m.mu.Unlock()
+	if busy {
+		return
+	}
+
+	m.brokerMu.Lock()
+	if m.brokerClient != client || len(m.brokerConns) > 0 {
+		m.brokerMu.Unlock()
+		return
+	}
+	m.brokerClientGen = m.brokerGen.Add(1)
+	m.brokerClient = nil
+	m.brokerMu.Unlock()
+
+	log.Printf("runtime: rolling over now-idle stale runtime-broker (version=%q commit=%q)", client.BinaryVersion(), client.BinaryCommit())
+	stopAndCloseStaleBroker(ctx, client, sockPath)
+}
+
+func (m *Manager) rolloverIdleStaleBotBroker(ctx context.Context) {
+	ver := version.Current()
+	m.brokerMu.Lock()
+	if m.botBroker.client == nil || !m.botBroker.client.IsStale(ver.Version, ver.Commit) || len(m.botBroker.conns) > 0 {
+		m.brokerMu.Unlock()
+		return
+	}
+	m.brokerMu.Unlock()
+
+	m.botBroker.dialMu.Lock()
+	defer m.botBroker.dialMu.Unlock()
+
+	m.mu.Lock()
+	busy := m.stopping || len(m.opening) > 0
+	m.mu.Unlock()
+	if busy {
+		return
+	}
+
+	m.brokerMu.Lock()
+	client := m.botBroker.client
+	if client == nil || !client.IsStale(ver.Version, ver.Commit) || len(m.botBroker.conns) > 0 {
+		m.brokerMu.Unlock()
+		return
+	}
+	sockPath := m.botBrokerSocketPathLocked()
+	m.brokerMu.Unlock()
+
+	statusCtx, cancel := context.WithTimeout(ctx, time.Second)
+	status, err := client.Status(statusCtx)
+	cancel()
+	if err != nil || status == nil || len(status.Procs) > 0 {
+		return
+	}
+
+	m.mu.Lock()
+	busy = m.stopping || len(m.opening) > 0
+	m.mu.Unlock()
+	if busy {
+		return
+	}
+
+	m.brokerMu.Lock()
+	if m.botBroker.client != client || len(m.botBroker.conns) > 0 {
+		m.brokerMu.Unlock()
+		return
+	}
+	m.botBroker.clientGen = m.brokerGen.Add(1)
+	m.botBroker.client = nil
+	m.brokerMu.Unlock()
+
+	log.Printf("runtime: rolling over now-idle stale bot runtime-broker (version=%q commit=%q)", client.BinaryVersion(), client.BinaryCommit())
+	stopAndCloseStaleBroker(ctx, client, sockPath)
 }
 
 func (m *Manager) handleAutoApproved(key SessionKey, title, optionID string) {
