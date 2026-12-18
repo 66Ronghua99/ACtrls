@@ -30,12 +30,18 @@ type fakeRuntime struct {
 	actListeners                []func(runtime.SessionKey, protocol.LiveActivity)
 	turnListeners               []func(runtime.SessionKey, error)
 	interactionListeners        []func(runtime.SessionKey, protocol.PendingInteraction)
+	interactionResolvedListeners []func(runtime.SessionKey, string)
 	permissionDecisionListeners []func(runtime.SessionKey, runtime.PermissionDecision)
-	onCreate             func(sessionID, agentType, projectPath, prompt string, patch runtime.ConfigPatch)
-	onCreateErr          func(agentType, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
-	onSendPrompt         func(agentType, sessionID, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
-	onCloseSession       func(agentType, sessionID string)
-	onCancelTurn         func(agentType, sessionID string)
+	pendingInteractions         map[runtime.SessionKey]map[string]protocol.PendingInteraction
+	busySessions                map[runtime.SessionKey]bool
+	turnFinishedSeqs            map[runtime.SessionKey]uint64
+	lastOutcomes                map[runtime.SessionKey]protocol.TurnOutcome
+	onCreate                    func(sessionID, agentType, projectPath, prompt string, patch runtime.ConfigPatch)
+	onCreateErr                 func(agentType, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
+	onSendPrompt                func(agentType, sessionID, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
+	onRespondInteraction        func(agentType, sessionID string, resp runtime.InteractionResponse) *protocol.RPCError
+	onCloseSession              func(agentType, sessionID string)
+	onCancelTurn                func(agentType, sessionID string)
 }
 
 func (f *fakeRuntime) CreateSession(_ context.Context, agentType, projectPath string, input runtime.PromptInput, patch runtime.ConfigPatch) (string, *protocol.SessionConfigState, *protocol.RPCError) {
@@ -71,6 +77,54 @@ func (f *fakeRuntime) SendPrompt(_ context.Context, agentType, sessionID, projec
 		return cb(agentType, sessionID, projectPath, input.Text, patch)
 	}
 	return nil
+}
+
+func (f *fakeRuntime) RespondInteraction(_ context.Context, agentType, sessionID string, resp runtime.InteractionResponse) *protocol.RPCError {
+	f.mu.Lock()
+	cb := f.onRespondInteraction
+	f.mu.Unlock()
+	if cb != nil {
+		return cb(agentType, sessionID, resp)
+	}
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
+	f.mu.Lock()
+	if f.pendingInteractions == nil || f.pendingInteractions[key] == nil {
+		f.mu.Unlock()
+		return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "interaction not found"}
+	}
+	if _, ok := f.pendingInteractions[key][resp.InteractionID]; !ok {
+		f.mu.Unlock()
+		return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "interaction not found"}
+	}
+	delete(f.pendingInteractions[key], resp.InteractionID)
+	ls := append([]func(runtime.SessionKey, string){}, f.interactionResolvedListeners...)
+	f.mu.Unlock()
+	for _, fn := range ls {
+		fn(key, resp.InteractionID)
+	}
+	return nil
+}
+
+func (f *fakeRuntime) HasPendingInteraction(agentType, sessionID, interactionID string) bool {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pendingInteractions == nil || f.pendingInteractions[key] == nil {
+		return false
+	}
+	_, ok := f.pendingInteractions[key][interactionID]
+	return ok
+}
+
+func (f *fakeRuntime) LastTurnOutcome(agentType, sessionID string) (protocol.TurnOutcome, bool) {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.lastOutcomes == nil {
+		return protocol.TurnOutcome{}, false
+	}
+	oc, ok := f.lastOutcomes[key]
+	return oc, ok
 }
 
 func (f *fakeRuntime) CancelTurn(_ context.Context, agentType, sessionID string) *protocol.RPCError {
@@ -110,6 +164,25 @@ func (f *fakeRuntime) AddInteractionRequestedListener(fn func(runtime.SessionKey
 	f.mu.Unlock()
 }
 
+func (f *fakeRuntime) AddInteractionResolvedListener(fn func(runtime.SessionKey, string)) {
+	f.mu.Lock()
+	f.interactionResolvedListeners = append(f.interactionResolvedListeners, fn)
+	f.mu.Unlock()
+}
+
+func (f *fakeRuntime) emitInteractionResolved(agentType, sid, interactionID string) {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sid}
+	f.mu.Lock()
+	if f.pendingInteractions != nil && f.pendingInteractions[key] != nil {
+		delete(f.pendingInteractions[key], interactionID)
+	}
+	ls := append([]func(runtime.SessionKey, string){}, f.interactionResolvedListeners...)
+	f.mu.Unlock()
+	for _, fn := range ls {
+		fn(key, interactionID)
+	}
+}
+
 func (f *fakeRuntime) AddPermissionDecisionListener(fn func(runtime.SessionKey, runtime.PermissionDecision)) {
 	f.mu.Lock()
 	f.permissionDecisionListeners = append(f.permissionDecisionListeners, fn)
@@ -125,21 +198,90 @@ func (f *fakeRuntime) emitPermissionDecision(agentType, sid string, dec runtime.
 	}
 }
 
-func (f *fakeRuntime) emitInteractionRequested(agentType, sid string, item protocol.PendingInteraction) {
+func (f *fakeRuntime) setSessionBusy(agentType, sid string, busy bool) {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sid}
 	f.mu.Lock()
+	if f.busySessions == nil {
+		f.busySessions = make(map[runtime.SessionKey]bool)
+	}
+	if busy {
+		f.busySessions[key] = true
+	} else {
+		delete(f.busySessions, key)
+	}
+	f.mu.Unlock()
+}
+
+func (f *fakeRuntime) IsSessionBusy(agentType, sid string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.busySessions == nil {
+		return false
+	}
+	return f.busySessions[runtime.SessionKey{AgentType: agentType, SessionID: sid}]
+}
+
+func (f *fakeRuntime) TurnFinishedSeq(agentType, sid string) uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.turnFinishedSeqs == nil {
+		return 0
+	}
+	return f.turnFinishedSeqs[runtime.SessionKey{AgentType: agentType, SessionID: sid}]
+}
+
+func (f *fakeRuntime) bumpTurnFinishedSeq(agentType, sid string) uint64 {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sid}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.turnFinishedSeqs == nil {
+		f.turnFinishedSeqs = make(map[runtime.SessionKey]uint64)
+	}
+	f.turnFinishedSeqs[key]++
+	return f.turnFinishedSeqs[key]
+}
+
+func (f *fakeRuntime) emitInteractionRequested(agentType, sid string, item protocol.PendingInteraction) {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sid}
+	f.mu.Lock()
+	if f.pendingInteractions == nil {
+		f.pendingInteractions = make(map[runtime.SessionKey]map[string]protocol.PendingInteraction)
+	}
+	if f.pendingInteractions[key] == nil {
+		f.pendingInteractions[key] = make(map[string]protocol.PendingInteraction)
+	}
+	f.pendingInteractions[key][item.InteractionID] = item
 	ls := append([]func(runtime.SessionKey, protocol.PendingInteraction){}, f.interactionListeners...)
 	f.mu.Unlock()
 	for _, fn := range ls {
-		fn(runtime.SessionKey{AgentType: agentType, SessionID: sid}, item)
+		fn(key, item)
 	}
 }
 
 func (f *fakeRuntime) emitTurnFinished(agentType, sid string, err error) {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sid}
+	f.mu.Lock()
+	if f.busySessions != nil {
+		delete(f.busySessions, key)
+	}
+	if f.turnFinishedSeqs == nil {
+		f.turnFinishedSeqs = make(map[runtime.SessionKey]uint64)
+	}
+	f.turnFinishedSeqs[key]++
+	ls := append([]func(runtime.SessionKey, error){}, f.turnListeners...)
+	f.mu.Unlock()
+	for _, fn := range ls {
+		fn(key, err)
+	}
+}
+
+func (f *fakeRuntime) notifyTurnFinishedListeners(agentType, sid string, err error) {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sid}
 	f.mu.Lock()
 	ls := append([]func(runtime.SessionKey, error){}, f.turnListeners...)
 	f.mu.Unlock()
 	for _, fn := range ls {
-		fn(runtime.SessionKey{AgentType: agentType, SessionID: sid}, err)
+		fn(key, err)
 	}
 }
 

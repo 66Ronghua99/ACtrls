@@ -23,12 +23,13 @@ const (
 	RunStatusInterrupted = "interrupted"
 	RunStatusCancelled   = "cancelled"
 
-	AskKindApprovalStart    = "approval_start"
-	AskKindApprovalComplete = "approval_complete"
-	AskKindBotQuestion      = "bot_question"
-	AskKindGateExhausted    = "gate_exhausted"
-	AskKindBotUntrusted     = "bot_untrusted"
-	AskKindHumanFinish      = "human_finish"
+	AskKindApprovalStart      = "approval_start"
+	AskKindApprovalComplete   = "approval_complete"
+	AskKindBotQuestion        = "bot_question"
+	AskKindGateExhausted      = "gate_exhausted"
+	AskKindBotUntrusted       = "bot_untrusted"
+	AskKindHumanFinish        = "human_finish"
+	AskKindRuntimeInteraction = protocol.AskKindRuntimeInteraction
 
 	AskStatusOpen     = "open"
 	AskStatusResolved = "resolved"

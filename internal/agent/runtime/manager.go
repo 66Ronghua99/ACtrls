@@ -42,6 +42,7 @@ type ManagerCallbacks struct {
 	LookupSessionAppDataDir   func(agentType, sessionID string) string
 	LookupSessionSeqWatermark func(agentType, sessionID string) (assistantSeq int64, userSeq int64)
 	ScanSessionNow            func(ctx context.Context, agentType, sessionID string)
+	CheckAdapterStillRunning  func(agentType, sessionID string) bool
 }
 
 // SessionOverlay supplies live runtime state to SessionSummary construction.
@@ -73,6 +74,7 @@ type managedSession struct {
 	lastError                  string
 	lastErrorAt                int64
 	liveRevision               uint64
+	turnFinishedSeq            uint64
 	activeTurn                 *activeTurnState
 	lastOutcome                *protocol.TurnOutcome
 	unpersistedPartialSegments []protocol.LiveSegment
@@ -270,8 +272,9 @@ func NewManager(
 			OnTurnFinished:         m.handleTurnFinished,
 			OnReplayDegraded:       m.handleReplayDegraded,
 			OnProcessExited:        m.handleProcessExited,
-			OnAutoApproved:         m.handleAutoApproved,
-			OnPermissionDecision:   m.handlePermissionDecision,
+			OnAutoApproved:           m.handleAutoApproved,
+			OnPermissionDecision:     m.handlePermissionDecision,
+			CheckAdapterStillRunning: m.checkAdapterStillRunning,
 		})
 		m.drivers[name] = d
 	}
@@ -2337,6 +2340,92 @@ func (m *Manager) SetDefaultWatcherHooks(
 	m.mu.Unlock()
 }
 
+// SetCheckAdapterStillRunning wires a fallback callback reporting whether an adapter
+// with out-of-band background run state (e.g. agy) still shows the session running on disk.
+func (m *Manager) SetCheckAdapterStillRunning(fn func(agentType, sessionID string) bool) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.callbacks.CheckAdapterStillRunning == nil {
+		m.callbacks.CheckAdapterStillRunning = fn
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) checkAdapterStillRunning(key SessionKey) bool {
+	if !clidesc.HasBackgroundRunState(key.AgentType) {
+		return false
+	}
+	m.mu.Lock()
+	fn := m.callbacks.CheckAdapterStillRunning
+	m.mu.Unlock()
+	if fn == nil {
+		return false
+	}
+	return fn(key.AgentType, key.SessionID)
+}
+
+// HasPendingInteraction reports whether the given runtime session currently holds
+// an open pending interaction with interactionID.
+func (m *Manager) HasPendingInteraction(agentType, sessionID, interactionID string) bool {
+	if m == nil {
+		return false
+	}
+	interactionID = strings.TrimSpace(interactionID)
+	if interactionID == "" {
+		return false
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms, ok := m.sessions[key]
+	if !ok || ms == nil {
+		return false
+	}
+	_, exists := ms.pending[interactionID]
+	return exists
+}
+
+// LastTurnOutcome returns the most recent completed TurnOutcome recorded for a runtime session.
+func (m *Manager) LastTurnOutcome(agentType, sessionID string) (protocol.TurnOutcome, bool) {
+	if m == nil {
+		return protocol.TurnOutcome{}, false
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms, ok := m.sessions[key]
+	if !ok || ms == nil || ms.lastOutcome == nil {
+		return protocol.TurnOutcome{}, false
+	}
+	return *ms.lastOutcome, true
+}
+
+// FinishBackgroundWakeup seals and completes a synthetic reactive-wakeup turn
+// ("wakeup-*") once the underlying adapter leaves its background running state.
+func (m *Manager) FinishBackgroundWakeup(agentType, sessionID string) {
+	if m == nil {
+		return
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	ms, ok := m.sessions[key]
+	if !ok || m.stopping || ms == nil || ms.cancelling || ms.activeTurn == nil ||
+		!strings.HasPrefix(ms.activeTurn.turnID, "wakeup-") || len(ms.pending) > 0 {
+		m.mu.Unlock()
+		return
+	}
+	turnID := ms.activeTurn.turnID
+	m.mu.Unlock()
+
+	m.handleTurnFinished(key, protocol.TurnOutcome{
+		TurnID:     turnID,
+		State:      "completed",
+		OccurredAt: m.now().Unix(),
+	})
+}
+
 func (m *Manager) buildLiveUpdateEventLocked(ms *managedSession, resetStream bool, outcome *protocol.TurnOutcome) protocol.SessionLiveUpdateEvent {
 	var act *protocol.LiveActivity
 	if ms.activity != nil {
@@ -3174,6 +3263,22 @@ func (m *Manager) IsSessionBusy(agentType, sessionID string) bool {
 	return ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0
 }
 
+// TurnFinishedSeq returns a monotonic counter incremented under m.mu each time a
+// session transitions out of busy in handleTurnFinished before listeners run.
+func (m *Manager) TurnFinishedSeq(agentType, sessionID string) uint64 {
+	if m == nil {
+		return 0
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms, ok := m.sessions[key]
+	if !ok {
+		return 0
+	}
+	return ms.turnFinishedSeq
+}
+
 // RunningProjectPaths returns the project paths of all sessions currently running
 // or awaiting input in the native runtime.
 func (m *Manager) RunningProjectPaths() []string {
@@ -3336,24 +3441,54 @@ func (m *Manager) handleActivity(key SessionKey, act protocol.LiveActivity) {
 		act.UpdatedAt = m.now().Unix()
 	}
 	var emit bool
+	var promoted bool
 	var ev protocol.SessionLiveUpdateEvent
+
 	m.mu.Lock()
-	if ms, ok := m.sessions[key]; ok {
-		if ms.suppressLiveUpdates() {
+	ms, ok := m.sessions[key]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	if ms.suppressLiveUpdates() {
+		canTryWakeup := !ms.cancelling && (ms.status == "idle" || ms.status == "") && clidesc.HasBackgroundRunState(key.AgentType)
+		m.mu.Unlock()
+		if !canTryWakeup || !m.checkAdapterStillRunning(key) {
+			return
+		}
+		baseSeq, _ := m.lookupSessionSeqWatermark(key)
+		m.mu.Lock()
+		ms, ok = m.sessions[key]
+		if !ok || ms.cancelling {
 			m.mu.Unlock()
 			return
 		}
-		cp := act
-		ms.activity = &cp
-		ms.lastActiveAt = m.now()
-		ms.bumpRevision()
-		ev = m.buildLiveUpdateEventLocked(ms, false, nil)
-		emit = true
+		if ms.suppressLiveUpdates() {
+			if ms.status != "idle" && ms.status != "" {
+				m.mu.Unlock()
+				return
+			}
+			ms.status = "running"
+			ms.hasExecutedTurn = true
+			if ms.activeTurn == nil {
+				ms.startTurnLocked(fmt.Sprintf("wakeup-%d", m.now().UnixNano()), baseSeq)
+			}
+			promoted = true
+		}
 	}
+	cp := act
+	ms.activity = &cp
+	ms.lastActiveAt = m.now()
+	ms.bumpRevision()
+	ev = m.buildLiveUpdateEventLocked(ms, false, nil)
+	emit = true
 	m.mu.Unlock()
 
 	if emit && m.callbacks.OnLiveUpdate != nil {
 		m.callbacks.OnLiveUpdate(m.baseCtx, ev)
+	}
+	if promoted && m.callbacks.OnSessionUpdated != nil {
+		m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
 	}
 
 	m.listenersMu.RLock()
@@ -3362,6 +3497,10 @@ func (m *Manager) handleActivity(key SessionKey, act protocol.LiveActivity) {
 	m.listenersMu.RUnlock()
 	for _, fn := range listeners {
 		fn(key, act)
+	}
+
+	if promoted && !m.checkAdapterStillRunning(key) {
+		m.FinishBackgroundWakeup(key.AgentType, key.SessionID)
 	}
 }
 
@@ -3472,18 +3611,27 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 	}
 	dispatchSeq := m.currentDispatchBrokerSeq(key)
 	var emitNow bool
+	var promoted bool
 	var ev protocol.SessionLiveUpdateEvent
 	var snap *ActiveTurnSnapshot
 
 	// Look up watermark lazily only if activeTurn needs to be initialized.
 	m.mu.Lock()
 	ms, ok := m.sessions[key]
-	if !ok || ms.suppressLiveUpdates() {
+	if !ok {
 		m.mu.Unlock()
 		return
 	}
-	needWatermark := ms.activeTurn == nil || (turnID != "" && ms.activeTurn.turnID != "" && ms.activeTurn.turnID != turnID)
+	suppressed := ms.suppressLiveUpdates()
+	canTryWakeup := suppressed && !ms.cancelling && (ms.status == "idle" || ms.status == "") && clidesc.HasBackgroundRunState(key.AgentType)
+	needWatermark := canTryWakeup || ms.activeTurn == nil || (turnID != "" && ms.activeTurn.turnID != "" && ms.activeTurn.turnID != turnID)
 	m.mu.Unlock()
+
+	if suppressed {
+		if !canTryWakeup || !m.checkAdapterStillRunning(key) {
+			return
+		}
+	}
 
 	var baseSeq int64
 	if needWatermark {
@@ -3492,11 +3640,21 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 
 	m.mu.Lock()
 	ms, ok = m.sessions[key]
-	if !ok || ms.suppressLiveUpdates() {
+	if !ok || ms.cancelling {
 		m.mu.Unlock()
 		return
 	}
-	if ms.activeTurn == nil {
+	if ms.suppressLiveUpdates() {
+		if !canTryWakeup || (ms.status != "idle" && ms.status != "") {
+			m.mu.Unlock()
+			return
+		}
+		ms.status = "running"
+		ms.hasExecutedTurn = true
+		turnID = fmt.Sprintf("wakeup-%d", m.now().UnixNano())
+		ms.startTurnLocked(turnID, baseSeq)
+		promoted = true
+	} else if ms.activeTurn == nil {
 		ms.startTurnLocked(turnID, baseSeq)
 	} else if turnID != "" && ms.activeTurn.turnID != "" && ms.activeTurn.turnID != turnID {
 		ms.startTurnLocked(turnID, baseSeq)
@@ -3512,6 +3670,14 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 	changed := ms.activeTurn.appendDelta(segmentID, delta, nowUnix)
 	if !changed {
 		m.mu.Unlock()
+		if promoted {
+			if m.callbacks.OnSessionUpdated != nil {
+				m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
+			}
+			if !m.checkAdapterStillRunning(key) {
+				m.FinishBackgroundWakeup(key.AgentType, key.SessionID)
+			}
+		}
 		return
 	}
 	ms.lastActiveAt = now
@@ -3554,6 +3720,14 @@ func (m *Manager) handleContentDelta(key SessionKey, turnID, segmentID, delta st
 	}
 	if emitNow && m.callbacks.OnLiveUpdate != nil {
 		m.callbacks.OnLiveUpdate(m.baseCtx, ev)
+	}
+	if promoted {
+		if m.callbacks.OnSessionUpdated != nil {
+			m.callbacks.OnSessionUpdated(m.baseCtx, key.AgentType, key.SessionID)
+		}
+		if !m.checkAdapterStillRunning(key) {
+			m.FinishBackgroundWakeup(key.AgentType, key.SessionID)
+		}
 	}
 }
 
@@ -3955,6 +4129,7 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 	ms.streamDirty = false
 	ms.activeTurn = nil
 	ms.hasExecutedTurn = true
+	ms.turnFinishedSeq++
 	ms.cancelling = false
 	ocCopy := outcome
 	ms.lastOutcome = &ocCopy
