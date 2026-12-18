@@ -372,9 +372,12 @@ func runServe(args []string) {
 			}
 			mgr.OnNativeTurnFinished(evCtx, agentType, sessionID, turnErr)
 		},
-		Audit:                   g.RecordAudit,
-		LookupSessionMeta:       mgr.LookupSessionMeta,
-		LookupSessionAppDataDir: mgr.LookupSessionAppDataDir,
+		Audit:                     g.RecordAudit,
+		LookupSessionMeta:         mgr.LookupSessionMeta,
+		LookupSessionAppDataDir:   mgr.LookupSessionAppDataDir,
+		LookupSessionSeqWatermark: mgr.LookupSessionSeqWatermark,
+		ScanSessionNow:            mgr.ScanSessionNow,
+		CheckAdapterStillRunning:  mgr.IsAdapterBackgroundRunning,
 	})
 	rtMgr.SetBrokerConfig(broker.SpawnOptions{
 		ConfigDir:  *dir,
@@ -391,15 +394,17 @@ func runServe(args []string) {
 	defer taskStore.Close()
 
 	thMgr := taskhub.NewManager(cfg, g, taskStore, rtMgr, taskhub.ManagerOptions{
-		GlobalDir:   *dir,
-		WorktreeDir: filepath.Join(*dir, "worktrees"),
-		SockPath:    sockPath,
-		RunSockPath: runSockPath,
-		TokenDir:    filepath.Join(*dir, "run", "tokens"),
+		GlobalDir:                *dir,
+		WorktreeDir:              filepath.Join(*dir, "worktrees"),
+		SockPath:                 sockPath,
+		RunSockPath:              runSockPath,
+		TokenDir:                 filepath.Join(*dir, "run", "tokens"),
+		CheckAdapterStillRunning: mgr.IsAdapterBackgroundRunning,
 		OnEvent: func(action string, payload any) {
 			_ = tc.EmitEvent(context.Background(), action, payload)
 		},
 	})
+	mgr.AddBackgroundIdleListener(thMgr.OnAdapterBackgroundIdle)
 	mgr.SetBotSessionLookup(thMgr.IsBotSession)
 	mgr.SetBotSessionResolver(thMgr.WorktreeDir(), thMgr.LookupBotSession)
 	tc.SetTaskHub(thMgr)
@@ -449,6 +454,9 @@ func runServe(args []string) {
 	// 5. Replay buffered broker frames & pending interactions now that TaskHub
 	//    and watcher listeners are active.
 	rtMgr.ReplayBuffered(ctx)
+	// 5b. Reconcile any open runtime_interaction asks whose runtime interactions
+	//     no longer exist after broker attach & replay.
+	thMgr.ReconcilePendingRuntimeAsks(ctx)
 	// 6. Open UDS servers ONLY AFTER rehydration so retrying actrl calls never
 	//    hit unhydrated run tokens.
 	if err := udsSrv.Start(ctx); err != nil {

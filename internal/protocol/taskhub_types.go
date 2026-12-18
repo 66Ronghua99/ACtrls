@@ -185,19 +185,25 @@ type TaskEventItem struct {
 	CreatedAt int64          `json:"created_at"`
 }
 
+const (
+	// AskKindRuntimeInteraction marks a TaskAskItem bridged from a live runtime PendingInteraction.
+	AskKindRuntimeInteraction = "runtime_interaction"
+)
+
 type TaskAskItem struct {
-	ID         string         `json:"id"`
-	TaskID     string         `json:"task_id"`
-	RunID      string         `json:"run_id,omitempty"`
-	Kind       string         `json:"kind"` // approval_start | approval_complete | bot_question | gate_exhausted | bot_untrusted
-	Prompt     string         `json:"prompt"`
-	Options    []string       `json:"options,omitempty"`
-	Context    map[string]any `json:"context,omitempty"`
-	Status     string         `json:"status"` // open | resolved | expired
-	Resolution map[string]any `json:"resolution,omitempty"`
-	ResolvedBy string         `json:"resolved_by,omitempty"`
-	CreatedAt  int64          `json:"created_at"`
-	ResolvedAt int64          `json:"resolved_at,omitempty"`
+	ID          string              `json:"id"`
+	TaskID      string              `json:"task_id"`
+	RunID       string              `json:"run_id,omitempty"`
+	Kind        string              `json:"kind"` // approval_start | approval_complete | bot_question | gate_exhausted | bot_untrusted | human_finish | runtime_interaction
+	Prompt      string              `json:"prompt"`
+	Options     []string            `json:"options,omitempty"`
+	Context     map[string]any      `json:"context,omitempty"`
+	Status      string              `json:"status"` // open | resolved | expired
+	Resolution  map[string]any      `json:"resolution,omitempty"`
+	ResolvedBy  string              `json:"resolved_by,omitempty"`
+	CreatedAt   int64               `json:"created_at"`
+	ResolvedAt  int64               `json:"resolved_at,omitempty"`
+	Interaction *PendingInteraction `json:"interaction,omitempty"`
 }
 
 type ListTasksRequest struct {
@@ -263,9 +269,12 @@ type ResumeTaskRequest struct {
 }
 
 type ResolveTaskAskRequest struct {
-	AskID    string `json:"ask_id"`
-	Decision string `json:"decision"` // approve | reject | cancel | reply
-	Note     string `json:"note,omitempty"`
+	AskID       string              `json:"ask_id"`
+	Decision    string              `json:"decision"` // approve | reject | cancel | reply
+	Note        string              `json:"note,omitempty"`
+	OptionID    string              `json:"option_id,omitempty"`
+	Answers     map[string][]string `json:"answers,omitempty"`
+	CustomTexts map[string]string   `json:"custom_texts,omitempty"`
 }
 
 type TrustBotRequest struct {

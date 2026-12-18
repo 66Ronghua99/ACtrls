@@ -380,7 +380,7 @@ func TestCodexDriverCatalogConfigApprovalsAndUserInput(t *testing.T) {
 	doneCh := make(chan error, 4)
 
 	drv.SetCallbacks(DriverCallbacks{
-		OnContentDelta: func(_ SessionKey, _ string, delta string) {
+		OnContentDelta: func(_ SessionKey, _, _ string, delta string) {
 			mu.Lock()
 			deltas = append(deltas, delta)
 			mu.Unlock()
@@ -388,8 +388,12 @@ func TestCodexDriverCatalogConfigApprovalsAndUserInput(t *testing.T) {
 		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
 			reqCh <- item
 		},
-		OnTurnFinished: func(_ SessionKey, _ string, err error) {
-			doneCh <- err
+		OnTurnFinished: func(_ SessionKey, outcome protocol.TurnOutcome) {
+			if outcome.Error != "" {
+				doneCh <- errors.New(outcome.Error)
+			} else {
+				doneCh <- nil
+			}
 		},
 	})
 
@@ -531,7 +535,7 @@ func TestCodexSlashCommandsAndSkills(t *testing.T) {
 	var activities []string
 	doneCh := make(chan error, 8)
 	drv.SetCallbacks(DriverCallbacks{
-		OnContentDelta: func(_ SessionKey, _ string, delta string) {
+		OnContentDelta: func(_ SessionKey, _, _ string, delta string) {
 			mu.Lock()
 			deltas = append(deltas, delta)
 			mu.Unlock()
@@ -541,8 +545,12 @@ func TestCodexSlashCommandsAndSkills(t *testing.T) {
 			activities = append(activities, act.Label)
 			mu.Unlock()
 		},
-		OnTurnFinished: func(_ SessionKey, _ string, err error) {
-			doneCh <- err
+		OnTurnFinished: func(_ SessionKey, outcome protocol.TurnOutcome) {
+			if outcome.Error != "" {
+				doneCh <- errors.New(outcome.Error)
+			} else {
+				doneCh <- nil
+			}
 		},
 	})
 
@@ -713,7 +721,7 @@ func TestCodexDriverSuppressesTrailingUpdatesAfterCancelOrIdle(t *testing.T) {
 	var activities []protocol.LiveActivity
 	var finished []error
 	drv.SetCallbacks(DriverCallbacks{
-		OnContentDelta: func(_ SessionKey, _ string, delta string) {
+		OnContentDelta: func(_ SessionKey, _, _ string, delta string) {
 			mu.Lock()
 			deltas = append(deltas, delta)
 			mu.Unlock()
@@ -723,9 +731,13 @@ func TestCodexDriverSuppressesTrailingUpdatesAfterCancelOrIdle(t *testing.T) {
 			activities = append(activities, act)
 			mu.Unlock()
 		},
-		OnTurnFinished: func(_ SessionKey, _ string, err error) {
+		OnTurnFinished: func(_ SessionKey, outcome protocol.TurnOutcome) {
 			mu.Lock()
-			finished = append(finished, err)
+			if outcome.Error != "" {
+				finished = append(finished, errors.New(outcome.Error))
+			} else {
+				finished = append(finished, nil)
+			}
 			mu.Unlock()
 		},
 	})
@@ -760,10 +772,10 @@ func TestCodexDriverSuppressesTrailingUpdatesAfterCancelOrIdle(t *testing.T) {
 	}
 
 	// Trailing interaction request on an inactive/cancelled or closed thread returns immediately without blocking.
-	if _, ok := drv.waitInteraction(context.Background(), "thr-cancel", "item/commandExecution/requestApproval", nil, protocol.PendingInteraction{}); ok {
+	if _, ok := drv.waitInteraction(context.Background(), "thr-cancel", protocol.PendingInteraction{}); ok {
 		t.Fatalf("expected waitInteraction to reject trailing interaction on cancelled thread")
 	}
-	if _, ok := drv.waitInteraction(context.Background(), "thr-closed", "item/commandExecution/requestApproval", nil, protocol.PendingInteraction{}); ok {
+	if _, ok := drv.waitInteraction(context.Background(), "thr-closed", protocol.PendingInteraction{}); ok {
 		t.Fatalf("expected waitInteraction to reject trailing interaction on closed thread")
 	}
 
@@ -772,7 +784,7 @@ func TestCodexDriverSuppressesTrailingUpdatesAfterCancelOrIdle(t *testing.T) {
 
 	// Cancelling while turn/start is in flight (turnActive=true, activeTurnID="") records pendingCancel
 	// so late turn/started does NOT reactivate the turn and trailing deltas remain suppressed.
-	drv.markTurnStarting("thr-cancel")
+	drv.markTurnStarting("thr-cancel", 0)
 	drv.mu.Lock()
 	drv.threads["thr-cancel"].pendingCancel = true
 	drv.threads["thr-cancel"].turnActive = false

@@ -48,7 +48,7 @@ func TestManagerLastErrorLifecycleAndSanitization(t *testing.T) {
 
 	// Simulate turn failure with secret-bearing multiline error.
 	rawErr := errors.New("API error (attempt 8/8):\nAuthorization: Bearer secret_tok_99999999 failed at https://api.example.com?key=AIzaSySecret1234567890123456: EOF")
-	drv.cb.OnTurnFinished(SessionKey{AgentType: "agy", SessionID: "s-err"}, "t1", rawErr)
+	drv.cb.OnTurnFinished(SessionKey{AgentType: "agy", SessionID: "s-err"}, TurnOutcomeFromError("t1", rawErr))
 
 	ov, ok := mgr.OverlaySummary("agy", "s-err")
 	if !ok {
@@ -93,7 +93,7 @@ func TestManagerLastErrorLifecycleAndSanitization(t *testing.T) {
 	}
 
 	// Clean turn completion stays idle with empty error.
-	drv.cb.OnTurnFinished(SessionKey{AgentType: "agy", SessionID: "s-err"}, "t2", nil)
+	drv.cb.OnTurnFinished(SessionKey{AgentType: "agy", SessionID: "s-err"}, TurnOutcomeFromError("t2", nil))
 	ov3, _ := mgr.OverlaySummary("agy", "s-err")
 	if ov3.Status != "idle" || ov3.LastError != "" || ov3.LastErrorAt != 0 {
 		t.Fatalf("expected clean idle after success, got %+v", ov3)
@@ -264,5 +264,148 @@ func TestACPStderrRetryScopedByDirAndBotBroker(t *testing.T) {
 	mu.Unlock()
 	if botCount != 1 || humanCount != 1 {
 		t.Fatalf("expected human stderr retry attributed only to human-s1, got bot=%d human=%d", botCount, humanCount)
+	}
+}
+
+func TestClassifyACPPromptOutcome(t *testing.T) {
+	tests := []struct {
+		name           string
+		turnID         string
+		raw            json.RawMessage
+		callErr        error
+		wasCancelled   bool
+		wantState      string
+		wantStopReason string
+		wantErrSubstr  string
+	}{
+		{
+			name:           "was_cancelled_overrides_all",
+			turnID:         "t-cancel",
+			raw:            json.RawMessage(`{"stopReason":"error","message":"boom"}`),
+			callErr:        errors.New("rpc error"),
+			wasCancelled:   true,
+			wantState:      "cancelled",
+			wantStopReason: "cancelled",
+		},
+		{
+			name:           "rpc_call_error",
+			turnID:         "t-rpc",
+			callErr:        &JSONRPCError{Code: -32000, Message: "upstream failed", Data: json.RawMessage(`{"message":"connection reset"}`)},
+			wantState:      "error",
+			wantStopReason: "rpc_error",
+			wantErrSubstr:  "upstream failed: connection reset",
+		},
+		{
+			name:           "empty_result_completes",
+			turnID:         "t-empty",
+			raw:            nil,
+			wantState:      "completed",
+			wantStopReason: "end_turn",
+		},
+		{
+			name:           "end_turn",
+			turnID:         "t-end",
+			raw:            json.RawMessage(`{"stopReason":"end_turn"}`),
+			wantState:      "completed",
+			wantStopReason: "end_turn",
+		},
+		{
+			name:           "stop_and_completed_aliases",
+			turnID:         "t-stop",
+			raw:            json.RawMessage(`{"stop_reason":"completed"}`),
+			wantState:      "completed",
+			wantStopReason: "completed",
+		},
+		{
+			name:           "cancelled_stop_reason",
+			turnID:         "t-c1",
+			raw:            json.RawMessage(`{"stopReason":"cancelled"}`),
+			wantState:      "cancelled",
+			wantStopReason: "cancelled",
+		},
+		{
+			name:           "canceled_us_spelling",
+			turnID:         "t-c2",
+			raw:            json.RawMessage(`{"stop_reason":"canceled"}`),
+			wantState:      "cancelled",
+			wantStopReason: "cancelled",
+		},
+		{
+			name:           "max_tokens",
+			turnID:         "t-mt",
+			raw:            json.RawMessage(`{"stopReason":"max_tokens"}`),
+			wantState:      "truncated",
+			wantStopReason: "max_tokens",
+			wantErrSubstr:  "agent stopped early (max_tokens)",
+		},
+		{
+			name:           "max_turn_requests_with_message",
+			turnID:         "t-mtr",
+			raw:            json.RawMessage(`{"stopReason":"max_turn_requests","message":"reached 50 tool rounds"}`),
+			wantState:      "truncated",
+			wantStopReason: "max_turn_requests",
+			wantErrSubstr:  "reached 50 tool rounds",
+		},
+		{
+			name:           "refusal_default_message",
+			turnID:         "t-ref",
+			raw:            json.RawMessage(`{"stopReason":"refusal"}`),
+			wantState:      "interrupted",
+			wantStopReason: "refusal",
+			wantErrSubstr:  "agent refused to complete this request",
+		},
+		{
+			name:           "embedded_error_object",
+			turnID:         "t-errobj",
+			raw:            json.RawMessage(`{"stopReason":"end_turn","error":{"message":"quota exceeded"}}`),
+			wantState:      "error",
+			wantStopReason: "end_turn",
+			wantErrSubstr:  "quota exceeded",
+		},
+		{
+			name:           "known_error_stop_reason",
+			turnID:         "t-rl",
+			raw:            json.RawMessage(`{"stopReason":"rate_limited"}`),
+			wantState:      "error",
+			wantStopReason: "rate_limited",
+			wantErrSubstr:  "agent stopped with rate_limited",
+		},
+		{
+			name:           "unknown_stop_reason",
+			turnID:         "t-unk",
+			raw:            json.RawMessage(`{"stopReason":"context_window_overflow"}`),
+			wantState:      "error",
+			wantStopReason: "unknown:context_window_overflow",
+			wantErrSubstr:  "agent stopped with unexpected reason: context_window_overflow",
+		},
+		{
+			name:           "malformed_json",
+			turnID:         "t-bad",
+			raw:            json.RawMessage(`{"stopReason":`),
+			wantState:      "error",
+			wantStopReason: "malformed_result",
+			wantErrSubstr:  "agent returned malformed prompt result",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyACPPromptOutcome(tc.turnID, tc.raw, tc.callErr, tc.wasCancelled)
+			if got.TurnID != tc.turnID {
+				t.Fatalf("TurnID=%q, want %q", got.TurnID, tc.turnID)
+			}
+			if got.State != tc.wantState {
+				t.Fatalf("State=%q, want %q (full=%+v)", got.State, tc.wantState, got)
+			}
+			if got.StopReason != tc.wantStopReason {
+				t.Fatalf("StopReason=%q, want %q (full=%+v)", got.StopReason, tc.wantStopReason, got)
+			}
+			if tc.wantErrSubstr == "" && got.Error != "" {
+				t.Fatalf("unexpected Error=%q", got.Error)
+			}
+			if tc.wantErrSubstr != "" && !strings.Contains(got.Error, tc.wantErrSubstr) {
+				t.Fatalf("Error=%q, want substring %q", got.Error, tc.wantErrSubstr)
+			}
+		})
 	}
 }

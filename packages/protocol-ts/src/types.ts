@@ -202,6 +202,24 @@ export interface LiveActivity {
   updated_at: number;
 }
 
+export interface LiveSegment {
+  segment_id: string;
+  status: "streaming" | "sealed";
+  markdown: string;
+  truncated?: boolean;
+  updated_at: number;
+}
+
+export type TurnOutcomeState = "completed" | "cancelled" | "error" | "interrupted" | "truncated";
+
+export interface TurnOutcome {
+  turn_id?: string;
+  state: TurnOutcomeState;
+  stop_reason?: string;
+  error?: string;
+  occurred_at: number;
+}
+
 export interface SessionLiveState {
   agent_type: string;
   session_id: string;
@@ -218,6 +236,15 @@ export interface SessionLiveState {
   queue_pause_reason?: string;
   last_error?: string;
   last_error_at?: number;
+  live_revision?: number;
+  turn_id?: string;
+  turn_base_seq?: number;
+  live_segments?: LiveSegment[];
+  stream_truncated?: boolean;
+  stream_degraded?: boolean;
+  stream_degraded_reason?: string;
+  last_outcome?: TurnOutcome;
+  unpersisted_partial_segments?: LiveSegment[];
 }
 
 export interface InteractionRequestedEvent extends PendingInteraction {
@@ -225,6 +252,8 @@ export interface InteractionRequestedEvent extends PendingInteraction {
   project_name?: string;
   session_title?: string;
   notify?: boolean;
+  live_revision?: number;
+  status?: string;
 }
 
 export interface InteractionResolvedEvent {
@@ -232,6 +261,8 @@ export interface InteractionResolvedEvent {
   agent_type: string;
   session_id: string;
   interaction_id: string;
+  live_revision?: number;
+  status?: string;
 }
 
 export interface SessionLiveUpdateEvent {
@@ -242,6 +273,16 @@ export interface SessionLiveUpdateEvent {
   streaming_markdown?: string;
   reset_stream?: boolean;
   available_commands?: SlashCommand[];
+  live_revision?: number;
+  status?: "idle" | "running" | "waiting_input" | "error" | "cancelling" | string;
+  turn_id?: string;
+  turn_base_seq?: number;
+  live_segments?: LiveSegment[];
+  stream_truncated?: boolean;
+  stream_degraded?: boolean;
+  stream_degraded_reason?: string;
+  outcome?: TurnOutcome;
+  unpersisted_partial_segments?: LiveSegment[];
 }
 
 export interface ContentMessage {
@@ -640,11 +681,20 @@ export interface TaskEventItem {
   created_at: number;
 }
 
+export const AskKindRuntimeInteraction = "runtime_interaction" as const;
+
 export interface TaskAskItem {
   id: string;
   task_id: string;
   run_id?: string;
-  kind: "approval_start" | "approval_complete" | "bot_question" | "gate_exhausted" | "bot_untrusted" | "human_finish";
+  kind:
+    | "approval_start"
+    | "approval_complete"
+    | "bot_question"
+    | "gate_exhausted"
+    | "bot_untrusted"
+    | "human_finish"
+    | "runtime_interaction";
   prompt: string;
   options?: string[];
   context?: Record<string, unknown>;
@@ -653,6 +703,7 @@ export interface TaskAskItem {
   resolved_by?: string;
   created_at: number;
   resolved_at?: number;
+  interaction?: PendingInteraction;
 }
 
 export const EventTaskAskOpened = "task.ask" as const;
@@ -717,8 +768,19 @@ export interface ResumeTaskRequest {
 
 export interface ResolveTaskAskRequest {
   ask_id: string;
-  decision: "approve" | "reject" | "cancel" | "reply" | "retry" | "acknowledge";
+  decision:
+    | "approve"
+    | "reject"
+    | "cancel"
+    | "reply"
+    | "retry"
+    | "acknowledge"
+    | "submit_answers"
+    | (string & {});
   note?: string;
+  option_id?: string;
+  answers?: Record<string, string[]>;
+  custom_texts?: Record<string, string>;
 }
 
 export interface TrustBotRequest {

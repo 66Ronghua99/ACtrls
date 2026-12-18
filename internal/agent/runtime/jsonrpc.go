@@ -78,12 +78,15 @@ type jsonrpcConn struct {
 	stdout io.ReadCloser
 	stderr io.ReadCloser
 
-	brokerClient   *broker.Client
-	brokerProcID   string
-	brokerBot      bool
-	initialIDFloor int64
-	detached       atomic.Bool
-	lastSeq        atomic.Uint64
+	brokerClient      *broker.Client
+	brokerProcID      string
+	brokerBot         bool
+	initialIDFloor    int64
+	detached          atomic.Bool
+	lastSeq           atomic.Uint64
+	ackedSeq          atomic.Uint64
+	dispatchingSeq    atomic.Uint64
+	lastDroppedFrames atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -323,6 +326,50 @@ func (c *jsonrpcConn) LastSeq() uint64 {
 	return c.lastSeq.Load()
 }
 
+func (c *jsonrpcConn) AckedSeq() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.ackedSeq.Load()
+}
+
+func (c *jsonrpcConn) noteAckedSeq(seq uint64) {
+	if c == nil || seq == 0 {
+		return
+	}
+	for {
+		cur := c.ackedSeq.Load()
+		if seq <= cur {
+			return
+		}
+		if c.ackedSeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
+}
+
+func (c *jsonrpcConn) LastDroppedFrames() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.lastDroppedFrames.Load()
+}
+
+func (c *jsonrpcConn) SetLastDroppedFrames(dropped uint64) {
+	if c == nil {
+		return
+	}
+	for {
+		cur := c.lastDroppedFrames.Load()
+		if dropped <= cur {
+			return
+		}
+		if c.lastDroppedFrames.CompareAndSwap(cur, dropped) {
+			return
+		}
+	}
+}
+
 func (c *jsonrpcConn) noteSeq(seq uint64) bool {
 	if seq == 0 {
 		return true
@@ -376,12 +423,24 @@ func (c *jsonrpcConn) AppendStderrLine(line string) {
 	}
 }
 
-// InjectIncomingLine feeds a single JSON-RPC stdout line received from the broker into dispatch.
-func (c *jsonrpcConn) InjectIncomingLine(line []byte) {
-	c.injectIncomingLine(line)
+// DispatchingSeq returns the broker sequence number of the frame currently being
+// synchronously dispatched on this connection, or 0 when idle.
+func (c *jsonrpcConn) DispatchingSeq() uint64 {
+	return c.dispatchingSeq.Load()
 }
 
-func (c *jsonrpcConn) injectIncomingLine(line []byte) bool {
+// InjectIncomingLine feeds a single JSON-RPC stdout line received from the broker into dispatch.
+func (c *jsonrpcConn) InjectIncomingLine(line []byte) {
+	c.injectIncomingLine(line, false)
+}
+
+// InjectIncomingLineWaitReady feeds a single JSON-RPC stdout line received from the broker into dispatch,
+// waiting until any spawned server-request handler signals that its interaction has been registered.
+func (c *jsonrpcConn) InjectIncomingLineWaitReady(line []byte) bool {
+	return c.injectIncomingLine(line, true)
+}
+
+func (c *jsonrpcConn) injectIncomingLine(line []byte, waitReady bool) bool {
 	if c.detached.Load() || c.isDone() {
 		return false
 	}
@@ -389,23 +448,40 @@ func (c *jsonrpcConn) injectIncomingLine(line []byte) bool {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return !c.detached.Load() && !c.isDone()
 	}
-	return c.handleIncomingLine(trimmed)
+	return c.handleIncomingLine(trimmed, waitReady)
 }
 
 // InjectIncomingLineWithSeq deduplicates sequenced broker frames and feeds new frames into dispatch.
 // It returns true when the frame was newly accepted and dispatched.
 func (c *jsonrpcConn) InjectIncomingLineWithSeq(seq uint64, line []byte) bool {
+	return c.injectIncomingLineWithSeq(seq, line, false)
+}
+
+// InjectIncomingLineWithSeqWaitReady deduplicates sequenced broker frames, dispatches them,
+// and waits for any spawned server-request handler to finish registering its PendingInteraction.
+func (c *jsonrpcConn) InjectIncomingLineWithSeqWaitReady(seq uint64, line []byte) bool {
+	return c.injectIncomingLineWithSeq(seq, line, true)
+}
+
+func (c *jsonrpcConn) injectIncomingLineWithSeq(seq uint64, line []byte, waitReady bool) bool {
 	if c.detached.Load() || c.isDone() {
 		return false
 	}
 	if seq > 0 && !c.noteSeq(seq) {
 		return false
 	}
-	if !c.injectIncomingLine(line) {
+	if seq > 0 {
+		c.dispatchingSeq.Store(seq)
+		defer c.dispatchingSeq.Store(0)
+	}
+	if !c.injectIncomingLine(line, waitReady) {
 		return false
 	}
 	if c.detached.Load() || c.isDone() {
 		return false
+	}
+	if seq > 0 {
+		c.noteAckedSeq(seq)
 	}
 	return true
 }
@@ -554,7 +630,7 @@ func (c *jsonrpcConn) readStdoutLoop() {
 		if !oversized && len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 && trimmed[0] == '{' {
-				c.handleIncomingLine(trimmed)
+				c.handleIncomingLine(trimmed, false)
 			}
 		}
 		if err != nil {
@@ -642,7 +718,7 @@ func canonicalJSONID(raw json.RawMessage) string {
 	return string(trimmed)
 }
 
-func (c *jsonrpcConn) handleIncomingLine(line []byte) bool {
+func (c *jsonrpcConn) handleIncomingLine(line []byte, waitReady bool) bool {
 	if c.detached.Load() || c.isDone() {
 		return false
 	}
@@ -675,8 +751,24 @@ func (c *jsonrpcConn) handleIncomingLine(line []byte) bool {
 		}
 		c.reqWG.Add(1)
 		c.pendingMu.Unlock()
+
+		var readyCh chan struct{}
+		var markReady func()
+		if waitReady {
+			readyCh = make(chan struct{})
+			var readyOnce sync.Once
+			markReady = func() {
+				readyOnce.Do(func() {
+					close(readyCh)
+				})
+			}
+		}
+
 		go func() {
 			defer func() {
+				if markReady != nil {
+					markReady()
+				}
 				if reqKey != "" {
 					c.pendingMu.Lock()
 					delete(c.activeServerReqs, reqKey)
@@ -684,8 +776,14 @@ func (c *jsonrpcConn) handleIncomingLine(line []byte) bool {
 				}
 				c.reqWG.Done()
 			}()
-			c.handleServerRequest(reqID, method, params)
+			c.handleServerRequest(reqID, method, params, markReady)
 		}()
+		if waitReady {
+			select {
+			case <-readyCh:
+			case <-c.done:
+			}
+		}
 		return !c.detached.Load()
 
 	case hasMethod && !hasID:
@@ -725,7 +823,46 @@ func (c *jsonrpcConn) handleIncomingLine(line []byte) bool {
 	return !c.detached.Load() && !c.isDone()
 }
 
-func (c *jsonrpcConn) handleServerRequest(rawID json.RawMessage, method string, params json.RawMessage) {
+type serverRequestIDContextKey struct{}
+
+func withServerRequestID(ctx context.Context, rawID json.RawMessage) context.Context {
+	if len(rawID) == 0 {
+		return ctx
+	}
+	cp := append(json.RawMessage(nil), rawID...)
+	return context.WithValue(ctx, serverRequestIDContextKey{}, cp)
+}
+
+func serverRequestIDFromContext(ctx context.Context) json.RawMessage {
+	if ctx == nil {
+		return nil
+	}
+	raw, _ := ctx.Value(serverRequestIDContextKey{}).(json.RawMessage)
+	if len(raw) == 0 {
+		return nil
+	}
+	return append(json.RawMessage(nil), raw...)
+}
+
+type serverRequestReadyContextKey struct{}
+
+func withServerRequestReady(ctx context.Context, ready func()) context.Context {
+	if ready == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, serverRequestReadyContextKey{}, ready)
+}
+
+func signalServerRequestReady(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if ready, ok := ctx.Value(serverRequestReadyContextKey{}).(func()); ok && ready != nil {
+		ready()
+	}
+}
+
+func (c *jsonrpcConn) handleServerRequest(rawID json.RawMessage, method string, params json.RawMessage, markReady func()) {
 	if c.detached.Load() {
 		return
 	}
@@ -733,7 +870,8 @@ func (c *jsonrpcConn) handleServerRequest(rawID json.RawMessage, method string, 
 		_ = c.writeErrorResponse(rawID, -32601, "method not found: "+method)
 		return
 	}
-	res, err := c.handlers.OnRequest(c.ctx, method, params)
+	reqCtx := withServerRequestReady(withServerRequestID(c.ctx, rawID), markReady)
+	res, err := c.handlers.OnRequest(reqCtx, method, params)
 	if c.detached.Load() {
 		return
 	}

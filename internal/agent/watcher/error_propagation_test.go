@@ -103,7 +103,7 @@ func TestWatcherMarkNativeTurnFailedPersistsErrorAndClearsOnRetry(t *testing.T) 
 		t.Fatalf("expected running with cleared error on retry, got %+v", list2)
 	}
 
-	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "err-1"}, "t2", nil)
+	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "err-1"}, runtime.TurnOutcomeFromError("t2", nil))
 	list3, _ := mgr.ListSessions(ctx)
 	if len(list3) != 1 || list3[0].Status != "idle" || list3[0].LastError != "" {
 		t.Fatalf("expected idle with empty error after clean completion, got %+v", list3)
@@ -416,7 +416,7 @@ func TestWatcherLazyRuntimeOpenAndRescanPreservesOpenDiskTurnError(t *testing.T)
 	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "err-open-1", "retry", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("retry SendPrompt failed: %+v", rpcErr)
 	}
-	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "err-open-1"}, "t2", nil)
+	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "err-open-1"}, runtime.TurnOutcomeFromError("t2", nil))
 	list3, _ := mgr.ListSessions(ctx)
 	if len(list3) != 1 || list3[0].Status != "idle" || list3[0].LastError != "" || list3[0].LastErrorAt != 0 {
 		t.Fatalf("expected clean idle after retry completion, got %+v", list3)
@@ -661,7 +661,7 @@ func TestWatcherDismissNativeCrashErrorAndProtectRunningSession(t *testing.T) {
 	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "dismiss-native", "retry task", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("retry SendPrompt failed: %+v", rpcErr)
 	}
-	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "dismiss-native"}, "t2", errors.New("rate limit 429"))
+	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "dismiss-native"}, runtime.TurnOutcomeFromError("t2", errors.New("rate limit 429")))
 	listSecondErr, _ := mgr.ListSessions(ctx)
 	if len(listSecondErr) != 1 || listSecondErr[0].Status != "error" || !strings.Contains(listSecondErr[0].LastError, "429") {
 		t.Fatalf("expected new turn failure to alert after earlier dismissal, got %+v", listSecondErr)

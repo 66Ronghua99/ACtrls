@@ -238,7 +238,7 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 						if json.Unmarshal(env.Payload, &ev) == nil {
 							willRetry := (ev.WillRetry != nil && *ev.WillRetry) || (ev.WillRetrySnake != nil && *ev.WillRetrySnake)
 							switch ev.Type {
-							case "task_started":
+							case "task_started", "turn_started":
 								hasOpenTask = true
 								hasUnrecoveredErr = false
 								lastErr = ""
@@ -250,6 +250,7 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 								}
 							case "task_complete", "turn_complete":
 								hasOpenTask = false
+								currentTurnID = ""
 								if strings.EqualFold(strings.TrimSpace(ev.Status), "failed") ||
 									strings.EqualFold(strings.TrimSpace(ev.Status), "error") ||
 									(len(bytes.TrimSpace(ev.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(ev.Error), []byte("null"))) {
@@ -259,6 +260,7 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 								}
 							case "turn_aborted":
 								hasOpenTask = false
+								currentTurnID = ""
 								if len(bytes.TrimSpace(ev.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(ev.Error), []byte("null")) {
 									hasUnrecoveredErr = true
 									lastErr = protocol.ExtractSanitizedError(ev.Error, ev.Message, "Agent turn failed")
@@ -267,6 +269,9 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 							case "error", "stream_error", "turn_failed", "task_failed":
 								if !willRetry {
 									hasOpenTask = false
+									if ev.Type == "turn_failed" || ev.Type == "task_failed" {
+										currentTurnID = ""
+									}
 									hasUnrecoveredErr = true
 									lastErr = protocol.ExtractSanitizedError(ev.Error, ev.Message, ev.Reason, "Agent turn failed")
 									lastErrAt = ts
@@ -423,26 +428,51 @@ func isAutomatedCodexMeta(originator string, rawSource json.RawMessage) bool {
 	return false
 }
 
-var injectedCodexUserPrefixes = []string{
-	"# AGENTS.md instructions",
-	"<environment_context>",
-	"<user_action>",
-	"<INSTRUCTIONS>",
-	"<permissions instructions>",
-	"<skills_instructions>",
-	"<collaboration_mode>",
-	"<turn_aborted>",
-	"<subagent_notification>",
-	"<system-reminder>",
-	"<multi_agent_role>",
-	"<multi_agent_mode>",
-	"<tools>",
+var injectedCodexUserXMLTags = []string{
+	"skill",
+	"skills_instructions",
+	"environment_context",
+	"user_action",
+	"instructions",
+	"user_instructions",
+	"developer_instructions",
+	"permissions instructions",
+	"collaboration_mode",
+	"turn_aborted",
+	"subagent_notification",
+	"system-reminder",
+	"multi_agent_role",
+	"multi_agent_mode",
+	"tools",
+	"ide_context",
+	"active_file",
+	"apps_instructions",
+	"mcp_instructions",
 }
 
 func isInjectedCodexUserBlock(text string) bool {
 	trimmed := strings.TrimSpace(text)
-	for _, prefix := range injectedCodexUserPrefixes {
-		if strings.HasPrefix(trimmed, prefix) {
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "# agents.md instructions") {
+		return true
+	}
+	if !strings.HasPrefix(lower, "<") {
+		return false
+	}
+	rest := lower[1:]
+	for _, tag := range injectedCodexUserXMLTags {
+		if !strings.HasPrefix(rest, tag) {
+			continue
+		}
+		after := rest[len(tag):]
+		if len(after) == 0 {
+			continue
+		}
+		switch after[0] {
+		case '>', ' ', '\t', '\n', '\r', '/':
 			return true
 		}
 	}

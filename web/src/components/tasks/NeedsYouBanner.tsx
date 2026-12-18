@@ -7,6 +7,8 @@ import {
   type TaskSummary,
 } from "@hydra/protocol";
 import { formatContextChips, statusBadgeClass } from "./tasksUtils.js";
+import { InteractionCard } from "../InteractionCard.js";
+import { buildRuntimeInteractionResolvePayload } from "../TaskDetailDrawer.js";
 
 export interface NeedsYouBannerProps {
   asks: TaskAskItem[];
@@ -190,6 +192,44 @@ function renderNeedsYouBody({
         <div className="space-y-1.5">
           {asks.map((ask) => {
             const t = taskById.get(ask.task_id);
+            if (ask.kind === "runtime_interaction" && ask.interaction) {
+              const interaction = ask.interaction;
+              return (
+                <div
+                  key={ask.id}
+                  data-testid={`runtime-interaction-banner-ask-${ask.id}`}
+                  className="rounded-lg border border-warning-line bg-surface p-2.5 space-y-2"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectTask(ask.task_id)}
+                    className="w-full min-w-0 text-left"
+                  >
+                    <div className="flex items-center gap-1.5 text-[11px] text-warning">
+                      <span className="font-mono">{ask.kind}</span>
+                      {t?.project_name && (
+                        <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
+                          {t.project_name}
+                        </span>
+                      )}
+                      <span className="text-fg font-medium truncate">
+                        {t?.title || ask.task_id}
+                      </span>
+                    </div>
+                  </button>
+                  <InteractionCard
+                    interactions={[interaction]}
+                    submittingId={busyAction ? interaction.interaction_id : null}
+                    onRespond={(payload) =>
+                      void onSignedAction(
+                        "resolve_task_ask",
+                        buildRuntimeInteractionResolvePayload(ask.id, interaction.kind, payload)
+                      )
+                    }
+                  />
+                </div>
+              );
+            }
             const isRemoteFetchAsk =
               ask.kind === "bot_question" && ask.context?.reason === "remote_fetch_failed";
             return (

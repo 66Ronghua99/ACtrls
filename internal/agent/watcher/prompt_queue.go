@@ -59,6 +59,7 @@ type sessionPromptQueue struct {
 	generation                uint64
 	turnFinishedWhileDraining bool
 	turnErrWhileDraining      error
+	waitingBackgroundIdle     bool
 }
 
 // SetPolicyChecker attaches a ControlGuard-backed policy validator that is
@@ -388,6 +389,7 @@ func (m *Manager) enqueueQueuedPrompt(
 	}
 
 	key := m.runs.Key(agentType, sessionID)
+	bgRunning := m.IsAdapterBackgroundRunning(agentType, sessionID)
 	m.queueMu.Lock()
 	if m.promptQueues == nil {
 		m.promptQueues = make(map[string]*sessionPromptQueue)
@@ -414,6 +416,9 @@ func (m *Manager) enqueueQueuedPrompt(
 		}
 		m.promptQueues[key] = q
 	}
+	if bgRunning {
+		q.waitingBackgroundIdle = true
+	}
 	if q.paused {
 		item.State = "paused"
 	}
@@ -432,13 +437,18 @@ func (m *Manager) enqueueQueuedPrompt(
 	m.emitQueueUpdated(ctx, agentType, sessionID)
 	m.NotifySessionStateChanged(ctx, agentType, sessionID)
 
-	// Guard against the race where the active turn completed while resolvePromptInput was running.
+	// Guard against the race where the active turn or background work completed while resolvePromptInput was running.
 	if !paused && !wasDraining && !m.isStopping() {
 		latestCS := cs
 		if cur, ok := m.getCachedSession(key); ok {
 			latestCS = cur
 		}
 		if m.checkSessionIdle(agentType, sessionID, latestCS) == nil {
+			m.queueMu.Lock()
+			if qCur := m.promptQueues[key]; qCur != nil && qCur.waitingBackgroundIdle {
+				qCur.waitingBackgroundIdle = false
+			}
+			m.queueMu.Unlock()
 			m.tryStartFIFOOrTargetDispatch(agentType, sessionID, "")
 		}
 	}
@@ -626,6 +636,7 @@ func (m *Manager) InsertQueuedPrompt(ctx context.Context, agentType, sessionID, 
 		target.State = "dispatching"
 		q.items = q.items[1:]
 		q.interruptTargetID = ""
+		q.waitingBackgroundIdle = false
 		q.draining = true
 		q.turnFinishedWhileDraining = false
 		q.turnErrWhileDraining = nil
@@ -774,6 +785,7 @@ func (m *Manager) clearPromptQueueByKey(ctx context.Context, key, agentType, ses
 		q.paused = false
 		q.pauseReason = ""
 		q.interruptTargetID = ""
+		q.waitingBackgroundIdle = false
 		q.turnFinishedWhileDraining = false
 		q.turnErrWhileDraining = nil
 		q.generation++
@@ -825,6 +837,15 @@ func (m *Manager) OnNativeTurnFinished(ctx context.Context, agentType, sessionID
 	}
 	key := m.runs.Key(agentType, sessionID)
 
+	m.mu.Lock()
+	if m.lastNativeTurnEndedAt == nil {
+		m.lastNativeTurnEndedAt = make(map[string]int64)
+	}
+	m.lastNativeTurnEndedAt[key] = m.now().Unix()
+	m.mu.Unlock()
+
+	bgRunning := m.IsAdapterBackgroundRunning(agentType, sessionID)
+
 	var nextItem *queuedPrompt
 	var gen uint64
 	var pausedNow bool
@@ -866,6 +887,7 @@ func (m *Manager) OnNativeTurnFinished(ctx context.Context, agentType, sessionID
 			q.items = append(q.items[:idx], q.items[idx+1:]...)
 			q.paused = false
 			q.pauseReason = ""
+			q.waitingBackgroundIdle = false
 			for _, item := range q.items {
 				item.State = "queued"
 			}
@@ -891,12 +913,36 @@ func (m *Manager) OnNativeTurnFinished(ctx context.Context, agentType, sessionID
 		pauseReason = sanitizeQueuePauseReason(turnErr.Error(), "Previous turn failed")
 		q.paused = true
 		q.pauseReason = pauseReason
+		q.waitingBackgroundIdle = false
 		for _, item := range q.items {
 			item.State = "paused"
 		}
 		pausedNow = true
 		m.queueMu.Unlock()
+	} else if bgRunning {
+		q.waitingBackgroundIdle = true
+		m.queueMu.Unlock()
+		// Re-check after unlocking to close the TOCTOU window where onAdapterBackgroundIdle
+		// settled between IsAdapterBackgroundRunning() and m.queueMu.Lock().
+		if !m.IsAdapterBackgroundRunning(agentType, sessionID) && !m.isStopping() {
+			shouldDispatch := false
+			m.queueMu.Lock()
+			if qCur := m.promptQueues[key]; qCur != nil && qCur.waitingBackgroundIdle {
+				qCur.waitingBackgroundIdle = false
+				if !qCur.paused && !qCur.draining && len(qCur.items) > 0 {
+					shouldDispatch = true
+				}
+			}
+			m.queueMu.Unlock()
+			if shouldDispatch {
+				if rt := m.runtimeMgr(); rt == nil || !rt.IsSessionBusy(agentType, sessionID) {
+					m.tryStartFIFOOrTargetDispatch(agentType, sessionID, "")
+				}
+			}
+		}
+		return
 	} else {
+		q.waitingBackgroundIdle = false
 		nextItem = q.items[0]
 		q.items = q.items[1:]
 		q.draining = true
@@ -931,6 +977,42 @@ func (m *Manager) tryStartFIFOOrTargetDispatch(agentType, sessionID, requiredTar
 	var nextItem *queuedPrompt
 	var gen uint64
 
+	if requiredTargetID == "" {
+		for attempt := 0; attempt < 2; attempt++ {
+			if !m.IsAdapterBackgroundRunning(agentType, sessionID) {
+				break
+			}
+			m.queueMu.Lock()
+			setWaiting := false
+			if q := m.promptQueues[key]; q != nil && !q.paused && !q.draining && len(q.items) > 0 {
+				q.waitingBackgroundIdle = true
+				setWaiting = true
+			}
+			m.queueMu.Unlock()
+			if !setWaiting {
+				return false
+			}
+			// Re-check after unlocking to close the TOCTOU window where onAdapterBackgroundIdle
+			// settled between IsAdapterBackgroundRunning() and m.queueMu.Lock().
+			if m.IsAdapterBackgroundRunning(agentType, sessionID) || m.isStopping() {
+				return false
+			}
+			m.queueMu.Lock()
+			cleared := false
+			if q := m.promptQueues[key]; q != nil && q.waitingBackgroundIdle {
+				q.waitingBackgroundIdle = false
+				cleared = true
+			}
+			m.queueMu.Unlock()
+			if !cleared {
+				return false
+			}
+			if rt := m.runtimeMgr(); rt != nil && rt.IsSessionBusy(agentType, sessionID) {
+				return false
+			}
+		}
+	}
+
 	m.queueMu.Lock()
 	q := m.promptQueues[key]
 	if q == nil || q.draining || len(q.items) == 0 {
@@ -957,13 +1039,14 @@ func (m *Manager) tryStartFIFOOrTargetDispatch(agentType, sessionID, requiredTar
 		nextItem = q.items[idx]
 		q.items = append(q.items[:idx], q.items[idx+1:]...)
 		q.interruptTargetID = ""
+		q.waitingBackgroundIdle = false
 		q.paused = false
 		q.pauseReason = ""
 		for _, item := range q.items {
 			item.State = "queued"
 		}
 	} else {
-		if q.paused || q.interruptTargetID != "" {
+		if q.paused || q.interruptTargetID != "" || q.waitingBackgroundIdle {
 			m.queueMu.Unlock()
 			return false
 		}

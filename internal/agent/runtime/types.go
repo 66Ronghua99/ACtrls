@@ -1,13 +1,19 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/google/uuid"
 )
 
 // ResolvedImage holds a locally validated image attachment ready for driver transmission.
@@ -92,9 +98,9 @@ type InteractionResponse struct {
 
 // OpenSessionRequest opens (creates or resumes) an interactive native session.
 type OpenSessionRequest struct {
-	AgentType   string
-	SessionID   string // empty when CreateNew is true
-	ProjectPath string
+	AgentType    string
+	SessionID    string // empty when CreateNew is true
+	ProjectPath  string
 	AppDataDir   string // optional isolated CLI app-data dir (e.g. Orca agy-sessions/<hash>)
 	CreateNew    bool
 	UseBotBroker bool
@@ -119,19 +125,75 @@ type PermissionDecision struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
+// TurnOutcome aliases the wire-level structured turn outcome emitted by drivers.
+type TurnOutcome = protocol.TurnOutcome
+
+// LiveSegment aliases the wire-level segmented assistant streaming block.
+type LiveSegment = protocol.LiveSegment
+
+// ActiveTurnSnapshot captures a point-in-time view of an active turn's live projection
+// and broker replay cursor for hot-reload durability.
+type ActiveTurnSnapshot struct {
+	LiveRevision          uint64                 `json:"live_revision"`
+	TurnID                string                 `json:"turn_id,omitempty"`
+	TurnBaseSeq           int64                  `json:"turn_base_seq,omitempty"`
+	Segments              []protocol.LiveSegment `json:"segments,omitempty"`
+	Truncated             bool                   `json:"truncated,omitempty"`
+	Degraded              bool                   `json:"degraded,omitempty"`
+	DegradedReason        string                 `json:"degraded_reason,omitempty"`
+	LastAckedBrokerSeq    uint64                 `json:"last_acked_broker_seq,omitempty"`
+	SnapshotDroppedFrames uint64                 `json:"snapshot_dropped_frames,omitempty"`
+}
+
+// DeterministicInteractionID derives a stable interaction ID ("int-<16-hex>") from
+// (agentType, sessionID, canonicalized rawRPCID) so broker hot-reload replays yield
+// identical interaction IDs. Falls back to a random UUID-derived ID only when rawRPCID is empty.
+func DeterministicInteractionID(agentType, sessionID string, rawRPCID json.RawMessage) string {
+	trimmed := bytes.TrimSpace(rawRPCID)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "int-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	}
+	canon, err := protocol.CanonicalPayloadBytes(trimmed)
+	if err != nil {
+		canon = trimmed
+	}
+	payload := clidesc.NormalizeAgentType(agentType) + "\x00" + strings.TrimSpace(sessionID) + "\x00" + string(canon)
+	sum := sha256.Sum256([]byte(payload))
+	return "int-" + hex.EncodeToString(sum[:8])
+}
+
+// TurnOutcomeFromError constructs a structured TurnOutcome from a turn ID and optional error.
+func TurnOutcomeFromError(turnID string, err error) protocol.TurnOutcome {
+	if err == nil {
+		return protocol.TurnOutcome{
+			TurnID: turnID,
+			State:  "completed",
+		}
+	}
+	return protocol.TurnOutcome{
+		TurnID: turnID,
+		State:  "error",
+		Error:  err.Error(),
+	}
+}
+
 // DriverCallbacks receives asynchronous real-time events from a Driver.
 // All callbacks must be safe for concurrent invocation by drivers.
 type DriverCallbacks struct {
 	OnConfigChanged        func(key SessionKey, cfg protocol.SessionConfigState)
 	OnCommandsChanged      func(key SessionKey, commands []protocol.SlashCommand)
 	OnActivity             func(key SessionKey, act protocol.LiveActivity)
-	OnContentDelta         func(key SessionKey, turnID, deltaMarkdown string)
+	OnTurnStarted          func(key SessionKey, turnID string)
+	OnContentDelta         func(key SessionKey, turnID, segmentID, deltaMarkdown string)
+	OnSegmentBoundary      func(key SessionKey, turnID, segmentID, reason string)
 	OnInteractionRequested func(key SessionKey, item protocol.PendingInteraction)
 	OnInteractionResolved  func(key SessionKey, interactionID string)
-	OnTurnFinished         func(key SessionKey, turnID string, err error)
+	OnTurnFinished         func(key SessionKey, outcome protocol.TurnOutcome)
+	OnReplayDegraded       func(key SessionKey, droppedFrames uint64, reason string)
 	OnProcessExited        func(agentType string, sessionIDs []string, err error)
-	OnAutoApproved         func(key SessionKey, title, optionID string)
-	OnPermissionDecision   func(key SessionKey, dec PermissionDecision)
+	OnAutoApproved           func(key SessionKey, title, optionID string)
+	OnPermissionDecision     func(key SessionKey, dec PermissionDecision)
+	CheckAdapterStillRunning func(key SessionKey) bool
 }
 
 // Driver abstracts a native bidirectional CLI protocol backend (ACP or Codex app-server).
@@ -173,6 +235,15 @@ type ReattachedSession struct {
 	Commands     []protocol.SlashCommand
 	Running      bool
 	TurnID       string
+	ActiveTurn   *ActiveTurnSnapshot
+}
+
+// ActiveTurnSnapshotSyncer is optionally implemented by broker-backed drivers to persist
+// an in-flight turn's live projection into broker session metadata for hot-reload recovery.
+type ActiveTurnSnapshotSyncer interface {
+	SyncActiveTurnSnapshot(sessionID string, snap *ActiveTurnSnapshot)
+	CurrentBrokerSeq(sessionID string) uint64
+	CurrentDispatchBrokerSeq(sessionID string) uint64
 }
 
 // BrokerAttachableDriver is optionally implemented by Drivers that host CLI child processes

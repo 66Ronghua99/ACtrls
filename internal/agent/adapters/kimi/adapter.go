@@ -375,6 +375,7 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 	case "context.append_message":
 		var msg struct {
 			Role            string            `json:"role"`
+			Origin          json.RawMessage   `json:"origin"`
 			ToolCallID      string            `json:"toolCallId"`
 			ToolCallIDSnake string            `json:"tool_call_id"`
 			ToolName        string            `json:"toolName"`
@@ -412,6 +413,9 @@ func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *
 			return // strips system, etc.
 		}
 		if msg.Role == "user" {
+			if isFilteredKimiOrigin(msg.Origin) {
+				return
+			}
 			text := extractKimiUserText(msg.Content)
 			if text == "" {
 				return
@@ -910,10 +914,31 @@ func cleanKimiAskText(raw string) string {
 var injectedKimiUserPrefixes = []string{
 	"<system-reminder>",
 	"<kimi-skill-loaded",
+	"<skill-loaded",
 	"<bash-input>",
 	"<bash-stdout>",
 	"<bash-stderr>",
 	"User activated the skill ",
+	"Skill tool loaded instructions for this request.",
+}
+
+func isFilteredKimiOrigin(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var origin struct {
+		Kind string `json:"kind"`
+	}
+	if json.Unmarshal(trimmed, &origin) != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(origin.Kind)) {
+	case "skill_activation", "injection", "task":
+		return true
+	default:
+		return false
+	}
 }
 
 func isInjectedKimiUserBlock(text string) bool {

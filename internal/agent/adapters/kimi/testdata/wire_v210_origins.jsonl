@@ -1,0 +1,20 @@
+{"type":"metadata","protocol_version":"2.10","created_at":1797000000000}
+{"type":"context.append_message","time":1797000001000,"message":{"role":"user","origin":{"kind":"skill_activation"},"content":[{"type":"text","text":"Activated skill instructions that must never become the session title."}]}}
+{"type":"context.append_message","time":1797000001100,"message":{"role":"user","origin":{"kind":" Skill_Activation "},"content":"Case-insensitive skill activation payload."}}
+{"type":"context.append_message","time":1797000001200,"message":{"role":"user","origin":{"kind":"injection"},"content":[{"type":"text","text":"Injected workspace policy context."}]}}
+{"type":"context.append_message","time":1797000001300,"message":{"role":"user","origin":{"kind":"task"},"content":"Background task coordination prompt."}}
+{"type":"context.append_message","time":1797000001400,"message":{"role":"user","content":"<kimi-skill-loaded name=\"legacy-skill\">legacy skill body</kimi-skill-loaded>"}}
+{"type":"context.append_message","time":1797000001500,"message":{"role":"user","content":"<skill-loaded name=\"code-review\">new skill body</skill-loaded>"}}
+{"type":"context.append_message","time":1797000001600,"message":{"role":"user","content":[{"type":"text","text":"Skill tool loaded instructions for this request. Follow them.\n\n# Internal Skill Guide"}]}}
+{"type":"context.append_message","time":1797000001700,"message":{"role":"user","content":"User activated the skill demo-skill"}}
+{"type":"context.append_message","time":1797000001800,"message":{"role":"user","content":"<system-reminder>\nInternal clock sync.\n</system-reminder>"}}
+{"type":"context.append_message","time":1797000002000,"message":{"role":"user","content":[{"type":"text","text":"Audit the parser filter."}]}}
+{"type":"context.append_message","time":1797000003000,"message":{"role":"assistant","content":[{"type":"think","text":"internal reasoning"},{"type":"text","text":"Parser filter looks clean."}],"toolCalls":[{"id":"tc-1","name":"read_file"}]}}
+{"type":"context.append_message","time":1797000003500,"message":{"role":"tool","toolCallId":"tc-1","content":"internal tool output"}}
+{"type":"context.append_message","time":1797000004000,"message":{"role":"user","origin":{"kind":"user"},"content":"Check edge cases too."}}
+{"type":"context.append_message","time":1797000005000,"message":{"role":"assistant","content":"Edge cases verified."}}
+{"type":"context.append_message","message":TRUNCATED_CORRUPT_LINE
+{"type":"context.append_message","time":1797000006000,"message":{"role":"user","origin":{"kind":"prompt"},"content":"Summarize findings."}}
+{"type":"context.append_message","time":1797000007000,"message":{"role":"user","origin":{"kind":"human"},"content":"Keep it brief."}}
+{"type":"context.append_message","time":1797000008000,"message":{"role":"assistant","content":[{"type":"text","text":"All checks pass."}]}}
+{"type":"turn.end","time":1797000009000}

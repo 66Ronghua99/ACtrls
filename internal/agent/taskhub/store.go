@@ -1128,6 +1128,22 @@ func (s *Store) UpdateTaskResultIfStatus(ctx context.Context, taskID, expectedSt
 	return n > 0, nil
 }
 
+// FailOrphanedNeedsYouTask transitions a stranded needs_you task (whose active run is
+// already dead and whose open runtime_interaction asks have expired) to failed and clears
+// its active_run_id so it is never stuck in needs_you with zero open asks.
+func (s *Store) FailOrphanedNeedsYouTask(ctx context.Context, taskID, summary string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE tasks SET status = ?, active_run_id = '', result_summary = ?, updated_at = ?
+		WHERE id = ? AND status = ?`,
+		TaskStatusFailed, summary, time.Now().Unix(), taskID, TaskStatusNeedsYou,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 func (s *Store) UpdateTaskHumanDelivery(ctx context.Context, taskID, assignedBotID, summary string, deliverables map[string]string) error {
 	delivJSON, err := marshalJSONString(deliverables, "{}")
 	if err != nil {
@@ -2507,6 +2523,14 @@ func (s *Store) ResolveAsk(ctx context.Context, askID, resolvedBy string, resolu
 		return nil, ErrNotFound
 	}
 	return s.GetAsk(ctx, askID)
+}
+
+func (s *Store) ExpireAsk(ctx context.Context, askID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE task_asks SET status = ?, resolved_at = ? WHERE id = ? AND status = ?`,
+		AskStatusExpired, time.Now().Unix(), askID, AskStatusOpen,
+	)
+	return err
 }
 
 func (s *Store) ExpireOpenAsksForTask(ctx context.Context, taskID string) error {

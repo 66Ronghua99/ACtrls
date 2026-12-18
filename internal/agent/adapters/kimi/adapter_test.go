@@ -756,3 +756,49 @@ func TestKimiAskUserQuestionSurfacesRepliesDeduplicatesAndStripsOtherTools(t *te
 		t.Fatalf("unexpected seqs: user=%d assistant=%d", rec.LatestUserSeq, rec.LatestAssistantSeq)
 	}
 }
+
+func TestKimiV210OriginKindAndSkillPrefixGoldenFixture(t *testing.T) {
+	fixturePath := filepath.Join("testdata", "wire_v210_origins.jsonl")
+	a := New(t.TempDir(), "kimi")
+
+	rec, err := a.ParseSessionFile(fixturePath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile(%s): %v", fixturePath, err)
+	}
+	if rec.Title != "Audit the parser filter." {
+		t.Fatalf("expected title from first real user prompt, got %q", rec.Title)
+	}
+
+	want := []struct {
+		seq  int64
+		role string
+		md   string
+	}{
+		{1, "user", "Audit the parser filter."},
+		{2, "assistant", "Parser filter looks clean."},
+		{3, "user", "Check edge cases too."},
+		{4, "assistant", "Edge cases verified."},
+		{5, "user", "Summarize findings."},
+		{6, "user", "Keep it brief."},
+		{7, "assistant", "All checks pass."},
+	}
+	if len(rec.Messages) != len(want) {
+		t.Fatalf("expected %d visible messages, got %d: %+v", len(want), len(rec.Messages), rec.Messages)
+	}
+	for i, w := range want {
+		got := rec.Messages[i]
+		if got.Seq != w.seq || got.Role != w.role || got.Markdown != w.md {
+			t.Fatalf("msg[%d] got=(seq=%d role=%q md=%q) want=(seq=%d role=%q md=%q)",
+				i, got.Seq, got.Role, got.Markdown, w.seq, w.role, w.md)
+		}
+	}
+	if rec.LatestUserSeq != 6 || rec.LatestAssistantSeq != 7 {
+		t.Fatalf("unexpected seq watermarks: user=%d assistant=%d", rec.LatestUserSeq, rec.LatestAssistantSeq)
+	}
+	if rec.LatestAssistantMarkdown != "All checks pass." {
+		t.Fatalf("unexpected LatestAssistantMarkdown: %q", rec.LatestAssistantMarkdown)
+	}
+	if rec.Status != "idle" {
+		t.Fatalf("expected idle after turn.end, got %q", rec.Status)
+	}
+}

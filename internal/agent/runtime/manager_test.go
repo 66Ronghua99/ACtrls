@@ -240,8 +240,8 @@ func TestManagerLifecycleInteractionsPolicyAndEviction(t *testing.T) {
 
 	// 2. Streaming delta & pending interaction (waiting_input) + warm re-attach.
 	key := SessionKey{AgentType: "codex", SessionID: sid}
-	drv.cb.OnContentDelta(key, "t1", "Hello ")
-	drv.cb.OnContentDelta(key, "t1", "world")
+	drv.cb.OnContentDelta(key, "t1", "", "Hello ")
+	drv.cb.OnContentDelta(key, "t1", "", "world")
 	drv.cb.OnInteractionRequested(key, protocol.PendingInteraction{
 		InteractionID: "int-1",
 		Kind:          "approval",
@@ -278,7 +278,7 @@ func TestManagerLifecycleInteractionsPolicyAndEviction(t *testing.T) {
 	}
 
 	// 4. Finish turn -> status idle, streaming cleared.
-	drv.cb.OnTurnFinished(key, "t1", nil)
+	drv.cb.OnTurnFinished(key, TurnOutcomeFromError("t1", nil))
 	live, _ = mgr.GetSessionLiveState(ctx, "codex", sid, "/proj", false)
 	if live.Status != "idle" || live.StreamingMarkdown != "" {
 		t.Fatalf("expected idle & cleared stream after turn finish, got %+v", live)
@@ -564,21 +564,29 @@ func TestManagerCancelTurnSuppressesTrailingDeltasTimersAndActivities(t *testing
 	}
 
 	// First delta emits immediately; second delta arms streamTimer & sets streamDirty=true.
-	drv.cb.OnContentDelta(key, "t1", "Hello ")
-	drv.cb.OnContentDelta(key, "t1", "world")
+	drv.cb.OnContentDelta(key, "t1", "", "Hello ")
+	drv.cb.OnContentDelta(key, "t1", "", "world")
 
 	evMu.Lock()
 	beforeCancelCount := len(liveEvents)
 	evMu.Unlock()
 
-	// CancelTurn while running must stop pending streamTimer and enter cancelling state.
+	// CancelTurn while running must stop pending streamTimer, emit ResetStream, and enter cancelling state.
 	if rpcErr := mgr.CancelTurn(ctx, "agy", "s-cancel"); rpcErr != nil {
 		t.Fatalf("CancelTurn: %v", rpcErr)
 	}
 
+	evMu.Lock()
+	cancelResetEvents := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents[beforeCancelCount:]...)
+	afterCancelInitCount := len(liveEvents)
+	evMu.Unlock()
+	if len(cancelResetEvents) != 1 || !cancelResetEvents[0].ResetStream || cancelResetEvents[0].Status != "cancelling" {
+		t.Fatalf("expected single ResetStream cancelling live_update from CancelTurn, got %+v", cancelResetEvents)
+	}
+
 	// Trailing activity, delta, and interaction while cancellation is in flight must be suppressed.
 	drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "tool", Label: "Running trailing tool"})
-	drv.cb.OnContentDelta(key, "t1", " trailing chunk")
+	drv.cb.OnContentDelta(key, "t1", "", " trailing chunk")
 	drv.cb.OnInteractionRequested(key, protocol.PendingInteraction{
 		InteractionID: "int-trailing",
 		Kind:          "approval",
@@ -589,12 +597,12 @@ func TestManagerCancelTurnSuppressesTrailingDeltasTimersAndActivities(t *testing
 	time.Sleep(60 * time.Millisecond)
 
 	evMu.Lock()
-	afterCancelEvents := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents[beforeCancelCount:]...)
+	afterCancelEvents := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents[afterCancelInitCount:]...)
 	actCount := activityListenerCalls
 	evMu.Unlock()
 
 	if len(afterCancelEvents) != 0 {
-		t.Fatalf("expected zero live updates after CancelTurn before turn completion, got %+v", afterCancelEvents)
+		t.Fatalf("expected zero trailing live updates after CancelTurn before turn completion, got %+v", afterCancelEvents)
 	}
 	if actCount != 0 {
 		t.Fatalf("expected trailing activity listener calls suppressed, got %d", actCount)
@@ -609,7 +617,7 @@ func TestManagerCancelTurnSuppressesTrailingDeltasTimersAndActivities(t *testing
 	}
 
 	// Turn completion clears cancelling and transitions cleanly to idle (even if driver reports cancel error).
-	drv.cb.OnTurnFinished(key, "t1", errors.New("context canceled"))
+	drv.cb.OnTurnFinished(key, TurnOutcomeFromError("t1", errors.New("context canceled")))
 
 	liveAfterDone, _ := mgr.GetSessionLiveState(ctx, "agy", "s-cancel", "/proj", false)
 	if liveAfterDone.Status != "idle" || liveAfterDone.LastError != "" {
@@ -622,7 +630,7 @@ func TestManagerCancelTurnSuppressesTrailingDeltasTimersAndActivities(t *testing
 
 	// Trailing updates while idle must also be suppressed.
 	drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Ghost thinking"})
-	drv.cb.OnContentDelta(key, "t1", "ghost delta")
+	drv.cb.OnContentDelta(key, "t1", "", "ghost delta")
 
 	evMu.Lock()
 	if len(liveEvents) != afterIdleCount {
@@ -635,7 +643,7 @@ func TestManagerCancelTurnSuppressesTrailingDeltasTimersAndActivities(t *testing
 		t.Fatalf("second SendPrompt: %v", rpcErr)
 	}
 	drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "tool", Label: "New turn tool"})
-	drv.cb.OnContentDelta(key, "t2", "Fresh reply")
+	drv.cb.OnContentDelta(key, "t2", "", "Fresh reply")
 
 	liveNext, _ := mgr.GetSessionLiveState(ctx, "agy", "s-cancel", "/proj", false)
 	if liveNext.Status != "running" || liveNext.StreamingMarkdown != "Fresh reply" {
@@ -681,7 +689,7 @@ func TestClearSessionErrorClearsErrorWithoutInterruptingActiveSessions(t *testin
 	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-err", "/proj", PromptInput{Text: "go"}, ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt: %+v", rpcErr)
 	}
-	drv.cb.OnTurnFinished(SessionKey{AgentType: "agy", SessionID: "s-err"}, "t1", errors.New("upstream 502"))
+	drv.cb.OnTurnFinished(SessionKey{AgentType: "agy", SessionID: "s-err"}, TurnOutcomeFromError("t1", errors.New("upstream 502")))
 
 	ovErr, ok := mgr.OverlaySummary("agy", "s-err")
 	if !ok || ovErr.Status != "error" || !strings.Contains(ovErr.LastError, "502") || ovErr.LastErrorAt != now.Unix() {
@@ -767,9 +775,9 @@ func TestManagerHandleTurnFinishedFlushesDirtyThrottledStreamingDelta(t *testing
 
 	// Simulate rapid replay / fast turn completion within streamThrottle:
 	// part1- emits immediately; part2 is throttled (streamDirty=true); turn finishes immediately.
-	drv.cb.OnContentDelta(key, "t1", "part1-")
-	drv.cb.OnContentDelta(key, "t1", "part2")
-	drv.cb.OnTurnFinished(key, "t1", nil)
+	drv.cb.OnContentDelta(key, "t1", "", "part1-")
+	drv.cb.OnContentDelta(key, "t1", "", "part2")
+	drv.cb.OnTurnFinished(key, TurnOutcomeFromError("t1", nil))
 
 	evMu.Lock()
 	snapshot := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents...)
