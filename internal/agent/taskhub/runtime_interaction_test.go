@@ -1887,3 +1887,96 @@ func TestBackgroundWaiterYieldsOnTurnFinishedSeqAndCapReachedWhileBusy(t *testin
 		}
 	})
 }
+
+func TestCreateSessionEarlyInteractionReconciledWithoutLoss(t *testing.T) {
+	ctx := context.Background()
+	mgr, rt, projDir := setupRuntimeInteractionManager(t, 60, nil)
+
+	// Emit a runtime interaction synchronously BEFORE CreateSession returns (while
+	// mgr.runsBySession[sKey] is still nil). Without post-bind reconciliation, this
+	// interaction would be dropped and the Bot run would hang until timeout.
+	rt.mu.Lock()
+	rt.onCreateSync = func(sid, agentType, _, _ string, _ runtime.ConfigPatch) {
+		rt.emitInteractionRequested(agentType, sid, protocol.PendingInteraction{
+			InteractionID: "int-early-1",
+			Kind:          "question",
+			Title:         "Early startup question",
+			Summary:       "Choose target environment",
+		})
+	}
+	rt.mu.Unlock()
+
+	task, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "dev.code",
+		Title:       "Early interaction before CreateSession return",
+		ProjectRoot: projDir,
+	}, "owner")
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	var ask protocol.TaskAskItem
+	var sKey runtime.SessionKey
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		det, err := mgr.GetTaskDetail(ctx, task.ID)
+		if err == nil && det != nil && det.Task.Status == TaskStatusNeedsYou && len(det.Runs) > 0 && det.Runs[0].SessionID != "" {
+			var openAsk protocol.TaskAskItem
+			for _, a := range det.Asks {
+				if a.Status == AskStatusOpen && a.Kind == AskKindRuntimeInteraction {
+					openAsk = a
+					break
+				}
+			}
+			candKey := runtime.SessionKey{AgentType: det.Runs[0].AgentType, SessionID: det.Runs[0].SessionID}
+			mgr.mu.Lock()
+			rc := mgr.runsBySession[candKey]
+			paused := rc != nil && rc.WatchdogPaused
+			mgr.mu.Unlock()
+			if openAsk.ID != "" && paused {
+				ask = openAsk
+				sKey = candKey
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if ask.ID == "" {
+		t.Fatalf("timed out waiting for reconciled open runtime_interaction ask with paused watchdog on task %s", task.ID)
+	}
+	if cid, _ := ask.Context["interaction_id"].(string); cid != "int-early-1" {
+		t.Fatalf("expected interaction_id=int-early-1, got %q", cid)
+	}
+
+	// Duplicate reconciliation must not create a second ask.
+	mgr.reconcilePendingRuntimeInteractions(sKey)
+	det2, err := mgr.GetTaskDetail(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("GetTaskDetail after second reconcile: %v", err)
+	}
+	openCount := 0
+	for _, a := range det2.Asks {
+		if a.Status == AskStatusOpen && a.Kind == AskKindRuntimeInteraction {
+			openCount++
+		}
+	}
+	if openCount != 1 {
+		t.Fatalf("expected exactly 1 open runtime_interaction ask after idempotent reconcile, got %d", openCount)
+	}
+
+	// Resolving the ask must resume the task cleanly back to running.
+	if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+		AskID:    ask.ID,
+		Decision: "submit_answers",
+		Answers:  map[string][]string{"env": {"staging"}},
+	}, "owner"); err != nil {
+		t.Fatalf("ResolveAsk: %v", err)
+	}
+	det3, err := mgr.GetTaskDetail(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("GetTaskDetail after resolve: %v", err)
+	}
+	if det3.Task.Status != TaskStatusRunning {
+		t.Fatalf("expected task status running after ResolveAsk, got %q", det3.Task.Status)
+	}
+}

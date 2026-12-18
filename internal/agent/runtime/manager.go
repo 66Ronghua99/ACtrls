@@ -2474,6 +2474,28 @@ func (m *Manager) HasPendingInteraction(agentType, sessionID, interactionID stri
 	return exists
 }
 
+// PendingInteractions returns a snapshot of all currently open pending interactions
+// for the given runtime session, preserving their arrival order.
+func (m *Manager) PendingInteractions(agentType, sessionID string) []protocol.PendingInteraction {
+	if m == nil {
+		return nil
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms, ok := m.sessions[key]
+	if !ok || ms == nil || len(ms.pendingOrder) == 0 {
+		return nil
+	}
+	out := make([]protocol.PendingInteraction, 0, len(ms.pendingOrder))
+	for _, id := range ms.pendingOrder {
+		if item, exists := ms.pending[id]; exists {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 // LastTurnOutcome returns the most recent completed TurnOutcome recorded for a runtime session.
 func (m *Manager) LastTurnOutcome(agentType, sessionID string) (protocol.TurnOutcome, bool) {
 	if m == nil {
