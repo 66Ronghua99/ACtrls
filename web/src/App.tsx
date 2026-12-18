@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Bot, FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut } from "lucide-react";
+import { FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut, Workflow } from "lucide-react";
 import {
   HydraClient,
   VaultKeyManager,
@@ -1027,14 +1027,14 @@ export function App() {
                   }`}
                 >
                   <span className="relative">
-                    <Bot className="h-4 w-4" />
+                    <Workflow className="h-4 w-4" />
                     {activeTasksNeedsYouCount > 0 && (
                       <span className="absolute -top-1.5 -right-3 min-w-[16px] h-4 rounded-full bg-warning-solid px-1 text-[9.5px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
                         {activeTasksNeedsYouCount > 99 ? "99+" : activeTasksNeedsYouCount}
                       </span>
                     )}
                   </span>
-                  <span>Tasks</span>
+                  <span>Workflow</span>
                 </button>
               </div>
             </nav>

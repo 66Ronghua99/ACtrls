@@ -35,10 +35,10 @@ export function ColdStartCard({
         <div className="min-w-0">
           <div className="flex items-center gap-2 text-sm font-semibold text-fg">
             <Sparkles className="h-4 w-4 text-accent-text shrink-0" />
-            <span>Initialize Bots ({targetScope ? targetScope.split("/").pop() : "Global"})</span>
+            <span>Initialize Workflow Bots ({targetScope ? targetScope.split("/").pop() : "Global"})</span>
           </div>
           <p className="text-xs text-fg-muted mt-1">
-            No bots configured in this scope yet. Pick a Starter Pack (defaults to{" "}
+            No workflow bots configured in this scope yet. Pick a Starter Pack (defaults to{" "}
             <code className="font-mono text-code-fg bg-code-inline px-1 rounded">agy · gemini-4-neon · high</code>) or let any
             coding session generate custom bots via{" "}
             <code className="font-mono text-code-fg bg-code-inline px-1 rounded">hydra-bot-init</code>.
@@ -434,7 +434,7 @@ export function GlobalBotsSection({
           )}
           <Bot className="h-3.5 w-3.5 text-accent-text shrink-0" />
           <span className="text-xs font-semibold uppercase tracking-wider text-fg-secondary">
-            Bots
+            Workflow Bots
           </span>
           <span className="text-xs text-fg-muted tabular-nums">
             {health.total > 0 ? `(${health.total} · ${health.enabled} enabled)` : "(0)"}

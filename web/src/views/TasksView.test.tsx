@@ -117,14 +117,15 @@ describe("TasksView standalone tab SSR smoke", () => {
         onRequestUnlock={() => {}}
       />
     );
-    expect(html).toContain("Task Hub &amp; Bots");
+    expect(html).toContain("Workflow");
+    expect(html).toContain("Task-driven bot pipelines");
     expect(html).toContain("Global");
     expect(html).toContain("Tasks Across Projects");
     expect(html).toContain('data-testid="global-bots-section"');
     expect(html.indexOf("Tasks Across Projects")).toBeLessThan(
       html.indexOf('data-testid="global-bots-section"')
     );
-    expect(html).toContain("Initialize Bots");
+    expect(html).toContain("Initialize Workflow Bots");
     expect(html).toContain("dev-pr-flow");
     expect(html).toContain("feature-branch-flow");
     expect(html).toContain("pr-ci-hardened");
@@ -1121,7 +1122,7 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
         onSignedAction={onSignedAction}
       />
     );
-    expect(repoHtml).toContain("Initialize Bots (hydra)");
+    expect(repoHtml).toContain("Initialize Workflow Bots (hydra)");
     expect(repoHtml).toContain("Copy hydra-bot-init Prompt");
     expect(repoHtml).toContain("Initialize &amp; Trust dev-pr-flow");
 
@@ -1134,7 +1135,7 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
         onSignedAction={onSignedAction}
       />
     );
-    expect(copiedHtml).toContain("Initialize Bots (Global)");
+    expect(copiedHtml).toContain("Initialize Workflow Bots (Global)");
     expect(copiedHtml).toContain("Copied Skill Prompt!");
 
     const tree = ColdStartCard({
@@ -1397,7 +1398,7 @@ describe("BotRegistryPanels (ColdStartCard, BotCard, GlobalBotsSection, BotGroup
       />
     );
     expect(emptyWithTasksHtml).toContain('aria-expanded="false"');
-    expect(emptyWithTasksHtml).not.toContain("Initialize Bots");
+    expect(emptyWithTasksHtml).not.toContain("Initialize Workflow Bots");
 
     // Clicking the summary bar toggles expanded state.
     const onToggleExpanded = vi.fn();
@@ -1518,7 +1519,7 @@ describe("TasksView [Blocks | Workflow] switcher & localStorage persistence", ()
     expect(() => writeStoredTasksViewMode("workflow", throwingStore)).not.toThrow();
   });
 
-  it("renders segmented [Blocks | Workflow] toggle and dispatches mode switches", () => {
+  it("renders segmented [Blocks | Graph] toggle and dispatches mode switches", () => {
     const onChange = vi.fn();
 
     const blocksHtml = renderToStaticMarkup(
@@ -1535,7 +1536,7 @@ describe("TasksView [Blocks | Workflow] switcher & localStorage persistence", ()
     expect(workflowHtml).toContain('data-testid="tasks-view-mode-workflow" aria-pressed="true"');
 
     const tree = TasksViewModeSwitcher({ value: "blocks", onChange });
-    findButtonsByText(tree, "Workflow")[0]!.props.onClick?.();
+    findButtonsByText(tree, "Graph")[0]!.props.onClick?.();
     expect(onChange).toHaveBeenCalledWith("workflow");
     findButtonsByText(tree, "Blocks")[0]!.props.onClick?.();
     expect(onChange).toHaveBeenCalledWith("blocks");
@@ -1991,8 +1992,10 @@ describe("Tasks & Bots mobile responsive layout regressions", () => {
     expect(html).toContain("items-center justify-between gap-2 shrink-0");
     expect(html).toContain('aria-label="Skills"');
     expect(html).toContain('aria-label="Archive done tasks"');
-    expect(html).toContain('<span class="sm:hidden">Tasks</span>');
-    expect(html).toContain('<span class="hidden sm:inline">Task Hub &amp; Bots</span>');
+    expect(html).toContain('<h1 class="text-sm font-semibold text-fg truncate">Workflow</h1>');
+    expect(html).toContain(
+      '<span class="hidden md:inline text-[11px] text-fg-muted truncate">Task-driven bot pipelines</span>'
+    );
     expect(html).toContain('<span class="sm:hidden">Task</span>');
     expect(html).toContain('<span class="hidden sm:inline">New Task</span>');
 

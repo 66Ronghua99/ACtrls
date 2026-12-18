@@ -1,12 +1,12 @@
 import React, { useMemo, useState } from "react";
 import {
-  Bot,
   ChevronDown,
   ChevronRight,
   Clock,
   Folder,
   Inbox as InboxIcon,
   Pin,
+  Workflow,
 } from "lucide-react";
 import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import {
@@ -282,15 +282,15 @@ export function DesktopSidebar({
         <button
           type="button"
           onClick={onOpenTasks}
-          title="Tasks & Bots"
-          aria-label="Tasks"
+          title="Workflow"
+          aria-label="Workflow"
           className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
             tasksActive
               ? "bg-active text-fg"
               : "text-fg-muted hover:bg-hover hover:text-fg"
           }`}
         >
-          <Bot className="h-4 w-4" />
+          <Workflow className="h-4 w-4" />
           {tasksNeedsYouCount > 0 && (
             <span className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-warning-solid px-1 text-[9px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
               {tasksNeedsYouCount > 9 ? "9+" : tasksNeedsYouCount}
@@ -345,8 +345,8 @@ export function DesktopSidebar({
               <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-accent" />
             )}
             <span className="flex items-center gap-2">
-              <Bot className="h-3.5 w-3.5" />
-              <span>Tasks</span>
+              <Workflow className="h-3.5 w-3.5" />
+              <span>Workflow</span>
             </span>
             {tasksNeedsYouCount > 0 && (
               <span className="tabular-nums rounded-md bg-warning-subtle px-1.5 py-0.5 text-[10.5px] font-semibold text-warning">
