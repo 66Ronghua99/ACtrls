@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +40,7 @@ type fakeRuntime struct {
 	turnFinishedSeqs            map[runtime.SessionKey]uint64
 	lastOutcomes                map[runtime.SessionKey]protocol.TurnOutcome
 	onCreate                    func(sessionID, agentType, projectPath, prompt string, patch runtime.ConfigPatch)
+	onCreateSync                func(sessionID, agentType, projectPath, prompt string, patch runtime.ConfigPatch)
 	onCreateErr                 func(agentType, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
 	onSendPrompt                func(agentType, sessionID, projectPath, prompt string, patch runtime.ConfigPatch) *protocol.RPCError
 	onRespondInteraction        func(agentType, sessionID string, resp runtime.InteractionResponse) *protocol.RPCError
@@ -63,8 +65,12 @@ func (f *fakeRuntime) CreateSession(_ context.Context, agentType, projectPath st
 	}
 	f.sessions[sid] = input.Text
 	cb := f.onCreate
+	syncCb := f.onCreateSync
 	f.mu.Unlock()
 
+	if syncCb != nil {
+		syncCb(sid, agentType, projectPath, input.Text, patch)
+	}
 	if cb != nil {
 		go cb(sid, agentType, projectPath, input.Text, patch)
 	}
@@ -116,6 +122,23 @@ func (f *fakeRuntime) HasPendingInteraction(agentType, sessionID, interactionID 
 	}
 	_, ok := f.pendingInteractions[key][interactionID]
 	return ok
+}
+
+func (f *fakeRuntime) PendingInteractions(agentType, sessionID string) []protocol.PendingInteraction {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pendingInteractions == nil || len(f.pendingInteractions[key]) == 0 {
+		return nil
+	}
+	out := make([]protocol.PendingInteraction, 0, len(f.pendingInteractions[key]))
+	for _, item := range f.pendingInteractions[key] {
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].InteractionID < out[j].InteractionID
+	})
+	return out
 }
 
 func (f *fakeRuntime) LastTurnOutcome(agentType, sessionID string) (protocol.TurnOutcome, bool) {

@@ -800,3 +800,55 @@ func TestManagerHandleTurnFinishedFlushesDirtyThrottledStreamingDelta(t *testing
 		t.Fatalf("expected part2 flush (idx=%d) strictly before ResetStream (idx=%d), got events: %+v", part2Idx, resetIdx, snapshot)
 	}
 }
+
+func TestManagerPendingInteractionsPreservesOrderAndClearsOnResolve(t *testing.T) {
+	var nilMgr *Manager
+	if got := nilMgr.PendingInteractions("agy", "s-1"); len(got) != 0 {
+		t.Fatalf("nil Manager.PendingInteractions should return empty, got %+v", got)
+	}
+
+	drv := newFakeDriver("agy")
+	mgr := NewManager(&config.Config{
+		MachineID: "m-pending",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {DefaultPermission: "default", AllowFullAccess: true},
+		},
+	}, nil, []Driver{drv}, ManagerCallbacks{})
+	defer mgr.Shutdown(context.Background())
+
+	if got := mgr.PendingInteractions("agy", "missing"); len(got) != 0 {
+		t.Fatalf("unknown session should return empty, got %+v", got)
+	}
+
+	ctx := context.Background()
+	key := SessionKey{AgentType: "agy", SessionID: "s-pending"}
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-pending", "/proj", PromptInput{Text: "go"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt: %v", rpcErr)
+	}
+
+	drv.cb.OnInteractionRequested(key, protocol.PendingInteraction{InteractionID: "int-b", Kind: "question", Title: "Second-alpha"})
+	drv.cb.OnInteractionRequested(key, protocol.PendingInteraction{InteractionID: "int-a", Kind: "approval", Title: "First-alpha"})
+
+	got := mgr.PendingInteractions("agy", "s-pending")
+	if len(got) != 2 || got[0].InteractionID != "int-b" || got[1].InteractionID != "int-a" {
+		t.Fatalf("expected arrival-ordered [int-b, int-a], got %+v", got)
+	}
+
+	if rpcErr := mgr.RespondInteraction(ctx, "agy", "s-pending", InteractionResponse{
+		InteractionID: "int-b",
+		Decision:      "cancel",
+	}); rpcErr != nil {
+		t.Fatalf("RespondInteraction(int-b): %v", rpcErr)
+	}
+	got2 := mgr.PendingInteractions("agy", "s-pending")
+	if len(got2) != 1 || got2[0].InteractionID != "int-a" {
+		t.Fatalf("expected remaining [int-a], got %+v", got2)
+	}
+
+	if rpcErr := mgr.CancelTurn(ctx, "agy", "s-pending"); rpcErr != nil {
+		t.Fatalf("CancelTurn: %v", rpcErr)
+	}
+	if got3 := mgr.PendingInteractions("agy", "s-pending"); len(got3) != 0 {
+		t.Fatalf("expected empty pending interactions after CancelTurn, got %+v", got3)
+	}
+}

@@ -57,6 +57,16 @@ type LiveSessionChecker interface {
 	HasLiveSession(agentType, sessionID string) bool
 }
 
+// PendingInteractionLister is an optional interface implemented by RuntimeExecutor
+// backends that can return currently open pending interactions for a session.
+// Used immediately after CreateSession binds runsBySession to reconcile any
+// interactions emitted by the CLI before CreateSession returned.
+type PendingInteractionLister interface {
+	PendingInteractions(agentType, sessionID string) []protocol.PendingInteraction
+}
+
+var _ PendingInteractionLister = (*runtime.Manager)(nil)
+
 // RunTokenContext binds an in-memory short-lived HYDRA_RUN_TOKEN to a live Bot execution.
 // Mutable fields (State, CompleteSeq, SessionID, MaxHops, ReminderSent, ReminderInFlight, ReminderRetryPending, LastActivityKey, GateCancel)
 // are strictly guarded by Manager.mu.
@@ -2183,6 +2193,7 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		m.emitTaskUpdated(*updated)
 	}
 
+	m.reconcilePendingRuntimeInteractions(sKey)
 	m.startRunTimeoutWatchdog(runCtx, task, run, bot, rc, eff.TimeoutSec)
 }
 
@@ -2858,6 +2869,7 @@ func (m *Manager) tryLaunchResumeInPlace(
 		if updated, getErr := m.store.GetTask(ctx, task.ID); getErr == nil {
 			m.emitTaskUpdated(*updated)
 		}
+		m.reconcilePendingRuntimeInteractions(sKey)
 		m.startRunTimeoutWatchdog(runCtx, task, run, bot, rc, eff.TimeoutSec)
 		return true
 	}
@@ -4291,6 +4303,16 @@ func (m *Manager) onRuntimeActivity(key runtime.SessionKey, act protocol.LiveAct
 	})
 	if err == nil && ev != nil {
 		m.emitEvent(protocol.EventTaskEventAppended, ev)
+	}
+}
+
+func (m *Manager) reconcilePendingRuntimeInteractions(key runtime.SessionKey) {
+	lister, ok := m.rt.(PendingInteractionLister)
+	if !ok || lister == nil {
+		return
+	}
+	for _, item := range lister.PendingInteractions(key.AgentType, key.SessionID) {
+		m.onRuntimeInteractionRequested(key, item)
 	}
 }
 
