@@ -35,7 +35,9 @@ type CoworkerService interface {
 	PostWorkroomMessage(ctx context.Context, req protocol.PostWorkroomMessageRequest) (*protocol.PostWorkroomMessageResponse, error)
 	PauseWorkroom(ctx context.Context, req protocol.PauseWorkroomRequest) (*protocol.PauseWorkroomResponse, error)
 	ResumeWorkroom(ctx context.Context, req protocol.ResumeWorkroomRequest) (*protocol.ResumeWorkroomResponse, error)
+	AcknowledgeWorkroom(ctx context.Context, req protocol.AcknowledgeWorkroomRequest) (*protocol.AcknowledgeWorkroomResponse, error)
 	ArchiveWorkroom(ctx context.Context, req protocol.ArchiveWorkroomRequest) (*protocol.ArchiveWorkroomResponse, error)
+	UnarchiveWorkroom(ctx context.Context, req protocol.UnarchiveWorkroomRequest) (*protocol.UnarchiveWorkroomResponse, error)
 	InviteWorkroomMember(ctx context.Context, req protocol.InviteWorkroomMemberRequest) (*protocol.InviteWorkroomMemberResponse, error)
 	RemoveWorkroomMember(ctx context.Context, req protocol.RemoveWorkroomMemberRequest) (*protocol.RemoveWorkroomMemberResponse, error)
 	SetWorkroomLead(ctx context.Context, req protocol.SetWorkroomLeadRequest) (*protocol.SetWorkroomLeadResponse, error)
@@ -574,6 +576,31 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 		tc.guard.RecordAudit(env.Action, "ok", "room_id="+req.RoomID)
 		return resp, nil, true
 
+	case protocol.ActionAcknowledgeWorkroom:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.AcknowledgeWorkroomRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid acknowledge_workroom payload"}, true
+		}
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		if req.RoomID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_room_id")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id is required"}, true
+		}
+		resp, err := cw.AcknowledgeWorkroom(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("room_id=%s err=%s", req.RoomID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", "room_id="+req.RoomID)
+		return resp, nil, true
+
 	case protocol.ActionArchiveWorkroom:
 		cw := tc.coworkerService()
 		if cw == nil {
@@ -597,6 +624,31 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 			return nil, rpcErr, true
 		}
 		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("room_id=%s remove_worktrees=%v", req.RoomID, req.RemoveWorktrees))
+		return resp, nil, true
+
+	case protocol.ActionUnarchiveWorkroom:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.UnarchiveWorkroomRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid unarchive_workroom payload"}, true
+		}
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		if req.RoomID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_room_id")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id is required"}, true
+		}
+		resp, err := cw.UnarchiveWorkroom(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("room_id=%s err=%s", req.RoomID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", "room_id="+req.RoomID)
 		return resp, nil, true
 
 	case protocol.ActionInviteWorkroomMember:

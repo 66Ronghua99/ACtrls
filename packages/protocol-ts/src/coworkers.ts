@@ -19,7 +19,9 @@ export const ActionUpdateWorkroom = "update_workroom" as const;
 export const ActionPostWorkroomMessage = "post_workroom_message" as const;
 export const ActionPauseWorkroom = "pause_workroom" as const;
 export const ActionResumeWorkroom = "resume_workroom" as const;
+export const ActionAcknowledgeWorkroom = "acknowledge_workroom" as const;
 export const ActionArchiveWorkroom = "archive_workroom" as const;
+export const ActionUnarchiveWorkroom = "unarchive_workroom" as const;
 export const ActionInviteWorkroomMember = "invite_workroom_member" as const;
 export const ActionRemoveWorkroomMember = "remove_workroom_member" as const;
 export const ActionSetWorkroomLead = "set_workroom_lead" as const;
@@ -402,6 +404,24 @@ export interface WorkroomActionRequest {
 }
 
 export interface WorkroomActionResponse {
+  ok: boolean;
+  workroom: WorkroomSummary;
+}
+
+export interface AcknowledgeWorkroomRequest {
+  room_id: string;
+}
+
+export interface AcknowledgeWorkroomResponse {
+  ok: boolean;
+  workroom: WorkroomSummary;
+}
+
+export interface UnarchiveWorkroomRequest {
+  room_id: string;
+}
+
+export interface UnarchiveWorkroomResponse {
   ok: boolean;
   workroom: WorkroomSummary;
 }

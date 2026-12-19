@@ -202,6 +202,17 @@ func (s *stubCoworkerService) ResumeWorkroom(_ context.Context, req protocol.Res
 	}, nil
 }
 
+func (s *stubCoworkerService) AcknowledgeWorkroom(_ context.Context, req protocol.AcknowledgeWorkroomRequest) (*protocol.AcknowledgeWorkroomResponse, error) {
+	s.record("acknowledge_workroom")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.AcknowledgeWorkroomResponse{
+		OK:       true,
+		Workroom: protocol.WorkroomSummary{ID: req.RoomID, Status: "active", NeedsOwnerAttention: false},
+	}, nil
+}
+
 func (s *stubCoworkerService) ArchiveWorkroom(_ context.Context, req protocol.ArchiveWorkroomRequest) (*protocol.ArchiveWorkroomResponse, error) {
 	s.record("archive_workroom")
 	if s.errOverride != nil {
@@ -210,6 +221,17 @@ func (s *stubCoworkerService) ArchiveWorkroom(_ context.Context, req protocol.Ar
 	return &protocol.ArchiveWorkroomResponse{
 		OK:       true,
 		Workroom: protocol.WorkroomSummary{ID: req.RoomID, Status: "archived"},
+	}, nil
+}
+
+func (s *stubCoworkerService) UnarchiveWorkroom(_ context.Context, req protocol.UnarchiveWorkroomRequest) (*protocol.UnarchiveWorkroomResponse, error) {
+	s.record("unarchive_workroom")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.UnarchiveWorkroomResponse{
+		OK:       true,
+		Workroom: protocol.WorkroomSummary{ID: req.RoomID, Status: "paused", PauseReason: "owner_paused"},
 	}, nil
 }
 
@@ -392,7 +414,9 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionPostWorkroomMessage, protocol.PostWorkroomMessageRequest{RoomID: "rm-1", BodyMD: "Hello team"}},
 		{protocol.ActionPauseWorkroom, protocol.PauseWorkroomRequest{RoomID: "rm-1"}},
 		{protocol.ActionResumeWorkroom, protocol.ResumeWorkroomRequest{RoomID: "rm-1"}},
+		{protocol.ActionAcknowledgeWorkroom, protocol.AcknowledgeWorkroomRequest{RoomID: "rm-1"}},
 		{protocol.ActionArchiveWorkroom, protocol.ArchiveWorkroomRequest{RoomID: "rm-1", RemoveWorktrees: false}},
+		{protocol.ActionUnarchiveWorkroom, protocol.UnarchiveWorkroomRequest{RoomID: "rm-1"}},
 		{protocol.ActionInviteWorkroomMember, protocol.InviteWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev"}},
 		{protocol.ActionRemoveWorkroomMember, protocol.RemoveWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev"}},
 		{protocol.ActionSetWorkroomLead, protocol.SetWorkroomLeadRequest{RoomID: "rm-1", LeadCoworkerID: "dev"}},
@@ -400,8 +424,8 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionAbortWorkroomMember, protocol.AbortWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev"}},
 	}
 
-	if len(writeCases) != 16 {
-		t.Fatalf("expected 16 write actions, got %d", len(writeCases))
+	if len(writeCases) != 18 {
+		t.Fatalf("expected 18 write actions, got %d", len(writeCases))
 	}
 
 	for i, wc := range writeCases {
@@ -457,6 +481,42 @@ func TestCoworkerRPC_GuardsAndSecretRedaction(t *testing.T) {
 	})
 	if _, rpcErr := tc.dispatch(ctx, protocol.ActionCreateCoworker, signed); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ERR_PATH_FORBIDDEN for disallowed CLI, got %+v", rpcErr)
+	}
+
+	// Empty room_id, replay nonce, tampered payload, and room_token redaction checks
+	// for acknowledge_workroom & unarchive_workroom.
+	for idx, act := range []string{protocol.ActionAcknowledgeWorkroom, protocol.ActionUnarchiveWorkroom} {
+		emptySigned := signCoworkerRPC(t, ownerPriv, "m1", act, 200+idx, map[string]string{"room_id": "   "})
+		if _, rpcErr := tc.dispatch(ctx, act, emptySigned); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("%s empty room_id: expected ERR_BAD_REQUEST, got %+v", act, rpcErr)
+		}
+
+		validSigned := signCoworkerRPC(t, ownerPriv, "m1", act, 210+idx, map[string]string{"room_id": "rm-replay"})
+		if _, rpcErr := tc.dispatch(ctx, act, validSigned); rpcErr != nil {
+			t.Fatalf("%s first signed dispatch failed: %+v", act, rpcErr)
+		}
+		if _, rpcErr := tc.dispatch(ctx, act, validSigned); rpcErr == nil {
+			t.Fatalf("%s replay nonce should be rejected", act)
+		}
+
+		var env protocol.SignedWriteEnvelope
+		if err := json.Unmarshal(validSigned, &env); err != nil {
+			t.Fatalf("unmarshal envelope: %v", err)
+		}
+		env.Nonce = fmt.Sprintf("fresh-tamper-%d", idx)
+		env.Payload = json.RawMessage(`{"room_id":"rm-tampered"}`)
+		tamperedBytes, _ := json.Marshal(env)
+		if _, rpcErr := tc.dispatch(ctx, act, tamperedBytes); rpcErr == nil {
+			t.Fatalf("%s tampered payload should be rejected", act)
+		}
+
+		stub.errOverride = fmt.Errorf("restore failed: room_token=super-secret-tok-%d", idx)
+		redactSigned := signCoworkerRPC(t, ownerPriv, "m1", act, 220+idx, map[string]string{"room_id": "rm-redact"})
+		_, rpcErr := tc.dispatch(ctx, act, redactSigned)
+		stub.errOverride = nil
+		if rpcErr == nil || strings.Contains(rpcErr.Message, "super-secret-tok") {
+			t.Fatalf("%s error should redact room_token, got %+v", act, rpcErr)
+		}
 	}
 
 	// Workspace outside allowed_roots rejected on create_workroom.
