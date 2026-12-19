@@ -93,6 +93,11 @@ func normalizeAndValidateRecipients(room protocol.WorkroomSummary, senderType, s
 			norm = "@all"
 		case "@owner", "owner":
 			norm = "@owner"
+		case "@lead", "lead":
+			if room.LeadCoworkerID == "" {
+				return nil, fmt.Errorf("%w: workroom %q has no Room Lead assigned", ErrInvalidInput, room.ID)
+			}
+			norm = room.LeadCoworkerID
 		default:
 			id := strings.TrimPrefix(trimmed, "@")
 			if err := ValidateCoworkerID(id); err != nil {

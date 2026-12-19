@@ -479,7 +479,7 @@ export function NewWorkroomModal({
 
             <label className="flex flex-col gap-1">
               <span className="text-[11px] font-medium text-fg-secondary">
-                Goal (dispatched as message #1 to Lead / solo member)
+                Goal (shared with coworkers in room bootstrap context)
               </span>
               <textarea
                 value={goal}

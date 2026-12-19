@@ -861,6 +861,7 @@ export function CoworkersView({
                 vault={vault}
                 machineId={activeMachineId}
                 workroom={selectedWorkroom}
+                messages={messages}
                 availableCoworkers={coworkers}
                 onInspectMember={handleInspectMember}
                 onWorkroomUpdated={handleWorkroomUpdated}
@@ -900,6 +901,7 @@ export function CoworkersView({
                     vault={vault}
                     machineId={activeMachineId}
                     workroom={selectedWorkroom}
+                    messages={messages}
                     availableCoworkers={coworkers}
                     onInspectMember={handleInspectMember}
                     onWorkroomUpdated={handleWorkroomUpdated}

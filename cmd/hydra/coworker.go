@@ -392,13 +392,36 @@ func (c *coworkerClient) cmdRefresh(args []string) error {
 	fs := flag.NewFlagSet("coworker refresh", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	summary := fs.String("summary", "", "Handoff summary for the refreshed session")
+	summaryFile := fs.String("summary-file", "", "Read handoff summary from file ('-' for stdin)")
 	continuePrompt := fs.String("continue", "", "Optional prompt to resume immediately after refresh")
 	jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	sum := strings.TrimSpace(*summary)
+	sum := *summary
+	if sf := strings.TrimSpace(*summaryFile); sf != "" {
+		var (
+			b   []byte
+			err error
+		)
+		if sf == "-" {
+			b, err = io.ReadAll(c.stdin)
+		} else {
+			b, err = os.ReadFile(sf)
+		}
+		if err != nil {
+			return fmt.Errorf("read --summary-file: %w", err)
+		}
+		sum = string(b)
+	} else if strings.TrimSpace(sum) == "" && isStdinPiped(c.stdin) {
+		b, err := io.ReadAll(c.stdin)
+		if err != nil {
+			return fmt.Errorf("read stdin: %w", err)
+		}
+		sum = string(b)
+	}
+	sum = strings.TrimSpace(sum)
 	if sum == "" {
 		return fmt.Errorf("--summary is required")
 	}
@@ -525,15 +548,37 @@ func (c *coworkerClient) cmdComplete(args []string) error {
 	fs := flag.NewFlagSet("coworker complete", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	summary := fs.String("summary", "", "Completion summary for the Workroom")
+	summaryFile := fs.String("summary-file", "", "Read completion summary from file ('-' for stdin)")
 	jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	sum := strings.TrimSpace(*summary)
-	if sum == "" && fs.NArg() > 0 {
-		sum = strings.TrimSpace(strings.Join(fs.Args(), " "))
+	sum := *summary
+	if sf := strings.TrimSpace(*summaryFile); sf != "" {
+		var (
+			b   []byte
+			err error
+		)
+		if sf == "-" {
+			b, err = io.ReadAll(c.stdin)
+		} else {
+			b, err = os.ReadFile(sf)
+		}
+		if err != nil {
+			return fmt.Errorf("read --summary-file: %w", err)
+		}
+		sum = string(b)
+	} else if strings.TrimSpace(sum) == "" && fs.NArg() > 0 {
+		sum = strings.Join(fs.Args(), " ")
+	} else if strings.TrimSpace(sum) == "" && isStdinPiped(c.stdin) {
+		b, err := io.ReadAll(c.stdin)
+		if err != nil {
+			return fmt.Errorf("read stdin: %w", err)
+		}
+		sum = string(b)
 	}
+	sum = strings.TrimSpace(sum)
 	if sum == "" {
 		return fmt.Errorf("--summary is required")
 	}

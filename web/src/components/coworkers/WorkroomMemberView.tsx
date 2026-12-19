@@ -203,7 +203,8 @@ export function WorkroomMemberView({
               </label>
             )}
 
-            {inspectedMember.status === "running" && (
+            {(inspectedMember.status === "running" ||
+              inspectedMember.status === "waiting_input") && (
               <button
                 type="button"
                 data-testid="member-view-abort-btn"

@@ -244,3 +244,85 @@ func TestFakeACPStreamErrorCancelAndPermission(t *testing.T) {
 		t.Fatalf("expected path traversal rejection")
 	}
 }
+
+func TestFakeACPDraftAndHangIgnoreCancelDirectives(t *testing.T) {
+	inW, sc, _ := startTestServer(t, "")
+	workDir := t.TempDir()
+
+	sendRPC(t, inW, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": workDir}})
+	var nr struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(readRPC(t, sc).Result, &nr)
+
+	// 1. [draft-ok:...] emits valid JSON coworker blueprint.
+	sendRPC(t, inW, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": nr.SessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": "You are drafting a Hydra AI Coworker blueprint\n[draft-ok:qa-auditor:QA Auditor] [delay:5]"}},
+		},
+	})
+	var draftText strings.Builder
+	for {
+		env := readRPC(t, sc)
+		if env.Method == "session/update" {
+			var p struct {
+				Update struct {
+					SessionUpdate string `json:"sessionUpdate"`
+					Content       struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"update"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			if p.Update.SessionUpdate == "agent_message_chunk" {
+				draftText.WriteString(p.Update.Content.Text)
+			}
+			continue
+		}
+		if string(env.ID) == "2" {
+			break
+		}
+	}
+	if !strings.Contains(draftText.String(), `"id":"qa-auditor"`) || !strings.Contains(draftText.String(), `"name":"QA Auditor"`) {
+		t.Fatalf("expected valid draft JSON, got: %q", draftText.String())
+	}
+
+	// 2. [hang-ignore-cancel] ignores session/cancel and unblocks on session/close.
+	sendRPC(t, inW, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": nr.SessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": "[hang-ignore-cancel]"}},
+		},
+	})
+	var sawHungChunk bool
+	for !sawHungChunk {
+		env := readRPC(t, sc)
+		if env.Method == "session/update" && strings.Contains(string(env.Params), "HUNG_AFTER_OUTPUT") {
+			sawHungChunk = true
+		}
+	}
+	sendRPC(t, inW, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/cancel",
+		"params":  map[string]any{"sessionId": nr.SessionID},
+	})
+	sendRPC(t, inW, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/close",
+		"params":  map[string]any{"sessionId": nr.SessionID},
+	})
+	for {
+		env := readRPC(t, sc)
+		if string(env.ID) == "4" {
+			break
+		}
+	}
+}

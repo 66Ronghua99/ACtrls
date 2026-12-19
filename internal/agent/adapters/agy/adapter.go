@@ -18,6 +18,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -45,13 +46,23 @@ type cachedSession struct {
 	rec      *adapters.SessionRecord
 }
 
+type cachedSummaryDB struct {
+	dbStat      adapters.FileStatSnapshot
+	walStat     adapters.FileStatSnapshot
+	journalStat adapters.FileStatSnapshot
+	metas       map[string]summaryMeta
+}
+
 type Adapter struct {
-	brainRoot        string
-	orcaSessionsRoot string
-	binary           string
-	nowFunc          func() time.Time
-	cache            adapters.FileParseCache[*cachedSession]
-	parseCount       atomic.Int64
+	brainRoot         string
+	orcaSessionsRoot  string
+	binary            string
+	nowFunc           func() time.Time
+	cache             adapters.FileParseCache[*cachedSession]
+	parseCount        atomic.Int64
+	summaryMu         sync.Mutex
+	summaryCache      map[string]cachedSummaryDB
+	summaryQueryCount atomic.Int64
 }
 
 func defaultOrcaSessionsRoot() string {
@@ -201,13 +212,17 @@ func (a *Adapter) loadSummaryMetadata(ctx context.Context, rootDir, dbPath strin
 	if strings.TrimSpace(rootDir) == "" || strings.TrimSpace(dbPath) == "" {
 		return nil
 	}
+	cleanDBPath := filepath.Clean(dbPath)
 	// Verify dbPath is a non-symlink regular file confined inside rootDir before handing it to SQLite
 	// (prevents symlink escapes outside rootDir and blocks on FIFOs/special files).
-	f, _, err := openRegularUnderRoot(rootDir, dbPath)
+	f, dbInfo, err := openRegularUnderRoot(rootDir, dbPath)
 	if err != nil {
 		return nil
 	}
 	_ = f.Close()
+	dbStat := adapters.SnapshotFileStat(dbInfo)
+	var walStat, journalStat adapters.FileStatSnapshot
+
 	// Also verify sibling SQLite WAL/SHM files (if present) are non-symlink regular files inside rootDir.
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		sib := dbPath + suffix
@@ -215,13 +230,30 @@ func (a *Adapter) loadSummaryMetadata(ctx context.Context, rootDir, dbPath strin
 			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 				return nil
 			}
-			sf, _, serr := openRegularUnderRoot(rootDir, sib)
+			sf, sInfo, serr := openRegularUnderRoot(rootDir, sib)
 			if serr != nil {
 				return nil
 			}
 			_ = sf.Close()
+			switch suffix {
+			case "-wal":
+				walStat = adapters.SnapshotFileStat(sInfo)
+			case "-journal":
+				journalStat = adapters.SnapshotFileStat(sInfo)
+			}
 		}
 	}
+
+	a.summaryMu.Lock()
+	if cached, ok := a.summaryCache[cleanDBPath]; ok &&
+		cached.dbStat == dbStat &&
+		cached.walStat == walStat &&
+		cached.journalStat == journalStat {
+		a.summaryMu.Unlock()
+		return cached.metas
+	}
+	a.summaryMu.Unlock()
+
 	// Try standard read-only mode first; fall back to immutable read-only when WAL exists without -shm.
 	queries := []string{
 		"mode=ro&_busy_timeout=2000",
@@ -236,6 +268,18 @@ func (a *Adapter) loadSummaryMetadata(ctx context.Context, rootDir, dbPath strin
 		}).String()
 		metas, err := querySummaryMetadata(ctx, uri)
 		if err == nil {
+			a.summaryQueryCount.Add(1)
+			a.summaryMu.Lock()
+			if a.summaryCache == nil {
+				a.summaryCache = make(map[string]cachedSummaryDB)
+			}
+			a.summaryCache[cleanDBPath] = cachedSummaryDB{
+				dbStat:      dbStat,
+				walStat:     walStat,
+				journalStat: journalStat,
+				metas:       metas,
+			}
+			a.summaryMu.Unlock()
 			return metas
 		}
 		lastErr = err

@@ -25,6 +25,7 @@ type BootstrapPreambleInput struct {
 	HandoffSummary   string
 	CoworkerSockPath string
 	TokenFilePath    string
+	HydraBin         string
 	EffectiveCLI     string
 }
 
@@ -142,19 +143,21 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 
 	cliPrefix := coworkerCLIPrefix(in)
 	b.WriteString("\n## Hydra Coworker Communication Protocol (Mandatory)\n\n")
-	b.WriteString("You are participating in a persistent multi-agent Workroom. Normal assistant prose is **not** automatically delivered to teammates or the Owner unless you send a message via the `hydra coworker` CLI:\n\n")
-	fmt.Fprintf(&b, "- Send a message: `%s send --to @<coworker_id>[,@<id2>|@all|@owner] [--kind message|handoff|escalation] --body \"...\"`\n", cliPrefix)
+	b.WriteString("You are participating in a persistent multi-agent Workroom. Normal assistant prose is **not** automatically delivered to teammates or the Owner unless you send a message via the `hydra coworker` CLI.\n\n")
+	b.WriteString("**IMPORTANT (Shell Safety)**: Always send messages via `--body-file -` with a single-quoted heredoc (`<<'EOF'`) so Markdown backticks (`` `...` ``), `$vars`, quotes, and newlines are never interpreted or executed by the shell. **NEVER** pass Markdown containing backticks or `$` inside double-quoted `--body \"...\"`.\n\n")
+	b.WriteString("- Send a message (preferred shell-safe heredoc):\n")
+	fmt.Fprintf(&b, "  ```sh\n  %s send --to @<coworker_id>[,@<id2>|@lead|@all|@owner] [--kind message|handoff|escalation] --body-file - <<'EOF'\n  <your Markdown message>\n  EOF\n  ```\n", cliPrefix)
 	fmt.Fprintf(&b, "- Check unread inbox mid-turn: `%s inbox` (or `%s inbox --peek`)\n", cliPrefix, cliPrefix)
 	fmt.Fprintf(&b, "- Explicitly end your turn with no message: `%s idle`\n", cliPrefix)
-	fmt.Fprintf(&b, "- Rotate context cleanly when long: `%s refresh --summary \"...\" [--continue \"...\"]`\n", cliPrefix)
+	fmt.Fprintf(&b, "- Rotate context cleanly when long: `%s refresh --summary-file - <<'EOF' ... EOF` (or `--summary \"...\" [--continue \"...\"]`)\n", cliPrefix)
 	fmt.Fprintf(&b, "- Read or append your persistent memory: `%s memory show` / `%s memory append \"...\"`\n", cliPrefix, cliPrefix)
 	if isLead || isSolo {
-		fmt.Fprintf(&b, "- Mark the Workroom goal complete (Lead / solo only): `%s complete --summary \"...\"`\n", cliPrefix)
+		fmt.Fprintf(&b, "- Mark the Workroom goal complete (Lead / solo only): `%s complete --summary-file - <<'EOF' ... EOF` (or `--summary \"...\"`)\n", cliPrefix)
 	}
 	b.WriteString("\n### Non-Negotiable Escalation & Safety Rules\n")
 	b.WriteString("1. **NEVER** invoke CLI built-in interactive question tools (`ask_question`, `ask_user_question`, `requestUserInput`, etc.) — they block silently inside background sessions and cannot be seen in the Workroom.\n")
 	b.WriteString("2. Whenever Owner approval, clarification, or a decision is required, escalate explicitly via:\n")
-	fmt.Fprintf(&b, "   `%s send --to @owner --kind escalation --body \"<concise question and options>\"`\n", cliPrefix)
+	fmt.Fprintf(&b, "   ```sh\n   %s send --to @owner --kind escalation --body-file - <<'EOF'\n   <concise question and options>\n   EOF\n   ```\n", cliPrefix)
 	if isLead {
 		b.WriteString("3. As **★ Lead**, coordinate teammates, break down work, mediate stalled loops, and only escalate to `@owner` when a real decision or blocker requires the Owner.\n")
 	}
@@ -163,18 +166,26 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 }
 
 func coworkerCLIPrefix(in BootstrapPreambleInput) string {
-	parts := []string{"hydra coworker"}
-	sock := strings.TrimSpace(in.CoworkerSockPath)
-	tokenFile := strings.TrimSpace(in.TokenFilePath)
+	return formatCoworkerCLIPrefix(in.HydraBin, in.CoworkerSockPath, in.Room.ID, in.Member.CoworkerID, in.TokenFilePath)
+}
+
+func formatCoworkerCLIPrefix(hydraBin, sockPath, roomID, coworkerID, tokenFilePath string) string {
+	bin := strings.TrimSpace(hydraBin)
+	if bin == "" {
+		bin = "hydra"
+	}
+	parts := []string{bin + " coworker"}
+	sock := strings.TrimSpace(sockPath)
+	tokenFile := strings.TrimSpace(tokenFilePath)
 	if sock != "" {
 		parts = append(parts, fmt.Sprintf("--sock %q", sock))
 	}
 	if sock != "" || tokenFile != "" {
-		if roomID := strings.TrimSpace(in.Room.ID); roomID != "" {
-			parts = append(parts, fmt.Sprintf("--room %q", roomID))
+		if r := strings.TrimSpace(roomID); r != "" {
+			parts = append(parts, fmt.Sprintf("--room %q", r))
 		}
-		if cowID := strings.TrimSpace(in.Member.CoworkerID); cowID != "" {
-			parts = append(parts, fmt.Sprintf("--coworker %q", cowID))
+		if c := strings.TrimSpace(coworkerID); c != "" {
+			parts = append(parts, fmt.Sprintf("--coworker %q", c))
 		}
 	}
 	if tokenFile != "" {
@@ -216,22 +227,31 @@ func FormatInboxBatch(messages []protocol.WorkroomMessage) string {
 
 // FormatSilentTurnNudge returns the 1-shot reminder sent when a coworker finishes
 // a turn in a multi-member room without calling `hydra coworker send` or `hydra coworker idle`.
-func FormatSilentTurnNudge(room protocol.WorkroomSummary, member protocol.WorkroomMember) string {
+func FormatSilentTurnNudge(room protocol.WorkroomSummary, member protocol.WorkroomMember, cliPrefix ...string) string {
 	leadHint := "@owner"
 	if room.LeadCoworkerID != "" && room.LeadCoworkerID != member.CoworkerID {
 		leadHint = "@" + room.LeadCoworkerID
 	}
+	prefix := "hydra coworker"
+	if len(cliPrefix) > 0 && strings.TrimSpace(cliPrefix[0]) != "" {
+		prefix = strings.TrimSpace(cliPrefix[0])
+	}
 	return fmt.Sprintf(
 		"[System Nudge] Your previous turn finished without calling `hydra coworker send` or `hydra coworker idle`. "+
-			"Teammates cannot see plain assistant text. Please either send your update via `hydra coworker send --to %s --body \"...\"` "+
-			"(or another teammate), or call `hydra coworker idle` if no message is needed.",
-		leadHint,
+			"Teammates cannot see plain assistant text. Please either send your update via:\n"+
+			"```sh\n%s send --to %s --body-file - <<'EOF'\n<your update>\nEOF\n```\n"+
+			"(or address another teammate), or run `%s idle` if no message is needed.",
+		prefix, leadHint, prefix,
 	)
 }
 
 // FormatWatchdogDigest returns a compact room digest sent once to the Room Lead
 // when all members are idle with empty inboxes in an active Workroom.
-func FormatWatchdogDigest(room protocol.WorkroomSummary, recent []protocol.WorkroomMessage) string {
+func FormatWatchdogDigest(room protocol.WorkroomSummary, recent []protocol.WorkroomMessage, cliPrefix ...string) string {
+	prefix := "hydra coworker"
+	if len(cliPrefix) > 0 && strings.TrimSpace(cliPrefix[0]) != "" {
+		prefix = strings.TrimSpace(cliPrefix[0])
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Idle Room Watchdog — %s (`%s`)]\n", room.Title, room.ID)
 	b.WriteString("All Workroom members are currently idle with empty inboxes, and the Workroom is still active.\n")
@@ -245,7 +265,7 @@ func FormatWatchdogDigest(room protocol.WorkroomSummary, recent []protocol.Workr
 			fmt.Fprintf(&b, "- #%d [%s] %s:%s -> [%s]: %s\n", m.ID, m.Kind, m.SenderType, m.SenderID, strings.Join(m.Recipients, ","), preview)
 		}
 	}
-	b.WriteString("\nAs ★ Lead, please decide the next step: assign follow-up work via `hydra coworker send`, escalate a blocker to `@owner`, or finish the room via `hydra coworker complete --summary \"...\"`.\n")
+	fmt.Fprintf(&b, "\nAs ★ Lead, please decide the next step: assign follow-up work via `%s send --to @<member> --body-file - <<'EOF' ... EOF`, escalate a blocker to `@owner`, or finish the room via `%s complete --summary-file - <<'EOF' ... EOF`.\n", prefix, prefix)
 	return b.String()
 }
 

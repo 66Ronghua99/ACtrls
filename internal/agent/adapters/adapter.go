@@ -327,30 +327,66 @@ func TruncatePreview(s string, maxRunes int) string {
 	return string(runes[:maxRunes]) + "..."
 }
 
-type managedWorktreeDirKey struct{}
+type managedWorktreeDirsKey struct{}
 
-// WithManagedWorktreeDir attaches the daemon's canonical managed worktree base
-// directory to ctx so adapter discovery can recognize Bot worktree sessions
+// WithManagedWorktreeDir attaches a single canonical managed worktree base
+// directory to ctx so adapter discovery can recognize Bot/Workroom worktree sessions
 // without relaxing global sensitive-directory protections on ~/.hydra or ~/.actrl.
 func WithManagedWorktreeDir(ctx context.Context, dir string) context.Context {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		if ctx == nil {
+			return context.Background()
+		}
+		return ctx
+	}
+	return WithManagedWorktreeDirs(ctx, []string{trimmed})
+}
+
+// WithManagedWorktreeDirs attaches one or more canonical managed worktree/scratch
+// base directories to ctx for adapter discovery.
+func WithManagedWorktreeDirs(ctx context.Context, dirs []string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	trimmed := strings.TrimSpace(dir)
-	if trimmed == "" {
+	cleaned := make([]string, 0, len(dirs))
+	seen := make(map[string]struct{}, len(dirs))
+	for _, d := range dirs {
+		t := strings.TrimSpace(d)
+		if t == "" {
+			continue
+		}
+		c := filepath.Clean(t)
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		cleaned = append(cleaned, c)
+	}
+	if len(cleaned) == 0 {
 		return ctx
 	}
-	return context.WithValue(ctx, managedWorktreeDirKey{}, filepath.Clean(trimmed))
+	return context.WithValue(ctx, managedWorktreeDirsKey{}, cleaned)
 }
 
-// ManagedWorktreeDirFromContext returns the managed worktree base directory
+// ManagedWorktreeDirsFromContext returns all managed worktree base directories
+// attached to ctx.
+func ManagedWorktreeDirsFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	v, _ := ctx.Value(managedWorktreeDirsKey{}).([]string)
+	return v
+}
+
+// ManagedWorktreeDirFromContext returns the primary managed worktree base directory
 // attached to ctx, or "" if none was set.
 func ManagedWorktreeDirFromContext(ctx context.Context) string {
-	if ctx == nil {
+	dirs := ManagedWorktreeDirsFromContext(ctx)
+	if len(dirs) == 0 {
 		return ""
 	}
-	v, _ := ctx.Value(managedWorktreeDirKey{}).(string)
-	return strings.TrimSpace(v)
+	return dirs[0]
 }
 
 // IsProjectPathAllowed reports whether path is an absolute path inside at least
@@ -368,14 +404,16 @@ func IsProjectPathAllowed(path string, roots []string) bool {
 }
 
 // IsProjectPathAllowedInContext reports whether path is allowed under roots
-// (with full sensitive-path checks) or is a valid managed Bot worktree path
-// beneath the daemon-supplied worktree base directory attached to ctx.
+// (with full sensitive-path checks) or is a valid managed Bot/Workroom worktree path
+// beneath one of the daemon-supplied managed base directories attached to ctx.
 func IsProjectPathAllowedInContext(ctx context.Context, path string, roots []string) bool {
 	if IsProjectPathAllowed(path, roots) {
 		return true
 	}
-	if wtDir := ManagedWorktreeDirFromContext(ctx); wtDir != "" {
-		return IsManagedWorktreePath(path, wtDir)
+	for _, wtDir := range ManagedWorktreeDirsFromContext(ctx) {
+		if wtDir != "" && IsManagedWorktreePath(path, wtDir) {
+			return true
+		}
 	}
 	return false
 }

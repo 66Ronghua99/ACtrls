@@ -25,6 +25,7 @@ import {
   applyMemberStatusToWorkroom,
   applyWorkroomMessageToList,
   markRoomMessageSeen,
+  mergePostMessageWorkroomSnapshot,
   mergeWorkroomInList,
 } from "../components/coworkers/coworkersState.js";
 import { groupWorkroomsByAttention } from "../components/coworkers/coworkerUtils.js";
@@ -634,10 +635,23 @@ export function useCoworkersData({
         }
       }
       if (resp.workroom) {
-        handleWorkroomUpdated(resp.workroom);
+        const incoming = resp.workroom;
+        workroomsInitializedForMachineRef.current = activeMachineId;
+        setWorkrooms((prev) => {
+          const existing = prev.find((r) => r.id === incoming.id);
+          return mergeWorkroomInList(
+            prev,
+            mergePostMessageWorkroomSnapshot(existing, incoming)
+          );
+        });
+        if (selectedWorkroomIdRef.current === incoming.id) {
+          setSelectedWorkroomDetail((prev) =>
+            mergePostMessageWorkroomSnapshot(prev, incoming)
+          );
+        }
       }
     },
-    [handleWorkroomUpdated]
+    [activeMachineId]
   );
 
   const handleWorkroomCreated = useCallback(

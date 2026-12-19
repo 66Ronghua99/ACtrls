@@ -70,6 +70,140 @@ export function reconcileComposerRecipients(
   return filtered.length > 0 ? filtered : getDefaultComposerRecipients(room);
 }
 
+const BODY_MENTION_RE = /(^|[^a-zA-Z0-9._%+-])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,47})\b/g;
+
+export function parseBodyMentions(
+  body: string,
+  room: Pick<WorkroomSummary, "members" | "lead_coworker_id">
+): string[] {
+  if (!body || !body.includes("@")) return [];
+  const memberIds = new Map<string, string>();
+  for (const m of room.members) {
+    memberIds.set(m.coworker_id.toLowerCase(), m.coworker_id);
+  }
+  const seen = new Set<string>();
+  const matched: string[] = [];
+  let match: RegExpExecArray | null;
+  BODY_MENTION_RE.lastIndex = 0;
+  while ((match = BODY_MENTION_RE.exec(body)) !== null) {
+    const rawToken = (match[2] ?? "").toLowerCase();
+    if (!rawToken) continue;
+    if (rawToken === "all") {
+      return ["all"];
+    }
+    let resolved: string | undefined;
+    if (rawToken === "lead" && room.lead_coworker_id) {
+      resolved = memberIds.get(room.lead_coworker_id.toLowerCase());
+    } else {
+      resolved = memberIds.get(rawToken);
+    }
+    if (resolved && !seen.has(resolved)) {
+      seen.add(resolved);
+      matched.push(resolved);
+    }
+  }
+  return matched;
+}
+
+export function resolveComposerRecipients(opts: {
+  draftBody: string;
+  selectedRecipients: ReadonlyArray<string>;
+  manuallySet: boolean;
+  room: WorkroomSummary;
+}): { recipients: string[]; fromMention: boolean } {
+  const { draftBody, selectedRecipients, manuallySet, room } = opts;
+  if (!manuallySet) {
+    const mentions = parseBodyMentions(draftBody, room);
+    if (mentions.length > 0) {
+      return { recipients: mentions, fromMention: true };
+    }
+  }
+  return {
+    recipients: reconcileComposerRecipients(selectedRecipients, room),
+    fromMention: false,
+  };
+}
+
+export function getAddressedMembersForMessage(
+  msg: Pick<WorkroomMessage, "kind" | "sender_type" | "sender_id" | "recipients">,
+  room: Pick<WorkroomSummary, "members" | "lead_coworker_id">
+): WorkroomSummary["members"] {
+  if (msg.kind === "context_refresh") return [];
+  const raw = msg.recipients ?? [];
+  return room.members.filter((m) => {
+    if (msg.sender_type === "coworker" && msg.sender_id === m.coworker_id) {
+      return false;
+    }
+    if (raw.length === 0) {
+      if (msg.sender_type === "owner") {
+        if (room.lead_coworker_id) return m.coworker_id === room.lead_coworker_id;
+        return true;
+      }
+      return false;
+    }
+    return raw.some((r) => {
+      const clean = r.trim().toLowerCase();
+      if (clean === "@all" || clean === "all") return true;
+      if (clean === "@lead" || clean === "lead") {
+        return Boolean(room.lead_coworker_id && room.lead_coworker_id === m.coworker_id);
+      }
+      return clean.replace(/^@/, "") === m.coworker_id;
+    });
+  });
+}
+
+export interface MessageDeliveryStatus {
+  state: "delivered" | "queued" | "unread";
+  label: string;
+}
+
+export function getMessageDeliveryStatus(
+  msg: Pick<WorkroomMessage, "id" | "kind" | "sender_type" | "sender_id" | "recipients">,
+  room: WorkroomSummary
+): MessageDeliveryStatus | null {
+  const targets = getAddressedMembersForMessage(msg, room);
+  if (targets.length === 0) return null;
+
+  const pending = targets.filter((m) => m.last_read_msg_id < msg.id);
+  if (pending.length === 0) {
+    return { state: "delivered", label: "Delivered" };
+  }
+
+  const busy = pending.filter(
+    (m) => m.status === "running" || m.status === "waiting_input"
+  );
+  if (busy.length > 0) {
+    if (busy.length === 1 && busy[0]) {
+      const verb = busy[0].status === "waiting_input" ? "waiting for input" : "running";
+      return {
+        state: "queued",
+        label: `Queued · @${busy[0].coworker_id} ${verb}`,
+      };
+    }
+    return {
+      state: "queued",
+      label: `Queued · ${busy.length} busy`,
+    };
+  }
+
+  if (pending.length === 1 && pending[0]) {
+    const suffix =
+      room.status === "paused"
+        ? "paused"
+        : pending[0].status === "error"
+          ? "error"
+          : "unread";
+    return {
+      state: "unread",
+      label: `Unread · @${pending[0].coworker_id} (${suffix})`,
+    };
+  }
+  return {
+    state: "unread",
+    label: `Unread · ${pending.length} members`,
+  };
+}
+
 export function getQuoteForwardRecipients(
   msg: Pick<WorkroomMessage, "sender_type" | "sender_id">,
   room: WorkroomSummary
@@ -194,6 +328,7 @@ export function RoomFeedPanel({
   const [recipients, setRecipients] = useState<string[]>(() =>
     getDefaultComposerRecipients(workroom)
   );
+  const [recipientsManuallySet, setRecipientsManuallySet] = useState(false);
   const [quotedMsg, setQuotedMsg] = useState<WorkroomMessage | null>(null);
   const [draftBody, setDraftBody] = useState("");
   const [sending, setSending] = useState(false);
@@ -202,6 +337,7 @@ export function RoomFeedPanel({
 
   useEffect(() => {
     setRecipients(getDefaultComposerRecipients(workroom));
+    setRecipientsManuallySet(false);
     setQuotedMsg(null);
     setDraftBody("");
     setError("");
@@ -231,6 +367,29 @@ export function RoomFeedPanel({
   const showActionBanner = shouldShowWorkroomActionBanner(workroom);
   const isArchived = workroom.status === "archived";
 
+  const { recipients: effectiveRecipients, fromMention: recipientsFromMention } = useMemo(
+    () =>
+      resolveComposerRecipients({
+        draftBody,
+        selectedRecipients: recipients,
+        manuallySet: recipientsManuallySet,
+        room: workroom,
+      }),
+    [draftBody, recipients, recipientsManuallySet, workroom]
+  );
+
+  const busyTargetedMembers = useMemo(() => {
+    if (isArchived) return [];
+    const targetSet = effectiveRecipients.includes("all")
+      ? null
+      : new Set(effectiveRecipients);
+    return workroom.members.filter(
+      (m) =>
+        (targetSet === null || targetSet.has(m.coworker_id)) &&
+        (m.status === "running" || m.status === "waiting_input")
+    );
+  }, [isArchived, effectiveRecipients, workroom.members]);
+
   const toggleRefreshMarker = (msgId: number) => {
     setExpandedRefreshes((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
   };
@@ -238,21 +397,22 @@ export function RoomFeedPanel({
   const handleQuoteForward = (msg: WorkroomMessage) => {
     setQuotedMsg(msg);
     setRecipients(getQuoteForwardRecipients(msg, workroom));
+    setRecipientsManuallySet(true);
   };
 
   const toggleRecipient = (id: string) => {
+    setRecipientsManuallySet(true);
     if (id === "all") {
       setRecipients(["all"]);
       return;
     }
-    setRecipients((prev) => {
-      const withoutAll = prev.filter((r) => r !== "all");
-      if (withoutAll.includes(id)) {
-        const next = withoutAll.filter((r) => r !== id);
-        return next.length > 0 ? next : getDefaultComposerRecipients(workroom);
-      }
-      return [...withoutAll, id];
-    });
+    const base = effectiveRecipients.filter((r) => r !== "all");
+    if (base.includes(id)) {
+      const next = base.filter((r) => r !== id);
+      setRecipients(next.length > 0 ? next : getDefaultComposerRecipients(workroom));
+    } else {
+      setRecipients([...base, id]);
+    }
   };
 
   const handleSend = async () => {
@@ -262,7 +422,7 @@ export function RoomFeedPanel({
     setError("");
     const payload: PostWorkroomMessageRequest = {
       room_id: workroom.id,
-      recipients: reconcileComposerRecipients(recipients, workroom),
+      recipients: effectiveRecipients,
       body_md: body,
       ref_msg_id: quotedMsg?.id,
     };
@@ -282,9 +442,12 @@ export function RoomFeedPanel({
     }
     setDraftBody("");
     setQuotedMsg(null);
+    setRecipientsManuallySet(false);
+    setRecipients(getDefaultComposerRecipients(workroom));
     if (res.payload) {
-      onMessagePosted?.(res.payload);
-      if (res.payload.workroom) {
+      if (onMessagePosted) {
+        onMessagePosted(res.payload);
+      } else if (res.payload.workroom) {
         onWorkroomUpdated?.(res.payload.workroom);
       }
     }
@@ -471,6 +634,7 @@ export function RoomFeedPanel({
             const sender = resolveSenderLabel(msg, workroom);
             const senderToken = getCoworkerColorToken(sender.color, msg.sender_id);
             const kindBadge = kindBadgeLabel(msg.kind);
+            const deliveryStatus = getMessageDeliveryStatus(msg, workroom);
             const referencedMsg = msg.ref_msg_id
               ? messagesById.get(msg.ref_msg_id)
               : undefined;
@@ -526,6 +690,21 @@ export function RoomFeedPanel({
                         className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${kindBadge.className}`}
                       >
                         {kindBadge.label}
+                      </span>
+                    )}
+
+                    {deliveryStatus && (
+                      <span
+                        data-testid={`msg-delivery-status-${msg.id}`}
+                        className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
+                          deliveryStatus.state === "delivered"
+                            ? "border-success-line/60 bg-success-subtle/60 text-success"
+                            : deliveryStatus.state === "queued"
+                              ? "border-warning-line bg-warning-subtle text-warning"
+                              : "border-line bg-elevated text-fg-muted"
+                        }`}
+                      >
+                        {deliveryStatus.label}
                       </span>
                     )}
                   </div>
@@ -618,7 +797,7 @@ export function RoomFeedPanel({
           <span className="text-[11px] font-medium text-fg-muted">To:</span>
           {workroom.members.map((m) => {
             const isLead = workroom.lead_coworker_id === m.coworker_id;
-            const selected = recipients.includes(m.coworker_id);
+            const selected = effectiveRecipients.includes(m.coworker_id);
             return (
               <button
                 key={m.coworker_id}
@@ -641,14 +820,36 @@ export function RoomFeedPanel({
             disabled={isArchived}
             onClick={() => toggleRecipient("all")}
             className={`rounded-full border px-2 py-0.5 font-mono text-[11px] transition disabled:opacity-50 ${
-              recipients.includes("all")
+              effectiveRecipients.includes("all")
                 ? "border-accent-line bg-accent-subtle text-accent-text font-medium"
                 : "border-line-subtle bg-surface-subtle text-fg-muted hover:text-fg"
             }`}
           >
             @all
           </button>
+          {recipientsFromMention && (
+            <span
+              data-testid="composer-mention-sync-hint"
+              className="text-[10.5px] text-accent-text"
+            >
+              routed from @mention
+            </span>
+          )}
         </div>
+
+        {busyTargetedMembers.length > 0 && (
+          <div
+            data-testid="composer-busy-queue-hint"
+            className="rounded-lg border border-warning-line bg-warning-subtle/70 px-2.5 py-1.5 text-[11px] text-warning"
+          >
+            Queued delivery:{" "}
+            {busyTargetedMembers.map((m) => `@${m.coworker_id}`).join(", ")}{" "}
+            {busyTargetedMembers.length === 1
+              ? `is currently ${busyTargetedMembers[0]?.status === "waiting_input" ? "waiting for input" : "running"}`
+              : "are currently busy"}{" "}
+            — your message will be queued and delivered automatically when the current turn finishes.
+          </div>
+        )}
 
         {/* Input & Send */}
         <div className="flex items-end gap-2">

@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -34,12 +36,23 @@ type rpcError struct {
 }
 
 type sessionState struct {
-	ID         string
-	CWD        string
-	Model      string
-	Effort     string
-	Mode       string
-	CancelTurn context.CancelFunc
+	ID                string
+	CWD               string
+	Model             string
+	Effort            string
+	Mode              string
+	CoworkerCLIPrefix string
+	CloseCh           chan struct{}
+	closeOnce         sync.Once
+	CancelTurn        context.CancelFunc
+}
+
+func (st *sessionState) markClosed() {
+	st.closeOnce.Do(func() {
+		if st.CloseCh != nil {
+			close(st.CloseCh)
+		}
+	})
 }
 
 type server struct {
@@ -196,11 +209,12 @@ func (s *server) getOrCreateSession(id, cwd string) *sessionState {
 	st, ok := s.sessions[id]
 	if !ok {
 		st = &sessionState{
-			ID:     id,
-			CWD:    strings.TrimSpace(cwd),
-			Model:  "gemini-fake-fast",
-			Effort: "low",
-			Mode:   "default",
+			ID:      id,
+			CWD:     strings.TrimSpace(cwd),
+			Model:   "gemini-fake-fast",
+			Effort:  "low",
+			Mode:    "default",
+			CloseCh: make(chan struct{}),
 		}
 		s.sessions[id] = st
 	} else if strings.TrimSpace(cwd) != "" {
@@ -295,8 +309,11 @@ func (s *server) handleRequest(env rpcEnvelope) {
 		}
 		_ = json.Unmarshal(env.Params, &p)
 		s.mu.Lock()
-		if st, ok := s.sessions[p.SessionID]; ok && st.CancelTurn != nil {
-			st.CancelTurn()
+		if st, ok := s.sessions[p.SessionID]; ok {
+			if st.CancelTurn != nil {
+				st.CancelTurn()
+			}
+			st.markClosed()
 		}
 		delete(s.sessions, p.SessionID)
 		s.mu.Unlock()
@@ -385,10 +402,42 @@ func (s *server) handleRequest(env rpcEnvelope) {
 }
 
 var (
-	reDelay     = regexp.MustCompile(`\[delay:(\d+)\]`)
-	reRPCError  = regexp.MustCompile(`\[rpc-error:([^\]]+)\]`)
-	reWriteFile = regexp.MustCompile(`\[write-file:([^:\]]+):([^\]]*)\]`)
+	reDelay        = regexp.MustCompile(`\[delay:(\d+)\]`)
+	reRPCError     = regexp.MustCompile(`\[rpc-error:([^\]]+)\]`)
+	reWriteFile    = regexp.MustCompile(`\[write-file:([^:\]]+):([^\]]*)\]`)
+	reDraftOK      = regexp.MustCompile(`\[draft-ok:([a-z0-9_-]+):([^\]]+)\]`)
+	reCWPrefix     = regexp.MustCompile(`(?m)^\s*([^\n` + "`" + `]+?coworker --sock "[^"]+" --room "[^"]+" --coworker "[^"]+" --token-file "[^"]+")\s+send\b`)
+	reCWSend       = regexp.MustCompile(`\[cw-send:([^:\]]+):([^\]]*)\]`)
+	reCWSendB64    = regexp.MustCompile(`\[cw-send-b64:([^:\]]+):([A-Za-z0-9+/=_-]+)\]`)
+	reCWComplete   = regexp.MustCompile(`\[cw-complete:([^\]]+)\]`)
 )
+
+func runCoworkerShellCmd(ctx context.Context, cwd, script string) (string, error) {
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", script)
+	if strings.TrimSpace(cwd) != "" {
+		cmd.Dir = cwd
+	}
+	// Intentionally restrict PATH to minimal system dirs so E2E verifies that the
+	// bootstrap preamble's resolved absolute hydra binary works without PATH assumptions.
+	cmd.Env = []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + os.Getenv("HOME"),
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+func parseCWTargetAndKind(raw string) (to string, kind string) {
+	parts := strings.SplitN(strings.TrimSpace(raw), "|", 2)
+	to = strings.TrimSpace(parts[0])
+	if len(parts) == 2 {
+		kind = strings.TrimSpace(parts[1])
+	}
+	return to, kind
+}
 
 func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptText string) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -398,6 +447,11 @@ func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptTex
 	}
 	st.CancelTurn = cancel
 	cwd := st.CWD
+	if m := reCWPrefix.FindStringSubmatch(promptText); len(m) == 2 {
+		st.CoworkerCLIPrefix = strings.TrimSpace(m[1])
+	}
+	cwPrefix := st.CoworkerCLIPrefix
+	closeCh := st.CloseCh
 	s.mu.Unlock()
 	defer func() {
 		cancel()
@@ -405,6 +459,14 @@ func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptTex
 		st.CancelTurn = nil
 		s.mu.Unlock()
 	}()
+
+	// For Workroom turns that include the one-time bootstrap preamble + inbox batch,
+	// evaluate deterministic test directives strictly against the inbox portion so
+	// text in SOUL.md or Goal cannot misfire directives on every turn.
+	directiveText := promptText
+	if idx := strings.LastIndex(promptText, "[Workroom Inbox"); idx >= 0 {
+		directiveText = promptText[idx:]
+	}
 
 	_ = s.appendTranscript(st.ID, cwd, map[string]any{
 		"type":         "USER_INPUT",
@@ -435,14 +497,45 @@ func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptTex
 	})
 
 	delay := 40 * time.Millisecond
-	if m := reDelay.FindStringSubmatch(promptText); len(m) == 2 {
+	if m := reDelay.FindStringSubmatch(directiveText); len(m) == 2 {
 		if ms, err := strconv.Atoi(m[1]); err == nil && ms >= 0 && ms <= 60000 {
 			delay = time.Duration(ms) * time.Millisecond
 		}
 	}
 
+	// Deterministic AI Coworker Draft blueprint responses.
+	if strings.Contains(promptText, "You are drafting a Hydra AI Coworker blueprint") {
+		if !sleepCtx(ctx, delay) {
+			s.writeResult(reqID, map[string]any{"stopReason": "cancelled"})
+			return
+		}
+		if strings.Contains(promptText, "[draft-fail]") {
+			s.emitMessageAndPersist(st.ID, cwd, "INVALID_DRAFT_NON_JSON_OUTPUT")
+			s.writeResult(reqID, map[string]any{"stopReason": "end_turn"})
+			return
+		}
+		if m := reDraftOK.FindStringSubmatch(promptText); len(m) == 3 {
+			draftID := strings.TrimSpace(m[1])
+			draftName := strings.TrimSpace(m[2])
+			payload, _ := json.Marshal(map[string]any{
+				"id":             draftID,
+				"name":           draftName,
+				"title":          "QA Drafted Specialist",
+				"avatar":         "QA",
+				"color":          "#6366f1",
+				"description":    "Drafted asynchronously via fake-acp for QA verification.",
+				"cli_permission": "default",
+				"skills":         []string{"qa", "audit"},
+				"soul_md":        fmt.Sprintf("# %s\n\nDeterministic QA drafted coworker blueprint.\n", draftName),
+			})
+			s.emitMessageAndPersist(st.ID, cwd, "```json\n"+string(payload)+"\n```")
+			s.writeResult(reqID, map[string]any{"stopReason": "end_turn"})
+			return
+		}
+	}
+
 	var writtenFiles []string
-	for _, m := range reWriteFile.FindAllStringSubmatch(promptText, -1) {
+	for _, m := range reWriteFile.FindAllStringSubmatch(directiveText, -1) {
 		rel := strings.TrimSpace(m[1])
 		content := m[2]
 		if err := safeWriteInsideDir(cwd, rel, content); err != nil {
@@ -452,7 +545,7 @@ func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptTex
 		writtenFiles = append(writtenFiles, rel)
 	}
 
-	if strings.Contains(promptText, "[need-approval]") {
+	if strings.Contains(directiveText, "[need-approval]") {
 		resp, err := s.callClient(ctx, "session/request_permission", map[string]any{
 			"sessionId": st.ID,
 			"toolCall": map[string]any{
@@ -476,7 +569,85 @@ func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptTex
 		return
 	}
 
-	if strings.Contains(promptText, "[crash-eof]") {
+	// Deterministic Coworker CLI actions executed via /bin/sh with minimal PATH
+	// using the exact bootstrap preamble command and shell-safe <<'EOF' heredoc.
+	var cwOutputs []string
+	if cwPrefix != "" {
+		for _, m := range reCWSend.FindAllStringSubmatch(directiveText, -1) {
+			to, kind := parseCWTargetAndKind(m[1])
+			body := m[2]
+			kindArg := ""
+			if kind != "" {
+				kindArg = fmt.Sprintf(" --kind %q", kind)
+			}
+			script := fmt.Sprintf("%s send --to %q%s --body-file - <<'HYDRA_QA_EOF'\n%s\nHYDRA_QA_EOF\n", cwPrefix, to, kindArg, body)
+			out, err := runCoworkerShellCmd(ctx, cwd, script)
+			if err != nil {
+				s.writeError(reqID, -32002, "cw-send failed: "+err.Error())
+				return
+			}
+			cwOutputs = append(cwOutputs, strings.TrimSpace(out))
+		}
+		for _, m := range reCWSendB64.FindAllStringSubmatch(directiveText, -1) {
+			to, kind := parseCWTargetAndKind(m[1])
+			decoded, derr := base64.StdEncoding.DecodeString(m[2])
+			if derr != nil {
+				decoded, derr = base64.RawURLEncoding.DecodeString(m[2])
+			}
+			if derr != nil {
+				s.writeError(reqID, -32002, "cw-send-b64 decode failed: "+derr.Error())
+				return
+			}
+			kindArg := ""
+			if kind != "" {
+				kindArg = fmt.Sprintf(" --kind %q", kind)
+			}
+			script := fmt.Sprintf("%s send --to %q%s --body-file - <<'HYDRA_QA_EOF'\n%s\nHYDRA_QA_EOF\n", cwPrefix, to, kindArg, string(decoded))
+			out, err := runCoworkerShellCmd(ctx, cwd, script)
+			if err != nil {
+				s.writeError(reqID, -32002, "cw-send-b64 failed: "+err.Error())
+				return
+			}
+			cwOutputs = append(cwOutputs, strings.TrimSpace(out))
+		}
+		if strings.Contains(directiveText, "[cw-inbox]") {
+			out, err := runCoworkerShellCmd(ctx, cwd, cwPrefix+" inbox")
+			if err != nil {
+				s.writeError(reqID, -32002, "cw-inbox failed: "+err.Error())
+				return
+			}
+			cwOutputs = append(cwOutputs, strings.TrimSpace(out))
+		}
+		if m := reCWComplete.FindStringSubmatch(directiveText); len(m) == 2 {
+			script := fmt.Sprintf("%s complete --summary-file - <<'HYDRA_QA_EOF'\n%s\nHYDRA_QA_EOF\n", cwPrefix, m[1])
+			out, err := runCoworkerShellCmd(ctx, cwd, script)
+			if err != nil {
+				s.writeError(reqID, -32002, "cw-complete failed: "+err.Error())
+				return
+			}
+			cwOutputs = append(cwOutputs, strings.TrimSpace(out))
+		}
+		if strings.Contains(directiveText, "[cw-idle]") {
+			out, err := runCoworkerShellCmd(ctx, cwd, cwPrefix+" idle")
+			if err != nil {
+				s.writeError(reqID, -32002, "cw-idle failed: "+err.Error())
+				return
+			}
+			cwOutputs = append(cwOutputs, strings.TrimSpace(out))
+		}
+	}
+
+	if strings.Contains(directiveText, "[hang-ignore-cancel]") {
+		s.emitMessageAndPersist(st.ID, cwd, "HUNG_AFTER_OUTPUT: simulated wedged background child process")
+		// Intentionally ignore session/cancel (ctx.Done()) to faithfully reproduce a
+		// wedged ACP turn where a background child process prevents session/prompt from returning.
+		if closeCh != nil {
+			<-closeCh
+		}
+		return
+	}
+
+	if strings.Contains(directiveText, "[crash-eof]") {
 		partial := "PARTIAL_BEFORE_CRASH"
 		s.emitUpdate(st.ID, map[string]any{
 			"sessionUpdate": "agent_message_chunk",
@@ -495,9 +666,9 @@ func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptTex
 		return
 	}
 
-	if strings.Contains(promptText, "[stream-error]") || reRPCError.MatchString(promptText) {
+	if strings.Contains(directiveText, "[stream-error]") || reRPCError.MatchString(directiveText) {
 		errMsg := "upstream stream interrupted (simulated)"
-		if m := reRPCError.FindStringSubmatch(promptText); len(m) == 2 {
+		if m := reRPCError.FindStringSubmatch(directiveText); len(m) == 2 {
 			errMsg = strings.TrimSpace(m[1])
 		}
 		partial := "PARTIAL_BEFORE_ERROR"
@@ -519,6 +690,9 @@ func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptTex
 	}
 	if len(writtenFiles) > 0 {
 		chunks = append(chunks, "\n\nWrote files: "+strings.Join(writtenFiles, ", "))
+	}
+	if len(cwOutputs) > 0 {
+		chunks = append(chunks, "\n\nCoworker CLI: "+strings.Join(cwOutputs, " | "))
 	}
 
 	var full strings.Builder

@@ -54,14 +54,22 @@ import {
 import {
   RoomFeedPanel,
   getDefaultComposerRecipients,
+  getMessageDeliveryStatus,
   getQuoteForwardRecipients,
+  parseBodyMentions,
   reconcileComposerRecipients,
+  resolveComposerRecipients,
   shouldShowWorkroomActionBanner,
 } from "./RoomFeedPanel.js";
 import {
   WorkroomRightRail,
+  computeMemberUnreadCount,
   getInvitableCoworkers,
 } from "./WorkroomRightRail.js";
+import {
+  applyMemberStatusToWorkroom,
+  mergePostMessageWorkroomSnapshot,
+} from "./coworkersState.js";
 
 function makeStubClient(): HydraClient {
   return {
@@ -786,6 +794,166 @@ describe("WorkroomRightRail", () => {
     expect(html).toContain("workroom/rm-1");
     expect(html).toContain("Browse Files");
     expect(html).toContain("Git Diff");
+  });
+
+  it("parses @mention body routing, delivery status, and member unread backlog accurately", () => {
+    const room = makeWorkroom({
+      lead_coworker_id: "staff-eng",
+      members: [
+        makeMember({
+          coworker_id: "staff-eng",
+          display_name: "Staff Engineer",
+          status: "running",
+          last_read_msg_id: 1,
+        }),
+        makeMember({
+          coworker_id: "sec-rev",
+          display_name: "Security Reviewer",
+          status: "idle",
+          last_read_msg_id: 2,
+        }),
+      ],
+    });
+
+    // @mention parsing resolves members, @lead, @all, and ignores email addresses.
+    expect(parseBodyMentions("@sec-rev please audit qa@hydra.local", room)).toEqual(["sec-rev"]);
+    expect(parseBodyMentions("cc @lead and @sec-rev", room)).toEqual(["staff-eng", "sec-rev"]);
+    expect(parseBodyMentions("hey @all check in", room)).toEqual(["all"]);
+    expect(parseBodyMentions("plain email test@sec-rev.dev", room)).toEqual([]);
+
+    // Auto-routing vs manual override.
+    expect(
+      resolveComposerRecipients({
+        draftBody: "@sec-rev check auth",
+        selectedRecipients: ["staff-eng"],
+        manuallySet: false,
+        room,
+      })
+    ).toEqual({ recipients: ["sec-rev"], fromMention: true });
+    expect(
+      resolveComposerRecipients({
+        draftBody: "@sec-rev check auth",
+        selectedRecipients: ["staff-eng"],
+        manuallySet: true,
+        room,
+      })
+    ).toEqual({ recipients: ["staff-eng"], fromMention: false });
+
+    const messages: WorkroomMessage[] = [
+      {
+        id: 1,
+        room_id: "rm-1",
+        sender_type: "owner",
+        sender_id: "owner",
+        recipients: ["staff-eng"],
+        kind: "message",
+        body_md: "Initial task",
+        created_at: 1700000010,
+      },
+      {
+        id: 2,
+        room_id: "rm-1",
+        sender_type: "owner",
+        sender_id: "owner",
+        recipients: ["staff-eng"],
+        kind: "message",
+        body_md: "Follow-up while running",
+        created_at: 1700000020,
+      },
+      {
+        id: 3,
+        room_id: "rm-1",
+        sender_type: "coworker",
+        sender_id: "sec-rev",
+        recipients: ["staff-eng"],
+        kind: "handoff",
+        body_md: "Review complete",
+        created_at: 1700000030,
+      },
+    ];
+
+    expect(getMessageDeliveryStatus(messages[0]!, room)).toEqual({
+      state: "delivered",
+      label: "Delivered",
+    });
+    expect(getMessageDeliveryStatus(messages[1]!, room)).toEqual({
+      state: "queued",
+      label: "Queued · @staff-eng running",
+    });
+    expect(computeMemberUnreadCount(room, room.members[0]!, messages)).toBe(2);
+    expect(computeMemberUnreadCount(room, room.members[1]!, messages)).toBe(0);
+
+    const feedHtml = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={room}
+        messages={messages}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(feedHtml).toContain('data-testid="msg-delivery-status-1"');
+    expect(feedHtml).toContain("Delivered");
+    expect(feedHtml).toContain("Queued · @staff-eng running");
+    expect(feedHtml).toContain('data-testid="composer-busy-queue-hint"');
+
+    const railHtml = renderToStaticMarkup(
+      <WorkroomRightRail
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={room}
+        messages={messages}
+        availableCoworkers={[]}
+        onInspectMember={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(railHtml).toContain('data-testid="member-unread-badge-staff-eng"');
+    expect(railHtml).toContain("2 queued");
+
+    // applyMemberStatusToWorkroom resets unread_count to 0 even if omitted on wire.
+    const cleared = applyMemberStatusToWorkroom(
+      makeWorkroom({
+        members: [makeMember({ coworker_id: "staff-eng", status: "running", unread_count: 2 })],
+      }),
+      {
+        machine_id: "m1",
+        room_id: "rm-1",
+        member: makeMember({ coworker_id: "staff-eng", status: "idle", last_read_msg_id: 5 }),
+      }
+    );
+    expect(cleared.members[0]?.unread_count).toBe(0);
+
+    // mergePostMessageWorkroomSnapshot must not regress live WS waiting_input / newer watermark.
+    const liveRoom = makeWorkroom({
+      needs_owner_attention: true,
+      members: [
+        makeMember({
+          coworker_id: "sunny",
+          status: "waiting_input",
+          last_read_msg_id: 13,
+          unread_count: 0,
+        }),
+      ],
+    });
+    const staleHttpRoom = makeWorkroom({
+      needs_owner_attention: false,
+      members: [
+        makeMember({
+          coworker_id: "sunny",
+          status: "running",
+          last_read_msg_id: 12,
+          unread_count: 1,
+        }),
+      ],
+    });
+    const merged = mergePostMessageWorkroomSnapshot(liveRoom, staleHttpRoom);
+    expect(merged.members[0]?.status).toBe("waiting_input");
+    expect(merged.members[0]?.last_read_msg_id).toBe(13);
+    expect(merged.members[0]?.unread_count).toBe(0);
+    expect(merged.needs_owner_attention).toBe(true);
   });
 });
 

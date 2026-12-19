@@ -60,8 +60,10 @@ func TestBuildBootstrapPreambleFullAndTruncatedMemory(t *testing.T) {
 		`--room "rm-alpha"`,
 		`--coworker "tech-lead"`,
 		`--token-file "/home/owner/.hydra/workrooms/_tokens/rm-alpha.tok"`,
+		"--body-file - <<'EOF'",
+		"@lead",
 		"send --to @owner",
-		"complete --summary",
+		"complete --summary-file -",
 	}
 	for _, want := range checks {
 		if !strings.Contains(out, want) {
@@ -127,5 +129,43 @@ func TestFormatInboxBatch(t *testing.T) {
 	}
 	if !strings.Contains(batch, "#12 [handoff] from coworker:se") || !strings.Contains(batch, "PR ready for review.") {
 		t.Fatalf("missing message #12 in batch: %s", batch)
+	}
+}
+
+func TestBuildBootstrapPreambleResolvedHydraBinAndHeredocGuidance(t *testing.T) {
+	room := protocol.WorkroomSummary{
+		ID:             "rm-shell",
+		Title:          "Shell Safety Room",
+		LeadCoworkerID: "professor",
+		Members: []protocol.WorkroomMember{
+			{CoworkerID: "professor", DisplayName: "Professor"},
+			{CoworkerID: "danny", DisplayName: "Danny"},
+		},
+	}
+	bin := shellQuoteArg("/Users/cory/My Apps/hydra")
+	out := BuildBootstrapPreamble(BootstrapPreambleInput{
+		Room:             room,
+		Member:           room.Members[0],
+		Blueprint:        protocol.CoworkerDetail{Summary: protocol.CoworkerSummary{ID: "professor", Name: "Professor"}},
+		CoworkerSockPath: "/tmp/cw.sock",
+		TokenFilePath:    "/tmp/rm-shell.tok",
+		HydraBin:         bin,
+		EffectiveCLI:     "agy",
+	})
+	wantPrefix := "'/Users/cory/My Apps/hydra' coworker --sock \"/tmp/cw.sock\" --room \"rm-shell\" --coworker \"professor\" --token-file \"/tmp/rm-shell.tok\""
+	if !strings.Contains(out, wantPrefix+" send --to") {
+		t.Fatalf("expected quoted absolute hydra binary in preamble, got:\n%s", out)
+	}
+	if !strings.Contains(out, "--body-file - <<'EOF'") {
+		t.Fatalf("expected heredoc --body-file - guidance in preamble")
+	}
+
+	nudge := FormatSilentTurnNudge(room, room.Members[1], wantPrefix)
+	if !strings.Contains(nudge, wantPrefix+" send --to @professor --body-file - <<'EOF'") {
+		t.Fatalf("expected FormatSilentTurnNudge to embed cliPrefix and heredoc, got:\n%s", nudge)
+	}
+	digest := FormatWatchdogDigest(room, nil, wantPrefix)
+	if !strings.Contains(digest, wantPrefix+" complete --summary-file -") {
+		t.Fatalf("expected FormatWatchdogDigest to embed cliPrefix and --summary-file -, got:\n%s", digest)
 	}
 }

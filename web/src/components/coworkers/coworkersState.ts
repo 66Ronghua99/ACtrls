@@ -73,6 +73,58 @@ export function mergeWorkroomInList(
   return next;
 }
 
+/**
+ * Monotonically merges a WorkroomSummary returned in an HTTP PostWorkroomMessageResponse
+ * onto existing live client state. Because `deliverTurn` runs asynchronously and pushes
+ * WebSocket events (`workroom.member_status`, `workroom.updated`, `workroom.message`)
+ * that can arrive before the HTTP RPC response, this prevents an older HTTP snapshot
+ * from regressing any member whose watermark (`last_read_msg_id`) already advanced,
+ * or regressing room message_count / needs_owner_attention when newer events arrived.
+ */
+export function mergePostMessageWorkroomSnapshot(
+  prev: WorkroomSummary | null | undefined,
+  incoming: WorkroomSummary
+): WorkroomSummary {
+  if (!prev || prev.id !== incoming.id) {
+    return incoming;
+  }
+  const prevById = new Map(prev.members.map((m) => [m.coworker_id, m]));
+  let anyMemberAdvanced = false;
+  const mergedMembers = incoming.members.map((inc) => {
+    const cur = prevById.get(inc.coworker_id);
+    if (!cur) return inc;
+    if (cur.last_read_msg_id > inc.last_read_msg_id) {
+      anyMemberAdvanced = true;
+      return cur;
+    }
+    if (
+      cur.last_read_msg_id === inc.last_read_msg_id &&
+      cur.status === "waiting_input" &&
+      inc.status === "running"
+    ) {
+      anyMemberAdvanced = true;
+      return cur;
+    }
+    return {
+      ...inc,
+      sessions: inc.sessions ?? cur.sessions,
+    };
+  });
+  const hasNewerRoomState =
+    anyMemberAdvanced ||
+    prev.message_count > incoming.message_count ||
+    prev.updated_at > incoming.updated_at;
+  return {
+    ...incoming,
+    members: mergedMembers,
+    message_count: Math.max(prev.message_count, incoming.message_count),
+    updated_at: Math.max(prev.updated_at, incoming.updated_at),
+    needs_owner_attention: hasNewerRoomState
+      ? prev.needs_owner_attention || incoming.needs_owner_attention
+      : incoming.needs_owner_attention,
+  };
+}
+
 export function applyMemberStatusToWorkroom(
   room: WorkroomSummary,
   ev: WorkroomMemberStatusEvent
@@ -85,6 +137,7 @@ export function applyMemberStatusToWorkroom(
     return {
       ...m,
       ...ev.member,
+      unread_count: ev.member.unread_count ?? 0,
       sessions: ev.member.sessions ?? m.sessions,
     };
   });

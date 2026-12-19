@@ -1,6 +1,7 @@
 package coworker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -52,7 +53,8 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 	}
 	st := m.ensureMemberStateLocked(mk)
 	st.turnFinishedSeq++
-	if st.aborted {
+	m.stopTurnStallWatchLocked(st)
+	if st.aborted || !st.inFlight {
 		st.aborted = false
 		st.inFlight = false
 		m.mu.Unlock()
@@ -111,13 +113,17 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 			m.mu.Lock()
 			st.nudgeAttempted = true
 			st.inFlight = true
+			st.turnGen++
+			st.turnStartedAt = time.Now()
+			nudgeGen := st.turnGen
 			m.mu.Unlock()
 
-			nudgePrompt := FormatSilentTurnNudge(room, member)
+			cliPrefix := m.buildMemberCLIPrefix(room.ID, member.CoworkerID)
+			nudgePrompt := FormatSilentTurnNudge(room, member, cliPrefix)
 			m.wg.Add(1)
 			go func() {
 				defer m.wg.Done()
-				m.sendSameSessionFollowup(room, member, key, nudgePrompt)
+				m.sendSameSessionFollowup(room, member, key, nudgePrompt, nudgeGen)
 			}()
 			return
 		}
@@ -215,7 +221,7 @@ func (m *Manager) executeDeferredRefresh(roomID, coworkerID, summary, continuePr
 	}
 }
 
-func (m *Manager) sendSameSessionFollowup(room protocol.WorkroomSummary, member protocol.WorkroomMember, key runtime.SessionKey, prompt string) {
+func (m *Manager) sendSameSessionFollowup(room protocol.WorkroomSummary, member protocol.WorkroomMember, key runtime.SessionKey, prompt string, turnGen uint64) {
 	ctx := m.baseCtx()
 	if ctx.Err() != nil {
 		m.revertMemberIdle(room.ID, member.CoworkerID)
@@ -235,6 +241,147 @@ func (m *Manager) sendSameSessionFollowup(room protocol.WorkroomSummary, member 
 	rpcErr := m.rt.SendPrompt(ctx, key.AgentType, key.SessionID, primaryDir, runtime.PromptInput{Text: prompt}, patch)
 	if rpcErr != nil {
 		m.handleDeliveryError(room, member, errors.New(rpcErr.Message))
+		return
+	}
+	m.startTurnStallWatch(memberKey{roomID: room.ID, coworkerID: member.CoworkerID}, key, turnGen)
+}
+
+func (m *Manager) buildMemberCLIPrefix(roomID, coworkerID string) string {
+	tokenFilePath := ""
+	if m.store != nil {
+		if tok, err := m.store.GetWorkroomToken(roomID); err == nil && tok != "" {
+			if tf, werr := m.writeRoomTokenFile(roomID, tok); werr == nil {
+				tokenFilePath = tf
+			}
+		}
+	}
+	return m.coworkerCLIPrefixForMember(roomID, coworkerID, tokenFilePath)
+}
+
+func (m *Manager) stopTurnStallWatchLocked(st *memberTurnState) {
+	if st != nil && st.turnWatchCancel != nil {
+		st.turnWatchCancel()
+		st.turnWatchCancel = nil
+	}
+}
+
+func (m *Manager) startTurnStallWatch(mk memberKey, key runtime.SessionKey, expectedGen uint64) {
+	if m.turnStallTimeout <= 0 || m.rt == nil {
+		return
+	}
+	watchCtx, watchCancel := context.WithCancel(m.baseCtx())
+	m.mu.Lock()
+	st, ok := m.members[mk]
+	if !ok || !st.inFlight || st.turnGen != expectedGen {
+		m.mu.Unlock()
+		watchCancel()
+		return
+	}
+	m.stopTurnStallWatchLocked(st)
+	st.turnWatchCancel = watchCancel
+	startedAt := st.turnStartedAt
+	if startedAt.IsZero() {
+		startedAt = time.Now()
+	}
+	m.mu.Unlock()
+
+	poll := m.turnStallPollInterval
+	if poll <= 0 {
+		poll = 15 * time.Second
+	}
+	stallTimeout := m.turnStallTimeout
+
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		defer watchCancel()
+
+		ticker := time.NewTicker(poll)
+		defer ticker.Stop()
+
+		lastActivity := startedAt
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case now := <-ticker.C:
+				m.mu.Lock()
+				cur, exists := m.members[mk]
+				active := exists && cur.inFlight && cur.turnGen == expectedGen
+				m.mu.Unlock()
+				if !active {
+					return
+				}
+
+				if len(m.rt.PendingInteractions(key.AgentType, key.SessionID)) > 0 {
+					lastActivity = now
+					continue
+				}
+				if ov, hasOv := m.rt.OverlaySummary(key.AgentType, key.SessionID); hasOv {
+					if ov.Status == "waiting_input" || ov.PendingInteractionCount > 0 {
+						lastActivity = now
+						continue
+					}
+					if ov.LastActivityAt > 0 {
+						if act := time.Unix(ov.LastActivityAt, 0); act.After(lastActivity) {
+							lastActivity = act
+						}
+					}
+				}
+
+				if now.Sub(lastActivity) >= stallTimeout {
+					m.handleTurnStallTimeout(mk, key, expectedGen, stallTimeout)
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (m *Manager) handleTurnStallTimeout(mk memberKey, key runtime.SessionKey, expectedGen uint64, stallTimeout time.Duration) {
+	m.mu.Lock()
+	st, ok := m.members[mk]
+	if !ok || !st.inFlight || st.turnGen != expectedGen {
+		m.mu.Unlock()
+		return
+	}
+	st.turnGen++
+	st.aborted = true
+	st.inFlight = false
+	st.turnWatchCancel = nil
+	if curMK, exists := m.sessionIndex[key]; exists && curMK == mk {
+		delete(m.sessionIndex, key)
+	}
+	m.mu.Unlock()
+
+	if m.rt != nil && key.SessionID != "" && key.AgentType != "" {
+		_ = m.rt.CancelTurn(context.Background(), key.AgentType, key.SessionID)
+		m.rt.CloseSession(context.Background(), key.AgentType, key.SessionID)
+	}
+	_ = m.store.ArchiveActiveMemberSession(
+		mk.roomID,
+		mk.coworkerID,
+		fmt.Sprintf("Previous session stalled without runtime activity for %s and was automatically reset.", stallTimeout.Round(time.Second)),
+	)
+
+	room, rerr := m.store.GetWorkroom(mk.roomID)
+	member, merr := m.store.GetWorkroomMember(mk.roomID, mk.coworkerID)
+	if rerr != nil || merr != nil {
+		return
+	}
+
+	stallErr := fmt.Errorf("turn timed out after %s without runtime activity (possible hung background command); session was reset", stallTimeout.Round(time.Second))
+	errStatus := MemberStatusError
+	errMsg := stallErr.Error()
+	fails := member.ConsecutiveFailures + 1
+	updated, uerr := m.store.UpdateWorkroomMember(mk.roomID, mk.coworkerID, MemberPatch{
+		Status:              &errStatus,
+		LastError:           &errMsg,
+		ConsecutiveFailures: &fails,
+	})
+	if uerr == nil {
+		m.emitMemberStatus(mk.roomID, updated)
+		m.notifyMemberFailure(room, updated, stallErr)
 	}
 }
 
@@ -281,7 +428,8 @@ func (m *Manager) maybeTriggerIdleWatchdog(roomID string) {
 	}
 
 	recent, _, _ := m.store.ListMessages(roomID, 0, 0, 10)
-	digest := FormatWatchdogDigest(room, recent)
+	cliPrefix := m.buildMemberCLIPrefix(roomID, room.LeadCoworkerID)
+	digest := FormatWatchdogDigest(room, recent, cliPrefix)
 	m.scheduleDeliveryWithOptions(roomID, room.LeadCoworkerID, false, "", digest, true)
 }
 

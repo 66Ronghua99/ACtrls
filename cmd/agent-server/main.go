@@ -9,9 +9,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/accounts"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
@@ -445,11 +447,18 @@ func runServe(args []string) {
 	defer cwStore.Close()
 	cwRoster := coworker.NewRoster(*dir, cwStore, g.FSPolicy())
 	cwSockPath := filepath.Join(*dir, "coworker.sock")
+	var cwStallTimeout time.Duration
+	if raw := strings.TrimSpace(os.Getenv("HYDRA_COWORKER_TURN_STALL_TIMEOUT_SEC")); raw != "" {
+		if secs, parseErr := strconv.Atoi(raw); parseErr == nil && secs > 0 {
+			cwStallTimeout = time.Duration(secs) * time.Second
+		}
+	}
 	cwMgr, err := coworker.NewManager(coworker.ManagerConfig{
-		MachineID: cfg.MachineID,
-		GlobalDir: *dir,
-		SockPath:  cwSockPath,
-		Store:     cwStore,
+		MachineID:        cfg.MachineID,
+		GlobalDir:        *dir,
+		SockPath:         cwSockPath,
+		TurnStallTimeout: cwStallTimeout,
+		Store:            cwStore,
 		Roster:    cwRoster,
 		Runtime:   rtMgr,
 		Guard:     g,
@@ -475,6 +484,13 @@ func runServe(args []string) {
 	mgr.SetBotSessionLookup(func(agentType, sessionID string) bool {
 		return thMgr.IsBotSession(agentType, sessionID) || cwMgr.IsCoworkerSession(agentType, sessionID)
 	})
+	mgr.SetBotSessionResolver(thMgr.WorktreeDir(), func(agentType, sessionID string) (string, string, bool) {
+		if wd, pr, ok := thMgr.LookupBotSession(agentType, sessionID); ok {
+			return wd, pr, true
+		}
+		return cwMgr.LookupCoworkerSession(agentType, sessionID)
+	})
+	mgr.AddManagedWorktreeDirs(cwMgr.ManagedWorkspaceDirs()...)
 	mgr.SetInternalPathLookup(cwMgr.IsInternalPath)
 	tc.SetCoworker(cwMgr)
 	cwUdsSrv := coworker.NewUDSServer(cwSockPath, cwMgr)
