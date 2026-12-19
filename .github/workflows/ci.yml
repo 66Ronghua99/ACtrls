@@ -91,10 +91,15 @@ jobs:
       - name: Typecheck E2E package
         run: pnpm --dir e2e typecheck
 
+      - name: Build web frontend
+        run: pnpm --dir web build
+
       - name: Install Playwright Chromium
         run: pnpm --dir e2e exec playwright install --with-deps chromium
 
       - name: Run full-stack E2E suite
+        env:
+          HYDRA_QA_SKIP_BUILD: "1"
         run: pnpm --dir e2e test
 
       - name: Upload QA artifacts on failure

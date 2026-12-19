@@ -64,6 +64,13 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
         ) {
           return;
         }
+        // Best-effort external GitHub Releases update check may return 502 on rate-limited CI runners or offline hosts.
+        if (
+          /status of 502 \(Bad Gateway\)/.test(text) &&
+          /\/api\/system\/updates(\?|$)/.test(url)
+        ) {
+          return;
+        }
         if (allowedConsole.some((re) => re.test(text))) return;
         consoleErrors.push(url ? `${text} (${url})` : text);
       };
@@ -72,6 +79,9 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       };
       const onResponse = (resp: { status(): number; url(): string }) => {
         if (resp.status() < 500) return;
+        if (resp.status() === 502 && /\/api\/system\/updates(\?|$)/.test(resp.url())) {
+          return;
+        }
         const line = `${resp.status()} ${resp.url()}`;
         if (allowedHttp.some((re) => re.test(line))) return;
         serverErrors.push(line);
