@@ -152,6 +152,25 @@ export function resolveComposerRecipients(opts: {
   };
 }
 
+export function getBusyTargetedMembers(opts: {
+  draftBody: string;
+  effectiveRecipients: ReadonlyArray<string>;
+  room: Pick<WorkroomSummary, "status" | "members">;
+}): WorkroomSummary["members"] {
+  const { draftBody, effectiveRecipients, room } = opts;
+  if (room.status === "archived" || draftBody.trim().length === 0) {
+    return [];
+  }
+  const targetSet = effectiveRecipients.includes("all")
+    ? null
+    : new Set(effectiveRecipients);
+  return room.members.filter(
+    (m) =>
+      (targetSet === null || targetSet.has(m.coworker_id)) &&
+      (m.status === "running" || m.status === "waiting_input")
+  );
+}
+
 export function getAddressedMembersForMessage(
   msg: Pick<WorkroomMessage, "kind" | "sender_type" | "sender_id" | "recipients">,
   room: Pick<WorkroomSummary, "members" | "lead_coworker_id">
@@ -781,17 +800,15 @@ export function RoomFeedPanel({
     [draftBody, recipients, recipientsManuallySet, workroom]
   );
 
-  const busyTargetedMembers = useMemo(() => {
-    if (isArchived) return [];
-    const targetSet = effectiveRecipients.includes("all")
-      ? null
-      : new Set(effectiveRecipients);
-    return workroom.members.filter(
-      (m) =>
-        (targetSet === null || targetSet.has(m.coworker_id)) &&
-        (m.status === "running" || m.status === "waiting_input")
-    );
-  }, [isArchived, effectiveRecipients, workroom.members]);
+  const busyTargetedMembers = useMemo(
+    () =>
+      getBusyTargetedMembers({
+        draftBody,
+        effectiveRecipients,
+        room: workroom,
+      }),
+    [draftBody, effectiveRecipients, workroom]
+  );
 
   const toggleRefreshMarker = (msgId: number) => {
     setExpandedRefreshes((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
