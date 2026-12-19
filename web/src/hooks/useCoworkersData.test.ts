@@ -445,11 +445,14 @@ describe("sequence-guarded async loaders", () => {
     // Danny completes -> removed from draftJobs and triggers onDraftJobCompleted
     const createdDanny: CoworkerSummary = {
       id: "danny",
+      scope_root: "",
       name: "Danny",
       title: "Writer",
       runtime: { cli: "agy" },
       permissions: { cli_permission: "workspace-write" },
       trust_status: "trusted",
+      config_hash: "hash-danny",
+      updated_at: 220,
     };
     dispatchCoworkersEventFrame(
       {
