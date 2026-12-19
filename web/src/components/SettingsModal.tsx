@@ -15,6 +15,7 @@ import { AppearanceSection } from "./AppearanceSection.js";
 import { MachineSkillsSection } from "./MachineSkillsSection.js";
 import { SystemUpdatesSection, type UpdateTab } from "./SystemUpdatesSection.js";
 import { AccountsSettingsSection } from "./accounts/AccountsSettingsSection.js";
+import { useTranslation } from "../i18n/index.js";
 
 export type SettingsSection = "appearance" | "machine_skills" | "accounts" | "system_updates";
 
@@ -69,6 +70,7 @@ export function SettingsModal({
   initialMachineNetworkConfigs,
   initialAccountsData = null,
 }: SettingsModalProps) {
+  const { t } = useTranslation();
   const [section, setSection] = useState<SettingsSection>(initialSection);
 
   useEffect(() => {
@@ -92,25 +94,25 @@ export function SettingsModal({
   }> = [
     {
       id: "appearance",
-      label: "Appearance",
+      label: t("settings.nav.appearance"),
       icon: <Palette className="h-3.5 w-3.5 shrink-0" />,
       hasDot: false,
     },
     {
       id: "machine_skills",
-      label: "Machine & Skills",
+      label: t("settings.nav.machineSkills"),
       icon: <Server className="h-3.5 w-3.5 shrink-0" />,
       hasDot: showSkillsDot,
     },
     {
       id: "accounts",
-      label: "Accounts",
+      label: t("settings.nav.accounts"),
       icon: <KeyRound className="h-3.5 w-3.5 shrink-0" />,
       hasDot: false,
     },
     {
       id: "system_updates",
-      label: "System Updates",
+      label: t("settings.nav.systemUpdates"),
       icon: <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />,
       hasDot: releaseUpdateAvailable,
     },
@@ -118,23 +120,23 @@ export function SettingsModal({
 
   const sectionSubtitle =
     section === "appearance"
-      ? "Theme & Display Preferences"
+      ? t("settings.subtitle.appearance")
       : section === "machine_skills"
       ? activeMachine
-        ? `Machine & Skills — ${activeMachine.name}`
-        : "Machine & Platform Skills"
+        ? t("settings.subtitle.machineSkillsNamed", { name: activeMachine.name })
+        : t("settings.subtitle.machineSkills")
       : section === "accounts"
       ? activeMachine
-        ? `CLI Accounts — ${activeMachine.name}`
-        : "CLI Accounts"
-      : "System Updates & Fleet Rollout";
+        ? t("settings.subtitle.accountsNamed", { name: activeMachine.name })
+        : t("settings.subtitle.accounts")
+      : t("settings.subtitle.systemUpdates");
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Settings"
+      aria-label={t("settings.title")}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -146,7 +148,7 @@ export function SettingsModal({
             <Settings className="h-4 w-4 text-accent-text shrink-0" />
             <div className="min-w-0">
               <h2 className="text-sm font-semibold tracking-tight text-fg truncate">
-                Settings
+                {t("settings.title")}
               </h2>
               <p className="text-[11px] text-fg-muted truncate">{sectionSubtitle}</p>
             </div>
@@ -155,7 +157,7 @@ export function SettingsModal({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close settings"
+            aria-label={t("settings.closeAria")}
             className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
           >
             <X className="h-4 w-4" />
@@ -165,7 +167,7 @@ export function SettingsModal({
         {/* Mobile Pill Section Switcher */}
         <div
           role="tablist"
-          aria-label="Settings sections"
+          aria-label={t("settings.sectionsAria")}
           className="md:hidden shrink-0 flex items-center gap-1.5 border-b border-line-subtle bg-surface-subtle px-4 py-2 overflow-x-auto no-scrollbar"
         >
           {navItems.map((item) => {
@@ -199,7 +201,7 @@ export function SettingsModal({
         {/* Main Split Layout (Desktop Left Nav + Active Section Body) */}
         <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
           <nav
-            aria-label="Settings navigation"
+            aria-label={t("settings.navAria")}
             className="hidden md:flex md:flex-col w-52 shrink-0 border-r border-line-subtle bg-surface-subtle p-2.5 gap-1"
           >
             {navItems.map((item) => {

@@ -3,6 +3,7 @@ import { Pin } from "lucide-react";
 import type { SessionSummary } from "@hydra/protocol";
 import { sessionCompositeKey } from "../views/sorting.js";
 import { AgentIcon, shortAgentLabel, StatusDot } from "./AgentBadge.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   pinnedSessions: SessionSummary[];
@@ -21,11 +22,12 @@ export function PinnedStrip({
   onSelectSession,
   className = "",
 }: Props) {
+  const { t } = useTranslation();
   if (pinnedSessions.length === 0) return null;
 
   return (
     <div
-      aria-label="Pinned sessions"
+      aria-label={t("workspace.pinnedSessionsAria")}
       className={`flex items-center gap-1.5 overflow-x-auto no-scrollbar edge-fade-r pr-4 ${className}`}
     >
       <span className="inline-flex items-center text-fg-muted shrink-0 pr-0.5" aria-hidden="true">

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import type { HydraClient, GitDiffResponse } from "@hydra/protocol";
 import { shortenPath } from "../views/sorting.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   client: HydraClient;
@@ -10,6 +11,7 @@ interface Props {
 }
 
 export function GitDiffContent({ client, machineId, projectPath }: Props) {
+  const { t } = useTranslation();
   const [data, setData] = useState<GitDiffResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -33,13 +35,13 @@ export function GitDiffContent({ client, machineId, projectPath }: Props) {
     } catch (e) {
       if (reqId !== reqSeqRef.current) return;
       setData(null);
-      setErr(e instanceof Error ? e.message : "Failed to load git diff");
+      setErr(e instanceof Error ? e.message : t("diff.loadFailed"));
     } finally {
       if (reqId === reqSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [client, machineId, projectPath]);
+  }, [client, machineId, projectPath, t]);
 
   useEffect(() => {
     setData(null);
@@ -59,7 +61,7 @@ export function GitDiffContent({ client, machineId, projectPath }: Props) {
           className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
         >
           <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-          <span>Refresh</span>
+          <span>{t("common.refresh")}</span>
         </button>
       </div>
 
@@ -72,15 +74,13 @@ export function GitDiffContent({ client, machineId, projectPath }: Props) {
             {err}
           </div>
         )}
-        {loading && !data && !err && (
-          <p className="text-fg-muted">Loading git status and diff...</p>
-        )}
+        {loading && !data && !err && <p className="text-fg-muted">{t("diff.loading")}</p>}
         {data && (
           <>
             <section>
               <h3 className="text-fg-muted mb-1.5 text-[11px]">git status --short</h3>
               <pre className="rounded-lg border border-line-subtle bg-code p-3 overflow-x-auto text-code-fg">
-                {data.status_short || "(working tree clean)"}
+                {data.status_short || t("diff.workingTreeClean")}
               </pre>
             </section>
             {data.diff_stat && (

@@ -9,6 +9,7 @@ import {
   isSegmentActivelyStreaming,
   type LiveProjectionState,
 } from "../../lib/conversationProjection.js";
+import { useTranslation } from "../../i18n/index.js";
 
 export interface OptimisticUserMessageBubbleProps {
   message: OptimisticUserMessage;
@@ -27,7 +28,8 @@ export function OptimisticUserMessageBubble({
   onCopy,
   onOpenFileLink,
 }: OptimisticUserMessageBubbleProps) {
-  const rel = formatRelativeTime(message.timestamp);
+  const { t, locale } = useTranslation();
+  const rel = formatRelativeTime(message.timestamp, Date.now(), locale);
   return (
     <div data-testid="optimistic-user-message" className="group flex justify-end">
       <div className="max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md border border-line-subtle bg-elevated px-3.5 py-2.5 space-y-1 transition">
@@ -41,8 +43,8 @@ export function OptimisticUserMessageBubble({
             <button
               type="button"
               onClick={() => onCopy(message.id, message.markdown)}
-              title={isCopied ? "Copied" : "Copy message"}
-              aria-label={isCopied ? "Copied message" : "Copy message"}
+              title={isCopied ? t("chat.messages.copied") : t("chat.messages.copyMessage")}
+              aria-label={isCopied ? t("chat.messages.copiedMessage") : t("chat.messages.copyMessage")}
               className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
             >
               {isCopied ? (
@@ -50,31 +52,31 @@ export function OptimisticUserMessageBubble({
               ) : (
                 <Copy className="h-2.5 w-2.5" />
               )}
-              <span>{isCopied ? "Copied" : "Copy"}</span>
+              <span>{isCopied ? t("chat.messages.copied") : t("common.copy")}</span>
             </button>
             <button
               type="button"
               disabled
-              title="Wait for message to be recorded"
+              title={t("chat.messages.waitRecorded")}
               className="inline-flex items-center gap-1 rounded-md border border-line bg-surface disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary transition"
             >
               <RotateCcw className="h-2.5 w-2.5" />
-              <span>Back</span>
+              <span>{t("common.back")}</span>
             </button>
             {isNativeControl && (
               <button
                 type="button"
                 disabled
-                title="Wait for message to be recorded"
+                title={t("chat.messages.waitRecorded")}
                 className="inline-flex items-center gap-1 rounded-md border border-line bg-surface disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary transition"
               >
                 <GitBranch className="h-2.5 w-2.5" />
-                <span>Fork</span>
+                <span>{t("chat.header.fork")}</span>
               </button>
             )}
           </div>
           <div className="flex items-center justify-end gap-1.5 text-[10px] text-fg-muted tabular-nums">
-            <span>remote</span>
+            <span>{t("chat.messages.remoteOrigin")}</span>
             {rel && <span>{rel}</span>}
           </div>
         </div>
@@ -98,6 +100,7 @@ export function LiveStreamTail({
   projectPath,
   onOpenFileLink,
 }: LiveStreamTailProps) {
+  const { t } = useTranslation();
   if (segments.length === 0) return null;
   return (
     <>
@@ -123,14 +126,14 @@ export function LiveStreamTail({
                 className="inline-flex items-center gap-1.5 text-[11px] text-info"
               >
                 <Loader2 className="h-3 w-3 animate-spin" />
-                <span>Streaming...</span>
+                <span>{t("chat.messages.streaming")}</span>
               </div>
             ) : !isActiveTurn ? (
               <div
                 data-testid="unpersisted-partial-badge"
                 className="inline-flex items-center gap-1.5 text-[10.5px] text-fg-muted"
               >
-                <span>Partial output (not persisted)</span>
+                <span>{t("chat.messages.partialOutput")}</span>
               </div>
             ) : null}
           </div>
@@ -197,6 +200,7 @@ export function SessionMessageList({
   onJumpTop,
   onJumpBottom,
 }: SessionMessageListProps) {
+  const { t, locale } = useTranslation();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const unmountedRef = useRef(false);
@@ -284,18 +288,16 @@ export function SessionMessageList({
             messages.length === 0 &&
             visibleOptimisticUserMsgs.length === 0 &&
             displayTail.length === 0 && (
-              <p className="text-xs text-fg-muted text-center py-8">Loading conversation...</p>
+              <p className="text-xs text-fg-muted text-center py-8">{t("chat.messages.loading")}</p>
             )}
           {!loadingMessages &&
             messages.length === 0 &&
             visibleOptimisticUserMsgs.length === 0 &&
             displayTail.length === 0 && (
-              <p className="text-xs text-fg-muted text-center py-8">
-                No conversation messages recorded yet.
-              </p>
+              <p className="text-xs text-fg-muted text-center py-8">{t("chat.messages.empty")}</p>
             )}
           {messages.map((m, idx) => {
-            const rel = formatRelativeTime(m.timestamp);
+            const rel = formatRelativeTime(m.timestamp, Date.now(), locale);
             const subsequentCount = messages.length - 1 - idx;
             const isPendingMsg = Boolean(m.pending);
             const actionDisabled =
@@ -333,8 +335,12 @@ export function SessionMessageList({
                         <button
                           type="button"
                           onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
-                          title={isCopied ? "Copied" : "Copy message"}
-                          aria-label={isCopied ? "Copied message" : "Copy message"}
+                          title={isCopied ? t("chat.messages.copied") : t("chat.messages.copyMessage")}
+                          aria-label={
+                            isCopied
+                              ? t("chat.messages.copiedMessage")
+                              : t("chat.messages.copyMessage")
+                          }
                           className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
                         >
                           {isCopied ? (
@@ -342,7 +348,7 @@ export function SessionMessageList({
                           ) : (
                             <Copy className="h-2.5 w-2.5" />
                           )}
-                          <span>{isCopied ? "Copied" : "Copy"}</span>
+                          <span>{isCopied ? t("chat.messages.copied") : t("common.copy")}</span>
                         </button>
                         <button
                           type="button"
@@ -350,15 +356,15 @@ export function SessionMessageList({
                           onClick={() => onSelectRewindTarget(m)}
                           title={
                             isPendingMsg
-                              ? "Wait for message to be recorded"
+                              ? t("chat.messages.waitRecorded")
                               : isActiveTurn
-                                ? "Wait for current turn to finish"
-                                : "Back to this message (rewind conversation and/or workspace)"
+                                ? t("chat.messages.waitTurnFinish")
+                                : t("chat.messages.backToMessageTitle")
                           }
                           className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
                         >
                           <RotateCcw className="h-2.5 w-2.5" />
-                          <span>Back</span>
+                          <span>{t("common.back")}</span>
                         </button>
                         {isNativeControl && (
                           <button
@@ -367,8 +373,8 @@ export function SessionMessageList({
                             onClick={() => onForkFrom(m.seq)}
                             title={
                               isPendingMsg
-                                ? "Wait for message to be recorded"
-                                : "Fork a new session from this turn"
+                                ? t("chat.messages.waitRecorded")
+                                : t("chat.messages.forkFromTurnTitle")
                             }
                             className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
                           >
@@ -377,20 +383,20 @@ export function SessionMessageList({
                             ) : (
                               <GitBranch className="h-2.5 w-2.5" />
                             )}
-                            <span>Fork</span>
+                            <span>{t("chat.header.fork")}</span>
                           </button>
                         )}
                       </div>
                       <div className="flex items-center justify-end gap-1.5 text-[10px] text-fg-muted tabular-nums">
                         {m.has_checkpoint && (
                           <span
-                            title="Workspace checkpoint recorded before this turn"
+                            title={t("chat.messages.checkpointRecordedTitle")}
                             className="inline-flex items-center text-warning"
                           >
                             <History className="h-2.5 w-2.5" />
                           </span>
                         )}
-                        {m.origin === "remote" && <span>remote</span>}
+                        {m.origin === "remote" && <span>{t("chat.messages.remoteOrigin")}</span>}
                         {rel && <span>{rel}</span>}
                       </div>
                     </div>
@@ -410,8 +416,10 @@ export function SessionMessageList({
                   <button
                     type="button"
                     onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
-                    title={isCopied ? "Copied" : "Copy reply"}
-                    aria-label={isCopied ? "Copied reply" : "Copy reply"}
+                    title={isCopied ? t("chat.messages.copied") : t("chat.messages.copyReply")}
+                    aria-label={
+                      isCopied ? t("chat.messages.copiedReply") : t("chat.messages.copyReply")
+                    }
                     className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
                   >
                     {isCopied ? (
@@ -419,7 +427,7 @@ export function SessionMessageList({
                     ) : (
                       <Copy className="h-2.5 w-2.5" />
                     )}
-                    <span>{isCopied ? "Copied" : "Copy"}</span>
+                    <span>{isCopied ? t("chat.messages.copied") : t("common.copy")}</span>
                   </button>
                   {isNativeControl && (
                     <button
@@ -428,8 +436,8 @@ export function SessionMessageList({
                       onClick={() => onForkFrom(m.seq)}
                       title={
                         subsequentCount === 0
-                          ? "Fork a new session from here"
-                          : "Fork a new session from this reply"
+                          ? t("chat.messages.forkFromHereTitle")
+                          : t("chat.messages.forkFromReplyTitle")
                       }
                       className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
                     >
@@ -438,7 +446,7 @@ export function SessionMessageList({
                       ) : (
                         <GitBranch className="h-2.5 w-2.5" />
                       )}
-                      <span>Fork</span>
+                      <span>{t("chat.header.fork")}</span>
                     </button>
                   )}
                 </div>
@@ -487,7 +495,7 @@ export function SessionMessageList({
           className="absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full border border-line bg-elevated/95 backdrop-blur px-3.5 py-2 text-xs font-medium text-fg shadow-lg hover:bg-active transition"
         >
           <ArrowDown className="h-3.5 w-3.5" />
-          <span>Latest</span>
+          <span>{t("chat.messages.latest")}</span>
         </button>
       )}
     </div>

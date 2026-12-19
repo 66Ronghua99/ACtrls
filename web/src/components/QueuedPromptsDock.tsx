@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import type { QueuedPromptView } from "@hydra/protocol";
 import { formatQueuePauseReason } from "../utils/promptQueue.js";
+import { useTranslation } from "../i18n/index.js";
 
 export interface QueuedPromptsDockProps {
   items: readonly QueuedPromptView[];
@@ -35,18 +36,19 @@ export function QueuedPromptsDock({
   onInsert,
   onCancel,
 }: QueuedPromptsDockProps) {
+  const { t, locale } = useTranslation();
   if (items.length === 0) {
     return null;
   }
 
-  const formattedReason = formatQueuePauseReason(pauseReason);
+  const formattedReason = formatQueuePauseReason(pauseReason, locale);
   const pausedBannerText = formattedReason
-    ? `Queue paused: ${formattedReason}`
-    : "Queue paused";
+    ? t("chat.queueDock.pausedWithReason", { reason: formattedReason })
+    : t("chat.queueDock.pausedBanner");
 
   return (
     <section
-      aria-label="Queued messages"
+      aria-label={t("chat.queueDock.aria")}
       data-testid="queued-prompts-dock"
       className={`rounded-xl border bg-surface overflow-hidden ${
         paused ? "border-warning-line" : "border-line"
@@ -65,7 +67,7 @@ export function QueuedPromptsDock({
             <ListOrdered className="h-3.5 w-3.5 text-info shrink-0" />
           )}
           <span className={paused ? "text-warning" : "text-info"}>
-            Queued ({items.length})
+            {t("chat.queueDock.count", { count: items.length })}
           </span>
         </div>
 
@@ -97,21 +99,22 @@ export function QueuedPromptsDock({
           const hasAttachmentSummary =
             imageCount > 0 || filePaths.length > 0 || fallbackAttachmentCount > 0;
 
-          const insertLabel = !isActiveTurn && paused ? "Send now" : "Insert";
+          const insertLabel =
+            !isActiveTurn && paused ? t("chat.queueDock.sendNow") : t("chat.queueDock.insert");
           const insertTitle =
             disabled && disabledReason
               ? disabledReason
               : isDispatching
-                ? "Sending message..."
+                ? t("chat.queueDock.sendingMsg")
                 : isActiveTurn
-                  ? "Stop current turn and send this message immediately"
-                  : "Send this queued message now";
+                  ? t("chat.queueDock.insertActiveTitle")
+                  : t("chat.queueDock.insertPausedTitle");
           const cancelTitle =
             disabled && disabledReason
               ? disabledReason
               : isDispatching
-                ? "Cannot cancel while sending"
-                : "Cancel queued message";
+                ? t("chat.queueDock.cancelSendingTitle")
+                : t("chat.queueDock.cancelTitle");
 
           return (
             <div
@@ -133,7 +136,7 @@ export function QueuedPromptsDock({
                     </p>
                   ) : (
                     <p className="text-xs italic text-fg-muted leading-snug">
-                      (Attachment only)
+                      {t("chat.queueDock.attachmentOnly")}
                     </p>
                   )}
                 </div>
@@ -143,7 +146,11 @@ export function QueuedPromptsDock({
                     {imageCount > 0 && (
                       <span className="inline-flex items-center gap-1 rounded-md border border-line bg-elevated px-1.5 py-0.5 text-[10.5px] text-fg-secondary">
                         <Image className="h-3 w-3 text-info shrink-0" />
-                        <span>{imageCount === 1 ? "1 image" : `${imageCount} images`}</span>
+                        <span>
+                          {imageCount === 1
+                            ? t("chat.queueDock.oneImage")
+                            : t("chat.queueDock.manyImages", { count: imageCount })}
+                        </span>
                       </span>
                     )}
                     {filePaths.map((filePath, fileIdx) => (
@@ -161,8 +168,10 @@ export function QueuedPromptsDock({
                         <Paperclip className="h-3 w-3 text-fg-muted shrink-0" />
                         <span>
                           {fallbackAttachmentCount === 1
-                            ? "1 attachment"
-                            : `${fallbackAttachmentCount} attachments`}
+                            ? t("chat.queueDock.oneAttachment")
+                            : t("chat.queueDock.manyAttachments", {
+                                count: fallbackAttachmentCount,
+                              })}
                         </span>
                       </span>
                     )}
@@ -175,11 +184,11 @@ export function QueuedPromptsDock({
                   <span
                     role="status"
                     data-testid={`queued-prompt-dispatching-${item.queue_id}`}
-                    title="Sending..."
+                    title={t("common.sending")}
                     className="inline-flex items-center gap-1 px-1 sm:px-1.5 text-[11px] font-medium text-info"
                   >
                     <Loader2 className="h-3 w-3 animate-spin shrink-0" aria-hidden="true" />
-                    <span className="sr-only sm:not-sr-only">Sending...</span>
+                    <span className="sr-only sm:not-sr-only">{t("common.sending")}</span>
                   </span>
                 )}
                 <button
@@ -206,7 +215,7 @@ export function QueuedPromptsDock({
                   data-testid={`queued-prompt-cancel-${item.queue_id}`}
                   disabled={actionDisabled}
                   onClick={() => onCancel(item.queue_id)}
-                  aria-label="Cancel queued message"
+                  aria-label={t("chat.queueDock.cancelTitle")}
                   title={cancelTitle}
                   className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-line bg-elevated hover:bg-danger-subtle hover:border-danger-line hover:text-danger text-fg-muted disabled:opacity-40 transition"
                 >

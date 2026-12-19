@@ -15,6 +15,7 @@ import {
 import type { SessionSummary } from "@hydra/protocol";
 import { AgentBadge, StatusIndicator } from "../AgentBadge.js";
 import { PinnedStrip } from "../PinnedStrip.js";
+import { useTranslation } from "../../i18n/index.js";
 
 export interface SessionChatHeaderProps {
   session: SessionSummary;
@@ -69,6 +70,7 @@ export function SessionChatHeader({
   onToggleTmux,
   onAbort,
 }: SessionChatHeaderProps) {
+  const { t } = useTranslation();
   const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
@@ -84,7 +86,7 @@ export function SessionChatHeader({
             <button
               type="button"
               onClick={onBack}
-              aria-label="Back"
+              aria-label={t("common.back")}
               className="h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition"
             >
               <ArrowLeft className="h-4 w-4" />
@@ -127,8 +129,8 @@ export function SessionChatHeader({
           <button
             type="button"
             onClick={() => onTogglePin(session)}
-            title={session.pinned ? "Unpin session" : "Pin session"}
-            aria-label={session.pinned ? "Unpin session" : "Pin session"}
+            title={session.pinned ? t("workspace.unpin") : t("workspace.pin")}
+            aria-label={session.pinned ? t("workspace.unpin") : t("workspace.pin")}
             className={`h-7 w-7 inline-flex items-center justify-center rounded-lg transition ${
               session.pinned
                 ? "bg-active text-fg"
@@ -144,8 +146,10 @@ export function SessionChatHeader({
               type="button"
               disabled={watchBusy}
               onClick={onToggleWatch}
-              title={session.watched ? "Watching alerts (click to mute)" : "Watch notifications"}
-              aria-label={session.watched ? "Stop watching" : "Watch notifications"}
+              title={session.watched ? t("chat.header.watchingTitle") : t("chat.header.watchTitle")}
+              aria-label={
+                session.watched ? t("chat.header.stopWatchingAria") : t("chat.header.watchTitle")
+              }
               className={`h-7 inline-flex items-center gap-1 rounded-lg border text-[11px] transition ${
                 embeddedInTab ? "w-7 justify-center px-0" : "px-2"
               } ${
@@ -159,32 +163,34 @@ export function SessionChatHeader({
               ) : (
                 <BellOff className="h-3.5 w-3.5" />
               )}
-              {!embeddedInTab && <span>{session.watched ? "Watching" : "Watch"}</span>}
+              {!embeddedInTab && (
+                <span>{session.watched ? t("chat.header.watching") : t("chat.header.watch")}</span>
+              )}
             </button>
             <button
               type="button"
               onClick={onOpenFilesDesktop}
-              title="Toggle Project File Tree"
-              aria-label="Files"
+              title={t("chat.header.toggleFilesTitle")}
+              aria-label={t("chat.header.files")}
               className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg transition ${
                 embeddedInTab ? "w-7 justify-center px-0" : "px-2"
               }`}
             >
               <FileCode2 className="h-3.5 w-3.5" />
-              {!embeddedInTab && <span>Files</span>}
+              {!embeddedInTab && <span>{t("chat.header.files")}</span>}
             </button>
             {session.is_git_repo && (
               <button
                 type="button"
                 onClick={onOpenDiffDesktop}
-                title="Open Git Diff tab"
-                aria-label="Diff"
+                title={t("chat.header.openDiffTitle")}
+                aria-label={t("chat.header.diff")}
                 className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg transition ${
                   embeddedInTab ? "w-7 justify-center px-0" : "px-2"
                 }`}
               >
                 <GitCompare className="h-3.5 w-3.5" />
-                {!embeddedInTab && <span>Diff</span>}
+                {!embeddedInTab && <span>{t("chat.header.diff")}</span>}
               </button>
             )}
             <button
@@ -193,12 +199,12 @@ export function SessionChatHeader({
               onClick={onForkSession}
               title={
                 !isNativeControl
-                  ? "Switch to Native Takeover to fork session"
+                  ? t("chat.header.forkRequiresNative")
                   : isActiveTurn
-                    ? "Wait for current turn to finish before forking"
-                    : "Fork new session from current conversation"
+                    ? t("chat.header.forkWaitTurn")
+                    : t("chat.header.forkTitle")
               }
-              aria-label="Fork session"
+              aria-label={t("chat.header.forkSessionAria")}
               className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition ${
                 embeddedInTab ? "w-7 justify-center px-0" : "px-2"
               }`}
@@ -208,13 +214,13 @@ export function SessionChatHeader({
               ) : (
                 <GitBranch className="h-3.5 w-3.5" />
               )}
-              {!embeddedInTab && <span>Fork</span>}
+              {!embeddedInTab && <span>{t("chat.header.fork")}</span>}
             </button>
             {hasLocalTmux && (
               <button
                 type="button"
                 onClick={onToggleTmux}
-                title={`Local tmux ${session.pane_id}`}
+                title={t("chat.header.localTmuxTitle", { pane: session.pane_id ?? "" })}
                 aria-label={`tmux ${session.pane_id}`}
                 className={`h-7 inline-flex items-center gap-1 rounded-lg border px-2 text-[11px] font-mono transition ${
                   showTmux
@@ -237,7 +243,7 @@ export function SessionChatHeader({
               className="h-8 min-w-[64px] inline-flex items-center justify-center gap-1 rounded-lg border border-danger-line bg-danger-subtle hover:bg-surface disabled:opacity-50 px-2.5 text-[11px] font-semibold text-danger transition"
             >
               <Square className="h-3 w-3 shrink-0 fill-current" />
-              <span>{abortBusy ? "..." : "Stop"}</span>
+              <span>{abortBusy ? "..." : t("chat.header.stop")}</span>
             </button>
           )}
 
@@ -245,7 +251,7 @@ export function SessionChatHeader({
           <button
             type="button"
             onClick={() => setMenuOpen((v) => !v)}
-            aria-label="Session tools"
+            aria-label={t("chat.header.sessionToolsAria")}
             aria-expanded={menuOpen}
             className="md:hidden h-8 w-8 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition"
           >
@@ -264,7 +270,7 @@ export function SessionChatHeader({
           />
           <div
             role="menu"
-            aria-label="Session tools menu"
+            aria-label={t("chat.header.sessionToolsMenuAria")}
             className="fixed right-2.5 top-[52px] z-50 w-52 rounded-xl border border-line bg-surface p-1.5 shadow-2xl space-y-0.5 text-xs"
           >
             <button
@@ -279,10 +285,10 @@ export function SessionChatHeader({
             >
               <span className="flex items-center gap-2">
                 <Bell className="h-3.5 w-3.5 text-fg-muted" />
-                <span>Watch alerts</span>
+                <span>{t("chat.header.watchAlerts")}</span>
               </span>
               <span className={session.watched ? "text-success" : "text-fg-muted"}>
-                {session.watched ? "On" : "Off"}
+                {session.watched ? t("chat.header.on") : t("chat.header.off")}
               </span>
             </button>
             <button
@@ -295,7 +301,7 @@ export function SessionChatHeader({
               className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
             >
               <FileCode2 className="h-3.5 w-3.5 text-fg-muted" />
-              <span>Browse Files</span>
+              <span>{t("chat.header.browseFiles")}</span>
             </button>
             {session.is_git_repo && (
               <button
@@ -308,7 +314,7 @@ export function SessionChatHeader({
                 className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-fg hover:bg-hover transition"
               >
                 <GitCompare className="h-3.5 w-3.5 text-fg-muted" />
-                <span>Git Diff</span>
+                <span>{t("chat.header.gitDiff")}</span>
               </button>
             )}
             <button
@@ -322,7 +328,7 @@ export function SessionChatHeader({
               className="w-full min-h-10 flex items-center gap-2 rounded-lg px-2.5 py-2 text-fg hover:bg-hover disabled:opacity-40 transition"
             >
               <GitBranch className="h-3.5 w-3.5 text-fg-muted" />
-              <span>Fork Session</span>
+              <span>{t("chat.header.forkSession")}</span>
             </button>
             {hasLocalTmux && (
               <button
@@ -338,7 +344,9 @@ export function SessionChatHeader({
                   <Terminal className="h-3.5 w-3.5 text-fg-muted" />
                   <span>tmux {session.pane_id}</span>
                 </span>
-                <span className="text-fg-muted">{showTmux ? "Hide" : "Show"}</span>
+                <span className="text-fg-muted">
+                  {showTmux ? t("chat.header.hide") : t("chat.header.show")}
+                </span>
               </button>
             )}
           </div>

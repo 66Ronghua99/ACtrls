@@ -21,6 +21,7 @@ import {
 } from "../views/sorting.js";
 import { projectExpandKey, type FocusedProject, type MainSection } from "../views/workspaceState.js";
 import { AgentIcon, StatusDot } from "./AgentBadge.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   machines: MachineInfo[];
@@ -61,6 +62,7 @@ export function DesktopSidebar({
   onOpenProjectHistory,
   onSelectSession,
 }: Props) {
+  const { t, locale } = useTranslation();
   const [showInactiveProjects, setShowInactiveProjects] = useState(false);
 
   const activeMachine = useMemo(() => {
@@ -112,7 +114,11 @@ export function DesktopSidebar({
           <button
             type="button"
             onClick={() => onToggleExpandProject(group.machineId, group.projectId)}
-            aria-label={isExpanded ? `Collapse ${group.projectName}` : `Expand ${group.projectName}`}
+            aria-label={
+              isExpanded
+                ? t("nav.collapseProject", { name: group.projectName })
+                : t("nav.expandProject", { name: group.projectName })
+            }
             className="p-1.5 text-fg-muted hover:text-fg shrink-0"
           >
             {isExpanded ? (
@@ -134,7 +140,7 @@ export function DesktopSidebar({
               {group.agents.length > 0 && (
                 <span
                   role="group"
-                  aria-label="Project agents"
+                  aria-label={t("nav.projectAgentsAria")}
                   className="inline-flex items-center gap-0.5 shrink-0 opacity-85"
                 >
                   {group.agents.map((ag) => (
@@ -145,46 +151,50 @@ export function DesktopSidebar({
               <span className="inline-flex items-center gap-1 shrink-0">
                 {group.waitingCount > 0 && (
                   <span
-                    title={`${group.waitingCount} waiting for input`}
+                    title={t("nav.waitingForInputCount", { count: group.waitingCount })}
                     className="inline-flex items-center"
                   >
                     <span
                       aria-hidden="true"
                       className="h-1.5 w-1.5 rounded-full bg-warning-solid animate-pulse"
                     />
-                    <span className="sr-only">{group.waitingCount} waiting for input</span>
+                    <span className="sr-only">
+                      {t("nav.waitingForInputCount", { count: group.waitingCount })}
+                    </span>
                   </span>
                 )}
                 {group.errorCount > 0 && (
                   <span
-                    title={`${group.errorCount} interrupted by error`}
+                    title={t("nav.interruptedByErrorCount", { count: group.errorCount })}
                     className="inline-flex items-center gap-0.5 tabular-nums text-[10px] font-medium text-danger"
                   >
                     <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-danger-solid" />
                     <span>{group.errorCount}</span>
-                    <span className="sr-only">error</span>
+                    <span className="sr-only">{t("common.error")}</span>
                   </span>
                 )}
                 {group.runningCount > 0 && (
                   <span
-                    title={`${group.runningCount} running`}
+                    title={t("nav.runningCount", { count: group.runningCount })}
                     className="inline-flex items-center"
                   >
                     <span
                       aria-hidden="true"
                       className="h-1.5 w-1.5 rounded-full bg-info-solid animate-pulse"
                     />
-                    <span className="sr-only">{group.runningCount} running</span>
+                    <span className="sr-only">
+                      {t("nav.runningCount", { count: group.runningCount })}
+                    </span>
                   </span>
                 )}
                 {group.unreadCount > 0 ? (
                   <span
-                    title={`${group.unreadCount} unread`}
+                    title={t("nav.unreadCount", { count: group.unreadCount })}
                     className="inline-flex items-center gap-1 tabular-nums text-[10px] font-medium text-success"
                   >
                     <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-success-solid" />
                     <span>{group.unreadCount}</span>
-                    <span className="sr-only">unread</span>
+                    <span className="sr-only">{t("nav.unreadCount", { count: group.unreadCount })}</span>
                   </span>
                 ) : (
                   <span className="tabular-nums text-[10px] text-fg-faint">
@@ -205,14 +215,14 @@ export function DesktopSidebar({
                 className="w-full text-left px-2 py-1 text-[11px] text-fg-muted hover:text-fg-secondary"
               >
                 {group.automatedSessions.length > 0
-                  ? `${group.automatedSessions.length} automated only`
-                  : "No sessions"}
+                  ? t("nav.automatedOnlyCount", { count: group.automatedSessions.length })
+                  : t("nav.noSessions")}
               </button>
             ) : (
               shownRecent.map((s) => {
                 const sKey = sessionCompositeKey(s);
                 const isSelected = activeSessionKey === sKey;
-                const rel = formatRelativeTime(recencyTimestamp(s));
+                const rel = formatRelativeTime(recencyTimestamp(s), Date.now(), locale);
                 return (
                   <button
                     key={sKey}
@@ -234,8 +244,8 @@ export function DesktopSidebar({
                       <span
                         title={
                           s.external_source === "orca"
-                            ? "Orca session (in-place)"
-                            : `${s.external_source} session`
+                            ? t("nav.orcaSessionTitle")
+                            : t("nav.externalSessionTitle", { source: s.external_source })
                         }
                         className="rounded border border-info-line bg-info-subtle px-1 py-0.25 text-[9.5px] font-medium text-info shrink-0"
                       >
@@ -264,14 +274,14 @@ export function DesktopSidebar({
   if (collapsed) {
     return (
       <aside
-        aria-label="Collapsed workspace sidebar"
+        aria-label={t("nav.collapsedSidebarAria")}
         className="flex flex-col items-center w-12 shrink-0 h-full border-r border-line-subtle bg-surface-subtle py-2.5 gap-2 select-none"
       >
         <button
           type="button"
           onClick={onOpenInbox}
-          title="Inbox"
-          aria-label="Inbox"
+          title={t("nav.inbox")}
+          aria-label={t("nav.inbox")}
           className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
             inboxActive
               ? "bg-active text-fg"
@@ -288,8 +298,8 @@ export function DesktopSidebar({
         <button
           type="button"
           onClick={onOpenTasks}
-          title="Workflow"
-          aria-label="Workflow"
+          title={t("nav.workflow")}
+          aria-label={t("nav.workflow")}
           className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
             tasksActive
               ? "bg-active text-fg"
@@ -307,8 +317,8 @@ export function DesktopSidebar({
           <button
             type="button"
             onClick={onOpenCoworkers}
-            title="Coworkers"
-            aria-label="Coworkers"
+            title={t("nav.coworkers")}
+            aria-label={t("nav.coworkers")}
             className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
               coworkersActive
                 ? "bg-active text-fg"
@@ -329,7 +339,7 @@ export function DesktopSidebar({
 
   return (
     <aside
-      aria-label="Projects and sessions sidebar"
+      aria-label={t("nav.projectsSidebarAria")}
       className="flex flex-col w-68 shrink-0 h-full border-r border-line-subtle bg-surface-subtle select-none"
     >
       {/* Scrollable Navigation Rail */}
@@ -350,7 +360,7 @@ export function DesktopSidebar({
             )}
             <span className="flex items-center gap-2">
               <InboxIcon className="h-3.5 w-3.5" />
-              <span>Inbox</span>
+              <span>{t("nav.inbox")}</span>
             </span>
             {actionableCount > 0 && (
               <span className="tabular-nums rounded-md bg-success-subtle px-1.5 py-0.5 text-[10.5px] font-semibold text-success">
@@ -372,7 +382,7 @@ export function DesktopSidebar({
             )}
             <span className="flex items-center gap-2">
               <Workflow className="h-3.5 w-3.5" />
-              <span>Workflow</span>
+              <span>{t("nav.workflow")}</span>
             </span>
             {tasksNeedsYouCount > 0 && (
               <span className="tabular-nums rounded-md bg-warning-subtle px-1.5 py-0.5 text-[10.5px] font-semibold text-warning">
@@ -395,7 +405,7 @@ export function DesktopSidebar({
               )}
               <span className="flex items-center gap-2">
                 <Users className="h-3.5 w-3.5" />
-                <span>Coworkers</span>
+                <span>{t("nav.coworkers")}</span>
               </span>
               {coworkersNeedsBossCount > 0 && (
                 <span className="tabular-nums rounded-md bg-warning-subtle px-1.5 py-0.5 text-[10.5px] font-semibold text-warning">
@@ -412,7 +422,7 @@ export function DesktopSidebar({
             <div className="px-2.5 flex items-center justify-between text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
               <span className="inline-flex items-center gap-1.5">
                 <Pin className="h-3 w-3" />
-                <span>Pinned</span>
+                <span>{t("nav.pinned")}</span>
               </span>
               <span className="tabular-nums">{pinnedSessions.length}</span>
             </div>
@@ -420,7 +430,7 @@ export function DesktopSidebar({
               {pinnedSessions.map((s) => {
                 const key = sessionCompositeKey(s);
                 const isSelected = activeSessionKey === key;
-                const rel = formatRelativeTime(recencyTimestamp(s));
+                const rel = formatRelativeTime(recencyTimestamp(s), Date.now(), locale);
                 return (
                   <button
                     key={key}
@@ -456,7 +466,7 @@ export function DesktopSidebar({
         {/* Workspace Projects Tree (indexed by the global header's active machine) */}
         <div className="space-y-1.5">
           <div className="px-2.5 flex items-center justify-between text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
-            <span>Workspace</span>
+            <span>{t("nav.workspace")}</span>
             {projectGroups.length > 0 && (
               <span className="tabular-nums text-fg-faint">{projectGroups.length}</span>
             )}
@@ -465,13 +475,15 @@ export function DesktopSidebar({
           {/* Projects Tree */}
           {projectGroups.length === 0 ? (
             <p className="px-2.5 py-2 text-[11px] text-fg-muted">
-              {machines.length === 0 ? "No machines enrolled." : "No projects on this machine."}
+              {machines.length === 0
+                ? t("nav.noMachinesEnrolled")
+                : t("nav.noProjectsOnMachine")}
             </p>
           ) : (
             <div className="space-y-1.5">
               {activeProjects.length === 0 ? (
                 <p className="px-2.5 py-1.5 text-[11px] text-fg-muted">
-                  No active projects in the last 30 days.
+                  {t("nav.noActiveProjects30d")}
                 </p>
               ) : (
                 <div className="space-y-0.5">
@@ -494,7 +506,7 @@ export function DesktopSidebar({
                         <ChevronRight className="h-3 w-3 shrink-0" />
                       )}
                       <Clock className="h-3 w-3 shrink-0" />
-                      <span className="truncate">Inactive &gt;30d</span>
+                      <span className="truncate">{t("nav.inactiveOver30d")}</span>
                     </span>
                     <span className="tabular-nums text-[10px]">{inactiveProjects.length}</span>
                   </button>

@@ -38,11 +38,13 @@ import {
   coworkerCompositeKey,
   dispatchSignedCoworkerAction,
   formatCoworkerScopeLabel,
+  formatWorkroomMemberStatus,
   getCoworkerColorToken,
   getCoworkerInitials,
   shortenPathLabel,
   workroomMemberStatusDotClass,
 } from "./coworkerUtils.js";
+import { useTranslation } from "../../i18n/index.js";
 
 export function getInvitableCoworkers(
   available: ReadonlyArray<CoworkerSummary>,
@@ -94,6 +96,7 @@ export function WorkroomRightRail({
   onOpenWorkspaceDiff,
   onRequestUnlock,
 }: WorkroomRightRailProps) {
+  const { t, locale } = useTranslation();
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteId, setInviteId] = useState("");
   const [inviteAccess, setInviteAccess] = useState<"rw" | "ro">("rw");
@@ -131,7 +134,7 @@ export function WorkroomRightRail({
     setBusyKey(null);
     if (res.locked) return false;
     if (!res.ok) {
-      setError(res.error ?? `Action ${action} failed`);
+      setError(res.error ?? t("coworkers.errActionFailed", { action }));
       return false;
     }
     if (res.payload?.workroom) {
@@ -162,7 +165,7 @@ export function WorkroomRightRail({
 
   return (
     <aside
-      aria-label="Workroom details"
+      aria-label={t("rightRail.aria")}
       className="flex flex-col gap-3 rounded-2xl border border-line bg-surface p-3.5 h-full overflow-y-auto"
     >
       {error && (
@@ -181,7 +184,7 @@ export function WorkroomRightRail({
           <div className="flex items-center gap-1.5">
             <Users className="h-3.5 w-3.5 text-accent-text" />
             <h3 className="text-xs font-semibold text-fg">
-              Members ({workroom.members.length})
+              {t("rightRail.members", { count: workroom.members.length })}
             </h3>
           </div>
           {!isArchived && (
@@ -191,7 +194,7 @@ export function WorkroomRightRail({
               className="inline-flex items-center gap-1 rounded-md border border-line bg-canvas hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg transition"
             >
               <UserPlus className="h-3 w-3" />
-              <span>Invite Coworker</span>
+              <span>{t("rightRail.inviteCoworker")}</span>
             </button>
           )}
         </div>
@@ -200,13 +203,11 @@ export function WorkroomRightRail({
         {inviteOpen && !isArchived && (
           <div className="rounded-xl border border-line bg-canvas p-2.5 flex flex-col gap-2">
             {invitable.length === 0 ? (
-              <p className="text-[11px] text-fg-muted">
-                All trusted coworkers are already in this workroom.
-              </p>
+              <p className="text-[11px] text-fg-muted">{t("rightRail.allInvited")}</p>
             ) : (
               <>
                 <select
-                  aria-label="Select coworker to invite"
+                  aria-label={t("rightRail.selectInviteAria")}
                   value={
                     inviteId &&
                     invitable.some((c) => coworkerCompositeKey(c) === inviteId)
@@ -221,7 +222,7 @@ export function WorkroomRightRail({
                   {invitable.map((c) => {
                     const key = coworkerCompositeKey(c);
                     const scopeSuffix = c.scope_root
-                      ? ` [${formatCoworkerScopeLabel(c.scope_root)}]`
+                      ? ` [${formatCoworkerScopeLabel(c.scope_root, locale)}]`
                       : "";
                     return (
                       <option key={key} value={key}>
@@ -242,7 +243,7 @@ export function WorkroomRightRail({
                         : "border-line bg-elevated text-fg-secondary"
                     }`}
                   >
-                    Access: {inviteAccess.toUpperCase()}
+                    {t("rightRail.accessLabel", { mode: inviteAccess.toUpperCase() })}
                   </button>
                   <button
                     type="button"
@@ -253,7 +254,7 @@ export function WorkroomRightRail({
                     {busyKey === "invite" && (
                       <Loader2 className="h-3 w-3 animate-spin" />
                     )}
-                    <span>Add</span>
+                    <span>{t("rightRail.addBtn")}</span>
                   </button>
                 </div>
               </>
@@ -269,6 +270,7 @@ export function WorkroomRightRail({
             const isActiveRun =
               member.status === "running" || member.status === "waiting_input";
             const unreadCount = computeMemberUnreadCount(workroom, member, messages);
+            const memberStatusLabel = formatWorkroomMemberStatus(member.status, locale);
 
             return (
               <div
@@ -290,7 +292,7 @@ export function WorkroomRightRail({
                           getCoworkerInitials(member.display_name, member.coworker_id)}
                       </div>
                       <span
-                        title={`Status: ${member.status}`}
+                        title={t("rightRail.statusTitle", { status: memberStatusLabel })}
                         data-testid={`member-status-dot-${member.coworker_id}`}
                         className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-canvas ${workroomMemberStatusDotClass(
                           member.status
@@ -309,20 +311,22 @@ export function WorkroomRightRail({
                             className="inline-flex items-center gap-0.5 rounded border border-accent-line bg-accent-subtle px-1 py-0.25 text-[9.5px] font-medium text-accent-text shrink-0"
                           >
                             <Star className="h-2.5 w-2.5 fill-current" />
-                            <span>Lead</span>
+                            <span>{t("rightRail.leadBadge")}</span>
                           </span>
                         )}
                       </div>
                       <div className="flex items-center gap-1.5 text-[10.5px] text-fg-muted truncate">
                         <span className="truncate">
-                          @{member.coworker_id} · {member.status}
+                          @{member.coworker_id} · {memberStatusLabel}
                         </span>
                         {unreadCount > 0 && (
                           <span
                             data-testid={`member-unread-badge-${member.coworker_id}`}
                             className="shrink-0 rounded-full border border-warning-line bg-warning-subtle px-1.5 py-0.25 text-[9.5px] font-medium text-warning tabular-nums"
                           >
-                            {unreadCount} {isActiveRun ? "queued" : "unread"}
+                            {isActiveRun
+                              ? t("rightRail.queuedBadge", { count: unreadCount })
+                              : t("rightRail.unreadBadge", { count: unreadCount })}
                           </span>
                         )}
                       </div>
@@ -368,11 +372,11 @@ export function WorkroomRightRail({
                           { room_id: workroom.id, coworker_id: member.coworker_id }
                         )
                       }
-                      title="Refresh member context with handoff summary"
+                      title={t("rightRail.refreshContextTitle")}
                       className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover px-1.5 py-0.5 text-[10px] text-fg-secondary hover:text-fg disabled:opacity-50"
                     >
                       <RefreshCw className="h-2.5 w-2.5" />
-                      <span>Refresh Context</span>
+                      <span>{t("rightRail.refreshContext")}</span>
                     </button>
 
                     {isActiveRun && (
@@ -386,11 +390,11 @@ export function WorkroomRightRail({
                             { room_id: workroom.id, coworker_id: member.coworker_id }
                           )
                         }
-                        title="Abort active run"
+                        title={t("rightRail.abortTitle")}
                         className="inline-flex items-center gap-1 rounded-md border border-danger-line bg-danger-subtle px-1.5 py-0.5 text-[10px] font-medium text-danger disabled:opacity-50"
                       >
                         <Square className="h-2.5 w-2.5" />
-                        <span>Abort</span>
+                        <span>{t("rightRail.abort")}</span>
                       </button>
                     )}
 
@@ -405,11 +409,11 @@ export function WorkroomRightRail({
                             { room_id: workroom.id, lead_coworker_id: member.coworker_id }
                           )
                         }
-                        title="Reassign as Room Lead"
+                        title={t("rightRail.makeLeadTitle")}
                         className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover px-1.5 py-0.5 text-[10px] text-fg-secondary hover:text-fg disabled:opacity-50"
                       >
                         <Star className="h-2.5 w-2.5" />
-                        <span>Make Lead</span>
+                        <span>{t("rightRail.makeLead")}</span>
                       </button>
                     )}
 
@@ -424,12 +428,12 @@ export function WorkroomRightRail({
                             { room_id: workroom.id, coworker_id: member.coworker_id }
                           )
                         }
-                        title={`Remove ${member.display_name}`}
-                        aria-label={`Remove ${member.display_name}`}
+                        title={t("rightRail.removeMemberTitle", { name: member.display_name })}
+                        aria-label={t("rightRail.removeMemberTitle", { name: member.display_name })}
                         className="ml-auto inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-danger-subtle hover:border-danger-line hover:text-danger px-1.5 py-0.5 text-[10px] text-fg-muted disabled:opacity-50"
                       >
                         <UserMinus className="h-2.5 w-2.5" />
-                        <span>Remove</span>
+                        <span>{t("rightRail.remove")}</span>
                       </button>
                     )}
                   </div>
@@ -444,13 +448,13 @@ export function WorkroomRightRail({
       <section className="flex flex-col gap-2 pt-2 border-t border-line-subtle">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold text-fg">
-            Workspaces ({workroom.workspaces.length})
+            {t("rightRail.workspaces", { count: workroom.workspaces.length })}
           </h3>
         </div>
 
         {workroom.workspaces.length === 0 ? (
           <div className="rounded-xl border border-dashed border-line bg-surface-subtle px-3 py-4 text-center text-[11px] text-fg-muted">
-            No mounted workspaces — pure discussion room.
+            {t("rightRail.noWorkspaces")}
           </div>
         ) : (
           <div className="flex flex-col gap-2">
@@ -476,7 +480,7 @@ export function WorkroomRightRail({
                           </span>
                           {mount.is_primary && (
                             <span className="rounded border border-accent-line bg-accent-subtle px-1 py-0.25 text-[9.5px] font-medium text-accent-text">
-                              Primary
+                              {t("rightRail.primaryBadge")}
                             </span>
                           )}
                         </div>
@@ -518,7 +522,7 @@ export function WorkroomRightRail({
                           className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg transition"
                         >
                           <FolderOpen className="h-3 w-3" />
-                          <span>Browse Files</span>
+                          <span>{t("rightRail.browseFiles")}</span>
                         </button>
                       )}
                       {onOpenWorkspaceDiff && (
@@ -528,7 +532,7 @@ export function WorkroomRightRail({
                           className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg transition"
                         >
                           <GitCompareArrows className="h-3 w-3" />
-                          <span>Git Diff</span>
+                          <span>{t("rightRail.gitDiff")}</span>
                         </button>
                       )}
                     </div>
@@ -544,7 +548,10 @@ export function WorkroomRightRail({
       {!isArchived && (
         <section className="mt-auto pt-2 border-t border-line-subtle flex items-center justify-between gap-2 text-[11px] text-fg-muted">
           <span className="font-mono">
-            Turns: {workroom.autonomous_turns_since_owner}/{workroom.max_autonomous_turns}
+            {t("rightRail.turnsLabel", {
+              current: workroom.autonomous_turns_since_owner,
+              max: workroom.max_autonomous_turns,
+            })}
           </span>
           {workroom.status === "paused" ? (
             <button
@@ -558,7 +565,7 @@ export function WorkroomRightRail({
               className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50"
             >
               <Play className="h-3 w-3" />
-              <span>Resume</span>
+              <span>{t("workroom.action.resume")}</span>
             </button>
           ) : (
             <button
@@ -572,7 +579,7 @@ export function WorkroomRightRail({
               className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50"
             >
               <Pause className="h-3 w-3" />
-              <span>Pause</span>
+              <span>{t("workroom.action.pause")}</span>
             </button>
           )}
         </section>

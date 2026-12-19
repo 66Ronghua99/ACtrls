@@ -3,11 +3,20 @@ import { AlertTriangle, MessageSquare, Plus, Star, Users } from "lucide-react";
 import type { WorkroomSummary } from "@hydra/protocol";
 import {
   formatRelativeTime,
+  formatWorkroomMemberStatus,
   getCoworkerColorToken,
   getCoworkerInitials,
   groupWorkroomsByAttention,
   workroomStatusBadgeClass,
 } from "./coworkerUtils.js";
+import { useTranslation, type MessageKey } from "../../i18n/index.js";
+
+const WORKROOM_STATUS_KEYS: Record<string, MessageKey> = {
+  active: "workrooms.status.active",
+  paused: "workrooms.status.paused",
+  completed: "workrooms.status.completed",
+  archived: "workrooms.status.archived",
+};
 
 export interface WorkroomsListRailProps {
   workrooms: ReadonlyArray<WorkroomSummary>;
@@ -26,6 +35,8 @@ export function WorkroomsListRail({
   onSelectWorkroom,
   onNewWorkroom,
 }: WorkroomsListRailProps) {
+  const { t, locale } = useTranslation();
+
   const renderWorkroomCard = (room: WorkroomSummary) => {
     const isSelected = room.id === selectedWorkroomId;
     const leadMember = room.lead_coworker_id
@@ -63,7 +74,7 @@ export function WorkroomsListRail({
             <span className="text-xs font-semibold truncate">{room.title}</span>
           </div>
           <span className="text-[10px] tabular-nums text-fg-muted shrink-0">
-            {formatRelativeTime(room.updated_at || room.created_at)}
+            {formatRelativeTime(room.updated_at || room.created_at, Date.now(), locale)}
           </span>
         </div>
 
@@ -71,7 +82,11 @@ export function WorkroomsListRail({
           {leadMember && (
             <span className="inline-flex items-center gap-0.5 rounded border border-warning-line bg-warning-subtle px-1.5 py-0.25 text-[10px] font-medium text-warning">
               <Star className="h-2.5 w-2.5 fill-current" />
-              <span>Lead: {leadMember.display_name || leadMember.coworker_id}</span>
+              <span>
+                {t("workrooms.leadPrefix", {
+                  name: leadMember.display_name || leadMember.coworker_id,
+                })}
+              </span>
             </span>
           )}
           <span
@@ -81,8 +96,10 @@ export function WorkroomsListRail({
             )}`}
           >
             {room.needs_owner_attention && room.status !== "archived"
-              ? "Needs Boss"
-              : room.status}
+              ? t("workrooms.group.needsBoss")
+              : Object.hasOwn(WORKROOM_STATUS_KEYS, room.status)
+                ? t(WORKROOM_STATUS_KEYS[room.status]!)
+                : room.status}
           </span>
         </div>
 
@@ -93,7 +110,10 @@ export function WorkroomsListRail({
               return (
                 <span
                   key={m.coworker_id}
-                  title={`${m.display_name || m.coworker_id} (${m.status})`}
+                  title={t("workrooms.memberTooltip", {
+                    name: m.display_name || m.coworker_id,
+                    status: formatWorkroomMemberStatus(m.status, locale),
+                  })}
                   className={`inline-flex h-5 w-5 items-center justify-center rounded-full border text-[9px] font-semibold ${token.avatar}`}
                 >
                   {m.avatar || getCoworkerInitials(m.display_name, m.coworker_id)}
@@ -119,7 +139,7 @@ export function WorkroomsListRail({
     <div className="flex flex-col h-full">
       <div className="flex items-center justify-between px-3 py-2.5 border-b border-line-subtle shrink-0">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-fg-muted">
-          Workrooms ({workrooms.length})
+          {t("workrooms.listHeader", { count: workrooms.length })}
         </span>
         <button
           type="button"
@@ -128,7 +148,7 @@ export function WorkroomsListRail({
           className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2 py-1 text-[11px] font-medium text-fg transition"
         >
           <Plus className="h-3 w-3" />
-          <span>New</span>
+          <span>{t("workrooms.newShort")}</span>
         </button>
       </div>
 
@@ -136,10 +156,8 @@ export function WorkroomsListRail({
         {workrooms.length === 0 ? (
           <div className="rounded-xl border border-dashed border-line bg-surface p-4 text-center space-y-2">
             <Users className="h-5 w-5 text-fg-muted mx-auto" />
-            <p className="text-xs font-medium text-fg">No workrooms yet</p>
-            <p className="text-[11px] text-fg-muted">
-              Spin up a shared workroom with one or more coworkers to collaborate across workspaces.
-            </p>
+            <p className="text-xs font-medium text-fg">{t("workrooms.emptyTitle")}</p>
+            <p className="text-[11px] text-fg-muted">{t("workrooms.emptyDesc")}</p>
             <button
               type="button"
               onClick={onNewWorkroom}
@@ -147,21 +165,21 @@ export function WorkroomsListRail({
               className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-accent-fg transition"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>New Workroom</span>
+              <span>{t("coworkers.newWorkroom")}</span>
             </button>
           </div>
         ) : (
           <>
             {groupedWorkrooms.needsBoss.length > 0 && (
               <section
-                aria-label="Needs Boss workrooms"
+                aria-label={t("workrooms.group.needsBossAria")}
                 data-testid="workroom-group-needs-boss"
                 className="space-y-1.5"
               >
                 <div className="px-1 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-warning">
                   <span className="inline-flex items-center gap-1">
                     <AlertTriangle className="h-3 w-3" />
-                    <span>Needs Boss</span>
+                    <span>{t("workrooms.group.needsBoss")}</span>
                   </span>
                   <span className="tabular-nums">{groupedWorkrooms.needsBoss.length}</span>
                 </div>
@@ -173,12 +191,12 @@ export function WorkroomsListRail({
 
             {groupedWorkrooms.active.length > 0 && (
               <section
-                aria-label="Active workrooms"
+                aria-label={t("workrooms.group.activeAria")}
                 data-testid="workroom-group-active"
                 className="space-y-1.5"
               >
                 <div className="px-1 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-fg-muted">
-                  <span>Active</span>
+                  <span>{t("workrooms.group.active")}</span>
                   <span className="tabular-nums">{groupedWorkrooms.active.length}</span>
                 </div>
                 <div className="space-y-1.5">
@@ -189,12 +207,12 @@ export function WorkroomsListRail({
 
             {groupedWorkrooms.pausedArchived.length > 0 && (
               <section
-                aria-label="Paused and Archived workrooms"
+                aria-label={t("workrooms.group.archivedAria")}
                 data-testid="workroom-group-archived"
                 className="space-y-1.5"
               >
                 <div className="px-1 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-fg-muted">
-                  <span>Paused / Archived</span>
+                  <span>{t("workrooms.group.archived")}</span>
                   <span className="tabular-nums">{groupedWorkrooms.pausedArchived.length}</span>
                 </div>
                 <div className="space-y-1.5 opacity-80">

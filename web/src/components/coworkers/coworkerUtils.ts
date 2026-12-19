@@ -13,6 +13,30 @@ import {
   type WorkroomSummary,
 } from "@hydra/protocol";
 
+import {
+  formatRelativeTimeVerbose,
+  translate,
+  type Locale,
+  type MessageKey,
+} from "../../i18n/index.js";
+
+const MEMBER_STATUS_KEYS: Record<string, MessageKey> = {
+  idle: "workrooms.memberStatus.idle",
+  running: "workrooms.memberStatus.running",
+  waiting_input: "workrooms.memberStatus.waiting_input",
+  error: "workrooms.memberStatus.error",
+};
+
+export function formatWorkroomMemberStatus(
+  status: string,
+  locale: Locale = "en"
+): string {
+  if (Object.hasOwn(MEMBER_STATUS_KEYS, status)) {
+    return translate(locale, MEMBER_STATUS_KEYS[status]!);
+  }
+  return status;
+}
+
 export const COWORKER_CLI_OPTIONS = ["agy", "codex", "kimi-code", "omp"] as const;
 
 export const COWORKER_PERMISSION_OPTIONS = [
@@ -128,9 +152,12 @@ export function coworkerCompositeKey(
   return `${coworker.scope_root || ""}::${coworker.id}`;
 }
 
-export function formatCoworkerScopeLabel(scopeRoot: string): string {
+export function formatCoworkerScopeLabel(
+  scopeRoot: string,
+  locale: Locale = "en"
+): string {
   const cleaned = scopeRoot.trim().replace(/\/+$/, "");
-  if (!cleaned) return "Global";
+  if (!cleaned) return translate(locale, "common.global");
   const idx = cleaned.lastIndexOf("/");
   return idx >= 0 ? cleaned.slice(idx + 1) || cleaned : cleaned;
 }
@@ -169,15 +196,12 @@ export function formatSkillsInput(skills?: ReadonlyArray<string>): string {
   return skills.join(", ");
 }
 
-export function formatRelativeTime(ts?: number, nowMs = Date.now()): string {
-  if (!ts || !Number.isFinite(ts) || ts <= 0) return "—";
-  const ms = ts < 1_000_000_000_000 ? ts * 1000 : ts;
-  const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
-  if (diffSec < 45) return "just now";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  if (diffSec < 86400 * 30) return `${Math.floor(diffSec / 86400)}d ago`;
-  return new Date(ms).toLocaleDateString();
+export function formatRelativeTime(
+  ts?: number,
+  nowMs = Date.now(),
+  locale: Locale = "en"
+): string {
+  return formatRelativeTimeVerbose(ts, locale, nowMs);
 }
 
 export function hasSingleCwdCli(

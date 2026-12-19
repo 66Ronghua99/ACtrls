@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { ArrowDownToLine, ArrowUpToLine, History, X } from "lucide-react";
 import type { ContentMessage } from "@hydra/protocol";
 import { formatRelativeTime } from "../views/sorting.js";
+import { translate, useTranslation, type Locale } from "../i18n/index.js";
 
 export interface TurnJumpItem {
   index: number;
@@ -11,7 +12,10 @@ export interface TurnJumpItem {
   hasCheckpoint: boolean;
 }
 
-export function extractTurnJumpItems(messages: ContentMessage[]): TurnJumpItem[] {
+export function extractTurnJumpItems(
+  messages: ContentMessage[],
+  locale: Locale = "en"
+): TurnJumpItem[] {
   const out: TurnJumpItem[] = [];
   for (const m of messages) {
     if (m.role !== "user") continue;
@@ -20,7 +24,7 @@ export function extractTurnJumpItems(messages: ContentMessage[]): TurnJumpItem[]
     out.push({
       index: out.length + 1,
       seq: m.seq,
-      preview: preview || "(empty prompt)",
+      preview: preview || translate(locale, "chat.turnJump.emptyPrompt"),
       timestamp: m.timestamp,
       hasCheckpoint: Boolean(m.has_checkpoint),
     });
@@ -64,6 +68,7 @@ export function TurnJumpRail({
   onJumpTop,
   onJumpBottom,
 }: Props) {
+  const { t, locale } = useTranslation();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -118,12 +123,12 @@ export function TurnJumpRail({
       {open && (
         <div
           role="dialog"
-          aria-label="Jump to conversation turn"
+          aria-label={t("chat.turnJump.dialogAria")}
           className="pointer-events-auto w-64 sm:w-72 max-w-[78vw] max-h-[60vh] flex flex-col rounded-xl border border-line bg-surface/95 backdrop-blur-md shadow-2xl overflow-hidden"
         >
           <div className="shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle px-3 py-2">
             <span className="text-[11px] font-semibold tracking-tight text-fg tabular-nums">
-              Turns ({turns.length})
+              {t("chat.turnJump.turnsCount", { count: turns.length })}
             </span>
             <div className="flex items-center gap-1">
               <button
@@ -132,8 +137,8 @@ export function TurnJumpRail({
                   onJumpTop();
                   setOpen(false);
                 }}
-                title="Jump to top"
-                aria-label="Jump to top"
+                title={t("chat.turnJump.top")}
+                aria-label={t("chat.turnJump.top")}
                 className="h-6 w-6 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg transition"
               >
                 <ArrowUpToLine className="h-3.5 w-3.5" />
@@ -144,8 +149,8 @@ export function TurnJumpRail({
                   onJumpBottom();
                   setOpen(false);
                 }}
-                title="Jump to latest"
-                aria-label="Jump to latest"
+                title={t("chat.turnJump.latest")}
+                aria-label={t("chat.turnJump.latest")}
                 className="h-6 w-6 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg transition"
               >
                 <ArrowDownToLine className="h-3.5 w-3.5" />
@@ -153,7 +158,7 @@ export function TurnJumpRail({
               <button
                 type="button"
                 onClick={() => setOpen(false)}
-                aria-label="Close turn navigation"
+                aria-label={t("chat.turnJump.closeAria")}
                 className="h-6 w-6 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg transition"
               >
                 <X className="h-3.5 w-3.5" />
@@ -164,7 +169,7 @@ export function TurnJumpRail({
           <div className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-0.5">
             {turns.map((turn, idx) => {
               const active = turn.seq === activeTurnSeq;
-              const rel = formatRelativeTime(turn.timestamp);
+              const rel = formatRelativeTime(turn.timestamp, Date.now(), locale);
               return (
                 <button
                   key={turn.seq}
@@ -211,9 +216,9 @@ export function TurnJumpRail({
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="dialog"
-        aria-label={`Turn navigation (${turns.length} turns)`}
+        aria-label={t("chat.turnJump.triggerAria", { count: turns.length })}
         aria-expanded={open}
-        title={`Jump to turn (${turns.length} turns)`}
+        title={t("chat.turnJump.triggerTitle", { count: turns.length })}
         className={`pointer-events-auto group flex flex-col items-end justify-center gap-1.5 rounded-full border px-1.5 py-2.5 backdrop-blur-sm transition ${
           open
             ? "border-accent-line bg-elevated/95 shadow-lg"

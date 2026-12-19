@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Cpu, Gauge, Lock, Shield, ShieldAlert, Sparkles, Terminal, X } from "lucide-react";
 import type { SessionConfigState } from "@hydra/protocol";
+import { translate, useTranslation, type Locale, type MessageKey } from "../i18n/index.js";
 
 export interface ConfigUpdatePatch {
   permission_mode?: "default" | "full-access";
@@ -22,19 +23,24 @@ interface Props {
 
 type PickerKind = "model" | "effort" | "mode" | null;
 
-function formatEffortLabel(effort: string): string {
-  const map: Record<string, string> = {
-    none: "Off",
-    minimal: "Min",
-    low: "Low",
-    medium: "Med",
-    high: "High",
-    xhigh: "XHigh",
-    max: "Max",
-    ultra: "Ultra",
-    auto: "Auto",
-  };
-  return map[effort.toLowerCase()] ?? effort;
+const EFFORT_LABEL_KEYS: Record<string, MessageKey> = {
+  none: "chat.controls.effort.none",
+  minimal: "chat.controls.effort.minimal",
+  low: "chat.controls.effort.low",
+  medium: "chat.controls.effort.medium",
+  high: "chat.controls.effort.high",
+  xhigh: "chat.controls.effort.xhigh",
+  max: "chat.controls.effort.max",
+  ultra: "chat.controls.effort.ultra",
+  auto: "chat.controls.effort.auto",
+};
+
+function formatEffortLabel(effort: string, locale: Locale = "en"): string {
+  const key = effort.toLowerCase();
+  if (Object.hasOwn(EFFORT_LABEL_KEYS, key)) {
+    return translate(locale, EFFORT_LABEL_KEYS[key]);
+  }
+  return effort;
 }
 
 export function ComposerControlStrip({
@@ -46,6 +52,7 @@ export function ComposerControlStrip({
   onUpdateConfig,
   onTakeoverNative,
 }: Props) {
+  const { t, locale } = useTranslation();
   const [openPicker, setOpenPicker] = useState<PickerKind>(null);
 
   useEffect(() => {
@@ -63,7 +70,9 @@ export function ComposerControlStrip({
         <span className="inline-flex items-center gap-1.5 text-fg-muted truncate">
           <Terminal className="h-3.5 w-3.5 text-warning shrink-0" />
           <span className="truncate">
-            本地 tmux {paneId ?? ""} 控制中（模型与权限由原终端管理）
+            {paneId
+              ? t("chat.controls.localTmuxBanner", { pane: paneId })
+              : t("chat.controls.localTmuxBannerNoPane")}
           </span>
         </span>
         {onTakeoverNative && (
@@ -74,7 +83,9 @@ export function ComposerControlStrip({
             className="shrink-0 inline-flex items-center gap-1 rounded-full border border-accent-line bg-accent-subtle hover:bg-surface disabled:opacity-50 px-2.5 py-1 text-[11px] font-medium text-accent-text transition"
           >
             <Sparkles className="h-3 w-3" />
-            <span>{takeoverBusy ? "接管中..." : "切为原生接管"}</span>
+            <span>
+              {takeoverBusy ? t("chat.controls.takingOver") : t("chat.controls.takeoverNative")}
+            </span>
           </button>
         )}
       </div>
@@ -88,8 +99,8 @@ export function ComposerControlStrip({
   const modes = config?.available_agent_modes ?? [];
 
   const activeModelObj = models.find((m) => m.id === config?.current_model);
-  const modelLabel = activeModelObj?.name || config?.current_model || "Default Model";
-  const effortLabel = config?.current_effort ? formatEffortLabel(config.current_effort) : "";
+  const modelLabel = activeModelObj?.name || config?.current_model || t("chat.controls.defaultModel");
+  const effortLabel = config?.current_effort ? formatEffortLabel(config.current_effort, locale) : "";
   const activeModeObj = modes.find((m) => m.id === config?.current_agent_mode);
 
   const togglePermission = () => {
@@ -106,7 +117,7 @@ export function ComposerControlStrip({
     <div className="relative">
       <div
         role="toolbar"
-        aria-label="Session runtime controls"
+        aria-label={t("chat.controls.toolbarAria")}
         className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5"
       >
         {/* One-tap Permission Toggle (always visible on Desktop & Mobile) */}
@@ -117,10 +128,10 @@ export function ComposerControlStrip({
           aria-pressed={permMode === "full-access"}
           title={
             !allowFull && permMode === "default"
-              ? "本机策略已禁用 Full Access（allow_full_access: false）"
+              ? t("chat.controls.permDisabledByPolicy")
               : permMode === "full-access"
-                ? "当前为 Full Access（自动放行工具权限）；点击切回 Default 确认模式"
-                : "当前为 Default 确认模式；点击一键切换为 Full Access"
+                ? t("chat.controls.permFullAccessTitle")
+                : t("chat.controls.permDefaultTitle")
           }
           className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${
             permMode === "full-access"
@@ -135,7 +146,11 @@ export function ComposerControlStrip({
           ) : (
             <Shield className="h-3.5 w-3.5 text-fg-muted" />
           )}
-          <span>{permMode === "full-access" ? "Full Access" : "Default"}</span>
+          <span>
+            {permMode === "full-access"
+              ? t("chat.controls.fullAccess")
+              : t("chat.controls.default")}
+          </span>
         </button>
 
         {/* Model Selector Pill */}
@@ -144,7 +159,7 @@ export function ComposerControlStrip({
             type="button"
             disabled={busy || models.length === 0}
             onClick={() => setOpenPicker((p) => (p === "model" ? null : "model"))}
-            aria-label="Select model"
+            aria-label={t("chat.controls.selectModelAria")}
             aria-expanded={openPicker === "model"}
             className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg max-w-[190px] transition"
           >
@@ -160,12 +175,12 @@ export function ComposerControlStrip({
             type="button"
             disabled={busy}
             onClick={() => setOpenPicker((p) => (p === "effort" ? null : "effort"))}
-            aria-label="Select reasoning effort"
+            aria-label={t("chat.controls.selectEffortAria")}
             aria-expanded={openPicker === "effort"}
             className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg transition"
           >
             <Gauge className="h-3 w-3 text-fg-muted shrink-0" />
-            <span>{effortLabel || "Effort"}</span>
+            <span>{effortLabel || t("chat.controls.effort")}</span>
             <ChevronDown className="h-3 w-3 text-fg-faint shrink-0" />
           </button>
         )}
@@ -176,11 +191,11 @@ export function ComposerControlStrip({
             type="button"
             disabled={busy}
             onClick={() => setOpenPicker((p) => (p === "mode" ? null : "mode"))}
-            aria-label="Select agent mode"
+            aria-label={t("chat.controls.selectModeAria")}
             aria-expanded={openPicker === "mode"}
             className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg transition"
           >
-            <span>{activeModeObj?.name || config?.current_agent_mode || "Mode"}</span>
+            <span>{activeModeObj?.name || config?.current_agent_mode || t("chat.controls.mode")}</span>
             <ChevronDown className="h-3 w-3 text-fg-faint shrink-0" />
           </button>
         )}
@@ -199,25 +214,25 @@ export function ComposerControlStrip({
               role="listbox"
               aria-label={
                 openPicker === "model"
-                  ? "Available models"
+                  ? t("chat.controls.availableModelsAria")
                   : openPicker === "effort"
-                    ? "Reasoning effort options"
-                    : "Agent mode options"
+                    ? t("chat.controls.effortOptionsAria")
+                    : t("chat.controls.modeOptionsAria")
               }
               className="fixed inset-x-0 bottom-0 md:left-1/2 md:right-auto md:bottom-16 md:-translate-x-1/2 z-50 w-full md:w-80 max-h-[60dvh] md:max-h-80 overflow-y-auto rounded-t-2xl md:rounded-xl border border-line bg-surface p-2 shadow-2xl space-y-1 safe-pb"
             >
               <div className="flex items-center justify-between px-2 py-1 border-b border-line-subtle mb-1">
                 <span className="text-[11px] font-semibold text-fg-secondary">
                   {openPicker === "model"
-                    ? "切换模型"
+                    ? t("chat.controls.pickerModelTitle")
                     : openPicker === "effort"
-                      ? "推理强度 (Effort)"
-                      : "执行模式"}
+                      ? t("chat.controls.pickerEffortTitle")
+                      : t("chat.controls.pickerModeTitle")}
                 </span>
                 <button
                   type="button"
                   onClick={() => setOpenPicker(null)}
-                  aria-label="Close selector"
+                  aria-label={t("chat.controls.closeSelectorAria")}
                   className="rounded p-0.5 text-fg-muted hover:text-fg transition"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -273,7 +288,7 @@ export function ComposerControlStrip({
                           : "text-fg-secondary hover:bg-hover hover:text-fg"
                       }`}
                     >
-                      <span className="font-medium">{formatEffortLabel(eff)}</span>
+                      <span className="font-medium">{formatEffortLabel(eff, locale)}</span>
                       {selected && <Check className="h-3.5 w-3.5 text-success shrink-0" />}
                     </button>
                   );

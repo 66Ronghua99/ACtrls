@@ -1,5 +1,6 @@
 import React from "react";
 import type { SessionSummary } from "@hydra/protocol";
+import { useTranslation } from "../i18n/index.js";
 
 const AGENT_STYLES: Record<string, { label: string; icon: string; badge: string }> = {
   codex: {
@@ -205,11 +206,12 @@ export function StatusIndicator({
   session: Pick<SessionSummary, "status" | "has_unread" | "last_error">;
   showIdle?: boolean;
 }) {
+  const { t } = useTranslation();
   if (session.status === "waiting_input") {
     return (
       <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-warning shrink-0">
         <span className="h-1.5 w-1.5 rounded-full bg-warning-solid animate-pulse" />
-        <span>Input</span>
+        <span>{t("chat.status.input")}</span>
       </span>
     );
   }
@@ -217,18 +219,18 @@ export function StatusIndicator({
     return (
       <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-info shrink-0">
         <span className="h-1.5 w-1.5 rounded-full bg-info-solid animate-pulse" />
-        <span>Running</span>
+        <span>{t("chat.status.running")}</span>
       </span>
     );
   }
   if (session.status === "error") {
     return (
       <span
-        title={session.last_error || "Session interrupted by error"}
+        title={session.last_error || t("chat.status.interruptedByError")}
         className="inline-flex items-center gap-1.5 text-[11px] font-medium text-danger shrink-0"
       >
         <span className="h-1.5 w-1.5 rounded-full bg-danger-solid" />
-        <span>Error</span>
+        <span>{t("chat.status.error")}</span>
       </span>
     );
   }
@@ -236,7 +238,7 @@ export function StatusIndicator({
     return (
       <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-success shrink-0">
         <span className="h-1.5 w-1.5 rounded-full bg-success-solid" />
-        <span>Unread</span>
+        <span>{t("chat.status.unread")}</span>
       </span>
     );
   }
@@ -244,7 +246,7 @@ export function StatusIndicator({
   return (
     <span className="inline-flex items-center gap-1.5 text-[11px] text-fg-muted shrink-0">
       <span className="h-1.5 w-1.5 rounded-full bg-fg-faint" />
-      <span>Idle</span>
+      <span>{t("chat.status.idle")}</span>
     </span>
   );
 }
@@ -254,6 +256,7 @@ export function StatusDot({
 }: {
   session: Pick<SessionSummary, "status" | "has_unread" | "last_error">;
 }) {
+  const { t } = useTranslation();
   if (session.status === "waiting_input") {
     return <span className="h-1.5 w-1.5 rounded-full bg-warning-solid animate-pulse shrink-0" />;
   }
@@ -263,7 +266,7 @@ export function StatusDot({
   if (session.status === "error") {
     return (
       <span
-        title={session.last_error || "Session interrupted by error"}
+        title={session.last_error || t("chat.status.interruptedByError")}
         className="h-1.5 w-1.5 rounded-full bg-danger-solid shrink-0"
       />
     );

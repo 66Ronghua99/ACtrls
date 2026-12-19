@@ -35,6 +35,7 @@ import {
   parseSkillsInput,
   slugifyCoworkerId,
 } from "./coworkerUtils.js";
+import { useTranslation } from "../../i18n/index.js";
 
 export type RecruitTab = "ai_draft" | "templates" | "custom";
 
@@ -183,6 +184,7 @@ export function RecruitCoworkerModal({
   onDraftStarted,
   onRequestUnlock,
 }: RecruitCoworkerModalProps) {
+  const { t } = useTranslation();
   const [tab, setTab] = useState<RecruitTab>(initialTab);
   const [prompt, setPrompt] = useState("");
   const [draftCli, setDraftCli] = useState("agy");
@@ -212,7 +214,7 @@ export function RecruitCoworkerModal({
 
   const handleGenerateDraft = async () => {
     if (!prompt.trim()) {
-      setError("Describe the coworker you want to recruit first.");
+      setError(t("recruit.errDescribeFirst"));
       return;
     }
     setDrafting(true);
@@ -233,7 +235,7 @@ export function RecruitCoworkerModal({
     setDrafting(false);
     if (res.locked) return;
     if (!res.ok || !res.payload?.job) {
-      setError(res.error ?? "Failed to start background coworker generation");
+      setError(res.error ?? t("recruit.errStartDraft"));
       return;
     }
     onDraftStarted?.(res.payload.job);
@@ -250,11 +252,11 @@ export function RecruitCoworkerModal({
   const handleCreate = async () => {
     const payload = buildCreateCoworkerPayload(form);
     if (!payload.id || !payload.name) {
-      setError("Both Coworker ID and Name are required.");
+      setError(t("recruit.errIdNameRequired"));
       return;
     }
     if (!payload.title) {
-      setError("Title is required.");
+      setError(t("recruit.errTitleRequired"));
       return;
     }
     setSubmitting(true);
@@ -270,7 +272,7 @@ export function RecruitCoworkerModal({
     setSubmitting(false);
     if (res.locked) return;
     if (!res.ok) {
-      setError(res.error ?? "Failed to create coworker");
+      setError(res.error ?? t("recruit.errCreate"));
       return;
     }
     if (res.payload?.coworker) {
@@ -288,7 +290,7 @@ export function RecruitCoworkerModal({
     >
       <div
         role="dialog"
-        aria-label="Recruit Coworker"
+        aria-label={t("recruit.title")}
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-3xl max-h-[88vh] rounded-2xl border border-line bg-surface shadow-2xl flex flex-col overflow-hidden"
       >
@@ -296,12 +298,12 @@ export function RecruitCoworkerModal({
         <div className="px-4 py-3 border-b border-line-subtle bg-surface-subtle flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <UserPlus className="h-4 w-4 text-accent-text" />
-            <h2 className="text-sm font-semibold text-fg">Recruit Coworker</h2>
+            <h2 className="text-sm font-semibold text-fg">{t("recruit.title")}</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close recruit modal"
+            aria-label={t("recruit.closeAria")}
             className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
           >
             <X className="h-4 w-4" />
@@ -312,9 +314,9 @@ export function RecruitCoworkerModal({
         <div className="px-4 pt-3 pb-2 border-b border-line-subtle flex flex-wrap items-center gap-1.5">
           {(
             [
-              { id: "ai_draft", label: "AI Draft", icon: Wand2 },
-              { id: "templates", label: "Starter Templates", icon: LayoutGrid },
-              { id: "custom", label: "Custom Form", icon: PenSquare },
+              { id: "ai_draft", label: t("recruit.tab.ai"), icon: Wand2 },
+              { id: "templates", label: t("recruit.tab.templates"), icon: LayoutGrid },
+              { id: "custom", label: t("recruit.tab.custom"), icon: PenSquare },
             ] as const
           ).map((item) => {
             const Icon = item.icon;
@@ -358,28 +360,24 @@ export function RecruitCoworkerModal({
               <div className="flex items-start gap-2">
                 <Sparkles className="h-4 w-4 text-accent-text shrink-0 mt-0.5" />
                 <div>
-                  <h3 className="text-xs font-semibold text-fg">
-                    Describe the teammate you need
-                  </h3>
-                  <p className="text-[11px] text-fg-muted mt-0.5">
-                    Hydra will generate <code className="font-mono">coworker.yaml</code> and <code className="font-mono">SOUL.md</code> in the background and add the coworker directly to your Team Roster. You can keep working while it runs and refine it anytime from its profile.
-                  </p>
+                  <h3 className="text-xs font-semibold text-fg">{t("recruit.aiHeading")}</h3>
+                  <p className="text-[11px] text-fg-muted mt-0.5">{t("recruit.aiDesc")}</p>
                 </div>
               </div>
 
               <textarea
-                aria-label="AI draft prompt"
+                aria-label={t("recruit.aiPromptAria")}
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 rows={3}
-                placeholder="e.g. Recruit a senior Go & React reviewer who checks security boundaries, race conditions, and keeps diffs minimal."
+                placeholder={t("recruit.aiPromptPlaceholder")}
                 className="w-full rounded-lg border border-line bg-input p-2.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line resize-y"
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <select
-                    aria-label="Draft CLI"
+                    aria-label={t("recruit.draftCliAria")}
                     value={draftCli}
                     onChange={(e) => setDraftCli(e.target.value)}
                     className="rounded-lg border border-line bg-input px-2 py-1 text-xs text-fg focus:outline-none focus:border-accent-line"
@@ -394,7 +392,7 @@ export function RecruitCoworkerModal({
                     type="text"
                     value={draftModel}
                     onChange={(e) => setDraftModel(e.target.value)}
-                    placeholder="Optional model"
+                    placeholder={t("recruit.optionalModelPlaceholder")}
                     className="rounded-lg border border-line bg-input px-2.5 py-1 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line w-40"
                   />
                 </div>
@@ -410,7 +408,7 @@ export function RecruitCoworkerModal({
                   ) : (
                     <Wand2 className="h-3.5 w-3.5" />
                   )}
-                  <span>{drafting ? "Starting..." : "Generate in Background"}</span>
+                  <span>{drafting ? t("recruit.starting") : t("recruit.generateInBg")}</span>
                 </button>
               </div>
             </div>
@@ -433,7 +431,7 @@ export function RecruitCoworkerModal({
                           : "border-line-subtle bg-surface-subtle text-fg-muted hover:text-fg"
                       }`}
                     >
-                      {cat}
+                      {cat === "All" ? t("common.all") : cat}
                     </button>
                   );
                 })}
@@ -507,12 +505,14 @@ export function RecruitCoworkerModal({
           {showEditableForm && (
             <div className="rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-3">
               <div className="text-xs font-semibold text-fg">
-                Coworker Blueprint
+                {t("recruit.blueprintHeading")}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">Name</span>
+                  <span className="text-[11px] font-medium text-fg-secondary">
+                    {t("profile.fieldName")}
+                  </span>
                   <input
                     type="text"
                     value={form.name}
@@ -522,14 +522,14 @@ export function RecruitCoworkerModal({
                         applyRecruitNameChange(prev, nextName, idTouched)
                       );
                     }}
-                    placeholder="e.g. Staff Engineer"
+                    placeholder={t("recruit.fieldNamePlaceholder")}
                     className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
                   />
                 </label>
 
                 <label className="flex flex-col gap-1">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    Slug ID
+                    {t("recruit.fieldSlugId")}
                   </span>
                   <input
                     type="text"
@@ -553,21 +553,23 @@ export function RecruitCoworkerModal({
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">Title</span>
+                  <span className="text-[11px] font-medium text-fg-secondary">
+                    {t("profile.fieldTitle")}
+                  </span>
                   <input
                     type="text"
                     value={form.title}
                     onChange={(e) =>
                       setForm((prev) => ({ ...prev, title: e.target.value }))
                     }
-                    placeholder="Architecture & Full-Stack Builder"
+                    placeholder={t("recruit.fieldTitlePlaceholder")}
                     className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
                   />
                 </label>
 
                 <label className="flex flex-col gap-1">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    Avatar (emoji or 2 letters)
+                    {t("recruit.fieldAvatar")}
                   </span>
                   <input
                     type="text"
@@ -582,7 +584,7 @@ export function RecruitCoworkerModal({
 
                 <label className="flex flex-col gap-1 sm:col-span-2">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    Description
+                    {t("profile.fieldDesc")}
                   </span>
                   <input
                     type="text"
@@ -590,14 +592,14 @@ export function RecruitCoworkerModal({
                     onChange={(e) =>
                       setForm((prev) => ({ ...prev, description: e.target.value }))
                     }
-                    placeholder="Short description shown on the roster card"
+                    placeholder={t("recruit.fieldDescPlaceholder")}
                     className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
                   />
                 </label>
 
                 <label className="flex flex-col gap-1">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    Runtime CLI
+                    {t("profile.fieldCli")}
                   </span>
                   <select
                     value={form.cli}
@@ -616,7 +618,7 @@ export function RecruitCoworkerModal({
 
                 <label className="flex flex-col gap-1">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    CLI Permission
+                    {t("profile.fieldPermission")}
                   </span>
                   <select
                     value={form.cliPermission}
@@ -635,7 +637,7 @@ export function RecruitCoworkerModal({
 
                 <label className="flex flex-col gap-1">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    Model (optional)
+                    {t("profile.fieldModel")}
                   </span>
                   <input
                     type="text"
@@ -650,7 +652,7 @@ export function RecruitCoworkerModal({
 
                 <label className="flex flex-col gap-1">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    Effort
+                    {t("recruit.fieldEffort")}
                   </span>
                   <select
                     value={form.effort}
@@ -661,7 +663,7 @@ export function RecruitCoworkerModal({
                   >
                     {COWORKER_EFFORT_OPTIONS.map((eff) => (
                       <option key={eff || "default"} value={eff}>
-                        {eff || "Default"}
+                        {eff || t("common.default")}
                       </option>
                     ))}
                   </select>
@@ -669,7 +671,7 @@ export function RecruitCoworkerModal({
 
                 <label className="flex flex-col gap-1 sm:col-span-2">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    Skills (comma-separated)
+                    {t("profile.fieldSkills")}
                   </span>
                   <input
                     type="text"
@@ -677,7 +679,7 @@ export function RecruitCoworkerModal({
                     onChange={(e) =>
                       setForm((prev) => ({ ...prev, skillsText: e.target.value }))
                     }
-                    placeholder="architecture, testing, security"
+                    placeholder={t("recruit.fieldSkillsPlaceholder")}
                     className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
                   />
                 </label>
@@ -687,7 +689,7 @@ export function RecruitCoworkerModal({
                     SOUL.md
                   </span>
                   <textarea
-                    aria-label="SOUL.md content"
+                    aria-label={t("recruit.soulContentAria")}
                     value={form.soulMd}
                     onChange={(e) =>
                       setForm((prev) => ({ ...prev, soulMd: e.target.value }))
@@ -704,7 +706,9 @@ export function RecruitCoworkerModal({
         {/* Footer */}
         <div className="px-4 py-3 border-t border-line-subtle bg-surface-subtle flex items-center justify-between gap-2">
           <span className="text-[11px] text-fg-muted">
-            {form.scopeRoot ? `Repo-local: ${form.scopeRoot}` : "Scope: Global (~/.hydra/coworkers)"}
+            {form.scopeRoot
+              ? t("recruit.scopeRepo", { path: form.scopeRoot })
+              : t("recruit.scopeGlobal")}
           </span>
 
           <div className="flex items-center gap-2">
@@ -713,7 +717,7 @@ export function RecruitCoworkerModal({
               onClick={onClose}
               className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-fg-secondary hover:bg-hover transition"
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             {showEditableForm && (
               <button
@@ -727,7 +731,7 @@ export function RecruitCoworkerModal({
                 ) : (
                   <UserPlus className="h-3.5 w-3.5" />
                 )}
-                <span>Save Coworker</span>
+                <span>{t("recruit.saveCoworker")}</span>
               </button>
             )}
           </div>

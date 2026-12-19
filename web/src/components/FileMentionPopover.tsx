@@ -3,6 +3,7 @@ import { FileCode2, FileText, Loader2 } from "lucide-react";
 import type { HydraClient, FileSearchResponse, FileTreeEntry } from "@hydra/protocol";
 import { hasModifierKey } from "../utils/composerKeyboard.js";
 import { formatAttachmentBytes } from "../utils/imageAttachment.js";
+import { useTranslation } from "../i18n/index.js";
 
 export interface FileMentionPopoverHandle {
   handleKeyDown: (e: React.KeyboardEvent) => boolean;
@@ -55,6 +56,7 @@ export const FileMentionPopover = forwardRef<FileMentionPopoverHandle, Props>(
     { client, machineId, projectPath, query, attachedPaths, onSelect, onClose },
     ref
   ) {
+    const { t } = useTranslation();
     const [allEntries, setAllEntries] = useState<FileTreeEntry[]>([]);
     const [loading, setLoading] = useState(true);
     const [err, setErr] = useState("");
@@ -94,7 +96,7 @@ export const FileMentionPopover = forwardRef<FileMentionPopoverHandle, Props>(
             }
           } catch (e) {
             if (reqId !== reqSeqRef.current) return;
-            setErr(e instanceof Error ? e.message : "Failed to search project files");
+            setErr(e instanceof Error ? e.message : t("chat.popover.searchFilesFailed"));
             setAllEntries([]);
           } finally {
             if (reqId === reqSeqRef.current) {
@@ -106,7 +108,7 @@ export const FileMentionPopover = forwardRef<FileMentionPopoverHandle, Props>(
       return () => {
         clearTimeout(timer);
       };
-    }, [client, machineId, projectPath, query]);
+    }, [client, machineId, projectPath, query, t]);
 
     useEffect(() => {
       if (activeIdx >= entries.length && entries.length > 0) {
@@ -142,11 +144,15 @@ export const FileMentionPopover = forwardRef<FileMentionPopoverHandle, Props>(
     return (
       <div
         role="listbox"
-        aria-label="Project file suggestions"
+        aria-label={t("chat.popover.fileSuggestionsAria")}
         className="absolute bottom-full left-0 right-0 mb-1.5 z-30 max-h-56 overflow-y-auto rounded-xl border border-line bg-surface shadow-2xl py-1"
       >
         <div className="flex items-center justify-between px-2.5 py-1 text-[10.5px] text-fg-muted border-b border-line-subtle">
-          <span>Attach project file {query ? `matching "${query}"` : ""}</span>
+          <span>
+            {query
+              ? t("chat.popover.attachProjectFileMatching", { query })
+              : t("chat.popover.attachProjectFile")}
+          </span>
           {loading && <Loader2 className="h-3 w-3 animate-spin text-fg-muted" />}
         </div>
 
@@ -154,7 +160,7 @@ export const FileMentionPopover = forwardRef<FileMentionPopoverHandle, Props>(
 
         {!err && !loading && entries.length === 0 && (
           <div className="px-2.5 py-2 text-[11px] text-fg-muted">
-            No matching project files found.
+            {t("chat.popover.noMatchingFiles")}
           </div>
         )}
 

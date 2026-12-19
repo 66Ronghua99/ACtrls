@@ -59,6 +59,7 @@ import {
   scrollContainerTo,
   shouldShowFeedJumpBottom,
 } from "./roomFeedNavigation.js";
+import { translate, useTranslation, type Locale } from "../../i18n/index.js";
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
@@ -186,14 +187,15 @@ export interface MessageDeliveryStatus {
 
 export function getMessageDeliveryStatus(
   msg: Pick<WorkroomMessage, "id" | "kind" | "sender_type" | "sender_id" | "recipients">,
-  room: WorkroomSummary
+  room: WorkroomSummary,
+  locale: Locale = "en"
 ): MessageDeliveryStatus | null {
   const targets = getAddressedMembersForMessage(msg, room);
   if (targets.length === 0) return null;
 
   const pending = targets.filter((m) => m.last_read_msg_id < msg.id);
   if (pending.length === 0) {
-    return { state: "delivered", label: "Delivered" };
+    return { state: "delivered", label: translate(locale, "feed.delivery.delivered") };
   }
 
   const busy = pending.filter(
@@ -201,33 +203,42 @@ export function getMessageDeliveryStatus(
   );
   if (busy.length > 0) {
     if (busy.length === 1 && busy[0]) {
-      const verb = busy[0].status === "waiting_input" ? "waiting for input" : "running";
+      const verb =
+        busy[0].status === "waiting_input"
+          ? translate(locale, "feed.memberStatusWaiting")
+          : translate(locale, "feed.memberStatusRunning");
       return {
         state: "queued",
-        label: `Queued · @${busy[0].coworker_id} ${verb}`,
+        label: translate(locale, "feed.delivery.queuedSingle", {
+          id: busy[0].coworker_id,
+          verb,
+        }),
       };
     }
     return {
       state: "queued",
-      label: `Queued · ${busy.length} busy`,
+      label: translate(locale, "feed.delivery.queuedMulti", { count: busy.length }),
     };
   }
 
   if (pending.length === 1 && pending[0]) {
     const suffix =
       room.status === "paused"
-        ? "paused"
+        ? translate(locale, "feed.delivery.suffixPaused")
         : pending[0].status === "error"
-          ? "error"
-          : "unread";
+          ? translate(locale, "feed.delivery.suffixError")
+          : translate(locale, "feed.delivery.suffixUnread");
     return {
       state: "unread",
-      label: `Unread · @${pending[0].coworker_id} (${suffix})`,
+      label: translate(locale, "feed.delivery.unreadSingle", {
+        id: pending[0].coworker_id,
+        suffix,
+      }),
     };
   }
   return {
     state: "unread",
-    label: `Unread · ${pending.length} members`,
+    label: translate(locale, "feed.delivery.unreadMulti", { count: pending.length }),
   };
 }
 
@@ -247,13 +258,14 @@ export function getQuoteForwardRecipients(
 
 export function resolveSenderLabel(
   msg: Pick<WorkroomMessage, "sender_type" | "sender_id">,
-  room: WorkroomSummary
+  room: WorkroomSummary,
+  locale: Locale = "en"
 ): { label: string; isLead: boolean; color?: string; avatar?: string } {
   if (msg.sender_type === "owner") {
-    return { label: "Owner", isLead: false, color: "accent" };
+    return { label: translate(locale, "feed.senderOwner"), isLead: false, color: "accent" };
   }
   if (msg.sender_type === "system") {
-    return { label: "System", isLead: false, color: "neutral" };
+    return { label: translate(locale, "feed.senderSystem"), isLead: false, color: "neutral" };
   }
   const member = room.members.find((m) => m.coworker_id === msg.sender_id);
   return {
@@ -288,34 +300,37 @@ function getPrimaryWorkspacePath(room: WorkroomSummary): string {
   return primary?.git_worktree?.worktree_path || primary?.path || "";
 }
 
-function kindBadgeLabel(kind: WorkroomMessage["kind"]): {
+function kindBadgeLabel(
+  kind: WorkroomMessage["kind"],
+  locale: Locale = "en"
+): {
   label: string;
   className: string;
 } | null {
   switch (kind) {
     case "handoff":
       return {
-        label: "Handoff",
+        label: translate(locale, "feed.kind.handoff"),
         className: "border-info-line bg-info-subtle text-info",
       };
     case "escalation":
       return {
-        label: "Escalation",
+        label: translate(locale, "feed.kind.escalation"),
         className: "border-warning-line bg-warning-subtle text-warning",
       };
     case "completion":
       return {
-        label: "Completed",
+        label: translate(locale, "feed.kind.completion"),
         className: "border-success-line bg-success-subtle text-success",
       };
     case "fallback_reply":
       return {
-        label: "Fallback Reply",
+        label: translate(locale, "feed.kind.fallback"),
         className: "border-line bg-elevated text-fg-muted",
       };
     case "system_notice":
       return {
-        label: "System",
+        label: translate(locale, "feed.kind.system"),
         className: "border-line bg-elevated text-fg-muted",
       };
     default:
@@ -354,6 +369,7 @@ export function RoomFeedPanel({
   onOpenFileLink,
   onRequestUnlock,
 }: RoomFeedPanelProps) {
+  const { t, locale } = useTranslation();
   const [expandedRefreshes, setExpandedRefreshes] = useState<Record<number, boolean>>({});
   const [recipients, setRecipients] = useState<string[]>(() =>
     getDefaultComposerRecipients(workroom)
@@ -829,7 +845,7 @@ export function RoomFeedPanel({
       }
       if (res.locked) return;
       if (!res.ok) {
-        setError(res.error ?? "Failed to send message");
+        setError(res.error ?? t("feed.errSendMessage"));
         return;
       }
       pendingOwnSendScrollRef.current = true;
@@ -887,7 +903,7 @@ export function RoomFeedPanel({
     setBannerBusy(null);
     if (res.locked) return;
     if (!res.ok) {
-      setBannerError(res.error ?? `Failed to ${kind} workroom`);
+      setBannerError(res.error ?? t("feed.banner.errAction", { kind }));
       return;
     }
     if (res.payload?.workroom) {
@@ -926,14 +942,17 @@ export function RoomFeedPanel({
                   }`}
                 >
                   {workroom.status === "completed"
-                    ? "Workroom Completed — Ready for Review"
+                    ? t("feed.banner.completedTitle")
                     : workroom.pause_reason === "hard_fuse"
-                      ? `Autonomous Turn Fuse Reached (${workroom.autonomous_turns_since_owner}/${workroom.max_autonomous_turns})`
+                      ? t("feed.banner.hardFuseTitle", {
+                          current: workroom.autonomous_turns_since_owner,
+                          max: workroom.max_autonomous_turns,
+                        })
                       : workroom.pause_reason === "owner_paused"
-                        ? "Workroom Paused"
+                        ? t("feed.banner.pausedTitle")
                         : workroom.pause_reason === "readonly_mode"
-                          ? "Paused — Machine is in Read-Only Mode"
-                          : "Needs Boss Attention"}
+                          ? t("feed.banner.readOnlyTitle")
+                          : t("feed.banner.needsBossTitle")}
                 </div>
                 {workroom.completion_summary ? (
                   <p className="text-[11px] text-fg-secondary mt-0.5 leading-relaxed">
@@ -941,11 +960,11 @@ export function RoomFeedPanel({
                   </p>
                 ) : workroom.pause_reason === "hard_fuse" ? (
                   <p className="text-[11px] text-fg-secondary mt-0.5">
-                    Autonomous collaboration paused automatically at the configured turn fuse. Review the latest handoffs and click Continue or send a follow-up message.
+                    {t("feed.banner.hardFuseDesc")}
                   </p>
                 ) : (
                   <p className="text-[11px] text-fg-secondary mt-0.5">
-                    The team is waiting for your decision or next instruction.
+                    {t("feed.banner.defaultDesc")}
                   </p>
                 )}
               </div>
@@ -958,7 +977,7 @@ export function RoomFeedPanel({
                   data-testid="workroom-acknowledge-btn"
                   disabled={bannerBusy !== null || writesDisabled}
                   onClick={() => void handleBannerAction("acknowledge")}
-                  title="Mark attention as received without resetting turn fuse or waking members"
+                  title={t("feed.banner.acknowledgeTitle")}
                   className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition"
                 >
                   {bannerBusy === "acknowledge" ? (
@@ -966,7 +985,7 @@ export function RoomFeedPanel({
                   ) : (
                     <Check className="h-3 w-3" />
                   )}
-                  <span>Acknowledge</span>
+                  <span>{t("feed.banner.acknowledge")}</span>
                 </button>
               )}
               {showContinueAction && (
@@ -982,7 +1001,7 @@ export function RoomFeedPanel({
                   ) : (
                     <Play className="h-3 w-3" />
                   )}
-                  <span>Continue</span>
+                  <span>{t("feed.banner.continue")}</span>
                 </button>
               )}
               <button
@@ -997,7 +1016,7 @@ export function RoomFeedPanel({
                 ) : (
                   <Archive className="h-3 w-3" />
                 )}
-                <span>Archive</span>
+                <span>{t("workroom.action.archive")}</span>
               </button>
             </div>
           </div>
@@ -1013,10 +1032,8 @@ export function RoomFeedPanel({
           <div className="flex items-start gap-2 min-w-0 flex-1">
             <Archive className="h-4 w-4 text-fg-muted shrink-0 mt-0.5" />
             <div className="min-w-0">
-              <div className="text-xs font-semibold text-fg">Workroom Archived</div>
-              <p className="text-[11px] text-fg-muted mt-0.5">
-                This workroom is read-only. Unarchive restores it in paused state without waking members.
-              </p>
+              <div className="text-xs font-semibold text-fg">{t("feed.banner.archivedTitle")}</div>
+              <p className="text-[11px] text-fg-muted mt-0.5">{t("feed.banner.archivedDesc")}</p>
             </div>
           </div>
           <button
@@ -1024,7 +1041,7 @@ export function RoomFeedPanel({
             data-testid="workroom-unarchive-btn"
             disabled={bannerBusy !== null || writesDisabled}
             onClick={() => void handleBannerAction("unarchive")}
-            title="Restore workroom in paused state"
+            title={t("feed.banner.unarchiveTitle")}
             className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition shrink-0"
           >
             {bannerBusy === "unarchive" ? (
@@ -1032,7 +1049,7 @@ export function RoomFeedPanel({
             ) : (
               <RotateCcw className="h-3 w-3" />
             )}
-            <span>Unarchive</span>
+            <span>{t("workroom.action.unarchive")}</span>
           </button>
         </div>
       )}
@@ -1048,7 +1065,7 @@ export function RoomFeedPanel({
           <button
             type="button"
             onClick={() => setBannerError("")}
-            aria-label="Dismiss banner error"
+            aria-label={t("feed.banner.dismissErrorAria")}
             className="h-5 w-5 inline-flex items-center justify-center rounded hover:bg-hover shrink-0"
           >
             <X className="h-3.5 w-3.5" />
@@ -1076,24 +1093,27 @@ export function RoomFeedPanel({
                 className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface hover:bg-hover px-3 py-1 text-[11px] text-fg-secondary disabled:opacity-50 transition"
               >
                 {loadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
-                <span>Load older messages</span>
+                <span>{t("feed.loadOlder")}</span>
               </button>
             </div>
           )}
 
           {messages.length === 0 ? (
             <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-1.5">
-              <p className="text-xs font-medium text-fg-secondary">No messages yet</p>
+              <p className="text-xs font-medium text-fg-secondary">{t("feed.emptyTitle")}</p>
               <p className="text-[11px] text-fg-muted max-w-sm">
-                Send a message below to kick off collaboration with{" "}
-                {workroom.lead_coworker_id ? `@${workroom.lead_coworker_id}` : "the team"}.
+                {t("feed.emptyDesc", {
+                  target: workroom.lead_coworker_id
+                    ? `@${workroom.lead_coworker_id}`
+                    : t("feed.emptyTargetTeam"),
+                })}
               </p>
             </div>
           ) : (
             messages.map((msg) => {
               if (msg.kind === "context_refresh") {
                 const expanded = Boolean(expandedRefreshes[msg.id]);
-                const sender = resolveSenderLabel(msg, workroom);
+                const sender = resolveSenderLabel(msg, workroom, locale);
                 return (
                   <div
                     key={msg.id}
@@ -1108,13 +1128,13 @@ export function RoomFeedPanel({
                     >
                       <div className="flex items-center gap-1.5 min-w-0 text-[11px] font-medium text-fg-secondary">
                         <RefreshCw className="h-3 w-3 text-info shrink-0" />
-                        <span>Context Refreshed</span>
+                        <span>{t("feed.contextRefreshed")}</span>
                         <span className="text-fg-muted font-normal truncate">
                           · {sender.label}
                         </span>
                       </div>
                       <div className="flex items-center gap-1.5 text-[10.5px] text-fg-muted shrink-0">
-                        <span>{formatRelativeTime(msg.created_at)}</span>
+                        <span>{formatRelativeTime(msg.created_at, Date.now(), locale)}</span>
                         {expanded ? (
                           <ChevronDown className="h-3.5 w-3.5" />
                         ) : (
@@ -1125,7 +1145,7 @@ export function RoomFeedPanel({
                     {expanded && (
                       <div className="pt-1.5 border-t border-line-subtle text-xs text-fg-secondary">
                         <MarkdownContent
-                          markdown={msg.body_md || "_No handoff summary recorded._"}
+                          markdown={msg.body_md || t("feed.noHandoffSummary")}
                           projectPath={primaryPath}
                           onOpenFileLink={onOpenFileLink ?? (() => {})}
                         />
@@ -1135,10 +1155,10 @@ export function RoomFeedPanel({
                 );
               }
 
-              const sender = resolveSenderLabel(msg, workroom);
+              const sender = resolveSenderLabel(msg, workroom, locale);
               const senderToken = getCoworkerColorToken(sender.color, msg.sender_id);
-              const kindBadge = kindBadgeLabel(msg.kind);
-              const deliveryStatus = getMessageDeliveryStatus(msg, workroom);
+              const kindBadge = kindBadgeLabel(msg.kind, locale);
+              const deliveryStatus = getMessageDeliveryStatus(msg, workroom, locale);
               const referencedMsg = msg.ref_msg_id
                 ? messagesById.get(msg.ref_msg_id)
                 : undefined;
@@ -1239,7 +1259,7 @@ export function RoomFeedPanel({
                           className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${leadToYouToneClass}`}
                         >
                           <Star className="h-2.5 w-2.5 fill-current" />
-                          <span>Lead → You</span>
+                          <span>{t("feed.leadToYou")}</span>
                         </span>
                       )}
 
@@ -1270,17 +1290,17 @@ export function RoomFeedPanel({
                     <div className="flex items-center gap-2 shrink-0">
                       <span className="font-mono text-[10px] text-fg-faint">#{msg.id}</span>
                       <span className="text-[10.5px] text-fg-muted">
-                        {formatRelativeTime(msg.created_at)}
+                        {formatRelativeTime(msg.created_at, Date.now(), locale)}
                       </span>
                       {!isArchived && (
                         <button
                           type="button"
                           onClick={() => handleQuoteForward(msg)}
-                          title="Quote or forward this message"
+                          title={t("feed.quoteForwardTitle")}
                           className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-canvas hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg transition"
                         >
                           <CornerUpRight className="h-3 w-3" />
-                          <span>Quote / Forward</span>
+                          <span>{t("feed.quoteForward")}</span>
                         </button>
                       )}
                     </div>
@@ -1295,7 +1315,7 @@ export function RoomFeedPanel({
                       <div className="font-mono text-[10px] text-fg-secondary">
                         Re: #{msg.ref_msg_id}
                         {referencedMsg
-                          ? ` · ${resolveSenderLabel(referencedMsg, workroom).label}`
+                          ? ` · ${resolveSenderLabel(referencedMsg, workroom, locale).label}`
                           : ""}
                       </div>
                       {referencedMsg && (
@@ -1327,7 +1347,7 @@ export function RoomFeedPanel({
               <div
                 data-testid="owner-jump-nav"
                 role="group"
-                aria-label="Jump between messages addressed to @owner"
+                aria-label={t("feed.ownerJumpAria")}
                 className="pointer-events-auto inline-flex items-center gap-0.5 rounded-full border border-info-line bg-elevated/95 backdrop-blur px-2 py-1 text-[11px] font-medium text-fg shadow-lg"
               >
                 <span className="font-mono text-[10.5px] text-info pl-1 pr-1">@owner</span>
@@ -1343,8 +1363,8 @@ export function RoomFeedPanel({
                   type="button"
                   data-testid="owner-jump-prev"
                   onClick={() => jumpToOwnerMessage("prev")}
-                  aria-label="Previous @owner message"
-                  title="Previous @owner message"
+                  aria-label={t("feed.ownerJumpPrev")}
+                  title={t("feed.ownerJumpPrev")}
                   className="h-6 w-6 inline-flex items-center justify-center rounded-full hover:bg-hover text-fg-secondary hover:text-fg transition"
                 >
                   <ChevronUp className="h-3.5 w-3.5" />
@@ -1353,8 +1373,8 @@ export function RoomFeedPanel({
                   type="button"
                   data-testid="owner-jump-next"
                   onClick={() => jumpToOwnerMessage("next")}
-                  aria-label="Next @owner message"
-                  title="Next @owner message"
+                  aria-label={t("feed.ownerJumpNext")}
+                  title={t("feed.ownerJumpNext")}
                   className="h-6 w-6 inline-flex items-center justify-center rounded-full hover:bg-hover text-fg-secondary hover:text-fg transition"
                 >
                   <ChevronDown className="h-3.5 w-3.5" />
@@ -1367,12 +1387,12 @@ export function RoomFeedPanel({
                 type="button"
                 data-testid="feed-jump-bottom-btn"
                 onClick={() => scrollToBottom("smooth", true)}
-                aria-label="Jump to latest message"
-                title="Jump to latest message"
+                aria-label={t("feed.jumpLatestAria")}
+                title={t("feed.jumpLatestAria")}
                 className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-line bg-elevated/95 backdrop-blur px-3 py-1.5 text-[11px] font-medium text-fg shadow-lg hover:bg-active transition"
               >
                 <ArrowDown className="h-3.5 w-3.5" />
-                <span>Latest</span>
+                <span>{t("feed.jumpLatest")}</span>
               </button>
             )}
           </div>
@@ -1394,14 +1414,14 @@ export function RoomFeedPanel({
           <div className="flex items-center justify-between gap-2 rounded-lg border border-accent-line bg-accent-subtle/40 px-2.5 py-1.5 text-[11px]">
             <div className="min-w-0 truncate text-fg-secondary">
               <span className="font-mono font-medium text-accent-text">
-                Quoting #{quotedMsg.id}
+                {t("feed.quoting", { id: quotedMsg.id })}
               </span>{" "}
               · {quotedMsg.body_md.slice(0, 100)}
             </div>
             <button
               type="button"
               onClick={() => setQuotedMsg(null)}
-              aria-label="Clear quoted message"
+              aria-label={t("feed.clearQuoteAria")}
               className="h-5 w-5 inline-flex items-center justify-center rounded text-fg-muted hover:text-fg shrink-0"
             >
               <X className="h-3.5 w-3.5" />
@@ -1411,7 +1431,7 @@ export function RoomFeedPanel({
 
         {/* Recipient Selector */}
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-medium text-fg-muted">To:</span>
+          <span className="text-[11px] font-medium text-fg-muted">{t("feed.toLabel")}</span>
           {workroom.members.map((m) => {
             const isLead = workroom.lead_coworker_id === m.coworker_id;
             const selected = effectiveRecipients.includes(m.coworker_id);
@@ -1449,7 +1469,7 @@ export function RoomFeedPanel({
               data-testid="composer-mention-sync-hint"
               className="text-[10.5px] text-accent-text"
             >
-              routed from @mention
+              {t("feed.routedFromMention")}
             </span>
           )}
         </div>
@@ -1459,19 +1479,24 @@ export function RoomFeedPanel({
             data-testid="composer-busy-queue-hint"
             className="rounded-lg border border-warning-line bg-warning-subtle/70 px-2.5 py-1.5 text-[11px] text-warning"
           >
-            Queued delivery:{" "}
-            {busyTargetedMembers.map((m) => `@${m.coworker_id}`).join(", ")}{" "}
             {busyTargetedMembers.length === 1
-              ? `is currently ${busyTargetedMembers[0]?.status === "waiting_input" ? "waiting for input" : "running"}`
-              : "are currently busy"}{" "}
-            — your message will be queued and delivered automatically when the current turn finishes.
+              ? t("feed.queuedDeliverySingle", {
+                  members: busyTargetedMembers.map((m) => `@${m.coworker_id}`).join(", "),
+                  status:
+                    busyTargetedMembers[0]?.status === "waiting_input"
+                      ? t("feed.memberStatusWaiting")
+                      : t("feed.memberStatusRunning"),
+                })
+              : t("feed.queuedDeliveryMulti", {
+                  members: busyTargetedMembers.map((m) => `@${m.coworker_id}`).join(", "),
+                })}
           </div>
         )}
 
         {/* Input & Send */}
         <div className="flex items-end gap-2">
           <textarea
-            aria-label="Workroom message input"
+            aria-label={t("feed.inputAria")}
             disabled={isArchived || writesDisabled || sending}
             value={draftBody}
             onChange={(e) => setDraftBody(e.target.value)}
@@ -1481,9 +1506,7 @@ export function RoomFeedPanel({
             onKeyDown={composerKeyboard.onKeyDown}
             rows={2}
             placeholder={
-              isArchived
-                ? "This workroom is archived."
-                : "Write an instruction or reply... (Enter to send · Shift+Enter for newline)"
+              isArchived ? t("feed.placeholderArchived") : t("feed.placeholderActive")
             }
             className="flex-1 rounded-xl border border-line bg-input px-3 py-2 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line resize-none disabled:opacity-60"
           />
@@ -1491,7 +1514,7 @@ export function RoomFeedPanel({
             type="button"
             disabled={isArchived || writesDisabled || sending || !draftBody.trim()}
             onClick={() => void handleSend()}
-            title="Send (Enter)"
+            title={t("feed.sendTitle")}
             className="inline-flex items-center gap-1.5 rounded-xl bg-accent hover:bg-accent-hover px-3.5 py-2 text-xs font-medium text-accent-fg disabled:opacity-50 transition shrink-0"
           >
             {sending ? (
@@ -1499,7 +1522,7 @@ export function RoomFeedPanel({
             ) : (
               <Send className="h-3.5 w-3.5" />
             )}
-            <span>Send</span>
+            <span>{t("common.send")}</span>
           </button>
         </div>
       </div>

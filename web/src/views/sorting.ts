@@ -1,4 +1,5 @@
 import type { SessionSummary } from "@hydra/protocol";
+import { formatRelativeTimeCompact, type Locale } from "../i18n/index.js";
 
 export const ACTIVE_WINDOW_DAYS = 30;
 export const ACTIVE_WINDOW_SEC = ACTIVE_WINDOW_DAYS * 24 * 60 * 60;
@@ -255,18 +256,12 @@ export function filterProjectSessions(
   });
 }
 
-export function formatRelativeTime(unixSec: number | undefined, nowMs = Date.now()): string {
-  if (!unixSec || unixSec <= 0) return "";
-  const diffSec = Math.max(0, Math.floor(nowMs / 1000) - unixSec);
-  if (diffSec < 60) return "now";
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h`;
-  const days = Math.floor(hrs / 24);
-  if (days < 30) return `${days}d`;
-  const months = Math.floor(days / 30);
-  return `${months}mo`;
+export function formatRelativeTime(
+  unixSec: number | undefined,
+  nowMs = Date.now(),
+  locale: Locale = "en"
+): string {
+  return formatRelativeTimeCompact(unixSec, locale, nowMs);
 }
 
 export function shortenPath(fullPath: string): string {

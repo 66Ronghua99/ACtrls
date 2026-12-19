@@ -15,6 +15,7 @@ import {
 import type { HydraClient, FileTreeEntry } from "@hydra/protocol";
 import type { ActiveProjectContext } from "../workbench/types.js";
 import { shortenPath } from "../views/sorting.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   client: HydraClient;
@@ -39,6 +40,7 @@ export function RightFileTreeSidebar({
   onOpenDiff,
   onClose,
 }: Props) {
+  const { t } = useTranslation();
   const [treeMap, setTreeMap] = useState<Record<string, FileTreeEntry[]>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ ".": true });
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
@@ -69,14 +71,14 @@ export function RightFileTreeSidebar({
         }
       } catch (e) {
         if (epoch !== projectEpochRef.current) return;
-        setErr(e instanceof Error ? e.message : "Failed to load file tree");
+        setErr(e instanceof Error ? e.message : t("files.loadTreeFailed"));
       } finally {
         if (epoch === projectEpochRef.current) {
           setLoadingDirs((prev) => ({ ...prev, [relDir]: false }));
         }
       }
     },
-    [client, machineId, projectPath]
+    [client, machineId, projectPath, t]
   );
 
   useEffect(() => {
@@ -155,8 +157,8 @@ export function RightFileTreeSidebar({
               <button
                 type="button"
                 onClick={() => onAttachFile(e.path)}
-                title="Add file to chat context"
-                aria-label={`Add ${e.name} to chat context`}
+                title={t("files.addToChatContext")}
+                aria-label={t("files.addNamedToChatAria", { name: e.name })}
                 className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-accent-text hover:bg-accent-subtle transition shrink-0"
               >
                 <Plus className="h-3 w-3" />
@@ -166,8 +168,8 @@ export function RightFileTreeSidebar({
               <button
                 type="button"
                 onClick={() => onOpenFile(e.path, "side")}
-                title="Open in side split pane"
-                aria-label={`Open ${e.name} to side`}
+                title={t("files.openInSidePane")}
+                aria-label={t("files.openNamedToSideAria", { name: e.name })}
                 className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
               >
                 <Columns2 className="h-3 w-3" />
@@ -182,14 +184,14 @@ export function RightFileTreeSidebar({
 
   return (
     <aside
-      aria-label="Project File Tree"
+      aria-label={t("files.projectTreeAria")}
       className="w-64 lg:w-72 shrink-0 h-full border-l border-line-subtle bg-surface-subtle flex flex-col select-none"
     >
       {/* Header */}
       <div className="h-9 px-3 flex items-center justify-between gap-2 border-b border-line-subtle shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-fg-muted truncate">
-            Files
+            {t("files.title")}
           </span>
           {project && (
             <span className="text-[11px] text-fg-muted truncate">· {project.projectName}</span>
@@ -201,8 +203,8 @@ export function RightFileTreeSidebar({
               <button
                 type="button"
                 onClick={onOpenDiff}
-                title="Open Git Diff tab"
-                aria-label="Open Git Diff tab"
+                title={t("files.openDiffTab")}
+                aria-label={t("files.openDiffTab")}
                 className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg transition"
               >
                 <GitCompare className="h-3.5 w-3.5" />
@@ -210,8 +212,8 @@ export function RightFileTreeSidebar({
               <button
                 type="button"
                 onClick={() => void loadDir(".")}
-                title="Refresh file tree"
-                aria-label="Refresh file tree"
+                title={t("files.refreshAria")}
+                aria-label={t("files.refreshAria")}
                 className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg transition"
               >
                 <RefreshCw className={`h-3 w-3 ${loadingDirs["."] ? "animate-spin" : ""}`} />
@@ -221,8 +223,8 @@ export function RightFileTreeSidebar({
           <button
             type="button"
             onClick={onClose}
-            title="Collapse File Tree (Cmd/Ctrl+Shift+E)"
-            aria-label="Close File Tree"
+            title={t("files.collapseSidebar")}
+            aria-label={t("files.closeTreeAria")}
             className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg transition"
           >
             <X className="h-3.5 w-3.5" />
@@ -232,9 +234,7 @@ export function RightFileTreeSidebar({
 
       {!project ? (
         <div className="p-3 space-y-2.5">
-          <p className="text-xs text-fg-muted leading-relaxed">
-            Open a session or select a project below to inspect its read-only file tree.
-          </p>
+          <p className="text-xs text-fg-muted leading-relaxed">{t("files.noProjectSelected")}</p>
           {availableProjects.length > 0 && (
             <div className="space-y-1">
               {availableProjects.map((p) => (
@@ -261,7 +261,7 @@ export function RightFileTreeSidebar({
             </div>
             <input
               type="text"
-              placeholder="Filter files..."
+              placeholder={t("files.filterPlaceholder")}
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               className="w-full rounded-md bg-input border border-line px-2 py-1 text-xs text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
@@ -279,7 +279,7 @@ export function RightFileTreeSidebar({
 
           <div className="flex-1 min-h-0 overflow-y-auto py-1">
             {loadingDirs["."] && !treeMap["."] ? (
-              <p className="px-3 py-2 text-xs text-fg-muted">Loading project files...</p>
+              <p className="px-3 py-2 text-xs text-fg-muted">{t("files.loadingProjectFiles")}</p>
             ) : (
               renderTree(".", 0)
             )}

@@ -13,6 +13,7 @@ import {
   formatFileSize,
   type ScopedFileContent,
 } from "../utils/mediaPreview.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   client: HydraClient;
@@ -35,6 +36,7 @@ export function FileViewerContent({
   onOpenFileLink,
   onAttachToChat,
 }: Props) {
+  const { t } = useTranslation();
   const [loadedFile, setLoadedFile] = useState<ScopedFileContent | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadedErr, setLoadedErr] = useState<{ key: string; message: string } | null>(null);
@@ -93,14 +95,14 @@ export function FileViewerContent({
       setLoadedFile(null);
       setLoadedErr({
         key: reqKey,
-        message: e instanceof Error ? e.message : "Failed to read file",
+        message: e instanceof Error ? e.message : t("files.readFileFailed"),
       });
     } finally {
       if (reqId === reqSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [client, machineId, projectPath, filePath]);
+  }, [client, machineId, projectPath, filePath, t]);
 
   useEffect(() => {
     setPreviewMode(highlightStart === undefined);
@@ -146,8 +148,11 @@ export function FileViewerContent({
           {activeFile && (
             <span className="text-fg-muted tabular-nums shrink-0">
               {isBinaryMedia || isUnsupportedBinary
-                ? `${activeFile.mime_type || "application/octet-stream"} · ${formatFileSize(activeFile.size)} · Read-only`
-                : `${lines.length} lines · Read-only`}
+                ? t("files.binaryMetaReadOnly", {
+                    mime: activeFile.mime_type || "application/octet-stream",
+                    size: formatFileSize(activeFile.size),
+                  })
+                : t("files.linesReadOnly", { count: lines.length })}
             </span>
           )}
         </div>
@@ -158,13 +163,17 @@ export function FileViewerContent({
               onClick={() => setPreviewMode((p) => !p)}
               title={
                 previewMode
-                  ? `View raw ${previewKind === "svg" ? "SVG" : "Markdown"} source`
-                  : `Preview rendered ${previewKind === "svg" ? "SVG" : "Markdown"}`
+                  ? t("files.viewRawTitle", {
+                      kind: previewKind === "svg" ? "SVG" : "Markdown",
+                    })
+                  : t("files.previewRenderedTitle", {
+                      kind: previewKind === "svg" ? "SVG" : "Markdown",
+                    })
               }
               className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg transition"
             >
               {previewMode ? <Code2 className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-              <span>{previewMode ? "Raw" : "Preview"}</span>
+              <span>{previewMode ? t("files.raw") : t("files.preview")}</span>
             </button>
           )}
           {activeFile && onAttachToChat && !isBinaryMedia && !isUnsupportedBinary && (
@@ -183,32 +192,35 @@ export function FileViewerContent({
               }}
               title={
                 highlightStart
-                  ? `Attach ${filePath}:L${highlightStart}${highlightEnd && highlightEnd > highlightStart ? `-L${highlightEnd}` : ""} to chat`
-                  : `Attach ${filePath} to chat context`
+                  ? t("files.attachRangeToChat", {
+                      path: filePath,
+                      range: `${highlightStart}${highlightEnd && highlightEnd > highlightStart ? `-L${highlightEnd}` : ""}`,
+                    })
+                  : t("files.attachFileToChat", { path: filePath })
               }
               className="h-6 inline-flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle hover:bg-surface px-2 text-[11px] text-accent-text transition"
             >
               {attached ? <Check className="h-3 w-3 text-success" /> : <Plus className="h-3 w-3" />}
-              <span>{attached ? "Added" : "Attach"}</span>
+              <span>{attached ? t("files.added") : t("files.attach")}</span>
             </button>
           )}
           {activeFile && !isBinaryMedia && !isUnsupportedBinary && (
             <button
               type="button"
               onClick={() => void copyContent()}
-              title="Copy file content"
+              title={t("files.copyFileContent")}
               className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg transition"
             >
               {copied ? <Check className="h-3 w-3 text-success" /> : <Copy className="h-3 w-3" />}
-              <span>{copied ? "Copied" : "Copy"}</span>
+              <span>{copied ? t("files.copiedShort") : t("common.copy")}</span>
             </button>
           )}
           <button
             type="button"
             disabled={loading}
             onClick={() => void loadFile()}
-            title="Reload file"
-            aria-label="Reload file"
+            title={t("files.reloadFile")}
+            aria-label={t("files.reloadFile")}
             className="h-6 w-6 inline-flex items-center justify-center rounded-md border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
           >
             <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
@@ -233,13 +245,15 @@ export function FileViewerContent({
           </div>
         )}
         {loading && !activeFile && !activeErr && (
-          <p className="p-5 text-xs text-fg-muted">Loading {filePath}...</p>
+          <p className="p-5 text-xs text-fg-muted">
+            {t("files.loadingFile", { path: filePath })}
+          </p>
         )}
         {activeFile && (
           <>
             {activeFile.truncated && (
               <div className="mx-4 mt-3 shrink-0 rounded-lg border border-warning-line bg-warning-subtle px-3 py-1.5 text-xs text-warning">
-                File exceeds 1 MiB read-only cap; displaying first 1 MiB.
+                {t("files.truncatedTab")}
               </div>
             )}
             {isUnsupportedBinary ? (
@@ -248,8 +262,10 @@ export function FileViewerContent({
                   role="alert"
                   className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning"
                 >
-                  Unsupported binary file ({activeFile.mime_type || "unknown MIME type"},{" "}
-                  {formatFileSize(activeFile.size)}). Preview is disabled for safety.
+                  {t("files.unsupportedBinary", {
+                    mime: activeFile.mime_type || t("files.unknownMime"),
+                    size: formatFileSize(activeFile.size),
+                  })}
                 </div>
               </div>
             ) : showMediaPreview ? (

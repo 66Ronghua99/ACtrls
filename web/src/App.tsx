@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FolderKanban, Inbox as InboxIcon, KeyRound, Lock, LogOut, Users, Workflow } from "lucide-react";
+import { FolderKanban, Inbox as InboxIcon, KeyRound, Languages, Lock, LogOut, Users, Workflow } from "lucide-react";
 import {
   HydraClient,
   VaultKeyManager,
   type MachineSkillsStatusResponse,
   type SessionSummary,
 } from "@hydra/protocol";
+import { useTranslation } from "./i18n/index.js";
 import { LoginView } from "./components/LoginView.js";
 import { VaultUnlockModal } from "./components/VaultUnlockModal.js";
 import { NewSessionModal } from "./components/NewSessionModal.js";
@@ -105,6 +106,7 @@ function useIsDesktop(): boolean {
 }
 
 export function App() {
+  const { t, locale, setLocale } = useTranslation();
   const client = useMemo(() => new HydraClient(), []);
   const vault = useMemo(() => new VaultKeyManager(), []);
   const isDesktop = useIsDesktop();
@@ -611,7 +613,7 @@ export function App() {
       }
       await refreshAll();
     } catch (e) {
-      setBannerErr(e instanceof Error ? e.message : "Failed to switch machine mode");
+      setBannerErr(e instanceof Error ? e.message : t("app.failedSwitchMode"));
     }
   };
 
@@ -701,10 +703,10 @@ export function App() {
         }
         return null;
       } catch (e) {
-        return revertOnError(e instanceof Error ? e.message : "Failed to dismiss error");
+        return revertOnError(e instanceof Error ? e.message : t("app.failedDismissError"));
       }
     },
-    [client]
+    [client, t]
   );
 
   const openAddMachine = async () => {
@@ -717,7 +719,7 @@ export function App() {
         expiresAt: res.expires_at,
       });
     } catch (e) {
-      setBannerErr(e instanceof Error ? e.message : "Failed to create pairing token");
+      setBannerErr(e instanceof Error ? e.message : t("app.failedPairingToken"));
     }
   };
 
@@ -735,7 +737,7 @@ export function App() {
   if (!checkedAuth) {
     return (
       <div className="h-dvh flex items-center justify-center bg-canvas text-xs text-fg-muted">
-        Loading...
+        {t("common.loading")}
       </div>
     );
   }
@@ -826,9 +828,22 @@ export function App() {
               <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
                 <button
                   type="button"
+                  data-testid="mobile-header-locale-toggle"
+                  onClick={() => setLocale(locale === "en" ? "zh-CN" : "en")}
+                  aria-label={t("locale.toggleAria")}
+                  title={t("locale.switchTo", {
+                    lang: locale === "en" ? "简体中文" : "English",
+                  })}
+                  className="h-7 sm:h-8 inline-flex items-center justify-center gap-1 rounded-lg border border-line px-1.5 sm:px-2 text-[11px] font-medium text-fg-muted hover:bg-hover hover:text-fg transition"
+                >
+                  <Languages className="h-3.5 w-3.5" />
+                  <span>{locale === "en" ? "EN" : "中"}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={toggleUnlock}
-                  aria-label={unlocked ? "Signing Key Unlocked" : "Unlock Signing Key"}
-                  title={unlocked ? "Signing Key Unlocked" : "Unlock Signing Key"}
+                  aria-label={unlocked ? t("nav.signingKeyUnlocked") : t("nav.unlockSigningKey")}
+                  title={unlocked ? t("nav.signingKeyUnlocked") : t("nav.unlockSigningKey")}
                   className={`h-7 sm:h-8 inline-flex items-center justify-center gap-1 rounded-lg border px-1.5 sm:px-2.5 text-[11px] font-medium transition ${
                     unlocked
                       ? "border-success-line bg-success-subtle text-success"
@@ -836,12 +851,14 @@ export function App() {
                   }`}
                 >
                   {unlocked ? <KeyRound className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
-                  <span className="hidden sm:inline">{unlocked ? "Unlocked" : "Unlock"}</span>
+                  <span className="hidden sm:inline">
+                    {unlocked ? t("nav.unlocked") : t("nav.unlock")}
+                  </span>
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleLogout()}
-                  aria-label="Logout"
+                  aria-label={t("nav.logout")}
                   className="h-7 w-7 sm:h-8 sm:w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
                 >
                   <LogOut className="h-3.5 w-3.5" />
@@ -859,7 +876,7 @@ export function App() {
                   onClick={() => setBannerErr("")}
                   className="text-[11px] text-danger hover:text-fg shrink-0 transition"
                 >
-                  Dismiss
+                  {t("common.dismiss")}
                 </button>
               </div>
             </div>
@@ -1001,7 +1018,7 @@ export function App() {
 
           {!syncedActiveSession && (
             <nav
-              aria-label="Primary navigation"
+              aria-label={t("nav.primary")}
               className="fixed bottom-0 left-0 right-0 z-30 border-t border-line-subtle bg-surface-subtle/95 backdrop-blur safe-nav-pb"
             >
               <div className="grid grid-cols-4 px-2 pt-1.5">
@@ -1023,7 +1040,7 @@ export function App() {
                       </span>
                     )}
                   </span>
-                  <span>Inbox</span>
+                  <span>{t("nav.inbox")}</span>
                 </button>
                 <button
                   type="button"
@@ -1036,7 +1053,7 @@ export function App() {
                   }`}
                 >
                   <FolderKanban className="h-4 w-4" />
-                  <span>Workspace</span>
+                  <span>{t("nav.workspace")}</span>
                 </button>
                 <button
                   type="button"
@@ -1056,7 +1073,7 @@ export function App() {
                       </span>
                     )}
                   </span>
-                  <span>Workflow</span>
+                  <span>{t("nav.workflow")}</span>
                 </button>
                 <button
                   type="button"
@@ -1076,7 +1093,7 @@ export function App() {
                       </span>
                     )}
                   </span>
-                  <span>Coworkers</span>
+                  <span>{t("nav.coworkers")}</span>
                 </button>
               </div>
             </nav>

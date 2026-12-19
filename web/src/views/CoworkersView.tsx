@@ -55,6 +55,7 @@ import {
   upsertDraftJobInList,
   useCoworkersData,
 } from "../hooks/useCoworkersData.js";
+import { useTranslation } from "../i18n/index.js";
 
 export {
   appendUniqueWorkroomMessage,
@@ -130,6 +131,7 @@ export function CoworkersView({
   initialPerspective = "feed",
   initialInspectedMemberId = null,
 }: CoworkersViewProps) {
+  const { t } = useTranslation();
   const activeMachine = useMemo(() => {
     if (machines.length === 0) return null;
     if (selectedMachineId) {
@@ -217,12 +219,12 @@ export function CoworkersView({
       });
       if (res.locked) return;
       if (!res.ok) {
-        setError(res.error ?? "Failed to cancel coworker generation");
+        setError(res.error ?? t("coworkers.errCancelDraft"));
         return;
       }
       setDraftJobs((prev) => prev.filter((j) => j.job_id !== jobId));
     },
-    [client, vault, activeMachineId, onRequestUnlock, setError, setDraftJobs]
+    [client, vault, activeMachineId, onRequestUnlock, setError, setDraftJobs, t]
   );
 
   const handleDismissDraftJob = useCallback(
@@ -237,12 +239,12 @@ export function CoworkersView({
       });
       if (res.locked) return;
       if (!res.ok) {
-        setError(res.error ?? "Failed to dismiss failed draft");
+        setError(res.error ?? t("coworkers.errDismissDraft"));
         return;
       }
       setDraftJobs((prev) => prev.filter((j) => j.job_id !== jobId));
     },
-    [client, vault, activeMachineId, onRequestUnlock, setError, setDraftJobs]
+    [client, vault, activeMachineId, onRequestUnlock, setError, setDraftJobs, t]
   );
 
   const handleRetryDraftJob = useCallback(
@@ -262,7 +264,7 @@ export function CoworkersView({
       });
       if (res.locked) return;
       if (!res.ok || !res.payload?.job) {
-        setError(res.error ?? "Failed to retry coworker generation");
+        setError(res.error ?? t("coworkers.errRetryDraft"));
         return;
       }
       setDraftJobs((prev) =>
@@ -281,7 +283,7 @@ export function CoworkersView({
         onRequestUnlock,
       });
     },
-    [client, vault, activeMachineId, onRequestUnlock, setError, setDraftJobs]
+    [client, vault, activeMachineId, onRequestUnlock, setError, setDraftJobs, t]
   );
 
   const [subView, setSubView] = useState<CoworkersSubView>(initialSubView);
@@ -365,7 +367,7 @@ export function CoworkersView({
       setRoomActionBusy(null);
       if (res.locked) return false;
       if (!res.ok) {
-        setRoomActionErr(res.error ?? `Action ${action} failed`);
+        setRoomActionErr(res.error ?? t("coworkers.errActionFailed", { action }));
         return false;
       }
       if (res.payload?.workroom) {
@@ -373,7 +375,7 @@ export function CoworkersView({
       }
       return true;
     },
-    [activeMachineId, client, vault, onRequestUnlock, handleWorkroomUpdated, setRoomActionErr]
+    [activeMachineId, client, vault, onRequestUnlock, handleWorkroomUpdated, setRoomActionErr, t]
   );
 
   const handleBrowseWorkspaceMount = useCallback(
@@ -440,10 +442,9 @@ export function CoworkersView({
           <div className="mx-auto h-10 w-10 rounded-xl border border-line bg-elevated flex items-center justify-center">
             <Users className="h-5 w-5 text-accent-text" />
           </div>
-          <h1 className="text-base font-semibold text-fg">Coworkers</h1>
+          <h1 className="text-base font-semibold text-fg">{t("coworkers.noMachinesTitle")}</h1>
           <p className="text-xs text-fg-muted leading-relaxed">
-            No machines are enrolled yet. Enroll a machine first to recruit AI coworkers and launch
-            multi-workspace Workrooms.
+            {t("coworkers.noMachinesDesc")}
           </p>
         </div>
       </div>
@@ -464,7 +465,7 @@ export function CoworkersView({
             <button
               type="button"
               onClick={() => setMobileLeftOpen(true)}
-              aria-label="Open workrooms list"
+              aria-label={t("coworkers.openWorkroomsDrawerAria")}
               data-testid="mobile-workrooms-drawer-btn"
               className="md:hidden h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line bg-surface text-fg-secondary hover:bg-hover transition"
             >
@@ -473,13 +474,13 @@ export function CoworkersView({
           )}
           <div className="flex items-center gap-2 min-w-0">
             <Users className="h-4 w-4 text-accent-text shrink-0" />
-            <h1 className="text-sm font-semibold text-fg truncate">Coworkers</h1>
+            <h1 className="text-sm font-semibold text-fg truncate">{t("coworkers.title")}</h1>
           </div>
 
           {/* Segmented Sub-View Switcher */}
           <div
             role="tablist"
-            aria-label="Coworkers sections"
+            aria-label={t("coworkers.sectionsAria")}
             className="inline-flex items-center rounded-lg border border-line-subtle bg-canvas p-0.5"
           >
             <button
@@ -494,7 +495,7 @@ export function CoworkersView({
                   : "text-fg-muted hover:text-fg-secondary"
               }`}
             >
-              <span>Workrooms</span>
+              <span>{t("coworkers.tab.workrooms")}</span>
               {needsBossCount > 0 && (
                 <span
                   data-testid="coworkers-subview-needs-boss-badge"
@@ -516,7 +517,7 @@ export function CoworkersView({
                   : "text-fg-muted hover:text-fg-secondary"
               }`}
             >
-              <span>Team Roster</span>
+              <span>{t("coworkers.tab.roster")}</span>
               {runningDraftCount > 0 && (
                 <span className="inline-flex items-center gap-0.5 tabular-nums rounded-full bg-accent-subtle px-1.5 py-0.25 text-[10px] font-semibold text-accent-text">
                   <Loader2 className="h-2.5 w-2.5 animate-spin" />
@@ -546,8 +547,8 @@ export function CoworkersView({
             type="button"
             onClick={() => void loadAll()}
             disabled={loading || !isOnline}
-            title="Refresh coworkers and workrooms"
-            aria-label="Refresh coworkers"
+            title={t("coworkers.refreshTitle")}
+            aria-label={t("coworkers.refreshAria")}
             className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-fg-secondary transition"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -562,8 +563,8 @@ export function CoworkersView({
               className="h-7 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-xs font-medium text-accent-fg transition"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">New Workroom</span>
-              <span className="sm:hidden">Room</span>
+              <span className="hidden sm:inline">{t("coworkers.newWorkroom")}</span>
+              <span className="sm:hidden">{t("coworkers.newRoomShort")}</span>
             </button>
           ) : (
             <button
@@ -574,8 +575,8 @@ export function CoworkersView({
               className="h-7 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-xs font-medium text-accent-fg transition"
             >
               <UserPlus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Recruit Coworker</span>
-              <span className="sm:hidden">Recruit</span>
+              <span className="hidden sm:inline">{t("coworkers.recruitCoworker")}</span>
+              <span className="sm:hidden">{t("coworkers.recruit")}</span>
             </button>
           )}
         </div>
@@ -590,8 +591,9 @@ export function CoworkersView({
         >
           <WifiOff className="h-3.5 w-3.5 shrink-0" />
           <span>
-            Machine <strong className="font-semibold">{activeMachine.name}</strong> is offline.
-            Reconnect the daemon to sync workrooms and coworkers.
+            {t("coworkers.offlineBannerBefore")}
+            <strong className="font-semibold">{activeMachine.name}</strong>
+            {t("coworkers.offlineBannerAfter")}
           </span>
         </div>
       )}
@@ -604,8 +606,9 @@ export function CoworkersView({
         >
           <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
           <span>
-            Machine <strong className="font-semibold">{activeMachine.name}</strong> is in Read-Only
-            mode. Switch to Control mode to send messages or modify coworkers.
+            {t("coworkers.readOnlyBannerBefore")}
+            <strong className="font-semibold">{activeMachine.name}</strong>
+            {t("coworkers.readOnlyBannerAfter")}
           </span>
         </div>
       )}
@@ -620,7 +623,7 @@ export function CoworkersView({
             type="button"
             onClick={() => setError("")}
             className="text-danger hover:opacity-80"
-            aria-label="Dismiss error"
+            aria-label={t("coworkers.dismissErrorAria")}
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -636,7 +639,9 @@ export function CoworkersView({
           <div className="flex items-center gap-2 min-w-0">
             <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">
-              Coworker <strong className="font-semibold">{completedDraftToast.name}</strong> is ready in Team Roster.
+              {t("coworkers.draftReadyBefore")}
+              <strong className="font-semibold">{completedDraftToast.name}</strong>
+              {t("coworkers.draftReadyAfter")}
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -649,12 +654,12 @@ export function CoworkersView({
               }}
               className="rounded-md border border-success-line bg-surface px-2 py-0.5 text-[11px] font-medium text-fg hover:bg-hover transition"
             >
-              View Profile
+              {t("coworkers.viewProfile")}
             </button>
             <button
               type="button"
               onClick={() => setCompletedDraftToast(null)}
-              aria-label="Dismiss notification"
+              aria-label={t("coworkers.dismissNotifAria")}
               className="text-success hover:opacity-80"
             >
               <X className="h-3.5 w-3.5" />
@@ -690,7 +695,7 @@ export function CoworkersView({
         <div className="flex-1 min-h-0 flex overflow-hidden relative">
           {/* Desktop Left Rail */}
           <aside
-            aria-label="Workrooms rail"
+            aria-label={t("coworkers.workroomsRailAria")}
             data-testid="workrooms-left-rail"
             className="hidden md:flex flex-col w-68 shrink-0 border-r border-line-subtle bg-surface-subtle overflow-hidden"
           >
@@ -713,15 +718,17 @@ export function CoworkersView({
                 aria-hidden="true"
               />
               <aside
-                aria-label="Workrooms mobile drawer"
+                aria-label={t("coworkers.workroomsDrawerAria")}
                 className="relative z-10 w-72 max-w-[85vw] h-full bg-surface-subtle border-r border-line flex flex-col"
               >
                 <div className="flex items-center justify-between px-3 py-2 border-b border-line-subtle">
-                  <span className="text-xs font-semibold text-fg">Workrooms</span>
+                  <span className="text-xs font-semibold text-fg">
+                    {t("coworkers.tab.workrooms")}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setMobileLeftOpen(false)}
-                    aria-label="Close workrooms drawer"
+                    aria-label={t("coworkers.closeWorkroomsDrawerAria")}
                     className="p-1 rounded-md text-fg-muted hover:text-fg"
                   >
                     <X className="h-4 w-4" />
@@ -747,11 +754,10 @@ export function CoworkersView({
               <div className="flex-1 flex items-center justify-center p-6">
                 <div className="max-w-sm text-center space-y-2.5">
                   <MessageSquare className="h-6 w-6 text-fg-muted mx-auto" />
-                  <p className="text-sm font-medium text-fg">Select or create a Workroom</p>
-                  <p className="text-xs text-fg-muted">
-                    Workrooms give a team of AI coworkers shared workspaces, persistent memory, and
-                    an autonomous Room Lead.
+                  <p className="text-sm font-medium text-fg">
+                    {t("coworkers.selectWorkroomTitle")}
                   </p>
+                  <p className="text-xs text-fg-muted">{t("coworkers.selectWorkroomDesc")}</p>
                   <button
                     type="button"
                     onClick={openNewWorkroomModal}
@@ -759,7 +765,7 @@ export function CoworkersView({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-accent-fg transition"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    <span>New Workroom</span>
+                    <span>{t("coworkers.newWorkroom")}</span>
                   </button>
                 </div>
               </div>
@@ -795,7 +801,7 @@ export function CoworkersView({
                     {loadingRoom && messages.length === 0 ? (
                       <div className="h-full flex items-center justify-center text-xs text-fg-muted gap-2">
                         <Loader2 className="h-4 w-4 animate-spin" />
-                        <span>Loading workroom feed…</span>
+                        <span>{t("coworkers.loadingFeed")}</span>
                       </div>
                     ) : (
                       <div className="h-full overflow-hidden">
@@ -853,7 +859,7 @@ export function CoworkersView({
           {/* Desktop Right Rail */}
           {selectedWorkroom && (
             <aside
-              aria-label="Workroom members and workspaces"
+              aria-label={t("coworkers.rightRailAria")}
               data-testid="workrooms-right-rail"
               className="hidden lg:flex flex-col w-76 shrink-0 border-l border-line-subtle bg-surface-subtle overflow-y-auto p-2.5"
             >
@@ -882,15 +888,17 @@ export function CoworkersView({
                 aria-hidden="true"
               />
               <aside
-                aria-label="Workroom info drawer"
+                aria-label={t("coworkers.rightDrawerAria")}
                 className="relative z-10 w-80 max-w-[90vw] h-full bg-surface-subtle border-l border-line flex flex-col"
               >
                 <div className="flex items-center justify-between px-3 py-2 border-b border-line-subtle">
-                  <span className="text-xs font-semibold text-fg">Members & Workspaces</span>
+                  <span className="text-xs font-semibold text-fg">
+                    {t("coworkers.membersAndWorkspaces")}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setMobileRightOpen(false)}
-                    aria-label="Close room info drawer"
+                    aria-label={t("coworkers.closeInfoDrawerAria")}
                     className="p-1 rounded-md text-fg-muted hover:text-fg"
                   >
                     <X className="h-4 w-4" />

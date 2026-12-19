@@ -2,6 +2,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { PendingInteraction } from "@hydra/protocol";
+import { I18nProvider } from "../i18n/index.js";
 import {
   InteractionCard,
   approvalOptionAppearance,
@@ -116,29 +117,43 @@ describe("InteractionCard", () => {
     expect(html).toContain('data-option-scope="reject"');
   });
 
-  it("renders a secondary Cancel button in question mode alongside submit", () => {
-    const html = renderToStaticMarkup(
+  it("renders a secondary Cancel button in question mode alongside submit in EN and zh-CN", () => {
+    const questionInteraction = makeApprovalInteraction({
+      interaction_id: "int-q-1",
+      kind: "question",
+      title: "Select target",
+      questions: [
+        {
+          id: "q1",
+          prompt: "Which target?",
+          allow_custom_text: true,
+          options: [{ id: "dev", label: "Dev" }],
+        },
+      ],
+    });
+    const enHtml = renderToStaticMarkup(
       <InteractionCard
-        interactions={[
-          makeApprovalInteraction({
-            interaction_id: "int-q-1",
-            kind: "question",
-            title: "Select target",
-            questions: [
-              {
-                id: "q1",
-                prompt: "Which target?",
-                options: [{ id: "dev", label: "Dev" }],
-              },
-            ],
-          }),
-        ]}
+        interactions={[questionInteraction]}
         submittingId={null}
         onRespond={vi.fn()}
       />
     );
-    expect(html).toContain('data-testid="interaction-question-cancel"');
-    expect(html).toContain(">Cancel<");
-    expect(html).toContain("提交回答");
+    expect(enHtml).toContain('data-testid="interaction-question-cancel"');
+    expect(enHtml).toContain(">Cancel<");
+    expect(enHtml).toContain("Submit Answer");
+    expect(enHtml).toContain("Or type a custom answer...");
+
+    const zhHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="zh-CN">
+        <InteractionCard
+          interactions={[questionInteraction]}
+          submittingId={null}
+          onRespond={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    expect(zhHtml).toContain(">取消<");
+    expect(zhHtml).toContain("提交回答");
+    expect(zhHtml).toContain("或输入自定义回答...");
   });
 });

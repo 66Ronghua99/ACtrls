@@ -6,6 +6,7 @@ import type {
   ContentMessage,
   SessionSummary,
 } from "@hydra/protocol";
+import { translate, useTranslation, type Locale } from "../i18n/index.js";
 
 export interface RewindConfirmOptions {
   rewindConversation: boolean;
@@ -24,9 +25,12 @@ interface Props {
   onConfirm: (opts: RewindConfirmOptions) => void;
 }
 
-export function summarizeCheckpointFiles(diff: CheckpointDiffResponse | null): string {
+export function summarizeCheckpointFiles(
+  diff: CheckpointDiffResponse | null,
+  locale: Locale = "en"
+): string {
   if (!diff || !diff.available) return "";
-  if (diff.files.length === 0) return "Workspace matches this checkpoint (0 files changed)";
+  if (diff.files.length === 0) return translate(locale, "chat.rewind.summaryZero");
   let added = 0;
   let modified = 0;
   let deleted = 0;
@@ -36,10 +40,16 @@ export function summarizeCheckpointFiles(diff: CheckpointDiffResponse | null): s
     else modified += 1;
   }
   const parts: string[] = [];
-  if (modified > 0) parts.push(`${modified} modified`);
-  if (added > 0) parts.push(`${added} restored`);
-  if (deleted > 0) parts.push(`${deleted} removed`);
-  return `${diff.files.length} file${diff.files.length === 1 ? "" : "s"} (${parts.join(", ")})`;
+  if (modified > 0) parts.push(translate(locale, "chat.rewind.summaryModified", { count: modified }));
+  if (added > 0) parts.push(translate(locale, "chat.rewind.summaryRestored", { count: added }));
+  if (deleted > 0) parts.push(translate(locale, "chat.rewind.summaryRemoved", { count: deleted }));
+  const joined = parts.join(", ");
+  return diff.files.length === 1
+    ? translate(locale, "chat.rewind.summaryOneFile", { parts: joined })
+    : translate(locale, "chat.rewind.summaryManyFiles", {
+        count: diff.files.length,
+        parts: joined,
+      });
 }
 
 export function RewindSessionModal({
@@ -53,6 +63,7 @@ export function RewindSessionModal({
   onClose,
   onConfirm,
 }: Props) {
+  const { t, locale } = useTranslation();
   const hasCheckpoint = Boolean(targetMessage.has_checkpoint);
   const [rewindConversation, setRewindConversation] = useState(true);
   const [restoreWorkspace, setRestoreWorkspace] = useState(
@@ -109,7 +120,7 @@ export function RewindSessionModal({
         }
       } catch (e) {
         if (!cancelled) {
-          setDiffErr(e instanceof Error ? e.message : "Failed to load checkpoint diff");
+          setDiffErr(e instanceof Error ? e.message : t("chat.rewind.loadDiffFailed"));
           setDiffData(null);
         }
       } finally {
@@ -128,6 +139,7 @@ export function RewindSessionModal({
     session.agent_type,
     session.machine_id,
     session.session_id,
+    t,
     targetMessage.seq,
   ]);
 
@@ -145,7 +157,7 @@ export function RewindSessionModal({
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Back to this message"
+      aria-label={t("chat.rewind.title")}
       onClick={(e) => {
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
@@ -156,14 +168,14 @@ export function RewindSessionModal({
           <div className="flex items-center gap-2 min-w-0">
             <RotateCcw className="h-4 w-4 text-accent-text shrink-0" />
             <h3 className="text-sm font-semibold tracking-tight text-fg truncate">
-              Back to this message
+              {t("chat.rewind.title")}
             </h3>
           </div>
           <button
             type="button"
             disabled={submitting}
             onClick={onClose}
-            aria-label="Close rewind dialog"
+            aria-label={t("chat.rewind.closeAria")}
             className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition"
           >
             <X className="h-4 w-4" />
@@ -184,15 +196,17 @@ export function RewindSessionModal({
           {/* Target message preview */}
           <div className="rounded-xl border border-line-subtle bg-surface-subtle px-3 py-2.5 space-y-1.5">
             <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted">
-              <span>Target prompt</span>
+              <span>{t("chat.rewind.targetPrompt")}</span>
               {subsequentCount > 0 && (
                 <span className="rounded-full border border-line bg-surface px-2 py-0.5 text-[10px] text-fg-secondary tabular-nums">
-                  {subsequentCount} message{subsequentCount === 1 ? "" : "s"} after this
+                  {subsequentCount === 1
+                    ? t("chat.rewind.oneMsgAfter")
+                    : t("chat.rewind.manyMsgsAfter", { count: subsequentCount })}
                 </span>
               )}
             </div>
             <p className="text-[12px] text-fg whitespace-pre-wrap break-words line-clamp-3">
-              {truncatedPreview || "(empty prompt)"}
+              {truncatedPreview || t("chat.turnJump.emptyPrompt")}
             </p>
           </div>
 
@@ -207,11 +221,10 @@ export function RewindSessionModal({
             />
             <div className="space-y-0.5 min-w-0">
               <div className="text-[12.5px] font-medium text-fg">
-                Rewind conversation
+                {t("chat.rewind.rewindConversation")}
               </div>
               <p className="text-[11px] text-fg-muted leading-relaxed">
-                Steps the chat back before this message and restores its text into your input box
-                so you can edit and resend.
+                {t("chat.rewind.rewindConversationDesc")}
               </p>
             </div>
           </label>
@@ -242,20 +255,20 @@ export function RewindSessionModal({
               <div className="space-y-0.5 min-w-0 flex-1">
                 <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-fg">
                   <FolderGit2 className="h-3.5 w-3.5 text-warning shrink-0" />
-                  <span>Restore workspace files</span>
+                  <span>{t("chat.rewind.restoreWorkspace")}</span>
                 </div>
                 <p className="text-[11px] text-fg-muted leading-relaxed">
                   {!hasCheckpoint
-                    ? "No workspace checkpoint was recorded for this turn (e.g. sent locally or before checkpoints were enabled)."
+                    ? t("chat.rewind.noCheckpoint")
                     : loadingDiff
-                      ? "Inspecting workspace changes since this checkpoint..."
+                      ? t("chat.rewind.inspectingChanges")
                       : diffErr
                         ? diffErr
                         : diffData && !diffData.available
-                          ? diffData.reason || "Workspace checkpoint unavailable."
+                          ? diffData.reason || t("chat.rewind.checkpointUnavailable")
                           : workspaceHasChanges
-                            ? "Reverts tracked workspace files to their state before this turn. Ignored files (.env, node_modules, .git) stay untouched, and an undo snapshot is saved automatically."
-                            : "Workspace already matches this checkpoint — no file changes to restore."}
+                            ? t("chat.rewind.restoreWorkspaceDesc")
+                            : t("chat.rewind.workspaceMatches")}
                 </p>
               </div>
             </label>
@@ -263,7 +276,7 @@ export function RewindSessionModal({
             {hasCheckpoint && loadingDiff && (
               <div className="flex items-center gap-1.5 pl-6 text-[11px] text-fg-muted">
                 <Loader2 className="h-3 w-3 animate-spin text-accent-text" />
-                <span>Checking workspace diff...</span>
+                <span>{t("chat.rewind.checkingDiff")}</span>
               </div>
             )}
 
@@ -279,7 +292,7 @@ export function RewindSessionModal({
                   ) : (
                     <ChevronRight className="h-3.5 w-3.5" />
                   )}
-                  <span>{summarizeCheckpointFiles(diffData)}</span>
+                  <span>{summarizeCheckpointFiles(diffData, locale)}</span>
                 </button>
 
                 {showDiffBody && (
@@ -322,7 +335,7 @@ export function RewindSessionModal({
                         ))}
                         {diffData.truncated && (
                           <div className="pt-1 text-warning">
-                            ... diff truncated at 1 MiB limit ...
+                            {t("chat.rewind.diffTruncated")}
                           </div>
                         )}
                       </div>
@@ -342,7 +355,7 @@ export function RewindSessionModal({
             onClick={onClose}
             className="rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-3.5 py-2 text-xs text-fg-secondary hover:text-fg transition"
           >
-            Cancel
+            {t("common.cancel")}
           </button>
           <button
             type="button"
@@ -356,7 +369,7 @@ export function RewindSessionModal({
             className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-accent-fg transition"
           >
             {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            <span>{submitting ? "Rewinding..." : "Confirm Back"}</span>
+            <span>{submitting ? t("chat.rewind.rewinding") : t("chat.rewind.confirm")}</span>
           </button>
         </div>
       </div>

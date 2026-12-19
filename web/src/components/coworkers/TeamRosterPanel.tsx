@@ -24,6 +24,7 @@ import {
   getCoworkerColorToken,
   getCoworkerInitials,
 } from "./coworkerUtils.js";
+import { useTranslation } from "../../i18n/index.js";
 
 export type RosterScopeFilter = "all" | "global" | "repo";
 
@@ -79,6 +80,7 @@ export function TeamRosterPanel({
   onDismissDraftJob,
   onRetryDraftJob,
 }: TeamRosterPanelProps) {
+  const { t, locale } = useTranslation();
   const [scopeFilter, setScopeFilter] = useState<RosterScopeFilter>("all");
   const [search, setSearch] = useState("");
 
@@ -104,14 +106,14 @@ export function TeamRosterPanel({
 
   return (
     <section
-      aria-label="Team Roster"
+      aria-label={t("roster.title")}
       className="flex flex-col gap-3 rounded-2xl border border-line bg-surface p-4"
     >
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <Users className="h-4 w-4 text-accent-text shrink-0" />
-          <h2 className="text-sm font-semibold text-fg truncate">Team Roster</h2>
+          <h2 className="text-sm font-semibold text-fg truncate">{t("roster.title")}</h2>
           <span className="rounded-full border border-line bg-elevated px-2 py-0.5 text-[11px] font-medium text-fg-secondary">
             {coworkers.length}
           </span>
@@ -121,7 +123,7 @@ export function TeamRosterPanel({
               className="inline-flex items-center gap-1 rounded-full border border-warning-line bg-warning-subtle px-2 py-0.5 text-[11px] font-medium text-warning"
             >
               <ShieldAlert className="h-3 w-3" />
-              {untrustedCount} Needs Trust
+              {t("roster.needsTrustCount", { count: untrustedCount })}
             </span>
           )}
           {runningDraftCount > 0 && (
@@ -130,7 +132,7 @@ export function TeamRosterPanel({
               className="inline-flex items-center gap-1 rounded-full border border-accent-line bg-accent-subtle px-2 py-0.5 text-[11px] font-medium text-accent-text"
             >
               <Loader2 className="h-3 w-3 animate-spin" />
-              {runningDraftCount} Generating
+              {t("roster.generatingCount", { count: runningDraftCount })}
             </span>
           )}
         </div>
@@ -141,7 +143,7 @@ export function TeamRosterPanel({
           className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-xs font-medium text-accent-fg transition shrink-0"
         >
           <Plus className="h-3.5 w-3.5" />
-          <span>Recruit Coworker</span>
+          <span>{t("coworkers.recruitCoworker")}</span>
         </button>
       </div>
 
@@ -150,9 +152,9 @@ export function TeamRosterPanel({
         <div className="inline-flex items-center rounded-lg border border-line-subtle bg-surface-subtle p-0.5">
           {(
             [
-              { id: "all", label: "All" },
-              { id: "global", label: "Global" },
-              { id: "repo", label: "Repo-local" },
+              { id: "all", label: t("roster.scopeAll") },
+              { id: "global", label: t("roster.scopeGlobal") },
+              { id: "repo", label: t("roster.scopeRepo") },
             ] as const
           ).map((tab) => {
             const active = scopeFilter === tab.id;
@@ -179,8 +181,8 @@ export function TeamRosterPanel({
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Filter by name, skill, CLI..."
-            aria-label="Filter coworkers"
+            placeholder={t("roster.filterPlaceholder")}
+            aria-label={t("roster.filterAria")}
             className="w-full rounded-lg border border-line bg-input pl-8 pr-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
           />
         </div>
@@ -224,7 +226,7 @@ export function TeamRosterPanel({
                         isFailed ? "text-danger" : "text-accent-text"
                       }`}
                     >
-                      {isFailed ? "Generation Failed" : "Generating Coworker..."}
+                      {isFailed ? t("roster.generationFailed") : t("roster.generatingCoworker")}
                     </span>
                   </div>
                   <span className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-elevated px-1.5 py-0.5 text-[10px] font-mono text-fg-secondary shrink-0">
@@ -254,7 +256,7 @@ export function TeamRosterPanel({
                           className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg transition"
                         >
                           <RotateCcw className="h-3 w-3" />
-                          <span>Retry</span>
+                          <span>{t("common.retry")}</span>
                         </button>
                       )}
                       {onDismissDraftJob && (
@@ -264,7 +266,7 @@ export function TeamRosterPanel({
                           className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface-subtle hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-muted hover:text-fg transition"
                         >
                           <X className="h-3 w-3" />
-                          <span>Dismiss</span>
+                          <span>{t("common.dismiss")}</span>
                         </button>
                       )}
                     </>
@@ -276,7 +278,7 @@ export function TeamRosterPanel({
                         className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-muted hover:text-fg transition"
                       >
                         <X className="h-3 w-3" />
-                        <span>Cancel</span>
+                        <span>{t("common.cancel")}</span>
                       </button>
                     )
                   )}
@@ -289,19 +291,15 @@ export function TeamRosterPanel({
 
       {loading && coworkers.length === 0 ? (
         <div className="rounded-xl border border-line-subtle bg-surface-subtle px-4 py-8 text-center text-xs text-fg-muted">
-          Loading coworkers...
+          {t("roster.loadingCoworkers")}
         </div>
       ) : visibleCoworkers.length === 0 && visibleDraftJobs.length === 0 ? (
         <div className="rounded-xl border border-dashed border-line bg-surface-subtle px-4 py-8 flex flex-col items-center gap-2 text-center">
           <Sparkles className="h-5 w-5 text-fg-faint" />
           <p className="text-xs font-medium text-fg-secondary">
-            {coworkers.length === 0
-              ? "No coworkers recruited yet"
-              : "No coworkers match the current filter"}
+            {coworkers.length === 0 ? t("roster.emptyTitle") : t("roster.emptyFilterTitle")}
           </p>
-          <p className="text-[11px] text-fg-muted max-w-sm">
-            Recruit persistent AI coworkers with editable SOUL.md &amp; MEMORY.md blueprints to collaborate inside Workrooms.
-          </p>
+          <p className="text-[11px] text-fg-muted max-w-sm">{t("roster.emptyDesc")}</p>
           {coworkers.length === 0 && (
             <button
               type="button"
@@ -309,7 +307,7 @@ export function TeamRosterPanel({
               className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-xs font-medium text-accent-fg transition"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>Recruit Coworker</span>
+              <span>{t("coworkers.recruitCoworker")}</span>
             </button>
           )}
         </div>
@@ -365,8 +363,8 @@ export function TeamRosterPanel({
                   {onStartWorkroomWith && !needsTrust && (
                     <button
                       type="button"
-                      title={`Start workroom with ${coworker.name}`}
-                      aria-label={`Start workroom with ${coworker.name}`}
+                      title={t("roster.startWorkroomWith", { name: coworker.name })}
+                      aria-label={t("roster.startWorkroomWith", { name: coworker.name })}
                       onClick={() => onStartWorkroomWith(coworker)}
                       className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line-subtle bg-surface text-fg-muted hover:text-fg hover:bg-elevated transition shrink-0"
                     >
@@ -390,7 +388,7 @@ export function TeamRosterPanel({
                       <Globe className="h-2.5 w-2.5 text-fg-muted" />
                     )}
                     <span className="truncate max-w-[110px]">
-                      {formatCoworkerScopeLabel(coworker.scope_root)}
+                      {formatCoworkerScopeLabel(coworker.scope_root, locale)}
                     </span>
                   </span>
 
@@ -419,15 +417,15 @@ export function TeamRosterPanel({
                       <ShieldAlert className="h-2.5 w-2.5" />
                       <span>
                         {coworker.trust_status === "modified"
-                          ? "Needs Re-Trust"
-                          : "Needs Trust"}
+                          ? t("roster.needsReTrust")
+                          : t("roster.needsTrust")}
                       </span>
                     </span>
                   ) : (
                     isRepoLocal && (
                       <span className="inline-flex items-center gap-1 rounded-md border border-success-line bg-success-subtle px-1.5 py-0.5 text-[10px] font-medium text-success">
                         <ShieldCheck className="h-2.5 w-2.5" />
-                        <span>Trusted</span>
+                        <span>{t("roster.trusted")}</span>
                       </span>
                     )
                   )}

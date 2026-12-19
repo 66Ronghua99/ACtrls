@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { HydraClient, VaultKeyManager } from "@hydra/protocol";
+import { useTranslation } from "../../i18n/index.js";
 
 export const TMUX_QUICK_KEYS = ["y", "n", "Enter", "C-c"] as const;
 
@@ -22,6 +23,7 @@ export function LocalTmuxDrawer({
   onSessionChanged,
   onError,
 }: LocalTmuxDrawerProps) {
+  const { t } = useTranslation();
   const [tmuxTail, setTmuxTail] = useState("");
   const [tmuxLoading, setTmuxLoading] = useState(false);
   const [tmuxBusyKey, setTmuxBusyKey] = useState<string | null>(null);
@@ -62,13 +64,13 @@ export function LocalTmuxDrawer({
       }
     } catch (e) {
       if (unmountedRef.current || reqId !== tmuxReqSeqRef.current) return;
-      onError(e instanceof Error ? e.message : "Failed to fetch tmux tail");
+      onError(e instanceof Error ? e.message : t("chat.tmux.fetchFailed"));
     } finally {
       if (!unmountedRef.current && reqId === tmuxReqSeqRef.current) {
         setTmuxLoading(false);
       }
     }
-  }, [client, machineId, onError, paneId]);
+  }, [client, machineId, onError, paneId, t]);
 
   useEffect(() => {
     void loadTmuxTail();
@@ -103,7 +105,7 @@ export function LocalTmuxDrawer({
       }
     } catch (e) {
       if (unmountedRef.current) return;
-      onError(e instanceof Error ? e.message : "Failed to send tmux key");
+      onError(e instanceof Error ? e.message : t("chat.tmux.sendKeyFailed"));
     } finally {
       if (!unmountedRef.current) {
         setTmuxBusyKey(null);
@@ -115,7 +117,7 @@ export function LocalTmuxDrawer({
     <section className="shrink-0 border-b border-line-subtle bg-surface-subtle px-3 py-2.5 space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[11px] font-mono text-warning">
-          local tmux {paneId} (last 20 lines)
+          {t("chat.tmux.banner", { pane: paneId })}
         </span>
         <div className="flex flex-wrap items-center gap-1.5">
           {TMUX_QUICK_KEYS.map((key) => (
@@ -135,12 +137,12 @@ export function LocalTmuxDrawer({
             onClick={() => void loadTmuxTail()}
             className="rounded border border-line bg-surface hover:bg-hover px-2 py-0.5 text-[11px] text-fg-muted hover:text-fg disabled:opacity-50 transition"
           >
-            {tmuxLoading ? "..." : "Refresh"}
+            {tmuxLoading ? "..." : t("common.refresh")}
           </button>
         </div>
       </div>
       <pre className="max-h-44 overflow-auto rounded-lg border border-line-subtle bg-code p-2.5 font-mono text-[11px] leading-4 text-code-fg whitespace-pre-wrap break-all">
-        {tmuxTail || (tmuxLoading ? "Capturing tmux pane..." : "(empty pane output)")}
+        {tmuxTail || (tmuxLoading ? t("chat.tmux.capturing") : t("chat.tmux.empty"))}
       </pre>
     </section>
   );

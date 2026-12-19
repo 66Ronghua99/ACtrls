@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useTranslation } from "../i18n/index.js";
 
 export interface EnrollModalState {
   command: string;
@@ -12,6 +13,7 @@ export interface EnrollMachineModalProps {
 }
 
 export function EnrollMachineModal({ enroll, onClose }: EnrollMachineModalProps) {
+  const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
@@ -64,14 +66,14 @@ export function EnrollMachineModal({ enroll, onClose }: EnrollMachineModalProps)
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Enroll New Machine"
+      aria-label={t("enroll.ariaLabel")}
     >
       <div className="w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl border border-line bg-surface p-5 space-y-3 shadow-2xl safe-pb">
         <h3 className="text-sm font-semibold tracking-tight text-fg">
-          Enroll New Machine (10-min one-time token)
+          {t("enroll.title")}
         </h3>
         <p className="text-[11px] text-fg-muted font-mono break-all">
-          Owner key fingerprint: {enroll.fingerprint}
+          {t("enroll.ownerFingerprint", { fingerprint: enroll.fingerprint })}
         </p>
         <pre className="rounded-lg border border-line-subtle bg-code p-3 text-xs font-mono text-code-fg overflow-x-auto whitespace-pre-wrap break-all">
           {enroll.command}
@@ -82,14 +84,14 @@ export function EnrollMachineModal({ enroll, onClose }: EnrollMachineModalProps)
             onClick={handleCopy}
             className="rounded-lg bg-accent hover:bg-accent-hover px-3.5 py-2 text-xs font-semibold text-accent-fg transition"
           >
-            {copied ? "Copied!" : "Copy Command"}
+            {copied ? t("common.copied") : t("enroll.copyCommand")}
           </button>
           <button
             type="button"
             onClick={onClose}
             className="rounded-lg border border-line hover:bg-hover px-3.5 py-2 text-xs text-fg-secondary hover:text-fg transition"
           >
-            Close
+            {t("common.close")}
           </button>
         </div>
       </div>
