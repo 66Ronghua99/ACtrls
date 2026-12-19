@@ -146,6 +146,13 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
     await expect(rightRail.getByTestId("lead-badge-ack-lead")).toBeVisible();
     await expect(rightRail.getByTestId("rail-member-ack-dev")).toBeVisible();
 
+    // Capture baseline Needs Boss count so the test stays deterministic when sharing a QA worker
+    // with earlier Workroom specs (e.g. composer-keyboard.spec.ts).
+    const needsBossBadge = page.getByTestId("coworkers-subview-needs-boss-badge");
+    const baselineNeedsBoss = (await needsBossBadge.isVisible().catch(() => false))
+      ? Number.parseInt(((await needsBossBadge.textContent()) ?? "0").trim(), 10)
+      : 0;
+
     // 1. Trigger a coworker-to-coworker handoff (advances autonomous_turns_since_owner >= 1)
     //    followed by an @owner escalation that raises Needs Boss Attention while status stays active.
     await page.getByRole("button", { name: "@ack-lead", exact: true }).click();
@@ -170,14 +177,14 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
     });
 
     // 2. Verify active-room attention banner: Acknowledge + Archive visible, Continue HIDDEN,
-    //    Needs Boss badge = 1, and DB autonomous_turns_since_owner >= 1.
+    //    Needs Boss badge incremented by 1, and DB autonomous_turns_since_owner >= 1.
     const actionBanner = page.getByTestId("workroom-action-banner");
     await expect(actionBanner).toBeVisible();
     await expect(actionBanner).toContainText("Needs Boss Attention");
     await expect(page.getByTestId("workroom-acknowledge-btn")).toBeVisible();
     await expect(page.getByTestId("workroom-archive-btn")).toBeVisible();
     await expect(page.getByTestId("workroom-continue-btn")).toBeHidden();
-    await expect(page.getByTestId("coworkers-subview-needs-boss-badge")).toHaveText("1");
+    await expect(needsBossBadge).toHaveText(String(baselineNeedsBoss + 1));
 
     const rowBeforeAck = queryWorkroomRow(qaEnv, roomTitle);
     expect(rowBeforeAck.status).toBe("active");
@@ -188,11 +195,16 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
       .locator('article[data-testid^="workroom-message-"]')
       .count();
 
-    // 3. Click Acknowledge: banner and Needs Boss badge vanish, status remains active,
-    //    autonomous_turns_since_owner is preserved verbatim, and idle members are NOT woken.
+    // 3. Click Acknowledge: banner vanishes and Needs Boss badge decrements back to baseline,
+    //    status remains active, autonomous_turns_since_owner is preserved verbatim,
+    //    and idle members are NOT woken.
     await page.getByTestId("workroom-acknowledge-btn").click();
     await expect(actionBanner).toBeHidden();
-    await expect(page.getByTestId("coworkers-subview-needs-boss-badge")).toBeHidden();
+    if (baselineNeedsBoss === 0) {
+      await expect(needsBossBadge).toBeHidden();
+    } else {
+      await expect(needsBossBadge).toHaveText(String(baselineNeedsBoss));
+    }
     await expect(page.getByLabel("Workroom message input")).toBeEnabled();
 
     const rowAfterAck = queryWorkroomRow(qaEnv, roomTitle);
@@ -212,11 +224,16 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
       page.getByRole("button", { name: /^(Unlocked|Signing Key Unlocked)$/i }),
     ).toBeVisible();
     await openCoworkersView(page);
+    await page.getByRole("button", { name: new RegExp(roomTitle, "i") }).first().click();
     await expect(page.getByText("BOSS_DECISION_NEEDED_74").first()).toBeVisible({
       timeout: 20_000,
     });
     await expect(page.getByTestId("workroom-action-banner")).toBeHidden();
-    await expect(page.getByTestId("coworkers-subview-needs-boss-badge")).toBeHidden();
+    if (baselineNeedsBoss === 0) {
+      await expect(needsBossBadge).toBeHidden();
+    } else {
+      await expect(needsBossBadge).toHaveText(String(baselineNeedsBoss));
+    }
 
     // 4. Archive -> verify archived banner, header Unarchive button, disabled composer, and .tok cleanup.
     const tokenFile = path.join(qaEnv.agentConfigDir, "workrooms", "_tokens", `${rowBeforeAck.id}.tok`);
