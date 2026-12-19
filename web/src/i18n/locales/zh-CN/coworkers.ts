@@ -55,6 +55,10 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   "workrooms.status.paused": "已暂停",
   "workrooms.status.completed": "已完成",
   "workrooms.status.archived": "已归档",
+  "workrooms.memberStatus.idle": "空闲",
+  "workrooms.memberStatus.running": "运行中",
+  "workrooms.memberStatus.waiting_input": "等待确认",
+  "workrooms.memberStatus.error": "异常",
   "workrooms.memberTooltip": "{{name}}（{{status}}）",
 
   // WorkroomStageHeader

@@ -17,7 +17,25 @@ import {
   formatRelativeTimeVerbose,
   translate,
   type Locale,
+  type MessageKey,
 } from "../../i18n/index.js";
+
+const MEMBER_STATUS_KEYS: Record<string, MessageKey> = {
+  idle: "workrooms.memberStatus.idle",
+  running: "workrooms.memberStatus.running",
+  waiting_input: "workrooms.memberStatus.waiting_input",
+  error: "workrooms.memberStatus.error",
+};
+
+export function formatWorkroomMemberStatus(
+  status: string,
+  locale: Locale = "en"
+): string {
+  if (Object.hasOwn(MEMBER_STATUS_KEYS, status)) {
+    return translate(locale, MEMBER_STATUS_KEYS[status]!);
+  }
+  return status;
+}
 
 export const COWORKER_CLI_OPTIONS = ["agy", "codex", "kimi-code", "omp"] as const;
 

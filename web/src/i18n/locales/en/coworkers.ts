@@ -53,6 +53,10 @@ export const EN_COWORKERS = {
   "workrooms.status.paused": "paused",
   "workrooms.status.completed": "completed",
   "workrooms.status.archived": "archived",
+  "workrooms.memberStatus.idle": "idle",
+  "workrooms.memberStatus.running": "running",
+  "workrooms.memberStatus.waiting_input": "waiting_input",
+  "workrooms.memberStatus.error": "error",
   "workrooms.memberTooltip": "{{name}} ({{status}})",
 
   // WorkroomStageHeader

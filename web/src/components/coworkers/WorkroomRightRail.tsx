@@ -38,6 +38,7 @@ import {
   coworkerCompositeKey,
   dispatchSignedCoworkerAction,
   formatCoworkerScopeLabel,
+  formatWorkroomMemberStatus,
   getCoworkerColorToken,
   getCoworkerInitials,
   shortenPathLabel,
@@ -269,6 +270,7 @@ export function WorkroomRightRail({
             const isActiveRun =
               member.status === "running" || member.status === "waiting_input";
             const unreadCount = computeMemberUnreadCount(workroom, member, messages);
+            const memberStatusLabel = formatWorkroomMemberStatus(member.status, locale);
 
             return (
               <div
@@ -290,7 +292,7 @@ export function WorkroomRightRail({
                           getCoworkerInitials(member.display_name, member.coworker_id)}
                       </div>
                       <span
-                        title={t("rightRail.statusTitle", { status: member.status })}
+                        title={t("rightRail.statusTitle", { status: memberStatusLabel })}
                         data-testid={`member-status-dot-${member.coworker_id}`}
                         className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-canvas ${workroomMemberStatusDotClass(
                           member.status
@@ -315,7 +317,7 @@ export function WorkroomRightRail({
                       </div>
                       <div className="flex items-center gap-1.5 text-[10.5px] text-fg-muted truncate">
                         <span className="truncate">
-                          @{member.coworker_id} · {member.status}
+                          @{member.coworker_id} · {memberStatusLabel}
                         </span>
                         {unreadCount > 0 && (
                           <span

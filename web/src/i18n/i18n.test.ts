@@ -28,9 +28,18 @@ import { LoginView } from "../components/LoginView.js";
 import { AppearanceSection } from "../components/AppearanceSection.js";
 import { RoomFeedPanel } from "../components/coworkers/RoomFeedPanel.js";
 import { WorkroomsListRail } from "../components/coworkers/WorkroomsListRail.js";
-import { groupWorkroomsByAttention } from "../components/coworkers/coworkerUtils.js";
+import { WorkroomRightRail } from "../components/coworkers/WorkroomRightRail.js";
+import {
+  formatWorkroomMemberStatus,
+  groupWorkroomsByAttention,
+} from "../components/coworkers/coworkerUtils.js";
 import { DesktopWorkbench } from "../components/DesktopWorkbench.js";
 import { ThemeProvider } from "../theme/index.js";
+import { EN_COMMON } from "./locales/en/common.js";
+import { EN_AUTH } from "./locales/en/auth.js";
+import { EN_WORKSPACE } from "./locales/en/workspace.js";
+import { EN_CHAT } from "./locales/en/chat.js";
+import { EN_COWORKERS } from "./locales/en/coworkers.js";
 
 describe("i18n catalog integrity (key-parity, placeholder-parity, non-empty)", () => {
   it("has exact key parity between en and zh-CN with zero empty values", () => {
@@ -46,6 +55,19 @@ describe("i18n catalog integrity (key-parity, placeholder-parity, non-empty)", (
         expect(dict[key].trim().length, `empty translation for ${locale}:${key}`).toBeGreaterThan(0);
       }
     }
+  });
+
+  it("has zero duplicate keys across domain catalog modules", () => {
+    const domains = [EN_COMMON, EN_AUTH, EN_WORKSPACE, EN_CHAT, EN_COWORKERS];
+    const seen = new Set<string>();
+    const duplicates: string[] = [];
+    for (const domain of domains) {
+      for (const key of Object.keys(domain)) {
+        if (seen.has(key)) duplicates.push(key);
+        seen.add(key);
+      }
+    }
+    expect(duplicates).toEqual([]);
   });
 
   it("maintains identical interpolation placeholders between en and zh-CN", () => {
@@ -336,6 +358,8 @@ describe("i18n component switchers & zh-CN rendering boundary", () => {
     expect(html).toContain("AI 同事");
     expect(html).toContain("任务流");
     expect(html).toContain("工作区");
+    expect(html).toContain('aria-label="主工作台标签页"');
+    expect(html).not.toContain('aria-label="primary 工作台标签页"');
     // User-defined machine name & brand remain untouched
     expect(html).toContain("MacBook-Pro-Custom");
     expect(html).toContain("Hydra");
@@ -401,6 +425,52 @@ describe("i18n component switchers & zh-CN rendering boundary", () => {
     expect(railHtml).toContain("待拍板");
     expect(railHtml).toContain("负责人：XQC-Lead-Custom");
     expect(railHtml).toContain("Release-v2-Custom-Room");
+    expect(railHtml).toContain("XQC-Lead-Custom（空闲）");
+    expect(railHtml).not.toContain("（idle）");
+
+    // Verify member status helper preserves EN raw tokens & localizes zh-CN (prototype-safe)
+    expect(formatWorkroomMemberStatus("idle", "en")).toBe("idle");
+    expect(formatWorkroomMemberStatus("waiting_input", "en")).toBe("waiting_input");
+    expect(formatWorkroomMemberStatus("idle", "zh-CN")).toBe("空闲");
+    expect(formatWorkroomMemberStatus("running", "zh-CN")).toBe("运行中");
+    expect(formatWorkroomMemberStatus("waiting_input", "zh-CN")).toBe("等待确认");
+    expect(formatWorkroomMemberStatus("error", "zh-CN")).toBe("异常");
+    expect(formatWorkroomMemberStatus("toString", "zh-CN")).toBe("toString");
+
+    const rightRailZh = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { initialLocale: "zh-CN" },
+        React.createElement(WorkroomRightRail, {
+          client: fakeClient,
+          vault: fakeVault,
+          machineId: "m-1",
+          workroom: room,
+          messages: [msg],
+          availableCoworkers: [],
+          onInspectMember: () => {},
+          onRequestUnlock: () => {},
+        })
+      )
+    );
+    expect(rightRailZh).toContain("@xqc · 空闲");
+    expect(rightRailZh).toContain('title="状态：空闲"');
+    expect(rightRailZh).not.toContain("@xqc · idle");
+
+    const rightRailEn = renderToStaticMarkup(
+      React.createElement(WorkroomRightRail, {
+        client: fakeClient,
+        vault: fakeVault,
+        machineId: "m-1",
+        workroom: room,
+        messages: [msg],
+        availableCoworkers: [],
+        onInspectMember: () => {},
+        onRequestUnlock: () => {},
+      })
+    );
+    expect(rightRailEn).toContain("@xqc · idle");
+    expect(rightRailEn).toContain('title="Status: idle"');
 
     const feedHtml = renderToStaticMarkup(
       React.createElement(

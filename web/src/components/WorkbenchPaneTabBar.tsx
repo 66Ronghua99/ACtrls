@@ -12,7 +12,19 @@ import {
 } from "lucide-react";
 import type { SessionSummary } from "@hydra/protocol";
 import type { PaneId, WorkbenchPaneState, WorkbenchTab } from "../workbench/types.js";
-import { translate, useTranslation, type Locale } from "../i18n/index.js";
+import { translate, useTranslation, type Locale, type MessageKey } from "../i18n/index.js";
+
+const PANE_LABEL_KEYS: Record<PaneId, MessageKey> = {
+  primary: "workbench.pane.primary",
+  secondary: "workbench.pane.secondary",
+};
+
+function resolvePaneLabel(paneId: PaneId, locale: Locale = "en"): string {
+  if (Object.hasOwn(PANE_LABEL_KEYS, paneId)) {
+    return translate(locale, PANE_LABEL_KEYS[paneId]);
+  }
+  return paneId;
+}
 
 export const TAB_DRAG_MIME = "application/x-hydra-tab";
 export const TAB_OVERFLOW_EPSILON = 1;
@@ -298,7 +310,7 @@ export function WorkbenchAllTabsMenu({
     <div
       ref={menuRef}
       role="menu"
-      aria-label={t("workbench.allOpenTabsInPaneAria", { pane: paneId })}
+      aria-label={t("workbench.allOpenTabsInPaneAria", { pane: resolvePaneLabel(paneId, locale) })}
       className="absolute right-0 top-full mt-1 z-50 w-64 max-w-[min(16rem,calc(100vw-2rem))] max-h-80 flex flex-col rounded-xl border border-line bg-surface p-1.5 shadow-2xl"
     >
       <div className="px-2 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-fg-muted shrink-0">
@@ -535,7 +547,7 @@ export function WorkbenchPaneTabBar({
   return (
     <div
       role="tablist"
-      aria-label={t("workbench.paneTabsAria", { pane: pane.id })}
+      aria-label={t("workbench.paneTabsAria", { pane: resolvePaneLabel(pane.id, locale) })}
       onDragOver={(e) => {
         if (!isTabDragEvent(e)) return;
         e.preventDefault();

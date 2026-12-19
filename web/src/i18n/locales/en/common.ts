@@ -111,6 +111,8 @@ export const EN_COMMON = {
   "workbench.closeAllTabs": "Close all tabs",
   "workbench.tabMenuAria": "Open tabs",
   "workbench.openTabsHeading": "Open Tabs",
+  "workbench.pane.primary": "primary",
+  "workbench.pane.secondary": "secondary",
   "workbench.allOpenTabsInPaneAria": "All open tabs in {{pane}} pane",
   "workbench.paneTabsAria": "{{pane}} workbench tabs",
   "workbench.dragTabTitle": "{{title}} (drag to reorder or move between panes)",

@@ -89,9 +89,4 @@ export const EN_AUTH = {
   "appearance.swatch.elevated": "Elevated",
   "appearance.swatch.accent": "Accent",
   "appearance.swatch.text": "Text",
-
-  // App errors
-  "app.failedSwitchMode": "Failed to switch machine mode",
-  "app.failedDismissError": "Failed to dismiss error",
-  "app.failedCreatePairing": "Failed to create pairing token",
 } as const;

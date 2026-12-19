@@ -91,9 +91,4 @@ export const ZH_CN_AUTH: Record<keyof typeof EN_AUTH, string> = {
   "appearance.swatch.elevated": "浮层",
   "appearance.swatch.accent": "强调色",
   "appearance.swatch.text": "文字",
-
-  // App errors
-  "app.failedSwitchMode": "切换主机模式失败",
-  "app.failedDismissError": "忽略异常状态失败",
-  "app.failedCreatePairing": "生成主机配对令牌失败",
 };

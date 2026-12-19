@@ -3,6 +3,7 @@ import { AlertTriangle, MessageSquare, Plus, Star, Users } from "lucide-react";
 import type { WorkroomSummary } from "@hydra/protocol";
 import {
   formatRelativeTime,
+  formatWorkroomMemberStatus,
   getCoworkerColorToken,
   getCoworkerInitials,
   groupWorkroomsByAttention,
@@ -111,7 +112,7 @@ export function WorkroomsListRail({
                   key={m.coworker_id}
                   title={t("workrooms.memberTooltip", {
                     name: m.display_name || m.coworker_id,
-                    status: m.status,
+                    status: formatWorkroomMemberStatus(m.status, locale),
                   })}
                   className={`inline-flex h-5 w-5 items-center justify-center rounded-full border text-[9px] font-semibold ${token.avatar}`}
                 >
