@@ -82,6 +82,7 @@ type managedSession struct {
 	turnFinishedSeq            uint64
 	activeTurn                 *activeTurnState
 	lastOutcome                *protocol.TurnOutcome
+	lastCompletedMarkdown      string
 	unpersistedPartialSegments []protocol.LiveSegment
 	pendingOrder               []string
 	pending                    map[string]protocol.PendingInteraction
@@ -117,6 +118,7 @@ func (ms *managedSession) startTurnLocked(turnID string, baseSeq int64) {
 	ms.streamDirty = false
 	ms.unpersistedPartialSegments = nil
 	ms.lastOutcome = nil
+	ms.lastCompletedMarkdown = ""
 	ms.activeTurn = &activeTurnState{
 		turnID:      turnID,
 		turnBaseSeq: baseSeq,
@@ -2516,6 +2518,28 @@ func (m *Manager) LastTurnOutcome(agentType, sessionID string) (protocol.TurnOut
 	return *ms.lastOutcome, true
 }
 
+// LastCompletedMarkdown returns the sealed assistant Markdown captured from the
+// most recent turn of a managed session (or the in-flight active turn if still running).
+// Kept strictly in agent-server memory.
+func (m *Manager) LastCompletedMarkdown(agentType, sessionID string) string {
+	if m == nil {
+		return ""
+	}
+	key := SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms, ok := m.sessions[key]
+	if !ok || ms == nil {
+		return ""
+	}
+	if ms.activeTurn != nil {
+		if md := strings.TrimSpace(joinLiveSegmentsMarkdown(ms.activeTurn.segments)); md != "" {
+			return md
+		}
+	}
+	return strings.TrimSpace(ms.lastCompletedMarkdown)
+}
+
 // FinishBackgroundWakeup seals and completes a synthetic reactive-wakeup turn
 // ("wakeup-*") or settles a silent "background_running" projection back to "idle"
 // once the underlying adapter leaves its background running state.
@@ -4537,6 +4561,11 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 	ms.backgroundRunning = bgStillRunning
 	ocCopy := outcome
 	ms.lastOutcome = &ocCopy
+	if len(clonedSegs) > 0 {
+		ms.lastCompletedMarkdown = strings.TrimSpace(joinLiveSegmentsMarkdown(clonedSegs))
+	} else {
+		ms.lastCompletedMarkdown = ""
+	}
 	if keepUnpersisted {
 		ms.unpersistedPartialSegments = clonedSegs
 	} else {
