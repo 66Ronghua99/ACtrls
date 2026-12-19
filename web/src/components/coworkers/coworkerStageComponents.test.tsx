@@ -44,7 +44,7 @@ function makeMember(overrides: Partial<WorkroomMember> = {}): WorkroomMember {
     display_name: "Staff Engineer",
     avatar: "🛠️",
     color: "info",
-    workspace_access: "rw",
+    workspace_access: { "ws-1": "rw" },
     session_agent_type: "agy",
     session_id: "sess-live-1",
     status: "running",

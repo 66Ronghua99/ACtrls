@@ -37,7 +37,7 @@ function makeRoom(overrides: Partial<WorkroomSummary> = {}): WorkroomSummary {
         coworker_id: "staff-eng",
         scope_root: "",
         display_name: "Staff Engineer",
-        workspace_access: "rw",
+        workspace_access: { "ws-1": "rw" },
         session_agent_type: "agy",
         session_id: "sess-1",
         status: "idle",
@@ -196,9 +196,11 @@ describe("dispatchCoworkersEventFrame", () => {
       payload: {
         machine_id: "m1",
         room_id: "wr-1",
-        coworker_id: "staff-eng",
-        status: "running",
-        session_id: "sess-2",
+        member: {
+          ...rooms[0]!.members[0]!,
+          status: "running",
+          session_id: "sess-2",
+        },
       },
     };
     expect(dispatchCoworkersEventFrame(statusFrame, "m1", handlers)).toBe(true);

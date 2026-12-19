@@ -2687,8 +2687,8 @@ describe("Pending prompt queue contracts", () => {
         },
       ],
       members: [
-        { coworker_id: "video-editor", workspace_access: "rw" },
-        { coworker_id: "reviewer", scope_root: "/Users/cory/Videos/ep12", workspace_access: "ro" },
+        { coworker_id: "video-editor", workspace_access: { "ws-1": "rw" } },
+        { coworker_id: "reviewer", scope_root: "/Users/cory/Videos/ep12", workspace_access: { "ws-1": "ro" } },
       ],
       max_autonomous_turns: 40,
       soft_escalate_turns: 10,
@@ -2704,7 +2704,7 @@ describe("Pending prompt queue contracts", () => {
       })
     );
     expect(createWorkroomCanon).toBe(
-      `{"action":"create_workroom","issued_at":1796220201,"machine_id":"m-01","nonce":"nonce-wr-1","payload":{"goal":"Finalize edit and brand review","lead_coworker_id":"video-editor","max_autonomous_turns":40,"members":[{"coworker_id":"video-editor","workspace_access":"rw"},{"coworker_id":"reviewer","scope_root":"/Users/cory/Videos/ep12","workspace_access":"ro"}],"soft_escalate_turns":10,"title":"Episode 12 Launch","workspaces":[{"access":"rw","git_worktree":null,"id":"ws-1","is_primary":true,"label":"ep12","path":"/Users/cory/Videos/ep12"}]},"req_id":"req-wr-1"}`
+      `{"action":"create_workroom","issued_at":1796220201,"machine_id":"m-01","nonce":"nonce-wr-1","payload":{"goal":"Finalize edit and brand review","lead_coworker_id":"video-editor","max_autonomous_turns":40,"members":[{"coworker_id":"video-editor","workspace_access":{"ws-1":"rw"}},{"coworker_id":"reviewer","scope_root":"/Users/cory/Videos/ep12","workspace_access":{"ws-1":"ro"}}],"soft_escalate_turns":10,"title":"Episode 12 Launch","workspaces":[{"access":"rw","git_worktree":null,"id":"ws-1","is_primary":true,"label":"ep12","path":"/Users/cory/Videos/ep12"}]},"req_id":"req-wr-1"}`
     );
 
     const postMsgPayload: PostWorkroomMessageRequest = {
@@ -2728,9 +2728,10 @@ describe("Pending prompt queue contracts", () => {
     );
 
     const trustPayload: TrustCoworkerRequest = {
-      coworker_id: "reviewer",
+      id: "reviewer",
       scope_root: "/Users/cory/repo",
       config_hash: "sha256:abcdef0123456789",
+      trusted: true,
     };
     const trustCanon = new TextDecoder().decode(
       canonicalWriteBytes({
@@ -2743,7 +2744,7 @@ describe("Pending prompt queue contracts", () => {
       })
     );
     expect(trustCanon).toBe(
-      `{"action":"trust_coworker","issued_at":1796220203,"machine_id":"m-01","nonce":"nonce-trust-1","payload":{"config_hash":"sha256:abcdef0123456789","coworker_id":"reviewer","scope_root":"/Users/cory/repo"},"req_id":"req-trust-1"}`
+      `{"action":"trust_coworker","issued_at":1796220203,"machine_id":"m-01","nonce":"nonce-trust-1","payload":{"config_hash":"sha256:abcdef0123456789","id":"reviewer","scope_root":"/Users/cory/repo","trusted":true},"req_id":"req-trust-1"}`
     );
 
     const aiDraftPayload: AIDraftCoworkerRequest = {
@@ -2768,8 +2769,7 @@ describe("Pending prompt queue contracts", () => {
     const refreshMemberPayload: RefreshWorkroomMemberRequest = {
       room_id: "rm-1a2b3c4d",
       coworker_id: "video-editor",
-      summary: "Phase 1 cut approved",
-      continue_prompt: "Start color grading pass",
+      handoff_summary: "Phase 1 cut approved",
     };
     const refreshMemberCanon = new TextDecoder().decode(
       canonicalWriteBytes({
@@ -2782,7 +2782,7 @@ describe("Pending prompt queue contracts", () => {
       })
     );
     expect(refreshMemberCanon).toBe(
-      `{"action":"refresh_workroom_member","issued_at":1796220205,"machine_id":"m-01","nonce":"nonce-ref-1","payload":{"continue_prompt":"Start color grading pass","coworker_id":"video-editor","room_id":"rm-1a2b3c4d","summary":"Phase 1 cut approved"},"req_id":"req-ref-1"}`
+      `{"action":"refresh_workroom_member","issued_at":1796220205,"machine_id":"m-01","nonce":"nonce-ref-1","payload":{"coworker_id":"video-editor","handoff_summary":"Phase 1 cut approved","room_id":"rm-1a2b3c4d"},"req_id":"req-ref-1"}`
     );
 
     // VaultKeyManager.signWriteEnvelope Ed25519 verification for all 6 key write actions
@@ -2850,7 +2850,7 @@ describe("Pending prompt queue contracts", () => {
       scope_root: "",
       display_name: "Mia",
       title: "Video Editor",
-      workspace_access: "rw",
+      workspace_access: { "ws-1": "rw" },
       session_agent_type: "agy",
       session_id: "sess-1",
       status: "idle",
@@ -2920,15 +2920,17 @@ describe("Pending prompt queue contracts", () => {
     const statusEv: WorkroomMemberStatusEvent = {
       machine_id: "m-01",
       room_id: "rm-1a2b3c4d",
-      coworker_id: "video-editor",
-      status: "running",
-      session_agent_type: "agy",
-      session_id: "sess-1",
+      member: {
+        ...sampleMember,
+        status: "running",
+        session_agent_type: "agy",
+        session_id: "sess-1",
+      },
     };
     expect(rosterEv.coworkers).toHaveLength(1);
     expect(roomEv.workroom.id).toBe("rm-1a2b3c4d");
     expect(msgEv.message.kind).toBe("message");
-    expect(statusEv.status).toBe("running");
+    expect(statusEv.member.status).toBe("running");
 
     // HydraClient read RPC helper tests
     const seenCalls: Array<{ action: string; payload: unknown }> = [];
@@ -2951,7 +2953,6 @@ describe("Pending prompt queue contracts", () => {
       }
       if (body.action === ActionGetCoworker) {
         const resp: GetCoworkerResponse = {
-          machine_id: "m-01",
           coworker: sampleDetail,
         };
         return new Response(
@@ -2963,7 +2964,7 @@ describe("Pending prompt queue contracts", () => {
         const resp: ListWorkroomsResponse = {
           machine_id: "m-01",
           workrooms: [sampleWorkroom],
-          needs_owner_count: 0,
+          needs_boss_count: 0,
         };
         return new Response(
           JSON.stringify({ type: "rpc_response", machine_id: "m-01", action: body.action, payload: resp }),
@@ -2988,12 +2989,12 @@ describe("Pending prompt queue contracts", () => {
     expect(listedCoworkers.payload?.coworkers).toHaveLength(1);
     expect(listedCoworkers.payload?.coworkers[0].id).toBe("video-editor");
 
-    const gotCoworker = await client.getCoworker("m-01", { coworker_id: "video-editor" });
+    const gotCoworker = await client.getCoworker("m-01", { id: "video-editor" });
     expect(gotCoworker.payload?.coworker.soul_md).toBe("# Mia");
 
     const listedWorkrooms = await client.listWorkrooms("m-01", { include_archived: false });
     expect(listedWorkrooms.payload?.workrooms).toHaveLength(1);
-    expect(listedWorkrooms.payload?.needs_owner_count).toBe(0);
+    expect(listedWorkrooms.payload?.needs_boss_count).toBe(0);
 
     const gotWorkroom = await client.getWorkroom("m-01", { room_id: "rm-1a2b3c4d", limit: 50 });
     expect(gotWorkroom.payload?.workroom.id).toBe("rm-1a2b3c4d");
@@ -3002,7 +3003,7 @@ describe("Pending prompt queue contracts", () => {
 
     expect(seenCalls).toEqual([
       { action: ActionListCoworkers, payload: { include_templates: true } },
-      { action: ActionGetCoworker, payload: { coworker_id: "video-editor" } },
+      { action: ActionGetCoworker, payload: { id: "video-editor" } },
       { action: ActionListWorkrooms, payload: { include_archived: false } },
       { action: ActionGetWorkroom, payload: { room_id: "rm-1a2b3c4d", limit: 50 } },
     ]);

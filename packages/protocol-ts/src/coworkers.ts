@@ -121,7 +121,7 @@ export interface WorkroomMember {
   title?: string;
   avatar?: string;
   color?: string;
-  workspace_access: "rw" | "ro";
+  workspace_access?: Record<string, "rw" | "ro">;
   session_agent_type?: string;
   session_id?: string;
   status: WorkroomMemberStatus;
@@ -200,12 +200,11 @@ export interface ListCoworkersResponse {
 }
 
 export interface GetCoworkerRequest {
-  coworker_id: string;
+  id: string;
   scope_root?: string;
 }
 
 export interface GetCoworkerResponse {
-  machine_id: string;
   coworker: CoworkerDetail;
 }
 
@@ -230,7 +229,7 @@ export interface CreateCoworkerResponse {
 }
 
 export interface UpdateCoworkerRequest {
-  coworker_id: string;
+  id: string;
   scope_root?: string;
   name?: string;
   title?: string;
@@ -250,7 +249,7 @@ export interface UpdateCoworkerResponse {
 }
 
 export interface DeleteCoworkerRequest {
-  coworker_id: string;
+  id: string;
   scope_root?: string;
 }
 
@@ -259,9 +258,10 @@ export interface DeleteCoworkerResponse {
 }
 
 export interface TrustCoworkerRequest {
-  coworker_id: string;
+  id: string;
   scope_root: string;
   config_hash: string;
+  trusted: boolean;
 }
 
 export interface TrustCoworkerResponse {
@@ -327,7 +327,7 @@ export interface ListWorkroomsRequest {
 export interface ListWorkroomsResponse {
   machine_id: string;
   workrooms: WorkroomSummary[];
-  needs_owner_count: number;
+  needs_boss_count: number;
 }
 
 export interface GetWorkroomRequest {
@@ -346,7 +346,7 @@ export interface GetWorkroomResponse {
 export interface WorkroomMemberSpec {
   coworker_id: string;
   scope_root?: string;
-  workspace_access?: "rw" | "ro";
+  workspace_access?: Record<string, "rw" | "ro">;
 }
 
 export interface CreateWorkroomRequest {
@@ -395,7 +395,9 @@ export interface PostWorkroomMessageResponse {
 
 export interface WorkroomActionRequest {
   room_id: string;
-  note?: string;
+  reason?: string;
+  prompt?: string;
+  remove_worktrees?: boolean;
 }
 
 export interface WorkroomActionResponse {
@@ -407,7 +409,8 @@ export interface InviteWorkroomMemberRequest {
   room_id: string;
   coworker_id: string;
   scope_root?: string;
-  workspace_access?: "rw" | "ro";
+  workspace_access?: Record<string, "rw" | "ro">;
+  set_as_lead?: boolean;
 }
 
 export interface RemoveWorkroomMemberRequest {
@@ -423,8 +426,7 @@ export interface SetWorkroomLeadRequest {
 export interface RefreshWorkroomMemberRequest {
   room_id: string;
   coworker_id: string;
-  summary?: string;
-  continue_prompt?: string;
+  handoff_summary?: string;
 }
 
 export interface AbortWorkroomMemberRequest {
@@ -459,10 +461,5 @@ export interface WorkroomMessageEvent {
 export interface WorkroomMemberStatusEvent {
   machine_id: string;
   room_id: string;
-  coworker_id: string;
-  status: WorkroomMemberStatus;
-  session_agent_type?: string;
-  session_id?: string;
-  last_error?: string;
-  last_active_at?: number;
+  member: WorkroomMember;
 }
