@@ -1,9 +1,19 @@
 import React, { useEffect, useState } from "react";
-import { Archive, Loader2, Pause, Play, Settings2, SlidersHorizontal, X } from "lucide-react";
+import {
+  Archive,
+  Loader2,
+  Pause,
+  Play,
+  RotateCcw,
+  Settings2,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import {
   ActionArchiveWorkroom,
   ActionPauseWorkroom,
   ActionResumeWorkroom,
+  ActionUnarchiveWorkroom,
   ActionUpdateWorkroom,
   type HydraClient,
   type UpdateWorkroomRequest,
@@ -192,7 +202,7 @@ export function WorkroomStageHeader({
               <span className="hidden sm:inline">Resume</span>
             </button>
           )}
-          {workroom.status !== "archived" && (
+          {workroom.status !== "archived" ? (
             <button
               type="button"
               disabled={roomActionBusy !== null || writesDisabled}
@@ -206,6 +216,26 @@ export function WorkroomStageHeader({
             >
               <Archive className="h-3 w-3" />
               <span className="hidden sm:inline">Archive</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="header-unarchive-btn"
+              disabled={roomActionBusy !== null || writesDisabled}
+              onClick={() =>
+                void onRunLifecycleAction("unarchive", ActionUnarchiveWorkroom, {
+                  room_id: workroom.id,
+                })
+              }
+              title="Unarchive workroom"
+              className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2 text-[11px] font-medium text-fg-secondary transition"
+            >
+              {roomActionBusy === "unarchive" ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <RotateCcw className="h-3 w-3" />
+              )}
+              <span className="hidden sm:inline">Unarchive</span>
             </button>
           )}
           <button

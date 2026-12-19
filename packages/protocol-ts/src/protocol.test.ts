@@ -8,7 +8,9 @@ import {
   ActionAIDraftCoworker,
   ActionApproveTaskGroup,
   ActionArchiveTaskGroup,
+  ActionAcknowledgeWorkroom,
   ActionArchiveWorkroom,
+  ActionUnarchiveWorkroom,
   ActionCancelCLILogin,
   ActionCancelQueuedPrompt,
   ActionCancelTaskGroup,
@@ -2633,7 +2635,9 @@ describe("Pending prompt queue contracts", () => {
     expect(ActionPostWorkroomMessage).toBe("post_workroom_message");
     expect(ActionPauseWorkroom).toBe("pause_workroom");
     expect(ActionResumeWorkroom).toBe("resume_workroom");
+    expect(ActionAcknowledgeWorkroom).toBe("acknowledge_workroom");
     expect(ActionArchiveWorkroom).toBe("archive_workroom");
+    expect(ActionUnarchiveWorkroom).toBe("unarchive_workroom");
     expect(ActionInviteWorkroomMember).toBe("invite_workroom_member");
     expect(ActionRemoveWorkroomMember).toBe("remove_workroom_member");
     expect(ActionSetWorkroomLead).toBe("set_workroom_lead");

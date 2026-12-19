@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
   ArrowRight,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -11,14 +12,17 @@ import {
   PauseCircle,
   Play,
   RefreshCw,
+  RotateCcw,
   Send,
   Star,
   X,
 } from "lucide-react";
 import {
+  ActionAcknowledgeWorkroom,
   ActionArchiveWorkroom,
   ActionPostWorkroomMessage,
   ActionResumeWorkroom,
+  ActionUnarchiveWorkroom,
   type HydraClient,
   type ParsedFileLink,
   type PostWorkroomMessageRequest,
@@ -303,6 +307,7 @@ export interface RoomFeedPanelProps {
   messages: ReadonlyArray<WorkroomMessage>;
   hasMore?: boolean;
   loadingMore?: boolean;
+  writesDisabled?: boolean;
   onLoadMore?: () => void;
   onMessagePosted?: (resp: PostWorkroomMessageResponse) => void;
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
@@ -318,6 +323,7 @@ export function RoomFeedPanel({
   messages,
   hasMore = false,
   loadingMore = false,
+  writesDisabled = false,
   onLoadMore,
   onMessagePosted,
   onWorkroomUpdated,
@@ -332,14 +338,31 @@ export function RoomFeedPanel({
   const [quotedMsg, setQuotedMsg] = useState<WorkroomMessage | null>(null);
   const [draftBody, setDraftBody] = useState("");
   const [sending, setSending] = useState(false);
-  const [bannerBusy, setBannerBusy] = useState<"resume" | "archive" | null>(null);
+  const [bannerBusy, setBannerBusy] = useState<
+    "acknowledge" | "resume" | "archive" | "unarchive" | null
+  >(null);
+  const [bannerError, setBannerError] = useState("");
   const [error, setError] = useState("");
+
+  const activeRoomIdRef = useRef<string>(workroom.id);
+  activeRoomIdRef.current = workroom.id;
+  const unmountedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   useEffect(() => {
     setRecipients(getDefaultComposerRecipients(workroom));
     setRecipientsManuallySet(false);
     setQuotedMsg(null);
     setDraftBody("");
+    setSending(false);
+    setBannerBusy(null);
+    setBannerError("");
     setError("");
     setExpandedRefreshes({});
   }, [workroom.id]);
@@ -417,11 +440,12 @@ export function RoomFeedPanel({
 
   const handleSend = async () => {
     const body = draftBody.trim();
-    if (!body || isArchived) return;
+    if (!body || isArchived || writesDisabled) return;
+    const targetRoomId = workroom.id;
     setSending(true);
     setError("");
     const payload: PostWorkroomMessageRequest = {
-      room_id: workroom.id,
+      room_id: targetRoomId,
       recipients: effectiveRecipients,
       body_md: body,
       ref_msg_id: quotedMsg?.id,
@@ -434,6 +458,9 @@ export function RoomFeedPanel({
       payload,
       onRequestUnlock,
     });
+    if (unmountedRef.current || activeRoomIdRef.current !== targetRoomId) {
+      return;
+    }
     setSending(false);
     if (res.locked) return;
     if (!res.ok) {
@@ -453,28 +480,45 @@ export function RoomFeedPanel({
     }
   };
 
-  const handleBannerAction = async (kind: "resume" | "archive") => {
+  const handleBannerAction = async (
+    kind: "acknowledge" | "resume" | "archive" | "unarchive"
+  ) => {
+    if (writesDisabled) return;
+    const targetRoomId = workroom.id;
     setBannerBusy(kind);
-    setError("");
-    const action = kind === "resume" ? ActionResumeWorkroom : ActionArchiveWorkroom;
+    setBannerError("");
+    const action =
+      kind === "acknowledge"
+        ? ActionAcknowledgeWorkroom
+        : kind === "resume"
+          ? ActionResumeWorkroom
+          : kind === "unarchive"
+            ? ActionUnarchiveWorkroom
+            : ActionArchiveWorkroom;
     const res = await dispatchSignedCoworkerAction<WorkroomActionResponse>({
       client,
       vault,
       machineId,
       action,
-      payload: { room_id: workroom.id },
+      payload: { room_id: targetRoomId },
       onRequestUnlock,
     });
+    if (unmountedRef.current || activeRoomIdRef.current !== targetRoomId) {
+      return;
+    }
     setBannerBusy(null);
     if (res.locked) return;
     if (!res.ok) {
-      setError(res.error ?? `Failed to ${kind} workroom`);
+      setBannerError(res.error ?? `Failed to ${kind} workroom`);
       return;
     }
     if (res.payload?.workroom) {
       onWorkroomUpdated?.(res.payload.workroom);
     }
   };
+
+  const showContinueAction =
+    workroom.status === "paused" || workroom.status === "completed";
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-canvas rounded-2xl border border-line overflow-hidden">
@@ -530,22 +574,43 @@ export function RoomFeedPanel({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              {workroom.needs_owner_attention && (
+                <button
+                  type="button"
+                  data-testid="workroom-acknowledge-btn"
+                  disabled={bannerBusy !== null || writesDisabled}
+                  onClick={() => void handleBannerAction("acknowledge")}
+                  title="Mark attention as received without resetting turn fuse or waking members"
+                  className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition"
+                >
+                  {bannerBusy === "acknowledge" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Check className="h-3 w-3" />
+                  )}
+                  <span>Acknowledge</span>
+                </button>
+              )}
+              {showContinueAction && (
+                <button
+                  type="button"
+                  data-testid="workroom-continue-btn"
+                  disabled={bannerBusy !== null || writesDisabled}
+                  onClick={() => void handleBannerAction("resume")}
+                  className="inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover px-2.5 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50 transition"
+                >
+                  {bannerBusy === "resume" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Play className="h-3 w-3" />
+                  )}
+                  <span>Continue</span>
+                </button>
+              )}
               <button
                 type="button"
-                disabled={bannerBusy !== null}
-                onClick={() => void handleBannerAction("resume")}
-                className="inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover px-2.5 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50 transition"
-              >
-                {bannerBusy === "resume" ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Play className="h-3 w-3" />
-                )}
-                <span>Continue</span>
-              </button>
-              <button
-                type="button"
-                disabled={bannerBusy !== null}
+                data-testid="workroom-archive-btn"
+                disabled={bannerBusy !== null || writesDisabled}
                 onClick={() => void handleBannerAction("archive")}
                 className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg-secondary disabled:opacity-50 transition"
               >
@@ -558,6 +623,58 @@ export function RoomFeedPanel({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Archived Banner with Unarchive Action */}
+      {isArchived && (
+        <div
+          data-testid="workroom-archived-banner"
+          className="px-4 py-3 border-b border-line bg-surface-subtle flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="flex items-start gap-2 min-w-0 flex-1">
+            <Archive className="h-4 w-4 text-fg-muted shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-fg">Workroom Archived</div>
+              <p className="text-[11px] text-fg-muted mt-0.5">
+                This workroom is read-only. Unarchive restores it in paused state without waking members.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="workroom-unarchive-btn"
+            disabled={bannerBusy !== null || writesDisabled}
+            onClick={() => void handleBannerAction("unarchive")}
+            title="Restore workroom in paused state"
+            className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition shrink-0"
+          >
+            {bannerBusy === "unarchive" ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <RotateCcw className="h-3 w-3" />
+            )}
+            <span>Unarchive</span>
+          </button>
+        </div>
+      )}
+
+      {/* In-place Top Banner Action Error */}
+      {bannerError && (
+        <div
+          role="alert"
+          data-testid="workroom-banner-error"
+          className="px-4 py-2 border-b border-danger-line bg-danger-subtle flex items-center justify-between gap-2 text-xs text-danger"
+        >
+          <span className="min-w-0 break-words">{bannerError}</span>
+          <button
+            type="button"
+            onClick={() => setBannerError("")}
+            aria-label="Dismiss banner error"
+            className="h-5 w-5 inline-flex items-center justify-center rounded hover:bg-hover shrink-0"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -855,7 +972,7 @@ export function RoomFeedPanel({
         <div className="flex items-end gap-2">
           <textarea
             aria-label="Workroom message input"
-            disabled={isArchived || sending}
+            disabled={isArchived || writesDisabled || sending}
             value={draftBody}
             onChange={(e) => setDraftBody(e.target.value)}
             onKeyDown={(e) => {
@@ -874,7 +991,7 @@ export function RoomFeedPanel({
           />
           <button
             type="button"
-            disabled={isArchived || sending || !draftBody.trim()}
+            disabled={isArchived || writesDisabled || sending || !draftBody.trim()}
             onClick={() => void handleSend()}
             className="inline-flex items-center gap-1.5 rounded-xl bg-accent hover:bg-accent-hover px-3.5 py-2 text-xs font-medium text-accent-fg disabled:opacity-50 transition shrink-0"
           >
