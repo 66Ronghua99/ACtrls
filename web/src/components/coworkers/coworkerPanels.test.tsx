@@ -687,6 +687,10 @@ describe("RoomFeedPanel", () => {
     expect(html).toContain("Context Refreshed");
     // Collapsed by default so handoff summary body is hidden until expanded
     expect(html).not.toContain("completed T5 roster");
+    // Paused + needs_owner_attention shows Acknowledge, Continue, and Archive
+    expect(html).toContain('data-testid="workroom-acknowledge-btn"');
+    expect(html).toContain('data-testid="workroom-continue-btn"');
+    expect(html).toContain('data-testid="workroom-archive-btn"');
     // Timeline test anchor & pb-14 anti-occlusion padding
     expect(html).toContain('data-testid="room-feed-timeline"');
     expect(html).toContain("pb-14");
@@ -790,6 +794,79 @@ describe("RoomFeedPanel", () => {
     expect(html).toContain('data-testid="owner-jump-next"');
     // Uses semantic tokens only (no raw Tailwind palette classes)
     expect(html).not.toMatch(/\b(?:bg|text|border)-(?:slate|gray|zinc|neutral|stone|amber|blue|emerald)-\d{2,3}\b/);
+  });
+
+  it("renders Acknowledge without Continue on active attention banner, and Archived banner with Unarchive on archived rooms", () => {
+    const activeAttentionRoom = makeWorkroom({
+      status: "active",
+      needs_owner_attention: true,
+    });
+    const activeHtml = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={activeAttentionRoom}
+        messages={[]}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(activeHtml).toContain('data-testid="workroom-action-banner"');
+    expect(activeHtml).toContain('data-testid="workroom-acknowledge-btn"');
+    expect(activeHtml).toContain('data-testid="workroom-archive-btn"');
+    expect(activeHtml).not.toContain('data-testid="workroom-continue-btn"');
+    expect(activeHtml).not.toContain('data-testid="workroom-archived-banner"');
+
+    const pausedNoAttnRoom = makeWorkroom({
+      status: "paused",
+      pause_reason: "owner_paused",
+      needs_owner_attention: false,
+    });
+    const pausedHtml = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={pausedNoAttnRoom}
+        messages={[]}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(pausedHtml).not.toContain('data-testid="workroom-acknowledge-btn"');
+    expect(pausedHtml).toContain('data-testid="workroom-continue-btn"');
+    expect(pausedHtml).toContain('data-testid="workroom-archive-btn"');
+
+    const archivedRoom = makeWorkroom({ status: "archived", archived_at: 1700000900 });
+    const archivedHtml = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={archivedRoom}
+        messages={[]}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(archivedHtml).not.toContain('data-testid="workroom-action-banner"');
+    expect(archivedHtml).toContain('data-testid="workroom-archived-banner"');
+    expect(archivedHtml).toContain('data-testid="workroom-unarchive-btn"');
+    expect(archivedHtml).toContain("Unarchive");
+
+    // writesDisabled disables Unarchive button on archived rooms
+    const archivedReadOnlyHtml = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={archivedRoom}
+        messages={[]}
+        writesDisabled={true}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(archivedReadOnlyHtml).toMatch(
+      /<button\b[^>]*data-testid="workroom-unarchive-btn"[^>]*disabled=""/
+    );
   });
 
   it("reconciles composer recipients on member removal, guards quote-forward for removed members, and tolerates missing/duplicate recipients", () => {

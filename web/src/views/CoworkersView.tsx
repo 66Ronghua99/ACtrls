@@ -807,6 +807,7 @@ export function CoworkersView({
                           messages={messages}
                           hasMore={hasMoreMessages}
                           loadingMore={loadingMoreMessages}
+                          writesDisabled={writesDisabled}
                           onLoadMore={() => void handleLoadMoreMessages()}
                           onMessagePosted={handleMessagePosted}
                           onWorkroomUpdated={handleWorkroomUpdated}

@@ -157,7 +157,9 @@ const (
 	ActionPostWorkroomMessage   = "post_workroom_message"
 	ActionPauseWorkroom         = "pause_workroom"
 	ActionResumeWorkroom        = "resume_workroom"
+	ActionAcknowledgeWorkroom   = "acknowledge_workroom"
 	ActionArchiveWorkroom       = "archive_workroom"
+	ActionUnarchiveWorkroom     = "unarchive_workroom"
 	ActionInviteWorkroomMember  = "invite_workroom_member"
 	ActionRemoveWorkroomMember  = "remove_workroom_member"
 	ActionSetWorkroomLead       = "set_workroom_lead"
@@ -671,7 +673,9 @@ func IsControlWriteAction(action string) bool {
 		ActionPostWorkroomMessage,
 		ActionPauseWorkroom,
 		ActionResumeWorkroom,
+		ActionAcknowledgeWorkroom,
 		ActionArchiveWorkroom,
+		ActionUnarchiveWorkroom,
 		ActionInviteWorkroomMember,
 		ActionRemoveWorkroomMember,
 		ActionSetWorkroomLead,

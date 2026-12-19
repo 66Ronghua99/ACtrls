@@ -578,6 +578,132 @@ func (m *Manager) ResumeWorkroom(ctx context.Context, req protocol.ResumeWorkroo
 	}, nil
 }
 
+func (m *Manager) AcknowledgeWorkroom(_ context.Context, req protocol.AcknowledgeWorkroomRequest) (*protocol.AcknowledgeWorkroomResponse, error) {
+	if m.isReadOnly() {
+		return nil, fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
+	}
+	room, err := m.store.GetWorkroom(req.RoomID)
+	if err != nil {
+		return nil, err
+	}
+	if room.Status == WorkroomStatusArchived {
+		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
+	}
+
+	// Idempotent non-mutating dismissal: ONLY clear needs_owner_attention.
+	// Never alter status, pause_reason, autonomous_turns_since_owner,
+	// soft_escalated_at_turn, watchdog_nudged, or schedule member deliveries.
+	updated := room
+	if room.NeedsOwnerAttention {
+		noAttention := false
+		updated, err = m.store.UpdateWorkroom(room.ID, WorkroomPatch{
+			NeedsOwnerAttention: &noAttention,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	m.emitWorkroomUpdated(updated)
+	return &protocol.AcknowledgeWorkroomResponse{
+		OK:       true,
+		Workroom: updated,
+	}, nil
+}
+
+func (m *Manager) validateWorkroomWorkspacesForUnarchive(ctx context.Context, room protocol.WorkroomSummary) error {
+	policy := m.fsPolicy()
+	for _, ws := range room.Workspaces {
+		wsPath := strings.TrimSpace(ws.Path)
+		cleanWSPath, err := validateRepoPath(wsPath, policy)
+		if err != nil {
+			return fmt.Errorf("%w: workspace %q path is invalid or outside allowed roots: %v", ErrConflict, ws.ID, err)
+		}
+		if m.guard != nil {
+			if rpcErr := m.guard.ValidateCLIAndPath("", cleanWSPath); rpcErr != nil {
+				return rpcErr
+			}
+		}
+		info, err := os.Stat(cleanWSPath)
+		if err != nil || !info.IsDir() {
+			return fmt.Errorf("%w: workspace %q directory no longer exists; cannot unarchive", ErrConflict, ws.ID)
+		}
+
+		if ws.GitWorktree != nil && ws.GitWorktree.Enabled {
+			isRepo, repoErr := IsGitRepo(ctx, cleanWSPath, policy)
+			if repoErr != nil || !isRepo {
+				return fmt.Errorf("%w: workspace %q git repository is unavailable; cannot unarchive", ErrConflict, ws.ID)
+			}
+			wtPath := strings.TrimSpace(ws.GitWorktree.WorktreePath)
+			if wtPath == "" {
+				return fmt.Errorf("%w: managed worktree path for workspace %q is missing; cannot unarchive", ErrConflict, ws.ID)
+			}
+			validWT, wtErr := IsManagedWorkroomWorktree(ctx, m.globalDir, wtPath, policy)
+			if wtErr != nil {
+				return fmt.Errorf("%w: managed worktree for workspace %q failed validation (%v); cannot unarchive", ErrConflict, ws.ID, wtErr)
+			}
+			if !validWT {
+				return fmt.Errorf("%w: managed worktree for workspace %q was removed or is no longer a valid git worktree; cannot unarchive", ErrConflict, ws.ID)
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) UnarchiveWorkroom(ctx context.Context, req protocol.UnarchiveWorkroomRequest) (*protocol.UnarchiveWorkroomResponse, error) {
+	if m.isReadOnly() {
+		return nil, fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
+	}
+	room, err := m.store.GetWorkroom(req.RoomID)
+	if err != nil {
+		return nil, err
+	}
+	if room.Status != WorkroomStatusArchived {
+		return nil, fmt.Errorf("%w: workroom %q is not archived (status=%s)", ErrConflict, req.RoomID, room.Status)
+	}
+
+	// Fail-closed: verify every mounted workspace and managed worktree still exists
+	// and passes containment + fsPolicy + git validation BEFORE writing token file or mutating DB.
+	if err := m.validateWorkroomWorkspacesForUnarchive(ctx, room); err != nil {
+		return nil, err
+	}
+
+	roomToken, err := m.store.GetWorkroomToken(room.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load workroom token: %w", err)
+	}
+	if strings.TrimSpace(roomToken) == "" {
+		return nil, fmt.Errorf("%w: workroom %q token is missing", ErrConflict, room.ID)
+	}
+
+	if _, err := m.writeRoomTokenFile(room.ID, roomToken); err != nil {
+		return nil, fmt.Errorf("restore workroom token file: %w", err)
+	}
+
+	// Restore to paused (owner_paused) with archived_at = 0 & needs_owner_attention = false.
+	// Never set active, never wake members, never reset autonomous_turns_since_owner.
+	status := WorkroomStatusPaused
+	pauseReason := PauseReasonOwnerPaused
+	noAttention := false
+	zeroArchivedAt := int64(0)
+	updated, err := m.store.UpdateWorkroom(room.ID, WorkroomPatch{
+		Status:              &status,
+		PauseReason:         &pauseReason,
+		NeedsOwnerAttention: &noAttention,
+		ArchivedAt:          &zeroArchivedAt,
+	})
+	if err != nil {
+		m.CleanupRoomTokenFile(room.ID)
+		return nil, err
+	}
+
+	m.emitWorkroomUpdated(updated)
+	return &protocol.UnarchiveWorkroomResponse{
+		OK:       true,
+		Workroom: updated,
+	}, nil
+}
+
 func (m *Manager) ArchiveWorkroom(ctx context.Context, req protocol.ArchiveWorkroomRequest) (*protocol.ArchiveWorkroomResponse, error) {
 	room, err := m.store.GetWorkroom(req.RoomID)
 	if err != nil {
