@@ -51,8 +51,8 @@ import {
   shouldShowSingleCwdHint,
   type WorkspaceMountDraft,
 } from "./NewWorkroomModal.js";
+import { RoomFeedPanel } from "./RoomFeedPanel.js";
 import {
-  RoomFeedPanel,
   getBusyTargetedMembers,
   getDefaultComposerRecipients,
   getMessageDeliveryStatus,
@@ -61,7 +61,7 @@ import {
   reconcileComposerRecipients,
   resolveComposerRecipients,
   shouldShowWorkroomActionBanner,
-} from "./RoomFeedPanel.js";
+} from "./roomFeedHelpers.js";
 import {
   WorkroomRightRail,
   computeMemberUnreadCount,
