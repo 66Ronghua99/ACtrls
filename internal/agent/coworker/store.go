@@ -220,6 +220,12 @@ CREATE TABLE IF NOT EXISTS workroom_member_sessions (
 CREATE INDEX IF NOT EXISTS idx_workroom_member_sessions_member
 	ON workroom_member_sessions(room_id, coworker_id, started_at);
 
+CREATE INDEX IF NOT EXISTS idx_workroom_members_session
+	ON workroom_members(session_agent_type, session_id);
+
+CREATE INDEX IF NOT EXISTS idx_workroom_member_sessions_session
+	ON workroom_member_sessions(session_agent_type, session_id);
+
 CREATE TABLE IF NOT EXISTS workroom_messages (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	room_id TEXT NOT NULL REFERENCES workrooms(id) ON DELETE CASCADE,
@@ -1677,7 +1683,98 @@ func (s *Store) hydrateWorkroomSummary(summary *protocol.WorkroomSummary) error 
 		members[i].Sessions = sessions
 	}
 	summary.Members = members
+	s.populateMemberUnreadCounts(summary)
 	return nil
+}
+
+// CountUnreadForMember returns the count of unread messages addressed to coworkerID
+// with id > lastReadMsgID in roomID.
+func (s *Store) CountUnreadForMember(roomID, leadCoworkerID, coworkerID string, lastReadMsgID int64) int {
+	rows, err := s.db.Query(
+		`SELECT sender_type, sender_id, recipients_json, kind
+		 FROM workroom_messages
+		 WHERE room_id = ? AND id > ?
+		 ORDER BY id ASC`,
+		roomID, lastReadMsgID,
+	)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	roomStub := protocol.WorkroomSummary{ID: roomID, LeadCoworkerID: leadCoworkerID}
+	count := 0
+	for rows.Next() {
+		var senderType, senderID, recipsJSON, kind string
+		if err := rows.Scan(&senderType, &senderID, &recipsJSON, &kind); err != nil {
+			continue
+		}
+		var recips []string
+		if recipsJSON != "" {
+			_ = json.Unmarshal([]byte(recipsJSON), &recips)
+		}
+		msg := protocol.WorkroomMessage{
+			SenderType: senderType,
+			SenderID:   senderID,
+			Recipients: recips,
+			Kind:       kind,
+		}
+		if isMessageAddressedTo(roomStub, msg, coworkerID) {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *Store) populateMemberUnreadCounts(summary *protocol.WorkroomSummary) {
+	if summary == nil || len(summary.Members) == 0 || summary.MessageCount == 0 {
+		return
+	}
+	minRead := summary.Members[0].LastReadMsgID
+	for _, m := range summary.Members[1:] {
+		if m.LastReadMsgID < minRead {
+			minRead = m.LastReadMsgID
+		}
+	}
+	rows, err := s.db.Query(
+		`SELECT id, sender_type, sender_id, recipients_json, kind
+		 FROM workroom_messages
+		 WHERE room_id = ? AND id > ?
+		 ORDER BY id ASC`,
+		summary.ID, minRead,
+	)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			id         int64
+			senderType string
+			senderID   string
+			recipsJSON string
+			kind       string
+		)
+		if err := rows.Scan(&id, &senderType, &senderID, &recipsJSON, &kind); err != nil {
+			continue
+		}
+		var recips []string
+		if recipsJSON != "" {
+			_ = json.Unmarshal([]byte(recipsJSON), &recips)
+		}
+		msg := protocol.WorkroomMessage{
+			ID:         id,
+			SenderType: senderType,
+			SenderID:   senderID,
+			Recipients: recips,
+			Kind:       kind,
+		}
+		for i := range summary.Members {
+			if id > summary.Members[i].LastReadMsgID && isMessageAddressedTo(*summary, msg, summary.Members[i].CoworkerID) {
+				summary.Members[i].UnreadCount++
+			}
+		}
+	}
 }
 
 type rowScanner interface {
@@ -1797,6 +1894,64 @@ func (s *Store) RecordDraftSession(agentType, sessionID string) error {
 		return fmt.Errorf("record coworker draft session: %w", err)
 	}
 	return nil
+}
+
+// ListAllKnownSessions returns every (agentType, sessionID) pair recorded across
+// coworker_draft_sessions, workroom_members, and workroom_member_sessions so
+// Manager can serve IsCoworkerSession from an O(1) in-memory index without per-scan SQLite queries.
+func (s *Store) ListAllKnownSessions() ([][2]string, error) {
+	rows, err := s.db.Query(`
+		SELECT agent_type, session_id FROM coworker_draft_sessions WHERE agent_type != '' AND session_id != ''
+		UNION
+		SELECT session_agent_type, session_id FROM workroom_members WHERE session_agent_type != '' AND session_id != ''
+		UNION
+		SELECT session_agent_type, session_id FROM workroom_member_sessions WHERE session_agent_type != '' AND session_id != ''`)
+	if err != nil {
+		return nil, fmt.Errorf("list known coworker sessions: %w", err)
+	}
+	defer rows.Close()
+	var out [][2]string
+	for rows.Next() {
+		var agentType, sessionID string
+		if err := rows.Scan(&agentType, &sessionID); err != nil {
+			return nil, fmt.Errorf("scan known coworker session: %w", err)
+		}
+		agentType = strings.TrimSpace(agentType)
+		sessionID = strings.TrimSpace(sessionID)
+		if agentType != "" && sessionID != "" {
+			out = append(out, [2]string{agentType, sessionID})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate known coworker sessions: %w", err)
+	}
+	return out, nil
+}
+
+// LookupMemberSessionRoom returns the roomID owning an active or historical
+// Workroom member session (agentType, sessionID).
+func (s *Store) LookupMemberSessionRoom(agentType, sessionID string) (string, bool, error) {
+	agentType = strings.TrimSpace(agentType)
+	sessionID = strings.TrimSpace(sessionID)
+	if agentType == "" || sessionID == "" {
+		return "", false, nil
+	}
+	var roomID string
+	err := s.db.QueryRow(`
+		SELECT room_id FROM workroom_members WHERE session_agent_type = ? AND session_id = ?
+		UNION ALL
+		SELECT room_id FROM workroom_member_sessions WHERE session_agent_type = ? AND session_id = ?
+		LIMIT 1`,
+		agentType, sessionID,
+		agentType, sessionID,
+	).Scan(&roomID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("lookup member session room: %w", err)
+	}
+	return roomID, true, nil
 }
 
 // IsKnownSession reports whether (agentType, sessionID) belongs to any Coworker

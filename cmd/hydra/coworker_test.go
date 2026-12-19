@@ -222,3 +222,55 @@ func TestCoworkerCLI_AuthAndValidationErrors(t *testing.T) {
 		t.Fatalf("expected --to required error, got: %v", err)
 	}
 }
+
+func TestCoworkerCLI_AtLeadAndStdinSummaryAndSpecialChars(t *testing.T) {
+	sockPath, roomID, _, tokenFile, mgr := setupCoworkerUDSFixture(t)
+
+	run := func(coworkerID, stdin string, args ...string) (string, error) {
+		var out bytes.Buffer
+		full := append([]string{"--sock", sockPath, "--room", roomID, "--coworker", coworkerID, "--token-file", tokenFile}, args...)
+		err := runCoworkerCmd(full, coworkerGlobalOverrides{
+			stdout: &out,
+			stdin:  strings.NewReader(stdin),
+		})
+		return out.String(), err
+	}
+
+	// Member sends Markdown containing backticks, $VAR, $(cmd), and quotes via --body-file - to @lead.
+	specialBody := "Check `internal/agent/coworker/dispatcher.go` and `$HOME` and `$(echo SHOULD_NOT_RUN)`."
+	out, err := run("dev", specialBody, "send", "--to", "@lead", "--kind", "handoff", "--body-file", "-")
+	if err != nil {
+		t.Fatalf("send --to @lead --body-file - failed: %v", err)
+	}
+	if !strings.Contains(out, "Sent message #") {
+		t.Fatalf("unexpected send output: %q", out)
+	}
+
+	inbox, err := mgr.InboxForCoworker(roomID, "lead", false, 10)
+	if err != nil {
+		t.Fatalf("InboxForCoworker: %v", err)
+	}
+	if len(inbox.Messages) != 1 || inbox.Messages[0].BodyMD != specialBody {
+		t.Fatalf("expected exact specialBody delivered to @lead, got %+v", inbox.Messages)
+	}
+	if len(inbox.Messages[0].Recipients) != 1 || inbox.Messages[0].Recipients[0] != "lead" {
+		t.Fatalf("expected @lead normalized to [lead], got %+v", inbox.Messages[0].Recipients)
+	}
+
+	// complete --summary-file - reads multiline Markdown from stdin cleanly.
+	summary := "Done: verified `hydra coworker` and `$PATH` isolation."
+	compOut, err := run("lead", summary, "complete", "--summary-file", "-")
+	if err != nil {
+		t.Fatalf("complete --summary-file - failed: %v", err)
+	}
+	if !strings.Contains(compOut, "marked completed") {
+		t.Fatalf("unexpected complete output: %q", compOut)
+	}
+	room, err := mgr.Store().GetWorkroom(roomID)
+	if err != nil {
+		t.Fatalf("GetWorkroom: %v", err)
+	}
+	if room.CompletionSummary != summary {
+		t.Fatalf("expected completion summary %q, got %q", summary, room.CompletionSummary)
+	}
+}

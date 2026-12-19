@@ -30,9 +30,12 @@ type mockRuntimeBridge struct {
 	nextSeq              int
 	calls                []recordedPromptCall
 	closed               []runtime.SessionKey
-	liveSessions         map[runtime.SessionKey]bool
-	liveStatus           map[runtime.SessionKey]string
-	pendingInteractions  map[runtime.SessionKey][]protocol.PendingInteraction
+	liveSessions          map[runtime.SessionKey]bool
+	liveStatus            map[runtime.SessionKey]string
+	busySessions          map[runtime.SessionKey]bool
+	hangOnCancel          map[runtime.SessionKey]bool
+	overlays              map[runtime.SessionKey]runtime.SessionOverlay
+	pendingInteractions   map[runtime.SessionKey][]protocol.PendingInteraction
 	assistantText        map[runtime.SessionKey]string
 	failNextCreate       *protocol.RPCError
 	failNextSend         *protocol.RPCError
@@ -52,6 +55,9 @@ func newMockRuntimeBridge() *mockRuntimeBridge {
 	return &mockRuntimeBridge{
 		liveSessions:        make(map[runtime.SessionKey]bool),
 		liveStatus:          make(map[runtime.SessionKey]string),
+		busySessions:        make(map[runtime.SessionKey]bool),
+		hangOnCancel:        make(map[runtime.SessionKey]bool),
+		overlays:            make(map[runtime.SessionKey]runtime.SessionOverlay),
 		pendingInteractions: make(map[runtime.SessionKey][]protocol.PendingInteraction),
 		assistantText:       make(map[runtime.SessionKey]string),
 		completedMarkdown:   make(map[runtime.SessionKey]string),
@@ -71,6 +77,12 @@ func (m *mockRuntimeBridge) CreateSession(ctx context.Context, agentType, projec
 	sessID := fmt.Sprintf("sess-%d", m.nextSeq)
 	key := runtime.SessionKey{AgentType: agentType, SessionID: sessID}
 	m.liveSessions[key] = true
+	m.busySessions[key] = true
+	m.overlays[key] = runtime.SessionOverlay{
+		RuntimeActive:  true,
+		Status:         "running",
+		LastActivityAt: time.Now().Unix(),
+	}
 	call := recordedPromptCall{
 		Kind:        "create",
 		AgentType:   agentType,
@@ -124,6 +136,13 @@ func (m *mockRuntimeBridge) SendPrompt(ctx context.Context, agentType, sessionID
 		Prompt:      input.Text,
 		Patch:       patch,
 	}
+	sendKey := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.busySessions[sendKey] = true
+	m.overlays[sendKey] = runtime.SessionOverlay{
+		RuntimeActive:  true,
+		Status:         "running",
+		LastActivityAt: time.Now().Unix(),
+	}
 	m.calls = append(m.calls, call)
 	hook := m.onSendPrompt
 	m.mu.Unlock()
@@ -140,6 +159,16 @@ func (m *mockRuntimeBridge) SendPrompt(ctx context.Context, agentType, sessionID
 }
 
 func (m *mockRuntimeBridge) CancelTurn(ctx context.Context, agentType, sessionID string) *protocol.RPCError {
+	m.mu.Lock()
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
+	if !m.hangOnCancel[key] {
+		m.busySessions[key] = false
+		if ov, ok := m.overlays[key]; ok {
+			ov.Status = "idle"
+			m.overlays[key] = ov
+		}
+	}
+	m.mu.Unlock()
 	return nil
 }
 
@@ -147,6 +176,8 @@ func (m *mockRuntimeBridge) CloseSession(ctx context.Context, agentType, session
 	m.mu.Lock()
 	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
 	delete(m.liveSessions, key)
+	delete(m.busySessions, key)
+	delete(m.overlays, key)
 	m.closed = append(m.closed, key)
 	m.mu.Unlock()
 }
@@ -155,6 +186,19 @@ func (m *mockRuntimeBridge) HasLiveSession(agentType, sessionID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.liveSessions[runtime.SessionKey{AgentType: agentType, SessionID: sessionID}]
+}
+
+func (m *mockRuntimeBridge) IsSessionBusy(agentType, sessionID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.busySessions[runtime.SessionKey{AgentType: agentType, SessionID: sessionID}]
+}
+
+func (m *mockRuntimeBridge) OverlaySummary(agentType, sessionID string) (runtime.SessionOverlay, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ov, ok := m.overlays[runtime.SessionKey{AgentType: agentType, SessionID: sessionID}]
+	return ov, ok
 }
 
 func (m *mockRuntimeBridge) PendingInteractions(agentType, sessionID string) []protocol.PendingInteraction {
@@ -224,6 +268,11 @@ func (m *mockRuntimeBridge) SetAssistantText(key runtime.SessionKey, text string
 
 func (m *mockRuntimeBridge) EmitTurnFinished(key runtime.SessionKey, err error) {
 	m.mu.Lock()
+	m.busySessions[key] = false
+	if ov, ok := m.overlays[key]; ok {
+		ov.Status = "idle"
+		m.overlays[key] = ov
+	}
 	listeners := append([]func(runtime.SessionKey, error){}, m.turnListeners...)
 	m.mu.Unlock()
 	for _, fn := range listeners {
@@ -1817,4 +1866,278 @@ func TestBuildRuntimePatchReadOnlyStripsAutoAgentMode(t *testing.T) {
 	if planPatch.AgentMode == nil || *planPatch.AgentMode != "plan" {
 		t.Fatalf("expected non-auto AgentMode=plan to be preserved in read-only patch, got %v", planPatch.AgentMode)
 	}
+}
+
+func TestNormalizeAndValidateRecipientsSupportsAtLead(t *testing.T) {
+	roomWithLead := protocol.WorkroomSummary{
+		ID:             "rm-lead",
+		LeadCoworkerID: "professor",
+		Members: []protocol.WorkroomMember{
+			{CoworkerID: "professor"},
+			{CoworkerID: "danny"},
+		},
+	}
+	got, err := normalizeAndValidateRecipients(roomWithLead, SenderTypeCoworker, "danny", []string{"@lead", "professor"})
+	if err != nil {
+		t.Fatalf("expected @lead to resolve to professor, got err: %v", err)
+	}
+	if len(got) != 1 || got[0] != "professor" {
+		t.Fatalf("expected deduplicated [professor], got %v", got)
+	}
+
+	roomNoLead := protocol.WorkroomSummary{
+		ID:      "rm-nolead",
+		Members: []protocol.WorkroomMember{{CoworkerID: "danny"}},
+	}
+	if _, err := normalizeAndValidateRecipients(roomNoLead, SenderTypeCoworker, "danny", []string{"@lead"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when @lead used without Room Lead, got %v", err)
+	}
+}
+
+func TestAbortMemberDrainsQueuedUnreadAndResetsWedgedSession(t *testing.T) {
+	h := newTestHarness(t)
+	h.mgr.abortSettleTimeout = 80 * time.Millisecond
+	h.createCoworker(t, "professor", "agy", PermissionWorkspaceWrite)
+	h.createCoworker(t, "danny", "agy", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "Hung Lead Room", "professor", []string{"professor", "danny"}, 40, 10, nil)
+
+	// 1. Wake professor on message #1.
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"professor"},
+		BodyMD:     "Kick off audit",
+	}); err != nil {
+		t.Fatalf("PostMessage 1: %v", err)
+	}
+	call1 := h.rt.WaitForCall(t, 2*time.Second)
+	oldKey := runtime.SessionKey{AgentType: "agy", SessionID: call1.SessionID}
+
+	// Simulate wedged ACP session that ignores session/cancel!
+	h.rt.mu.Lock()
+	h.rt.hangOnCancel[oldKey] = true
+	h.rt.mu.Unlock()
+
+	// 2. While professor is stuck running, danny submits handoff (#2) and owner sends follow-up (#3).
+	if _, err := h.mgr.SendFromCoworker(context.Background(), room.ID, "danny", []string{"@lead"}, MessageKindHandoff, "Danny handoff report", 0); err != nil {
+		t.Fatalf("SendFromCoworker(@lead): %v", err)
+	}
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"professor"},
+		BodyMD:     "Professor please read Danny's report",
+	}); err != nil {
+		t.Fatalf("PostMessage 3: %v", err)
+	}
+
+	// Verify UnreadCount reflects the 2 queued messages before abort.
+	snap, err := h.store.GetWorkroom(room.ID)
+	if err != nil {
+		t.Fatalf("GetWorkroom: %v", err)
+	}
+	var profSnap protocol.WorkroomMember
+	for _, m := range snap.Members {
+		if m.CoworkerID == "professor" {
+			profSnap = m
+		}
+	}
+	if profSnap.UnreadCount != 2 {
+		t.Fatalf("expected professor UnreadCount=2 while running, got %d", profSnap.UnreadCount)
+	}
+
+	// 3. Owner calls AbortMember: wedged session must be closed & archived, then queued unread
+	//    messages (#2 and #3) must be automatically drained into a brand-new clean session!
+	if _, err := h.mgr.AbortMember(context.Background(), room.ID, "professor"); err != nil {
+		t.Fatalf("AbortMember: %v", err)
+	}
+
+	call2 := h.rt.WaitForCall(t, 2*time.Second)
+	if call2.Kind != "create" || call2.SessionID == call1.SessionID {
+		t.Fatalf("expected wedged session to reset into a fresh CreateSession, got kind=%s sess=%s (old=%s)", call2.Kind, call2.SessionID, call1.SessionID)
+	}
+	if !strings.Contains(call2.Prompt, "Danny handoff report") || !strings.Contains(call2.Prompt, "Professor please read Danny's report") {
+		t.Fatalf("expected drained unread messages in fresh turn prompt, got:\n%s", call2.Prompt)
+	}
+
+	h.rt.mu.Lock()
+	closedOld := false
+	for _, k := range h.rt.closed {
+		if k == oldKey {
+			closedOld = true
+			break
+		}
+	}
+	h.rt.mu.Unlock()
+	if !closedOld {
+		t.Fatalf("expected wedged session %+v to be closed on AbortMember", oldKey)
+	}
+}
+
+func TestTurnStallWatchdogRecoversHungTurnAndEscalates(t *testing.T) {
+	dir := t.TempDir()
+	st, err := OpenStore(filepath.Join(dir, "coworkers.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	roster := NewRoster(dir, st, nil)
+	rt := newMockRuntimeBridge()
+
+	var notifMu sync.Mutex
+	var notifs []string
+	mgr, err := NewManager(ManagerConfig{
+		MachineID:             "m-stall",
+		GlobalDir:             dir,
+		SockPath:              filepath.Join(dir, "coworker.sock"),
+		Store:                 st,
+		Roster:                roster,
+		Runtime:               rt,
+		TurnStallTimeout:      120 * time.Millisecond,
+		TurnStallPollInterval: 25 * time.Millisecond,
+		OnNotifyOwner: func(roomID, title, body string) {
+			notifMu.Lock()
+			notifs = append(notifs, title+": "+body)
+			notifMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { mgr.Shutdown() })
+
+	if _, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:          "professor",
+		Name:        "Professor",
+		Runtime:     protocol.CoworkerRuntimeSpec{CLI: "agy"},
+		Permissions: protocol.CoworkerPermissionsSpec{CLIPermission: PermissionWorkspaceWrite},
+		SoulMD:      "# Professor",
+	}); err != nil {
+		t.Fatalf("Create coworker: %v", err)
+	}
+	room, err := st.CreateWorkroom(CreateWorkroomInput{
+		Title:          "Stall Watchdog Room",
+		LeadCoworkerID: "professor",
+		Members:        []protocol.WorkroomMember{{CoworkerID: "professor", DisplayName: "Professor", Status: MemberStatusIdle}},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom: %v", err)
+	}
+
+	if _, _, err := mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"professor"},
+		BodyMD:     "Run command that hangs forever",
+	}); err != nil {
+		t.Fatalf("PostMessage: %v", err)
+	}
+	call1 := rt.WaitForCall(t, 2*time.Second)
+	oldKey := runtime.SessionKey{AgentType: "agy", SessionID: call1.SessionID}
+
+	// Set LastActivityAt in the past so stall watchdog fires deterministically.
+	rt.mu.Lock()
+	ov := rt.overlays[oldKey]
+	ov.LastActivityAt = time.Now().Add(-10 * time.Second).Unix()
+	rt.overlays[oldKey] = ov
+	rt.mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mem, _ := st.GetWorkroomMember(room.ID, "professor")
+		if mem.Status == MemberStatusError {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	mem, err := st.GetWorkroomMember(room.ID, "professor")
+	if err != nil {
+		t.Fatalf("GetWorkroomMember: %v", err)
+	}
+	if mem.Status != MemberStatusError {
+		t.Fatalf("expected stalled member to transition to error, got %s", mem.Status)
+	}
+	if !strings.Contains(mem.LastError, "timed out") {
+		t.Fatalf("expected stall timeout error message, got %q", mem.LastError)
+	}
+	if mem.SessionID != "" {
+		t.Fatalf("expected wedged session to be archived/cleared, still had session_id=%q", mem.SessionID)
+	}
+
+	updatedRoom, _ := st.GetWorkroom(room.ID)
+	if !updatedRoom.NeedsOwnerAttention {
+		t.Fatalf("expected room.NeedsOwnerAttention=true after Lead stall timeout")
+	}
+	notifMu.Lock()
+	notifCount := len(notifs)
+	notifMu.Unlock()
+	if notifCount == 0 {
+		t.Fatalf("expected Owner notification on turn stall timeout")
+	}
+}
+
+func TestStartAIDraftCoworkerFailureRetainsFailedJob(t *testing.T) {
+	h := newTestHarness(t)
+	h.rt.mu.Lock()
+	h.rt.autoFinishDraft = true
+	h.rt.draftOutputText = "NOT_VALID_JSON_AT_ALL"
+	h.rt.mu.Unlock()
+
+	job, err := h.mgr.StartAIDraftCoworker(protocol.AIDraftCoworkerRequest{
+		Prompt: "Generate invalid draft",
+		CLI:    "agy",
+	})
+	if err != nil {
+		t.Fatalf("StartAIDraftCoworker: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var failed *protocol.CoworkerDraftJob
+	for time.Now().Before(deadline) {
+		for _, j := range h.mgr.ListDraftJobs() {
+			if j.JobID == job.JobID && j.Status == "failed" {
+				cp := j
+				failed = &cp
+				break
+			}
+		}
+		if failed != nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if failed == nil {
+		t.Fatalf("expected failed draft job to be retained (not misclassified as cancelled), got jobs=%+v", h.mgr.ListDraftJobs())
+	}
+	if !strings.Contains(failed.Error, "parse AI draft JSON") {
+		t.Fatalf("expected JSON parse error on failed draft job, got %q", failed.Error)
+	}
+}
+
+func TestPostMessageReturnsFreshRunningMemberStatus(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "professor", "agy", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "Fresh Snapshot Room", "professor", []string{"professor"}, 40, 10, nil)
+
+	_, returnedRoom, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"professor"},
+		BodyMD:     "Start immediately",
+	})
+	if err != nil {
+		t.Fatalf("PostMessage: %v", err)
+	}
+	if len(returnedRoom.Members) != 1 || returnedRoom.Members[0].Status != MemberStatusRunning {
+		t.Fatalf("expected PostMessage to return fresh member status=running (not stale idle), got %+v", returnedRoom.Members)
+	}
+	_ = h.rt.WaitForCall(t, 2*time.Second)
 }

@@ -141,10 +141,11 @@ type Manager struct {
 	sampleDesktopIdle  func(ctx context.Context) (int64, bool)
 	auditFn            func(action, status, detail string)
 	nowFunc            func() time.Time
-	botSessionLookup   func(agentType, sessionID string) bool
-	internalPathLookup func(projectPath string) bool
-	botSessionResolver func(agentType, sessionID string) (workDir, projectRoot string, ok bool)
-	managedWorktreeDir string
+	botSessionLookup      func(agentType, sessionID string) bool
+	internalPathLookup    func(projectPath string) bool
+	botSessionResolver    func(agentType, sessionID string) (workDir, projectRoot string, ok bool)
+	managedWorktreeDir    string
+	extraManagedWorktrees []string
 	debounceInterval   time.Duration
 	fallbackInterval   time.Duration
 
@@ -404,10 +405,46 @@ func (m *Manager) isBotOrInternalSession(agentType, sessionID, projectPath strin
 	return pathFn != nil && pathFn(projectPath)
 }
 
+// AddManagedWorktreeDirs registers additional managed worktree/scratch base directories
+// (such as Coworker Workroom worktrees and scratch roots) for authorized Bot/Workroom session discovery.
+func (m *Manager) AddManagedWorktreeDirs(dirs ...string) {
+	m.lifeMu.Lock()
+	defer m.lifeMu.Unlock()
+	for _, dir := range dirs {
+		cleaned := strings.TrimSpace(dir)
+		if cleaned == "" {
+			continue
+		}
+		cleaned = filepath.Clean(cleaned)
+		if eval, err := filepath.EvalSymlinks(cleaned); err == nil {
+			cleaned = filepath.Clean(eval)
+		}
+		dup := cleaned == m.managedWorktreeDir
+		for _, existing := range m.extraManagedWorktrees {
+			if existing == cleaned {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			m.extraManagedWorktrees = append(m.extraManagedWorktrees, cleaned)
+		}
+	}
+}
+
+func (m *Manager) managedWorktreeDirsLocked() []string {
+	dirs := make([]string, 0, 1+len(m.extraManagedWorktrees))
+	if m.managedWorktreeDir != "" {
+		dirs = append(dirs, m.managedWorktreeDir)
+	}
+	dirs = append(dirs, m.extraManagedWorktrees...)
+	return dirs
+}
+
 func (m *Manager) resolveAuthorizedBotSession(agentType, sessionID, sessionPath string) (string, bool) {
 	m.lifeMu.Lock()
 	resolver := m.botSessionResolver
-	wtDir := m.managedWorktreeDir
+	wtDirs := m.managedWorktreeDirsLocked()
 	m.lifeMu.Unlock()
 	if resolver == nil {
 		return "", false
@@ -429,14 +466,20 @@ func (m *Manager) resolveAuthorizedBotSession(agentType, sessionID, sessionPath 
 		return "", false
 	}
 	// Defense-in-depth: even when projectRoot is allowed, effectiveDir must live under
-	// allowed_roots, os.TempDir(), or the managed worktree directory (with symlink + separator checks).
+	// allowed_roots, os.TempDir(), or a managed worktree directory (with symlink + separator checks).
 	validWorkRoots := make([]string, 0, len(m.cfg.AllowedRoots)+1)
 	validWorkRoots = append(validWorkRoots, m.cfg.AllowedRoots...)
 	if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
 		validWorkRoots = append(validWorkRoots, tmpDir)
 	}
-	if !adapters.IsProjectPathAllowed(effectiveDir, validWorkRoots) &&
-		!(wtDir != "" && adapters.IsManagedWorktreePath(effectiveDir, wtDir)) {
+	inManagedWT := false
+	for _, wtDir := range wtDirs {
+		if wtDir != "" && adapters.IsManagedWorktreePath(effectiveDir, wtDir) {
+			inManagedWT = true
+			break
+		}
+	}
+	if !adapters.IsProjectPathAllowed(effectiveDir, validWorkRoots) && !inManagedWT {
 		return "", false
 	}
 	sp := strings.TrimSpace(sessionPath)
@@ -706,9 +749,9 @@ func (m *Manager) ScanSessionNow(ctx context.Context, agentType, sessionID strin
 	// background run state (e.g. agy conversation_summaries.db): bounded single-adapter discover.
 	discoverRoots := append([]string(nil), m.cfg.AllowedRoots...)
 	m.lifeMu.Lock()
-	wtDir := m.managedWorktreeDir
+	wtDirs := m.managedWorktreeDirsLocked()
 	m.lifeMu.Unlock()
-	discoverCtx := adapters.WithManagedWorktreeDir(scanCtx, wtDir)
+	discoverCtx := adapters.WithManagedWorktreeDirs(scanCtx, wtDirs)
 	recs, err := adapter.Discover(discoverCtx, discoverRoots)
 	if err != nil {
 		return
@@ -1285,9 +1328,9 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 
 	discoverRoots := append([]string(nil), m.cfg.AllowedRoots...)
 	m.lifeMu.Lock()
-	wtDir := m.managedWorktreeDir
+	wtDirs := m.managedWorktreeDirsLocked()
 	m.lifeMu.Unlock()
-	discoverCtx := adapters.WithManagedWorktreeDir(ctx, wtDir)
+	discoverCtx := adapters.WithManagedWorktreeDirs(ctx, wtDirs)
 
 	for _, a := range m.adapters {
 		if ctx.Err() != nil {

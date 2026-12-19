@@ -29,9 +29,11 @@ import {
   type VaultKeyManager,
   type WorkroomActionResponse,
   type WorkroomMember,
+  type WorkroomMessage,
   type WorkroomSummary,
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
+import { getAddressedMembersForMessage } from "./RoomFeedPanel.js";
 import {
   coworkerCompositeKey,
   dispatchSignedCoworkerAction,
@@ -52,11 +54,25 @@ export function getInvitableCoworkers(
   );
 }
 
+export function computeMemberUnreadCount(
+  room: WorkroomSummary,
+  member: WorkroomMember,
+  messages?: ReadonlyArray<WorkroomMessage>
+): number {
+  const fromMessages = (messages ?? []).reduce((acc, msg) => {
+    if (msg.id <= member.last_read_msg_id) return acc;
+    const targets = getAddressedMembersForMessage(msg, room);
+    return targets.some((t) => t.coworker_id === member.coworker_id) ? acc + 1 : acc;
+  }, 0);
+  return Math.max(member.unread_count ?? 0, fromMessages);
+}
+
 export interface WorkroomRightRailProps {
   client: HydraClient;
   vault: VaultKeyManager;
   machineId: string;
   workroom: WorkroomSummary;
+  messages?: ReadonlyArray<WorkroomMessage>;
   availableCoworkers: ReadonlyArray<CoworkerSummary>;
   onInspectMember: (member: WorkroomMember) => void;
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
@@ -70,6 +86,7 @@ export function WorkroomRightRail({
   vault,
   machineId,
   workroom,
+  messages,
   availableCoworkers,
   onInspectMember,
   onWorkroomUpdated,
@@ -251,6 +268,7 @@ export function WorkroomRightRail({
             const token = getCoworkerColorToken(member.color, member.coworker_id);
             const isActiveRun =
               member.status === "running" || member.status === "waiting_input";
+            const unreadCount = computeMemberUnreadCount(workroom, member, messages);
 
             return (
               <div
@@ -295,8 +313,18 @@ export function WorkroomRightRail({
                           </span>
                         )}
                       </div>
-                      <div className="text-[10.5px] text-fg-muted truncate">
-                        @{member.coworker_id} · {member.status}
+                      <div className="flex items-center gap-1.5 text-[10.5px] text-fg-muted truncate">
+                        <span className="truncate">
+                          @{member.coworker_id} · {member.status}
+                        </span>
+                        {unreadCount > 0 && (
+                          <span
+                            data-testid={`member-unread-badge-${member.coworker_id}`}
+                            className="shrink-0 rounded-full border border-warning-line bg-warning-subtle px-1.5 py-0.25 text-[9.5px] font-medium text-warning tabular-nums"
+                          >
+                            {unreadCount} {isActiveRun ? "queued" : "unread"}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </button>

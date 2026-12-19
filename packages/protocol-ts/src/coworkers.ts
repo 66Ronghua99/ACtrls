@@ -128,6 +128,7 @@ export interface WorkroomMember {
   last_error?: string;
   consecutive_failures: number;
   last_read_msg_id: number;
+  unread_count?: number;
   pending_refresh_summary?: string;
   joined_at: number;
   last_active_at: number;

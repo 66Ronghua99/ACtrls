@@ -97,6 +97,7 @@ func (m *Manager) AIDraftCoworker(ctx context.Context, req protocol.AIDraftCowor
 	if m.store != nil {
 		_ = m.store.RecordDraftSession(cli, sessionID)
 	}
+	m.recordKnownSession(cli, sessionID)
 
 	defer func() {
 		m.mu.Lock()
@@ -213,6 +214,9 @@ func (m *Manager) runAIDraftJob(ctx context.Context, jobID string, req protocol.
 
 	detail, err := m.AIDraftCoworker(ctx, req)
 	if err != nil {
+		// Check whether the job context was ALREADY cancelled (e.g. via CancelCoworkerDraft)
+		// BEFORE invoking rec.cancel(), which itself cancels ctx!
+		wasCancelled := errors.Is(ctx.Err(), context.Canceled)
 		m.mu.Lock()
 		rec, exists := m.draftJobs[jobID]
 		if !exists || rec.job.Status == "cancelled" {
@@ -223,7 +227,7 @@ func (m *Manager) runAIDraftJob(ctx context.Context, jobID string, req protocol.
 			rec.cancel()
 			rec.cancel = nil
 		}
-		if errors.Is(ctx.Err(), context.Canceled) {
+		if wasCancelled {
 			cancelledJob := rec.job
 			cancelledJob.Status = "cancelled"
 			cancelledJob.UpdatedAt = time.Now().Unix()

@@ -1808,3 +1808,63 @@ func TestSelectWorkspacePathPrefersMostSpecificAllowedChild(t *testing.T) {
 		t.Fatalf("expected first sibling %q to win, got %q", projA, got)
 	}
 }
+
+func TestLoadSummaryMetadataCachesUnchangedSQLiteDB(t *testing.T) {
+	base := t.TempDir()
+	brain := filepath.Join(base, "brain")
+	if err := os.MkdirAll(brain, 0o755); err != nil {
+		t.Fatalf("mkdir brain: %v", err)
+	}
+	dbPath := filepath.Join(base, "conversation_summaries.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := db.Exec(`
+		CREATE TABLE conversation_summaries (
+			conversation_id TEXT PRIMARY KEY,
+			title TEXT,
+			workspace_uris TEXT,
+			status TEXT,
+			parent_conversation_id TEXT,
+			nesting_depth INTEGER,
+			last_modified_time TEXT
+		);
+		INSERT INTO conversation_summaries VALUES ('s-1', 'Title 1', '[]', 'IDLE', '', 0, '2026-01-01T00:00:00Z');
+	`); err != nil {
+		t.Fatalf("seed db: %v", err)
+	}
+	_ = db.Close()
+
+	a := New(brain, "agy")
+	ctx := context.Background()
+	m1 := a.loadSummaryMetadata(ctx, base, dbPath)
+	m2 := a.loadSummaryMetadata(ctx, base, dbPath)
+	if m1["s-1"].Title != "Title 1" || m2["s-1"].Title != "Title 1" {
+		t.Fatalf("unexpected cached metadata: m1=%+v m2=%+v", m1, m2)
+	}
+	if got := a.summaryQueryCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 SQLite query across repeated unchanged scans, got %d", got)
+	}
+
+	// Mutate DB and verify cache invalidates cleanly (advance mtime explicitly to stay
+	// deterministic even on filesystems with coarse timestamp granularity).
+	db2, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open 2: %v", err)
+	}
+	if _, err := db2.Exec(`UPDATE conversation_summaries SET title = 'Title 2 updated' WHERE conversation_id = 's-1'`); err != nil {
+		t.Fatalf("update db: %v", err)
+	}
+	_ = db2.Close()
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(dbPath, future, future)
+
+	m3 := a.loadSummaryMetadata(ctx, base, dbPath)
+	if m3["s-1"].Title != "Title 2 updated" {
+		t.Fatalf("expected updated Title 2 updated after DB change, got %+v", m3["s-1"])
+	}
+	if got := a.summaryQueryCount.Load(); got != 2 {
+		t.Fatalf("expected 2 SQLite queries after DB mutation, got %d", got)
+	}
+}

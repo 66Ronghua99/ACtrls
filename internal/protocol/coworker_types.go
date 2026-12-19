@@ -98,6 +98,7 @@ type WorkroomMember struct {
 	LastError             string                  `json:"last_error,omitempty"`
 	ConsecutiveFailures   int                     `json:"consecutive_failures,omitempty"`
 	LastReadMsgID         int64                   `json:"last_read_msg_id"`
+	UnreadCount           int                     `json:"unread_count"`
 	PendingRefreshSummary string                  `json:"pending_refresh_summary,omitempty"`
 	JoinedAt              int64                   `json:"joined_at"`
 	LastActiveAt          int64                   `json:"last_active_at,omitempty"`

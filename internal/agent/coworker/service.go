@@ -506,7 +506,7 @@ func (m *Manager) PauseWorkroom(ctx context.Context, req protocol.PauseWorkroomR
 
 	for _, member := range updated.Members {
 		if member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput {
-			_, _ = m.AbortMember(ctx, room.ID, member.CoworkerID)
+			_, _ = m.abortMemberInternal(ctx, room.ID, member.CoworkerID, false)
 		}
 	}
 
@@ -603,7 +603,7 @@ func (m *Manager) ArchiveWorkroom(ctx context.Context, req protocol.ArchiveWorkr
 	}
 
 	for _, member := range room.Members {
-		_, _ = m.AbortMember(ctx, room.ID, member.CoworkerID)
+		_, _ = m.abortMemberInternal(ctx, room.ID, member.CoworkerID, false)
 		if m.rt != nil && member.SessionID != "" && member.SessionAgentType != "" {
 			m.rt.CloseSession(ctx, member.SessionAgentType, member.SessionID)
 		}
@@ -702,7 +702,7 @@ func (m *Manager) RemoveWorkroomMember(ctx context.Context, req protocol.RemoveW
 		return nil, err
 	}
 
-	_, _ = m.AbortMember(ctx, room.ID, member.CoworkerID)
+	_, _ = m.abortMemberInternal(ctx, room.ID, member.CoworkerID, false)
 	if m.rt != nil && member.SessionID != "" && member.SessionAgentType != "" {
 		m.rt.CloseSession(ctx, member.SessionAgentType, member.SessionID)
 	}

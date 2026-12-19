@@ -22,6 +22,8 @@ type RuntimeBridge interface {
 	CancelTurn(ctx context.Context, agentType, sessionID string) *protocol.RPCError
 	CloseSession(ctx context.Context, agentType, sessionID string)
 	HasLiveSession(agentType, sessionID string) bool
+	IsSessionBusy(agentType, sessionID string) bool
+	OverlaySummary(agentType, sessionID string) (runtime.SessionOverlay, bool)
 	PendingInteractions(agentType, sessionID string) []protocol.PendingInteraction
 	GetSessionLiveState(ctx context.Context, agentType, sessionID, projectPath string, openIfInactive bool) (*protocol.SessionLiveState, *protocol.RPCError)
 	LastCompletedMarkdown(agentType, sessionID string) string
@@ -30,20 +32,29 @@ type RuntimeBridge interface {
 	AddInteractionResolvedListener(fn func(key runtime.SessionKey, interactionID string))
 }
 
+const (
+	defaultTurnStallTimeout   = 10 * time.Minute
+	defaultAbortSettleTimeout = 2 * time.Second
+)
+
 // Compile-time check that *runtime.Manager implements RuntimeBridge.
 var _ RuntimeBridge = (*runtime.Manager)(nil)
 
 // ManagerConfig configures the Coworker Workroom orchestrator.
 type ManagerConfig struct {
-	MachineID     string
-	GlobalDir     string
-	SockPath      string
-	Store         *Store
-	Roster        *Roster
-	Runtime       RuntimeBridge
-	Guard         *guard.Guard
-	OnEvent       func(eventType string, payload any)
-	OnNotifyOwner func(roomID, title, body string)
+	MachineID             string
+	GlobalDir             string
+	SockPath              string
+	HydraBin              string
+	TurnStallTimeout      time.Duration
+	TurnStallPollInterval time.Duration
+	AbortSettleTimeout    time.Duration
+	Store                 *Store
+	Roster                *Roster
+	Runtime               RuntimeBridge
+	Guard                 *guard.Guard
+	OnEvent               func(eventType string, payload any)
+	OnNotifyOwner         func(roomID, title, body string)
 }
 
 // PostMessageInput describes a message to append to a Workroom timeline.
@@ -91,6 +102,9 @@ type memberTurnState struct {
 	deferredTurnFinished bool
 	deferredTurnErr      error
 	turnFinishedSeq      uint64
+	turnGen              uint64
+	turnStartedAt        time.Time
+	turnWatchCancel      context.CancelFunc
 	sentInCurrentTurn    int
 	explicitIdle         bool
 	nudgeAttempted       bool
@@ -102,30 +116,37 @@ type memberTurnState struct {
 // Manager orchestrates persistent Coworker sessions, Addressed Actor Mailboxes,
 // and unattended Workroom safeguards.
 type Manager struct {
-	machineID     string
-	globalDir     string
-	sockPath      string
-	store         *Store
-	roster        *Roster
-	rt            RuntimeBridge
-	guard         *guard.Guard
-	onEvent       func(eventType string, payload any)
-	onNotifyOwner func(roomID, title, body string)
+	machineID             string
+	globalDir             string
+	sockPath              string
+	hydraBin              string
+	internalRoots         []string
+	turnStallTimeout      time.Duration
+	turnStallPollInterval time.Duration
+	abortSettleTimeout    time.Duration
+	store                 *Store
+	roster                *Roster
+	rt                    RuntimeBridge
+	guard                 *guard.Guard
+	onEvent               func(eventType string, payload any)
+	onNotifyOwner         func(roomID, title, body string)
 
-	mu                 sync.Mutex
-	ctx                context.Context
-	cancel             context.CancelFunc
-	wg                 sync.WaitGroup
-	listenersAttached  bool
-	readOnly           bool
-	members            map[memberKey]*memberTurnState
-	sessionIndex       map[runtime.SessionKey]memberKey
-	pendingCreates     int
-	earlyTurnFinished  map[runtime.SessionKey]error
-	earlyInteractions  map[runtime.SessionKey][]protocol.PendingInteraction
-	draftSessions      map[runtime.SessionKey]chan draftTurnResult
-	knownDraftSessions map[runtime.SessionKey]struct{}
-	draftJobs          map[string]*draftJobRecord
+	mu                    sync.Mutex
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	wg                    sync.WaitGroup
+	listenersAttached     bool
+	readOnly              bool
+	members               map[memberKey]*memberTurnState
+	sessionIndex          map[runtime.SessionKey]memberKey
+	knownSessions         map[runtime.SessionKey]struct{}
+	knownSessionsHydrated bool
+	pendingCreates        int
+	earlyTurnFinished     map[runtime.SessionKey]error
+	earlyInteractions     map[runtime.SessionKey][]protocol.PendingInteraction
+	draftSessions         map[runtime.SessionKey]chan draftTurnResult
+	knownDraftSessions    map[runtime.SessionKey]struct{}
+	draftJobs             map[string]*draftJobRecord
 }
 
 // NewManager creates a Coworker Workroom orchestration Manager.
@@ -144,29 +165,56 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if sockPath == "" {
 		sockPath = filepath.Join(globalDir, "coworker.sock")
 	}
+	stallTimeout := cfg.TurnStallTimeout
+	if stallTimeout <= 0 {
+		stallTimeout = defaultTurnStallTimeout
+	}
+	stallPoll := cfg.TurnStallPollInterval
+	if stallPoll <= 0 {
+		stallPoll = stallTimeout / 4
+		if stallPoll > 15*time.Second {
+			stallPoll = 15 * time.Second
+		}
+		if stallPoll < 50*time.Millisecond {
+			stallPoll = 50 * time.Millisecond
+		}
+	}
+	abortSettle := cfg.AbortSettleTimeout
+	if abortSettle <= 0 {
+		abortSettle = defaultAbortSettleTimeout
+	}
 	baseCtx, cancel := context.WithCancel(context.Background())
 	readOnly := cfg.Guard != nil && cfg.Guard.Mode() == config.ModeReadOnly
-	return &Manager{
-		machineID:         strings.TrimSpace(cfg.MachineID),
-		globalDir:         filepath.Clean(globalDir),
-		sockPath:          filepath.Clean(sockPath),
-		store:             cfg.Store,
-		roster:            cfg.Roster,
-		rt:                cfg.Runtime,
-		guard:             cfg.Guard,
-		onEvent:           cfg.OnEvent,
-		onNotifyOwner:     cfg.OnNotifyOwner,
-		ctx:               baseCtx,
-		cancel:            cancel,
-		readOnly:          readOnly,
-		members:           make(map[memberKey]*memberTurnState),
-		sessionIndex:      make(map[runtime.SessionKey]memberKey),
-		earlyTurnFinished:  make(map[runtime.SessionKey]error),
-		earlyInteractions:  make(map[runtime.SessionKey][]protocol.PendingInteraction),
-		draftSessions:      make(map[runtime.SessionKey]chan draftTurnResult),
-		knownDraftSessions: make(map[runtime.SessionKey]struct{}),
-		draftJobs:          make(map[string]*draftJobRecord),
-	}, nil
+	cleanGlobal := filepath.Clean(globalDir)
+	mgr := &Manager{
+		machineID:             strings.TrimSpace(cfg.MachineID),
+		globalDir:             cleanGlobal,
+		sockPath:              filepath.Clean(sockPath),
+		hydraBin:              resolveHydraBinary(cfg.HydraBin),
+		internalRoots:         computeInternalRoots(cleanGlobal),
+		turnStallTimeout:      stallTimeout,
+		turnStallPollInterval: stallPoll,
+		abortSettleTimeout:    abortSettle,
+		store:                 cfg.Store,
+		roster:                cfg.Roster,
+		rt:                    cfg.Runtime,
+		guard:                 cfg.Guard,
+		onEvent:               cfg.OnEvent,
+		onNotifyOwner:         cfg.OnNotifyOwner,
+		ctx:                   baseCtx,
+		cancel:                cancel,
+		readOnly:              readOnly,
+		members:               make(map[memberKey]*memberTurnState),
+		sessionIndex:          make(map[runtime.SessionKey]memberKey),
+		knownSessions:         make(map[runtime.SessionKey]struct{}),
+		earlyTurnFinished:     make(map[runtime.SessionKey]error),
+		earlyInteractions:     make(map[runtime.SessionKey][]protocol.PendingInteraction),
+		draftSessions:         make(map[runtime.SessionKey]chan draftTurnResult),
+		knownDraftSessions:    make(map[runtime.SessionKey]struct{}),
+		draftJobs:             make(map[string]*draftJobRecord),
+	}
+	mgr.hydrateKnownSessions()
+	return mgr, nil
 }
 
 // Store returns the underlying Coworker SQLite store.
@@ -198,6 +246,8 @@ func (m *Manager) Start(ctx context.Context) error {
 		m.readOnly = m.guard.Mode() == config.ModeReadOnly
 	}
 	m.mu.Unlock()
+
+	m.hydrateKnownSessions()
 
 	rooms, _, err := m.store.ListWorkrooms("", false)
 	if err != nil {
@@ -265,8 +315,12 @@ func (m *Manager) Start(ctx context.Context) error {
 				m.sessionIndex[key] = mk
 				st := m.ensureMemberStateLocked(mk)
 				st.sessionKey = key
+				var rehydratedGen uint64
 				if wasActive {
 					st.inFlight = true
+					st.turnGen++
+					st.turnStartedAt = time.Now()
+					rehydratedGen = st.turnGen
 				}
 				startTurnSeq := st.turnFinishedSeq
 				m.mu.Unlock()
@@ -325,6 +379,8 @@ func (m *Manager) Start(ctx context.Context) error {
 						}
 						continue
 					}
+					// Still active after rehydration: protect with stall watchdog too.
+					m.startTurnStallWatch(mk, key, rehydratedGen)
 				}
 
 				if pending := m.rt.PendingInteractions(member.SessionAgentType, member.SessionID); len(pending) > 0 {
@@ -506,16 +562,27 @@ func (m *Manager) PostMessage(ctx context.Context, in PostMessageInput) (protoco
 	}
 
 	m.emitWorkroomMessage(room.ID, msg)
-	if roomUpdated {
-		m.emitWorkroomUpdated(room)
-	}
 
+	scheduledAny := false
 	if room.Status == WorkroomStatusActive && !m.isReadOnly() {
 		targets := resolveDeliveryTargets(room, msg)
 		coworkerTriggered := in.SenderType == SenderTypeCoworker
 		for _, targetID := range targets {
 			m.scheduleDelivery(room.ID, targetID, coworkerTriggered)
+			scheduledAny = true
 		}
+	}
+
+	// Re-read room after synchronous scheduleDelivery transitions so neither
+	// workroom.updated nor PostWorkroomMessageResponse can carry a stale pre-wakeup
+	// "idle" member snapshot that clobbers the live "running" status on clients.
+	if scheduledAny {
+		if freshRoom, ferr := m.store.GetWorkroom(room.ID); ferr == nil {
+			room = freshRoom
+		}
+	}
+	if roomUpdated {
+		m.emitWorkroomUpdated(room)
 	}
 
 	return msg, room, nil
@@ -590,6 +657,9 @@ func (m *Manager) InboxForCoworker(roomID, coworkerID string, peek bool, limit i
 			return InboxResult{}, err
 		}
 		lastRead = advanced
+		if updatedMember, gerr := m.store.GetWorkroomMember(roomID, coworkerID); gerr == nil {
+			m.emitMemberStatus(roomID, updatedMember)
+		}
 	}
 	return InboxResult{
 		Messages:      unread,
@@ -741,8 +811,16 @@ func (m *Manager) CompleteWorkroom(ctx context.Context, roomID, coworkerID, summ
 	return updated, nil
 }
 
-// AbortMember cancels an in-flight turn for a Workroom member.
+// AbortMember cancels an in-flight turn for a Workroom member. If the underlying
+// runtime session is unresponsive to cooperative cancellation (e.g. a wedged background
+// subprocess), it closes and archives the wedged session so the member gets a clean session.
+// When the room is active and unread messages are waiting in the member's mailbox,
+// they are automatically drained after abort settlement.
 func (m *Manager) AbortMember(ctx context.Context, roomID, coworkerID string) (protocol.WorkroomMember, error) {
+	return m.abortMemberInternal(ctx, roomID, coworkerID, true)
+}
+
+func (m *Manager) abortMemberInternal(ctx context.Context, roomID, coworkerID string, drainUnread bool) (protocol.WorkroomMember, error) {
 	member, err := m.store.GetWorkroomMember(roomID, coworkerID)
 	if err != nil {
 		return protocol.WorkroomMember{}, err
@@ -750,21 +828,76 @@ func (m *Manager) AbortMember(ctx context.Context, roomID, coworkerID string) (p
 	mk := memberKey{roomID: roomID, coworkerID: coworkerID}
 	m.mu.Lock()
 	st := m.ensureMemberStateLocked(mk)
-	if st.inFlight || member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput {
+	m.stopTurnStallWatchLocked(st)
+	wasActive := st.inFlight || member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput
+	if wasActive {
 		st.aborted = true
 	}
-	st.inFlight = false
+	st.turnGen++
+	// Keep inFlight=true while CancelTurn settles so concurrent scheduleDelivery calls
+	// cannot race into SendPrompt and hit SESSION_BUSY.
+	st.inFlight = true
 	m.mu.Unlock()
 
 	if m.rt != nil && member.SessionID != "" && member.SessionAgentType != "" {
-		_ = m.rt.CancelTurn(ctx, member.SessionAgentType, member.SessionID)
+		key := runtime.SessionKey{AgentType: member.SessionAgentType, SessionID: member.SessionID}
+		cancelErr := m.rt.CancelTurn(ctx, key.AgentType, key.SessionID)
+
+		// Wait briefly for cooperative cancel to settle in runtime.Manager.
+		settleTimeout := m.abortSettleTimeout
+		if settleTimeout <= 0 {
+			settleTimeout = defaultAbortSettleTimeout
+		}
+		if cancelErr == nil && m.rt.IsSessionBusy(key.AgentType, key.SessionID) {
+			deadline := time.Now().Add(settleTimeout)
+			for m.rt.IsSessionBusy(key.AgentType, key.SessionID) && time.Now().Before(deadline) {
+				if ctx != nil && ctx.Err() != nil {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+		}
+
+		// If the runtime session is STILL busy (CLI ignored session/cancel, e.g. hung
+		// background child process), force-close and archive the wedged session so
+		// future turns start clean instead of hanging or failing on the wedged session.
+		if cancelErr != nil || m.rt.IsSessionBusy(key.AgentType, key.SessionID) {
+			m.mu.Lock()
+			if cur, ok := m.sessionIndex[key]; ok && cur == mk {
+				delete(m.sessionIndex, key)
+			}
+			m.mu.Unlock()
+			m.rt.CloseSession(context.Background(), key.AgentType, key.SessionID)
+			_ = m.store.ArchiveActiveMemberSession(roomID, coworkerID, "Previous session was aborted after becoming unresponsive and was reset.")
+		}
 	}
+
 	idle := MemberStatusIdle
-	updated, err := m.store.UpdateWorkroomMember(roomID, coworkerID, MemberPatch{Status: &idle})
+	emptyErr := ""
+	updated, err := m.store.UpdateWorkroomMember(roomID, coworkerID, MemberPatch{
+		Status:    &idle,
+		LastError: &emptyErr,
+	})
+	m.mu.Lock()
+	if cur, ok := m.members[mk]; ok {
+		cur.inFlight = false
+		cur.nudgeAttempted = false
+		cur.explicitIdle = false
+	}
+	m.mu.Unlock()
 	if err != nil {
 		return protocol.WorkroomMember{}, err
 	}
 	m.emitMemberStatus(roomID, updated)
+
+	if drainUnread && !m.isReadOnly() {
+		if freshRoom, rerr := m.store.GetWorkroom(roomID); rerr == nil && freshRoom.Status == WorkroomStatusActive {
+			if unread, uerr := m.unreadAddressedMessages(freshRoom, coworkerID, MaxMessagePageLimit); uerr == nil && len(unread) > 0 {
+				// Owner explicitly triggered recovery abort; drain queued unread messages immediately.
+				m.scheduleDelivery(roomID, coworkerID, false)
+			}
+		}
+	}
 	return updated, nil
 }
 
@@ -814,11 +947,14 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 
 	// Reserve execution slot before releasing lock.
 	st.inFlight = true
+	st.turnGen++
+	st.turnStartedAt = time.Now()
 	st.sentInCurrentTurn = 0
 	st.explicitIdle = false
 	st.nudgeAttempted = false
 	st.watchdogTurn = watchdogTurn
 	st.aborted = false
+	turnGen := st.turnGen
 	m.mu.Unlock()
 
 	// Two-Level Autonomy Fuse check for coworker-triggered automatic wakeups.
@@ -857,7 +993,7 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		m.deliverTurn(room, updatedMember, unread, handoffSummary, extraPrompt)
+		m.deliverTurn(room, updatedMember, unread, handoffSummary, extraPrompt, turnGen)
 	}()
 }
 
@@ -946,7 +1082,7 @@ func (m *Manager) checkAndAdvanceFuse(room protocol.WorkroomSummary, targetCowor
 	return false, false
 }
 
-func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.WorkroomMember, unread []protocol.WorkroomMessage, handoffSummary, extraPrompt string) {
+func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.WorkroomMember, unread []protocol.WorkroomMessage, handoffSummary, extraPrompt string, turnGen uint64) {
 	ctx := m.baseCtx()
 	if ctx.Err() != nil {
 		m.revertMemberIdle(room.ID, member.CoworkerID)
@@ -1020,6 +1156,7 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 			HandoffSummary:   handoffSummary,
 			CoworkerSockPath: m.sockPath,
 			TokenFilePath:    tokenFilePath,
+			HydraBin:         m.hydraBin,
 			EffectiveCLI:     cli,
 		})
 		promptParts = append(promptParts, preamble)
@@ -1062,6 +1199,7 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 			m.handleDeliveryError(room, member, fmt.Errorf("record member session: %w", err))
 			return
 		}
+		m.recordKnownSession(cli, sessionID)
 	} else {
 		sessionID = member.SessionID
 		key := runtime.SessionKey{AgentType: cli, SessionID: sessionID}
@@ -1097,7 +1235,11 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		_ = m.store.UpdateMemberRuntimeState(room.ID, member.CoworkerID, &bootTrue, &emptySummary, nil)
 	}
 	if len(unread) > 0 {
-		_, _ = m.store.AdvanceMemberWatermark(room.ID, member.CoworkerID, unread[len(unread)-1].ID)
+		if _, advErr := m.store.AdvanceMemberWatermark(room.ID, member.CoworkerID, unread[len(unread)-1].ID); advErr == nil {
+			if updatedMember, gerr := m.store.GetWorkroomMember(room.ID, member.CoworkerID); gerr == nil {
+				m.emitMemberStatus(room.ID, updatedMember)
+			}
+		}
 	}
 
 	key := runtime.SessionKey{AgentType: cli, SessionID: sessionID}
@@ -1144,7 +1286,11 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 	// Reconcile if turn already finished synchronously during CreateSession.
 	if earlyFinished {
 		m.handleTurnFinished(key, earlyErr)
+		return
 	}
+
+	// Guard against hung/stalled turns where the runtime never returns session/prompt.
+	m.startTurnStallWatch(mk, key, turnGen)
 }
 
 func (m *Manager) handleDeliveryError(room protocol.WorkroomSummary, member protocol.WorkroomMember, err error) {
@@ -1167,6 +1313,7 @@ func (m *Manager) clearInFlight(roomID, coworkerID string) {
 	mk := memberKey{roomID: roomID, coworkerID: coworkerID}
 	m.mu.Lock()
 	if st, ok := m.members[mk]; ok {
+		m.stopTurnStallWatchLocked(st)
 		st.inFlight = false
 	}
 	m.mu.Unlock()
@@ -1238,6 +1385,13 @@ func (m *Manager) emitWorkroomUpdated(room protocol.WorkroomSummary) {
 func (m *Manager) emitMemberStatus(roomID string, member protocol.WorkroomMember) {
 	if m.onEvent == nil {
 		return
+	}
+	if m.store != nil {
+		leadID := ""
+		if room, err := m.store.GetWorkroom(roomID); err == nil {
+			leadID = room.LeadCoworkerID
+		}
+		member.UnreadCount = m.store.CountUnreadForMember(roomID, leadID, member.CoworkerID, member.LastReadMsgID)
 	}
 	m.onEvent(protocol.EventWorkroomMemberStatus, protocol.WorkroomMemberStatusEvent{
 		MachineID: m.machineID,
