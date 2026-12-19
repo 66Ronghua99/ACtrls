@@ -986,6 +986,42 @@ func TestDispatcherRestartRehydrationAndAIDraft(t *testing.T) {
 	if mgr.IsInternalPath(tmp) {
 		t.Fatalf("expected globalDir parent itself not to match IsInternalPath")
 	}
+
+	// Async StartAIDraftCoworker returns immediately, auto-creates coworker on disk, deduplicates ID on conflict,
+	// and supports cancel/dismiss lifecycle.
+	job1, err := mgr.StartAIDraftCoworker(protocol.AIDraftCoworkerRequest{
+		Prompt: "Create a QA engineer focused on Go tests",
+		CLI:    "codex",
+		Model:  "o3",
+	})
+	if err != nil {
+		t.Fatalf("StartAIDraftCoworker #1: %v", err)
+	}
+	if job1.JobID == "" || job1.Status != "running" {
+		t.Fatalf("expected running draft job, got %+v", job1)
+	}
+	_ = rt.WaitForCall(t, 2*time.Second)
+	waitUntil(t, 2*time.Second, "qa-engineer auto-created on disk", func() bool {
+		_, gErr := roster.Get("", "qa-engineer")
+		return gErr == nil && len(mgr.ListDraftJobs()) == 0
+	})
+
+	// Second identical draft must auto-deduplicate to qa-engineer-2.
+	job2, err := mgr.StartAIDraftCoworker(protocol.AIDraftCoworkerRequest{
+		Prompt: "Create another QA engineer",
+		CLI:    "codex",
+	})
+	if err != nil {
+		t.Fatalf("StartAIDraftCoworker #2: %v", err)
+	}
+	_ = rt.WaitForCall(t, 2*time.Second)
+	waitUntil(t, 2*time.Second, "qa-engineer-2 deduplicated on disk", func() bool {
+		_, gErr := roster.Get("", "qa-engineer-2")
+		return gErr == nil && len(mgr.ListDraftJobs()) == 0
+	})
+	if job2.JobID == job1.JobID {
+		t.Fatalf("expected distinct job IDs, got %q", job2.JobID)
+	}
 }
 
 func TestMailboxPaginationAndWatchdogWithPrecedingUnaddressedMessages(t *testing.T) {

@@ -28,6 +28,8 @@ type CoworkerService interface {
 	DeleteCoworker(ctx context.Context, req protocol.DeleteCoworkerRequest) (*protocol.DeleteCoworkerResponse, error)
 	TrustCoworker(ctx context.Context, req protocol.TrustCoworkerRequest) (*protocol.TrustCoworkerResponse, error)
 	AIDraftCoworkerRPC(ctx context.Context, req protocol.AIDraftCoworkerRequest) (*protocol.AIDraftCoworkerResponse, error)
+	CancelCoworkerDraftRPC(ctx context.Context, req protocol.CancelCoworkerDraftRequest) (*protocol.CancelCoworkerDraftResponse, error)
+	DismissCoworkerDraftRPC(ctx context.Context, req protocol.DismissCoworkerDraftRequest) (*protocol.DismissCoworkerDraftResponse, error)
 	CreateWorkroom(ctx context.Context, req protocol.CreateWorkroomRequest) (*protocol.CreateWorkroomResponse, error)
 	UpdateWorkroom(ctx context.Context, req protocol.UpdateWorkroomRequest) (*protocol.UpdateWorkroomResponse, error)
 	PostWorkroomMessage(ctx context.Context, req protocol.PostWorkroomMessageRequest) (*protocol.PostWorkroomMessageResponse, error)
@@ -349,6 +351,7 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 		req.Prompt = strings.TrimSpace(req.Prompt)
 		req.CLI = strings.TrimSpace(req.CLI)
 		req.Model = strings.TrimSpace(req.Model)
+		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
 		if req.Prompt == "" {
 			tc.guard.RecordAudit(env.Action, "failed", "missing_prompt")
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "prompt is required"}, true
@@ -357,7 +360,7 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 		if effectiveCLI == "" {
 			effectiveCLI = "codex"
 		}
-		if rpcErr := tc.validateCoworkerScopeAndCLI(effectiveCLI, ""); rpcErr != nil {
+		if rpcErr := tc.validateCoworkerScopeAndCLI(effectiveCLI, req.ScopeRoot); rpcErr != nil {
 			tc.guard.RecordAudit(env.Action, "rejected", "cli="+effectiveCLI)
 			return nil, rpcErr, true
 		}
@@ -371,7 +374,57 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("cli=%s err=%s", effectiveCLI, rpcErr.Code))
 			return nil, rpcErr, true
 		}
-		tc.guard.RecordAudit(env.Action, "ok", "cli="+effectiveCLI)
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("cli=%s job=%s", effectiveCLI, resp.Job.JobID))
+		return resp, nil, true
+
+	case protocol.ActionCancelCoworkerDraft:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.CancelCoworkerDraftRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid cancel_coworker_draft payload"}, true
+		}
+		req.JobID = strings.TrimSpace(req.JobID)
+		if req.JobID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_job_id")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "job_id is required"}, true
+		}
+		resp, err := cw.CancelCoworkerDraftRPC(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("job=%s err=%s", req.JobID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", "job="+req.JobID)
+		return resp, nil, true
+
+	case protocol.ActionDismissCoworkerDraft:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.DismissCoworkerDraftRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid dismiss_coworker_draft payload"}, true
+		}
+		req.JobID = strings.TrimSpace(req.JobID)
+		if req.JobID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_job_id")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "job_id is required"}, true
+		}
+		resp, err := cw.DismissCoworkerDraftRPC(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("job=%s err=%s", req.JobID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", "job="+req.JobID)
 		return resp, nil, true
 
 	case protocol.ActionCreateWorkroom:

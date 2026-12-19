@@ -1268,6 +1268,8 @@ func isKnownAction(action string) bool {
 		protocol.ActionDeleteCoworker,
 		protocol.ActionTrustCoworker,
 		protocol.ActionAIDraftCoworker,
+		protocol.ActionCancelCoworkerDraft,
+		protocol.ActionDismissCoworkerDraft,
 		protocol.ActionCreateWorkroom,
 		protocol.ActionUpdateWorkroom,
 		protocol.ActionPostWorkroomMessage,

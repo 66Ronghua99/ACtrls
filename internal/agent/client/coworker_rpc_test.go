@@ -117,14 +117,34 @@ func (s *stubCoworkerService) TrustCoworker(_ context.Context, req protocol.Trus
 	}, nil
 }
 
-func (s *stubCoworkerService) AIDraftCoworkerRPC(_ context.Context, _ protocol.AIDraftCoworkerRequest) (*protocol.AIDraftCoworkerResponse, error) {
+func (s *stubCoworkerService) AIDraftCoworkerRPC(_ context.Context, req protocol.AIDraftCoworkerRequest) (*protocol.AIDraftCoworkerResponse, error) {
 	s.record("ai_draft_coworker")
 	if s.errOverride != nil {
 		return nil, s.errOverride
 	}
 	return &protocol.AIDraftCoworkerResponse{
-		Draft: protocol.CoworkerTemplate{ID: "draft-1", Category: "draft", Name: "Draft"},
+		OK:  true,
+		Job: protocol.CoworkerDraftJob{JobID: "draft-1", Status: "running", Prompt: req.Prompt, CLI: req.CLI},
 	}, nil
+}
+
+func (s *stubCoworkerService) CancelCoworkerDraftRPC(_ context.Context, req protocol.CancelCoworkerDraftRequest) (*protocol.CancelCoworkerDraftResponse, error) {
+	s.record("cancel_coworker_draft")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.CancelCoworkerDraftResponse{
+		OK:  true,
+		Job: &protocol.CoworkerDraftJob{JobID: req.JobID, Status: "cancelled"},
+	}, nil
+}
+
+func (s *stubCoworkerService) DismissCoworkerDraftRPC(_ context.Context, _ protocol.DismissCoworkerDraftRequest) (*protocol.DismissCoworkerDraftResponse, error) {
+	s.record("dismiss_coworker_draft")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.DismissCoworkerDraftResponse{OK: true}, nil
 }
 
 func (s *stubCoworkerService) CreateWorkroom(_ context.Context, req protocol.CreateWorkroomRequest) (*protocol.CreateWorkroomResponse, error) {

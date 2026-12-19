@@ -4,15 +4,18 @@ import {
   Cpu,
   Globe,
   FolderGit2,
+  Loader2,
   MessageSquarePlus,
   Plus,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Users,
+  X,
 } from "lucide-react";
-import type { CoworkerSummary } from "@hydra/protocol";
+import type { CoworkerDraftJob, CoworkerSummary } from "@hydra/protocol";
 import {
   coworkerCompositeKey,
   coworkerPermissionBadgeClass,
@@ -51,22 +54,30 @@ export function filterRosterCoworkers(
 
 export interface TeamRosterPanelProps {
   coworkers: ReadonlyArray<CoworkerSummary>;
+  draftJobs?: ReadonlyArray<CoworkerDraftJob>;
   loading?: boolean;
   error?: string;
   selectedCoworkerKey?: string | null;
   onSelectCoworker: (coworker: CoworkerSummary) => void;
   onRecruitClick: () => void;
   onStartWorkroomWith?: (coworker: CoworkerSummary) => void;
+  onCancelDraftJob?: (jobId: string) => void;
+  onDismissDraftJob?: (jobId: string) => void;
+  onRetryDraftJob?: (job: CoworkerDraftJob) => void;
 }
 
 export function TeamRosterPanel({
   coworkers,
+  draftJobs = [],
   loading = false,
   error,
   selectedCoworkerKey,
   onSelectCoworker,
   onRecruitClick,
   onStartWorkroomWith,
+  onCancelDraftJob,
+  onDismissDraftJob,
+  onRetryDraftJob,
 }: TeamRosterPanelProps) {
   const [scopeFilter, setScopeFilter] = useState<RosterScopeFilter>("all");
   const [search, setSearch] = useState("");
@@ -74,6 +85,16 @@ export function TeamRosterPanel({
   const untrustedCount = useMemo(
     () => coworkers.filter((c) => c.trust_status !== "trusted").length,
     [coworkers]
+  );
+
+  const visibleDraftJobs = useMemo(
+    () => draftJobs.filter((j) => j.status === "running" || j.status === "failed"),
+    [draftJobs]
+  );
+
+  const runningDraftCount = useMemo(
+    () => visibleDraftJobs.filter((j) => j.status === "running").length,
+    [visibleDraftJobs]
   );
 
   const visibleCoworkers = useMemo(
@@ -101,6 +122,15 @@ export function TeamRosterPanel({
             >
               <ShieldAlert className="h-3 w-3" />
               {untrustedCount} Needs Trust
+            </span>
+          )}
+          {runningDraftCount > 0 && (
+            <span
+              data-testid="roster-generating-count"
+              className="inline-flex items-center gap-1 rounded-full border border-accent-line bg-accent-subtle px-2 py-0.5 text-[11px] font-medium text-accent-text"
+            >
+              <Loader2 className="h-3 w-3 animate-spin" />
+              {runningDraftCount} Generating
             </span>
           )}
         </div>
@@ -165,11 +195,103 @@ export function TeamRosterPanel({
         </div>
       )}
 
+      {visibleDraftJobs.length > 0 && (
+        <div
+          data-testid="coworker-draft-jobs"
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"
+        >
+          {visibleDraftJobs.map((job) => {
+            const isFailed = job.status === "failed";
+            return (
+              <div
+                key={job.job_id}
+                data-testid={`draft-job-card-${job.job_id}`}
+                className={`rounded-xl border p-3.5 flex flex-col gap-2 bg-canvas ${
+                  isFailed
+                    ? "border-danger-line bg-danger-subtle/30"
+                    : "border-accent-line/70 bg-accent-subtle/20"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {isFailed ? (
+                      <AlertTriangle className="h-4 w-4 text-danger shrink-0" />
+                    ) : (
+                      <Loader2 className="h-4 w-4 text-accent-text animate-spin shrink-0" />
+                    )}
+                    <span
+                      className={`text-xs font-semibold truncate ${
+                        isFailed ? "text-danger" : "text-accent-text"
+                      }`}
+                    >
+                      {isFailed ? "Generation Failed" : "Generating Coworker..."}
+                    </span>
+                  </div>
+                  <span className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-elevated px-1.5 py-0.5 text-[10px] font-mono text-fg-secondary shrink-0">
+                    <Cpu className="h-2.5 w-2.5 text-fg-faint" />
+                    {job.cli}
+                    {job.model ? `/${job.model}` : ""}
+                  </span>
+                </div>
+
+                <p className="text-[11px] text-fg-secondary line-clamp-2">
+                  {job.prompt}
+                </p>
+
+                {isFailed && job.error && (
+                  <p className="text-[11px] text-danger line-clamp-2">
+                    {job.error}
+                  </p>
+                )}
+
+                <div className="mt-auto pt-1 flex items-center justify-end gap-1.5">
+                  {isFailed ? (
+                    <>
+                      {onRetryDraftJob && (
+                        <button
+                          type="button"
+                          onClick={() => onRetryDraftJob(job)}
+                          className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg transition"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>Retry</span>
+                        </button>
+                      )}
+                      {onDismissDraftJob && (
+                        <button
+                          type="button"
+                          onClick={() => onDismissDraftJob(job.job_id)}
+                          className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface-subtle hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-muted hover:text-fg transition"
+                        >
+                          <X className="h-3 w-3" />
+                          <span>Dismiss</span>
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    onCancelDraftJob && (
+                      <button
+                        type="button"
+                        onClick={() => onCancelDraftJob(job.job_id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-muted hover:text-fg transition"
+                      >
+                        <X className="h-3 w-3" />
+                        <span>Cancel</span>
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {loading && coworkers.length === 0 ? (
         <div className="rounded-xl border border-line-subtle bg-surface-subtle px-4 py-8 text-center text-xs text-fg-muted">
           Loading coworkers...
         </div>
-      ) : visibleCoworkers.length === 0 ? (
+      ) : visibleCoworkers.length === 0 && visibleDraftJobs.length === 0 ? (
         <div className="rounded-xl border border-dashed border-line bg-surface-subtle px-4 py-8 flex flex-col items-center gap-2 text-center">
           <Sparkles className="h-5 w-5 text-fg-faint" />
           <p className="text-xs font-medium text-fg-secondary">

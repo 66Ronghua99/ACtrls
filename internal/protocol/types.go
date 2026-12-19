@@ -150,6 +150,8 @@ const (
 	ActionDeleteCoworker        = "delete_coworker"
 	ActionTrustCoworker         = "trust_coworker"
 	ActionAIDraftCoworker       = "ai_draft_coworker"
+	ActionCancelCoworkerDraft   = "cancel_coworker_draft"
+	ActionDismissCoworkerDraft  = "dismiss_coworker_draft"
 	ActionCreateWorkroom        = "create_workroom"
 	ActionUpdateWorkroom        = "update_workroom"
 	ActionPostWorkroomMessage   = "post_workroom_message"
@@ -163,8 +165,9 @@ const (
 	ActionAbortWorkroomMember   = "abort_workroom_member"
 
 	// Coworkers & Workrooms ephemeral live events
-	EventCoworkerRosterUpdated  = "coworker.roster_updated"
-	EventWorkroomUpdated        = "workroom.updated"
+	EventCoworkerRosterUpdated   = "coworker.roster_updated"
+	EventCoworkerDraftJobUpdated = "coworker.draft_job_updated"
+	EventWorkroomUpdated         = "workroom.updated"
 	EventWorkroomMessage        = "workroom.message"
 	EventWorkroomMemberStatus   = "workroom.member_status"
 	EventWorkroomNeedsAttention = "workroom.needs_attention"
@@ -661,6 +664,8 @@ func IsControlWriteAction(action string) bool {
 		ActionDeleteCoworker,
 		ActionTrustCoworker,
 		ActionAIDraftCoworker,
+		ActionCancelCoworkerDraft,
+		ActionDismissCoworkerDraft,
 		ActionCreateWorkroom,
 		ActionUpdateWorkroom,
 		ActionPostWorkroomMessage,

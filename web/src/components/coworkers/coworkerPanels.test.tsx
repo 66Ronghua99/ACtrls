@@ -6,8 +6,8 @@ import {
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
   EventWorkroomUpdated,
-  type AIDraftCoworkerResponse,
   type CoworkerDetail,
+  type CoworkerDraftJob,
   type CoworkerSummary,
   type HydraClient,
   type VaultKeyManager,
@@ -36,7 +36,6 @@ import {
   applyRecruitNameChange,
   buildCreateCoworkerPayload,
   createBlankRecruitForm,
-  draftToFormState,
   filterTemplatesByCategory,
   sanitizeSlugInputWhileTyping,
   templateToFormState,
@@ -401,7 +400,7 @@ describe("RecruitCoworkerModal", () => {
     expect(aiHtml).toContain("AI Draft");
     expect(aiHtml).toContain("Starter Templates");
     expect(aiHtml).toContain("Custom Form");
-    expect(aiHtml).toContain("Generate Draft");
+    expect(aiHtml).toContain("Generate in Background");
 
     const tplHtml = renderToStaticMarkup(
       <RecruitCoworkerModal
@@ -421,22 +420,51 @@ describe("RecruitCoworkerModal", () => {
     expect(tplHtml).toContain("Research Analyst");
   });
 
-  it("converts AI drafts, templates, and blank forms into CreateCoworkerRequest payloads", () => {
-    const draft: AIDraftCoworkerResponse = {
-      id: "go-reviewer",
-      name: "Go Reviewer",
-      title: "Concurrency Specialist",
-      description: "Checks Go race conditions",
-      runtime: { cli: "codex", effort: "high" },
-      permissions: { cli_permission: "default" },
-      skills: ["go", "race-detector"],
-      soul_md: "# Go Reviewer",
-    };
-    const fromDraft = buildCreateCoworkerPayload(draftToFormState(draft));
-    expect(fromDraft.id).toBe("go-reviewer");
-    expect(fromDraft.runtime.cli).toBe("codex");
-    expect(fromDraft.skills).toEqual(["go", "race-detector"]);
+  it("renders background generating and failed draft job cards in TeamRosterPanel", () => {
+    const jobs: CoworkerDraftJob[] = [
+      {
+        job_id: "draft-running-1",
+        machine_id: "m1",
+        status: "running",
+        prompt: "Recruit a strict Professor reviewer",
+        cli: "agy",
+        model: "gemini-4-neon",
+        started_at: 1796220500,
+        updated_at: 1796220500,
+      },
+      {
+        job_id: "draft-failed-1",
+        machine_id: "m1",
+        status: "failed",
+        prompt: "Broken coworker prompt",
+        cli: "codex",
+        started_at: 1796220400,
+        updated_at: 1796220410,
+        error: "invalid JSON output",
+      },
+    ];
+    const html = renderToStaticMarkup(
+      <TeamRosterPanel
+        coworkers={[]}
+        draftJobs={jobs}
+        onSelectCoworker={vi.fn()}
+        onRecruitClick={vi.fn()}
+        onCancelDraftJob={vi.fn()}
+        onDismissDraftJob={vi.fn()}
+        onRetryDraftJob={vi.fn()}
+      />
+    );
+    expect(html).toContain("1 Generating");
+    expect(html).toContain("Generating Coworker...");
+    expect(html).toContain("Recruit a strict Professor reviewer");
+    expect(html).toContain("Generation Failed");
+    expect(html).toContain("invalid JSON output");
+    expect(html).toContain("Retry");
+    expect(html).toContain("Dismiss");
+    expect(html).toContain("Cancel");
+  });
 
+  it("converts templates and blank forms into CreateCoworkerRequest payloads", () => {
     const mediaTemplates = filterTemplatesByCategory(
       DEFAULT_STARTER_TEMPLATES,
       "Content & Media"

@@ -2517,6 +2517,8 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 		protocol.ActionDeleteCoworker,
 		protocol.ActionTrustCoworker,
 		protocol.ActionAIDraftCoworker,
+		protocol.ActionCancelCoworkerDraft,
+		protocol.ActionDismissCoworkerDraft,
 		protocol.ActionCreateWorkroom,
 		protocol.ActionUpdateWorkroom,
 		protocol.ActionPostWorkroomMessage,
@@ -2529,8 +2531,8 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 		protocol.ActionRefreshWorkroomMember,
 		protocol.ActionAbortWorkroomMember,
 	}
-	if len(allowed) != 20 {
-		t.Fatalf("expected 20 coworker actions, got %d", len(allowed))
+	if len(allowed) != 22 {
+		t.Fatalf("expected 22 coworker actions, got %d", len(allowed))
 	}
 	for _, action := range allowed {
 		if !isKnownAction(action) {
@@ -2540,6 +2542,7 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 
 	disallowed := []string{
 		protocol.EventCoworkerRosterUpdated,
+		protocol.EventCoworkerDraftJobUpdated,
 		protocol.EventWorkroomUpdated,
 		protocol.EventWorkroomMessage,
 		protocol.EventWorkroomMemberStatus,
