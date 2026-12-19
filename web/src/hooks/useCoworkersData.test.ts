@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  EventCoworkerDraftJobUpdated,
   EventCoworkerRosterUpdated,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
   EventWorkroomUpdated,
+  type CoworkerDraftJob,
   type CoworkerSummary,
   type WireFrame,
   type WorkroomMessage,
@@ -376,5 +378,90 @@ describe("sequence-guarded async loaders", () => {
 
     expect(setMessages).not.toHaveBeenCalled();
     expect(setHasMoreMessages).not.toHaveBeenCalled();
+  });
+
+  it("retains failed and concurrent running draft jobs across events and removes completed jobs", () => {
+    let jobs: CoworkerDraftJob[] = [];
+    const onDraftJobCompleted = vi.fn();
+    const handlers = {
+      getSelectedWorkroomId: () => null,
+      seenMessageIdsByRoom: new Map<string, Set<number>>(),
+      markWorkroomsInitialized: vi.fn(),
+      setCoworkers: vi.fn(),
+      setDraftJobs: (updater: (prev: CoworkerDraftJob[]) => CoworkerDraftJob[]) => {
+        jobs = updater(jobs);
+      },
+      onDraftJobCompleted,
+      setWorkrooms: vi.fn(),
+      setSelectedWorkroomDetail: vi.fn(),
+      setMessages: vi.fn(),
+    };
+
+    const prof: CoworkerDraftJob = {
+      job_id: "draft-prof",
+      machine_id: "m1",
+      status: "running",
+      prompt: "Create Professor",
+      cli: "agy",
+      started_at: 100,
+      updated_at: 100,
+    };
+    const danny: CoworkerDraftJob = {
+      job_id: "draft-danny",
+      machine_id: "m1",
+      status: "running",
+      prompt: "Create Danny",
+      cli: "agy",
+      started_at: 200,
+      updated_at: 200,
+    };
+
+    dispatchCoworkersEventFrame(
+      { type: "event", action: EventCoworkerDraftJobUpdated, machine_id: "m1", payload: { machine_id: "m1", job: prof } },
+      "m1",
+      handlers
+    );
+    dispatchCoworkersEventFrame(
+      { type: "event", action: EventCoworkerDraftJobUpdated, machine_id: "m1", payload: { machine_id: "m1", job: danny } },
+      "m1",
+      handlers
+    );
+    expect(jobs.map((j) => j.job_id)).toEqual(["draft-danny", "draft-prof"]);
+
+    // Professor fails -> must stay in draftJobs alongside running Danny
+    dispatchCoworkersEventFrame(
+      {
+        type: "event",
+        action: EventCoworkerDraftJobUpdated,
+        machine_id: "m1",
+        payload: { machine_id: "m1", job: { ...prof, status: "failed", error: "boom", updated_at: 210 } },
+      },
+      "m1",
+      handlers
+    );
+    expect(jobs).toHaveLength(2);
+    expect(jobs.find((j) => j.job_id === "draft-prof")?.status).toBe("failed");
+
+    // Danny completes -> removed from draftJobs and triggers onDraftJobCompleted
+    const createdDanny: CoworkerSummary = {
+      id: "danny",
+      name: "Danny",
+      title: "Writer",
+      runtime: { cli: "agy" },
+      permissions: { cli_permission: "workspace-write" },
+      trust_status: "trusted",
+    };
+    dispatchCoworkersEventFrame(
+      {
+        type: "event",
+        action: EventCoworkerDraftJobUpdated,
+        machine_id: "m1",
+        payload: { machine_id: "m1", job: { ...danny, status: "completed", coworker: createdDanny, updated_at: 220 } },
+      },
+      "m1",
+      handlers
+    );
+    expect(jobs.map((j) => j.job_id)).toEqual(["draft-prof"]);
+    expect(onDraftJobCompleted).toHaveBeenCalledWith(createdDanny);
   });
 });

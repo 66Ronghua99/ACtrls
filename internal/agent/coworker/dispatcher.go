@@ -30,6 +30,7 @@ type RuntimeBridge interface {
 	HasLiveSession(agentType, sessionID string) bool
 	PendingInteractions(agentType, sessionID string) []protocol.PendingInteraction
 	GetSessionLiveState(ctx context.Context, agentType, sessionID, projectPath string, openIfInactive bool) (*protocol.SessionLiveState, *protocol.RPCError)
+	LastCompletedMarkdown(agentType, sessionID string) string
 	AddTurnFinishedListener(fn func(key runtime.SessionKey, err error))
 	AddInteractionRequestedListener(fn func(key runtime.SessionKey, item protocol.PendingInteraction))
 	AddInteractionResolvedListener(fn func(key runtime.SessionKey, interactionID string))
@@ -1703,11 +1704,14 @@ func (m *Manager) AIDraftCoworker(ctx context.Context, req protocol.AIDraftCowor
 		return protocol.CoworkerDetail{}, ctx.Err()
 	}
 
-	live, liveErr := m.rt.GetSessionLiveState(ctx, cli, sessionID, draftDir, false)
-	if liveErr != nil {
-		return protocol.CoworkerDetail{}, fmt.Errorf("read draft output: %s", liveErr.Message)
+	rawText := strings.TrimSpace(m.rt.LastCompletedMarkdown(cli, sessionID))
+	if rawText == "" {
+		live, liveErr := m.rt.GetSessionLiveState(ctx, cli, sessionID, draftDir, false)
+		if liveErr != nil {
+			return protocol.CoworkerDetail{}, fmt.Errorf("read draft output: %s", liveErr.Message)
+		}
+		rawText = extractLiveStateText(live)
 	}
-	rawText := extractLiveStateText(live)
 	return parseAIDraftOutput(rawText, cli, model)
 }
 
@@ -2303,6 +2307,9 @@ func ensureDirNoSymlink(dir string) error {
 func (m *Manager) extractFinalAssistantText(key runtime.SessionKey, room protocol.WorkroomSummary, member protocol.WorkroomMember) string {
 	if m.rt == nil {
 		return ""
+	}
+	if md := strings.TrimSpace(m.rt.LastCompletedMarkdown(key.AgentType, key.SessionID)); md != "" {
+		return md
 	}
 	primaryDir := ""
 	if len(room.Workspaces) > 0 {

@@ -200,6 +200,11 @@ export function CoworkersView({
     [draftJobs]
   );
 
+  const failedDraftCount = useMemo(
+    () => draftJobs.filter((j) => j.status === "failed").length,
+    [draftJobs]
+  );
+
   const handleCancelDraftJob = useCallback(
     async (jobId: string) => {
       const res = await dispatchSignedCoworkerAction({
@@ -516,6 +521,14 @@ export function CoworkersView({
                 <span className="inline-flex items-center gap-0.5 tabular-nums rounded-full bg-accent-subtle px-1.5 py-0.25 text-[10px] font-semibold text-accent-text">
                   <Loader2 className="h-2.5 w-2.5 animate-spin" />
                   {runningDraftCount}
+                </span>
+              )}
+              {failedDraftCount > 0 && (
+                <span
+                  data-testid="roster-failed-draft-count"
+                  className="tabular-nums rounded-full bg-danger-subtle px-1.5 py-0.25 text-[10px] font-semibold text-danger"
+                >
+                  {failedDraftCount}
                 </span>
               )}
               {untrustedCoworkerCount > 0 && (

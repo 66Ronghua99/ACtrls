@@ -42,6 +42,7 @@ type mockRuntimeBridge struct {
 	turnListeners         []func(key runtime.SessionKey, err error)
 	interactionListeners  []func(key runtime.SessionKey, item protocol.PendingInteraction)
 	resolvedListeners     []func(key runtime.SessionKey, interactionID string)
+	completedMarkdown     map[runtime.SessionKey]string
 	onGetSessionLiveState func(key runtime.SessionKey)
 	onSendPrompt          func(key runtime.SessionKey)
 	callNotify            chan recordedPromptCall
@@ -53,6 +54,7 @@ func newMockRuntimeBridge() *mockRuntimeBridge {
 		liveStatus:          make(map[runtime.SessionKey]string),
 		pendingInteractions: make(map[runtime.SessionKey][]protocol.PendingInteraction),
 		assistantText:       make(map[runtime.SessionKey]string),
+		completedMarkdown:   make(map[runtime.SessionKey]string),
 		callNotify:          make(chan recordedPromptCall, 128),
 	}
 }
@@ -184,6 +186,16 @@ func (m *mockRuntimeBridge) GetSessionLiveState(ctx context.Context, agentType, 
 		Status:       status,
 		LiveSegments: segs,
 	}, nil
+}
+
+func (m *mockRuntimeBridge) LastCompletedMarkdown(agentType, sessionID string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
+	if md := m.completedMarkdown[key]; md != "" {
+		return md
+	}
+	return m.assistantText[key]
 }
 
 func (m *mockRuntimeBridge) AddTurnFinishedListener(fn func(key runtime.SessionKey, err error)) {
@@ -1022,6 +1034,57 @@ func TestDispatcherRestartRehydrationAndAIDraft(t *testing.T) {
 	if job2.JobID == job1.JobID {
 		t.Fatalf("expected distinct job IDs, got %q", job2.JobID)
 	}
+}
+
+func TestConcurrentAIDraftCoworkerUsesLastCompletedMarkdown(t *testing.T) {
+	h := newTestHarness(t)
+
+	// Start two concurrent background coworker generations (Professor + Danny).
+	// Leave assistantText empty so GetSessionLiveState returns empty LiveSegments
+	// (matching real runtime.Manager after handleTurnFinished clears activeTurn),
+	// and provide output strictly via LastCompletedMarkdown.
+	jobProf, err := h.mgr.StartAIDraftCoworker(protocol.AIDraftCoworkerRequest{
+		Prompt: "Create Professor",
+		CLI:    "agy",
+	})
+	if err != nil {
+		t.Fatalf("StartAIDraftCoworker Professor: %v", err)
+	}
+	jobDanny, err := h.mgr.StartAIDraftCoworker(protocol.AIDraftCoworkerRequest{
+		Prompt: "Create Danny",
+		CLI:    "agy",
+	})
+	if err != nil {
+		t.Fatalf("StartAIDraftCoworker Danny: %v", err)
+	}
+
+	c1 := h.rt.WaitForCall(t, 2*time.Second)
+	c2 := h.rt.WaitForCall(t, 2*time.Second)
+
+	activeJobs := h.mgr.ListDraftJobs()
+	if len(activeJobs) != 2 {
+		t.Fatalf("expected 2 concurrent running draft jobs (%s, %s), got %d: %+v", jobProf.JobID, jobDanny.JobID, len(activeJobs), activeJobs)
+	}
+
+	for _, call := range []recordedPromptCall{c1, c2} {
+		var payload string
+		if strings.Contains(call.Prompt, "Professor") {
+			payload = `{"id":"professor","name":"Professor","title":"Paper Advisor","cli_permission":"workspace-write","skills":["writing"],"soul_md":"# Professor"}`
+		} else {
+			payload = `{"id":"danny","name":"Danny","title":"Lead Writer","cli_permission":"workspace-write","skills":["latex"],"soul_md":"# Danny"}`
+		}
+		key := runtime.SessionKey{AgentType: call.AgentType, SessionID: call.SessionID}
+		h.rt.mu.Lock()
+		h.rt.completedMarkdown[key] = payload
+		h.rt.mu.Unlock()
+		h.rt.EmitTurnFinished(key, nil)
+	}
+
+	waitUntil(t, 3*time.Second, "both professor and danny created concurrently", func() bool {
+		_, e1 := h.roster.Get("", "professor")
+		_, e2 := h.roster.Get("", "danny")
+		return e1 == nil && e2 == nil && len(h.mgr.ListDraftJobs()) == 0
+	})
 }
 
 func TestMailboxPaginationAndWatchdogWithPrecedingUnaddressedMessages(t *testing.T) {
