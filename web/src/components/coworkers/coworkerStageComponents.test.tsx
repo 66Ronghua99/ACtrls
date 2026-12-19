@@ -323,4 +323,38 @@ describe("WorkroomMemberView", () => {
     expect(html).not.toContain('data-testid="member-view-refresh-btn"');
     expect(html).toMatch(/<input\b[^>]*disabled=""[^>]*placeholder="Send instructions to @staff-eng…"/);
   });
+
+  it("renders Enter-to-send composer placeholder on active member session view", () => {
+    const room = makeRoom();
+    const html = renderToStaticMarkup(
+      <WorkroomMemberView
+        client={createMockClient()}
+        vault={createMockVault()}
+        activeMachine={mockMachine}
+        activeMachineId="m1"
+        isOnline={true}
+        isReadOnly={false}
+        writesDisabled={false}
+        workroom={room}
+        inspectedMember={room.members[0]!}
+        roomActionBusy={null}
+        syncGeneration={0}
+        onBackToFeed={vi.fn()}
+        onSelectMemberId={vi.fn()}
+        onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
+        onMessagePosted={vi.fn()}
+        onReloadWorkroom={vi.fn()}
+        onRoomActionErr={vi.fn()}
+        onOpenFileLink={vi.fn()}
+        onBrowseWorkspaceMount={vi.fn()}
+        onOpenWorkspaceMountDiff={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+
+    expect(html).toContain(
+      "Message @staff-eng in this workroom… (Enter to send · Shift+Enter for newline)"
+    );
+    expect(html).not.toContain("⌘↵ / Ctrl↵");
+  });
 });

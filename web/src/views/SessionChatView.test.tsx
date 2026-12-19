@@ -452,7 +452,9 @@ describe("QueuedPromptsDock and SessionChatView busy composer UX", () => {
         onSessionChanged={() => {}}
       />
     );
-    expect(busyNativeHtml).toContain('placeholder="Queue a follow-up message..."');
+    expect(busyNativeHtml).toContain(
+      'placeholder="Queue a follow-up message... (Enter to queue · Shift+Enter for newline)"'
+    );
     expect(busyNativeHtml).toContain('aria-label="Queue"');
     expect(busyNativeHtml).toContain('title="Queue message (auto-sends after current turn)"');
     expect(busyNativeHtml).toContain('<span class="hidden sm:inline">Queue</span>');
@@ -473,7 +475,8 @@ describe("QueuedPromptsDock and SessionChatView busy composer UX", () => {
       />
     );
     expect(busyTmuxHtml).toContain('aria-label="Send"');
-    expect(busyTmuxHtml).not.toContain('placeholder="Queue a follow-up message..."');
+    expect(busyTmuxHtml).not.toContain("Queue a follow-up message...");
+    expect(busyTmuxHtml).toContain("Enter to send · Shift+Enter for newline");
 
     const readonlyMachineHtml = renderToStaticMarkup(
       <SessionChatView
@@ -561,5 +564,7 @@ describe("SessionChatView composer textarea sizing and scrollbar containment", (
     );
     expect(html).toContain("border-0 bg-transparent");
     expect(html).toContain("overflow-y-hidden composer-textarea-scrollbar");
+    expect(html).toContain("Enter to send · Shift+Enter for newline");
+    expect(html).toContain('title="Send (Enter)"');
   });
 });

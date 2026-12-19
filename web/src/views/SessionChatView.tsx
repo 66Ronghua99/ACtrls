@@ -63,6 +63,7 @@ import {
   removeMentionToken,
   type ActiveFileMention,
 } from "../utils/fileMention.js";
+import { useChatComposerKeyboard } from "../utils/composerKeyboard.js";
 import {
   applySlashCommand,
   detectActiveSlashTrigger,
@@ -300,6 +301,7 @@ export function SessionChatView({
   const [loadingMessages, setLoadingMessages] = useState(true);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const [configBusy, setConfigBusy] = useState(false);
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [watchBusy, setWatchBusy] = useState(false);
@@ -734,6 +736,7 @@ export function SessionChatView({
     setRewindBusy(false);
     setRewindErr("");
     setForkBusySeq(null);
+    sendingRef.current = false;
     setSending(false);
     setPendingRewind(null);
     setUndoRestoreCheckpointId(null);
@@ -1505,10 +1508,11 @@ export function SessionChatView({
     : input.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
 
   const sendPrompt = async (textToSend: string) => {
-    if (composerDisabled) return;
+    if (composerDisabled || sendingRef.current) return;
     const trimmed = textToSend.trim();
     if (onCustomSendPrompt) {
       if (!trimmed) return;
+      sendingRef.current = true;
       setSending(true);
       setErr("");
       try {
@@ -1530,6 +1534,7 @@ export function SessionChatView({
           setErr(e instanceof Error ? e.message : "Failed to send message");
         }
       } finally {
+        sendingRef.current = false;
         if (!unmountedRef.current) setSending(false);
       }
       return;
@@ -1552,6 +1557,7 @@ export function SessionChatView({
     const sentImageIds = new Set(sentImages.map((img) => img.id));
     const sentFileIds = new Set(sentFiles.map((f) => f.id));
 
+    sendingRef.current = true;
     setSending(true);
     setErr("");
     try {
@@ -1665,6 +1671,7 @@ export function SessionChatView({
       }
     } finally {
       if (!unmountedRef.current && activeSessionKeyRef.current === sentSessionKey) {
+        sendingRef.current = false;
         setSending(false);
       }
     }
@@ -1985,6 +1992,28 @@ export function SessionChatView({
     effectiveStatus === "waiting_input" ||
     effectiveStatus === "cancelling" ||
     pendingInteractions.length > 0;
+
+  const composerCanSubmit =
+    hasSendableContent &&
+    !sending &&
+    !processingImages &&
+    !queueActionsDisabled &&
+    !composerDisabled &&
+    pendingInteractions.length === 0;
+
+  const composerKeyboard = useChatComposerKeyboard({
+    canSubmit: composerCanSubmit,
+    onBeforeEnter: (e) => {
+      if (activeSlash && slashPopoverRef.current?.handleKeyDown(e)) {
+        return true;
+      }
+      if (activeMention && mentionPopoverRef.current?.handleKeyDown(e)) {
+        return true;
+      }
+      return false;
+    },
+    onSubmit: () => void sendPrompt(input),
+  });
 
   const composerQueue = getComposerQueuePresentation({
     isActiveTurn,
@@ -2481,28 +2510,10 @@ export function SessionChatView({
                     void addImageFiles(items);
                   }
                 }}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing) return;
-                  if (activeSlash && slashPopoverRef.current?.handleKeyDown(e)) {
-                    return;
-                  }
-                  if (activeMention && mentionPopoverRef.current?.handleKeyDown(e)) {
-                    return;
-                  }
-                  if (
-                    (e.metaKey || e.ctrlKey) &&
-                    e.key === "Enter" &&
-                    hasSendableContent &&
-                    !sending &&
-                    !processingImages &&
-                    !queueActionsDisabled &&
-                    !composerDisabled &&
-                    pendingInteractions.length === 0
-                  ) {
-                    e.preventDefault();
-                    void sendPrompt(input);
-                  }
-                }}
+                onCompositionStart={composerKeyboard.onCompositionStart}
+                onCompositionEnd={composerKeyboard.onCompositionEnd}
+                onBlur={composerKeyboard.onBlur}
+                onKeyDown={composerKeyboard.onKeyDown}
                 placeholder={composerPlaceholder ?? composerQueue.placeholder}
                 className="w-full min-w-0 resize-none border-0 bg-transparent px-3.5 py-2.5 text-sm text-fg placeholder:text-fg-faint focus:outline-none leading-snug overflow-y-hidden composer-textarea-scrollbar"
               />
