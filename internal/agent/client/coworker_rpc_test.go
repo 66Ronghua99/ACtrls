@@ -467,6 +467,34 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 	}
 }
 
+func TestCoworkerRPC_PostWorkroomMessagePureAttachments(t *testing.T) {
+	ctx := context.Background()
+	tc, _, ownerPriv, _, _ := newCoworkerTestTunnel(t, config.ModeControl)
+	tc.SetCoworker(&stubCoworkerService{})
+
+	// 1. Empty body_md AND empty attachments must fail with ERR_BAD_REQUEST.
+	signedEmpty := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionPostWorkroomMessage, 201, protocol.PostWorkroomMessageRequest{
+		RoomID: "rm-1",
+		BodyMD: "   ",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionPostWorkroomMessage, signedEmpty); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for empty body_md and empty attachments, got %+v", rpcErr)
+	}
+
+	// 2. Empty body_md WITH image attachment must be accepted by RPC handler.
+	signedPure := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionPostWorkroomMessage, 202, protocol.PostWorkroomMessageRequest{
+		RoomID: "rm-1",
+		BodyMD: "",
+		Attachments: []protocol.PromptAttachment{
+			{Type: "image", MIMEType: "image/png", DataBase64: "iVBORw0KGgo=", Name: "pure.png"},
+		},
+	})
+	res, rpcErr := tc.dispatch(ctx, protocol.ActionPostWorkroomMessage, signedPure)
+	if rpcErr != nil || res == nil {
+		t.Fatalf("expected pure-attachment PostWorkroomMessage to succeed, got res=%v err=%+v", res, rpcErr)
+	}
+}
+
 func TestCoworkerRPC_GuardsAndSecretRedaction(t *testing.T) {
 	tc, _, ownerPriv, _, outsideDir := newCoworkerTestTunnel(t, config.ModeControl)
 	stub := &stubCoworkerService{}

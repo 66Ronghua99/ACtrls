@@ -301,6 +301,7 @@ type PromptAttachment struct {
 	MIMEType   string `json:"mime_type,omitempty"`
 	DataBase64 string `json:"data_base64,omitempty"`
 	Name       string `json:"name,omitempty"`
+	SizeBytes  int    `json:"size_bytes,omitempty"`
 	Path       string `json:"path,omitempty"`
 	StartLine  int    `json:"start_line,omitempty"`
 	EndLine    int    `json:"end_line,omitempty"`

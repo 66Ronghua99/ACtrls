@@ -263,11 +263,16 @@ func (s *server) handleClientResponse(env rpcEnvelope) {
 func (s *server) handleRequest(env rpcEnvelope) {
 	switch env.Method {
 	case "initialize":
+		imageSupported := strings.TrimSpace(os.Getenv("HYDRA_FAKE_ACP_DISABLE_IMAGE")) != "1"
 		s.writeResult(env.ID, map[string]any{
 			"protocolVersion": 1,
 			"agentCapabilities": map[string]any{
 				"loadSession":         true,
 				"sessionCapabilities": map[string]any{"fork": map[string]any{}},
+				"promptCapabilities": map[string]any{
+					"image":           imageSupported,
+					"embeddedContext": true,
+				},
 			},
 		})
 	case "session/list":
@@ -379,21 +384,51 @@ func (s *server) handleRequest(env rpcEnvelope) {
 		var p struct {
 			SessionID string `json:"sessionId"`
 			Prompt    []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				MIMEType string `json:"mimeType"`
+				Data     string `json:"data"`
+				URI      string `json:"uri"`
+				Name     string `json:"name"`
+				Resource *struct {
+					URI      string `json:"uri"`
+					MIMEType string `json:"mimeType"`
+					Text     string `json:"text"`
+				} `json:"resource"`
 			} `json:"prompt"`
 		}
 		_ = json.Unmarshal(env.Params, &p)
 		var parts []string
+		var imageDescs []string
+		var fileDescs []string
 		for _, item := range p.Prompt {
-			if item.Text != "" {
-				parts = append(parts, item.Text)
+			switch item.Type {
+			case "image":
+				decoded, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(item.Data))
+				mime := strings.TrimSpace(item.MIMEType)
+				if mime == "" {
+					mime = "unknown"
+				}
+				imageDescs = append(imageDescs, fmt.Sprintf("%s:%dB", mime, len(decoded)))
+			case "resource":
+				if item.Resource != nil {
+					name := attachmentBaseName(item.Resource.URI, "")
+					fileDescs = append(fileDescs, "embedded:"+name)
+				}
+			case "resource_link":
+				name := attachmentBaseName(item.URI, item.Name)
+				fileDescs = append(fileDescs, "link:"+name)
+			default:
+				if item.Text != "" {
+					parts = append(parts, item.Text)
+				}
 			}
 		}
 		promptText := strings.Join(parts, "\n")
+		recvSummary := formatRecvAttachments(imageDescs, fileDescs)
 		st := s.getOrCreateSession(p.SessionID, "")
 		reqID := append(json.RawMessage(nil), env.ID...)
-		go s.handlePrompt(st, reqID, promptText)
+		go s.handlePrompt(st, reqID, promptText, recvSummary, len(imageDescs)+len(fileDescs) > 0)
 	default:
 		if len(env.ID) > 0 && string(env.ID) != "null" {
 			s.writeError(env.ID, -32601, "method not found: "+env.Method)
@@ -439,7 +474,34 @@ func parseCWTargetAndKind(raw string) (to string, kind string) {
 	return to, kind
 }
 
-func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptText string) {
+func attachmentBaseName(rawURI, fallbackName string) string {
+	if s := strings.TrimSpace(fallbackName); s != "" {
+		return filepath.Base(s)
+	}
+	u := strings.TrimSpace(rawURI)
+	if idx := strings.IndexByte(u, '#'); idx >= 0 {
+		u = u[:idx]
+	}
+	u = strings.TrimPrefix(u, "file://")
+	if u == "" {
+		return "unknown"
+	}
+	return filepath.Base(u)
+}
+
+func formatRecvAttachments(imageDescs, fileDescs []string) string {
+	imgPart := "images=0"
+	if len(imageDescs) > 0 {
+		imgPart = fmt.Sprintf("images=%d(%s)", len(imageDescs), strings.Join(imageDescs, ","))
+	}
+	filePart := "files=0"
+	if len(fileDescs) > 0 {
+		filePart = fmt.Sprintf("files=%d(%s)", len(fileDescs), strings.Join(fileDescs, ","))
+	}
+	return imgPart + " " + filePart
+}
+
+func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptText, recvSummary string, hasAttachments bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.mu.Lock()
 	if st.CancelTurn != nil {
@@ -575,7 +637,7 @@ func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptTex
 	if cwPrefix != "" {
 		for _, m := range reCWSend.FindAllStringSubmatch(directiveText, -1) {
 			to, kind := parseCWTargetAndKind(m[1])
-			body := m[2]
+			body := strings.ReplaceAll(m[2], "{{RECV_ATTACHMENTS}}", recvSummary)
 			kindArg := ""
 			if kind != "" {
 				kindArg = fmt.Sprintf(" --kind %q", kind)
@@ -602,7 +664,8 @@ func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptTex
 			if kind != "" {
 				kindArg = fmt.Sprintf(" --kind %q", kind)
 			}
-			script := fmt.Sprintf("%s send --to %q%s --body-file - <<'HYDRA_QA_EOF'\n%s\nHYDRA_QA_EOF\n", cwPrefix, to, kindArg, string(decoded))
+			decodedBody := strings.ReplaceAll(string(decoded), "{{RECV_ATTACHMENTS}}", recvSummary)
+			script := fmt.Sprintf("%s send --to %q%s --body-file - <<'HYDRA_QA_EOF'\n%s\nHYDRA_QA_EOF\n", cwPrefix, to, kindArg, decodedBody)
 			out, err := runCoworkerShellCmd(ctx, cwd, script)
 			if err != nil {
 				s.writeError(reqID, -32002, "cw-send-b64 failed: "+err.Error())
@@ -684,9 +747,13 @@ func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptTex
 		return
 	}
 
+	replyPrompt := strings.ReplaceAll(strings.TrimSpace(promptText), "{{RECV_ATTACHMENTS}}", recvSummary)
 	chunks := []string{
 		"FAKE_ACP_REPLY: ",
-		strings.TrimSpace(promptText),
+		replyPrompt,
+	}
+	if hasAttachments && !strings.Contains(promptText, "{{RECV_ATTACHMENTS}}") {
+		chunks = append(chunks, "\n\nAttachments: "+recvSummary)
 	}
 	if len(writtenFiles) > 0 {
 		chunks = append(chunks, "\n\nWrote files: "+strings.Join(writtenFiles, ", "))

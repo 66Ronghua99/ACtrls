@@ -197,6 +197,13 @@ func formatCoworkerCLIPrefix(hydraBin, sockPath, roomID, coworkerID, tokenFilePa
 // FormatInboxBatch formats one or more unread Workroom messages into a crisp
 // incremental inbox prompt for an already-bootstrapped persistent session.
 func FormatInboxBatch(messages []protocol.WorkroomMessage) string {
+	return FormatInboxBatchWithOptions(messages, InboxFormatOptions{})
+}
+
+// FormatInboxBatchWithOptions formats unread Workroom messages along with
+// structured attachment metadata and availability notices (expired images,
+// unavailable files, or pure-attachment messages with empty body_md).
+func FormatInboxBatchWithOptions(messages []protocol.WorkroomMessage, opts InboxFormatOptions) string {
 	if len(messages) == 0 {
 		return ""
 	}
@@ -216,13 +223,69 @@ func FormatInboxBatch(messages []protocol.WorkroomMessage) string {
 			fmt.Fprintf(&b, " (%s)", ts)
 		}
 		b.WriteString(" ---\n")
-		b.WriteString(strings.TrimSpace(msg.BodyMD))
-		b.WriteString("\n")
+		body := strings.TrimSpace(msg.BodyMD)
+		if body != "" {
+			b.WriteString(body)
+			b.WriteString("\n")
+		}
 		if len(msg.Attachments) > 0 {
-			fmt.Fprintf(&b, "(%d attachment(s))\n", len(msg.Attachments))
+			if body == "" {
+				b.WriteString("(attachment-only message)\n")
+			}
+			unavailableImg := opts.UnavailableImageMsgIDs != nil && opts.UnavailableImageMsgIDs[msg.ID]
+			for _, att := range msg.Attachments {
+				switch strings.ToLower(strings.TrimSpace(att.Type)) {
+				case "image":
+					name := strings.TrimSpace(att.Name)
+					if name == "" {
+						name = "image"
+					}
+					mime := strings.TrimSpace(att.MIMEType)
+					if mime == "" {
+						mime = "image/*"
+					}
+					sizeStr := formatHumanBytes(att.SizeBytes)
+					if unavailableImg {
+						fmt.Fprintf(&b, "[Image attachment unavailable (expired/restarted): %s (%s, %s)]\n", name, mime, sizeStr)
+					} else {
+						fmt.Fprintf(&b, "[Attached image: %s (%s, %s)]\n", name, mime, sizeStr)
+					}
+				case "project_file":
+					ref := strings.TrimSpace(att.Path)
+					if att.StartLine > 0 {
+						if att.EndLine > att.StartLine {
+							ref = fmt.Sprintf("%s#L%d-L%d", ref, att.StartLine, att.EndLine)
+						} else {
+							ref = fmt.Sprintf("%s#L%d", ref, att.StartLine)
+						}
+					}
+					if opts.UnavailableFiles != nil {
+						if reason, missing := opts.UnavailableFiles[unavailableFileKey(msg.ID, att.Path)]; missing {
+							fmt.Fprintf(&b, "[Attached file unavailable: @%s (%s)]\n", ref, reason)
+							continue
+						}
+					}
+					fmt.Fprintf(&b, "[Attached file: @%s]\n", ref)
+				default:
+					fmt.Fprintf(&b, "[Attachment: %s]\n", att.Type)
+				}
+			}
 		}
 	}
 	return b.String()
+}
+
+func formatHumanBytes(n int) string {
+	if n <= 0 {
+		return "0 B"
+	}
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	if n < 1024*1024 {
+		return fmt.Sprintf("%d KB", (n+512)/1024)
+	}
+	return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
 }
 
 // FormatSilentTurnNudge returns the 1-shot reminder sent when a coworker finishes

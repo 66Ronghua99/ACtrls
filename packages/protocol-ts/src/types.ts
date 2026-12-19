@@ -122,8 +122,9 @@ export interface PromptCapabilities {
 export interface PromptImageAttachment {
   type: "image";
   mime_type: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
-  data_base64: string;
+  data_base64?: string;
   name?: string;
+  size_bytes?: number;
 }
 
 export interface PromptProjectFileAttachment {

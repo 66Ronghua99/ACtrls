@@ -160,6 +160,9 @@ func NewCodexDriver(opts CodexDriverOptions) *CodexDriver {
 
 func (d *CodexDriver) AgentType() string { return "codex" }
 
+// CachedImageSupport reports Codex app-server image capability without spawning any process.
+func (d *CodexDriver) CachedImageSupport() (bool, bool) { return true, true }
+
 func (d *CodexDriver) spawnEnv() []string {
 	var extra []string
 	if len(d.opts.ExtraEnv) > 0 {

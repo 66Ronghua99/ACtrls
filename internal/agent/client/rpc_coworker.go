@@ -513,9 +513,9 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid post_workroom_message payload"}, true
 		}
 		req.RoomID = strings.TrimSpace(req.RoomID)
-		if req.RoomID == "" || strings.TrimSpace(req.BodyMD) == "" {
+		if req.RoomID == "" || (strings.TrimSpace(req.BodyMD) == "" && len(req.Attachments) == 0) {
 			tc.guard.RecordAudit(env.Action, "failed", "missing_required_fields")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id and body_md are required"}, true
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id and body_md or attachments are required"}, true
 		}
 		resp, err := cw.PostWorkroomMessage(ctx, req)
 		if err != nil {

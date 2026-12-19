@@ -2,10 +2,8 @@ package watcher
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,20 +11,11 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
-	"github.com/66Ronghua99/Hydra/internal/agent/files"
+	"github.com/66Ronghua99/Hydra/internal/agent/promptinput"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/store"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
-)
-
-const (
-	maxPromptImages         = 4
-	maxSingleImageBytes     = 2 << 20
-	maxTotalImageBytes      = 6 << 20
-	maxPromptFiles          = 10
-	maxSingleFileEmbedBytes = files.DefaultContextEmbedBytes
-	maxTotalFileEmbedBytes  = 256 << 10
 )
 
 func (m *Manager) ListSessions(ctx context.Context) ([]protocol.SessionSummary, error) {
@@ -354,146 +343,8 @@ func (m *Manager) TakeoverNative(ctx context.Context, agentType, sessionID, proj
 	return &summary, nil
 }
 
-var allowedImageMIMEs = map[string]bool{
-	"image/png":  true,
-	"image/jpeg": true,
-	"image/webp": true,
-	"image/gif":  true,
-}
-
 func (m *Manager) resolvePromptInput(projectPath, text string, attachments []protocol.PromptAttachment) (runtime.PromptInput, *protocol.RPCError) {
-	input := runtime.PromptInput{Text: text}
-	if strings.TrimSpace(text) == "" && len(attachments) == 0 {
-		return input, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "prompt text or attachments required"}
-	}
-	if len(attachments) == 0 {
-		return input, nil
-	}
-
-	resolver := m.fileResolver()
-	imgCount := 0
-	totalImgBytes := 0
-	fileCount := 0
-	remainingEmbed := maxTotalFileEmbedBytes
-
-	for _, att := range attachments {
-		switch strings.ToLower(strings.TrimSpace(att.Type)) {
-		case "image":
-			imgCount++
-			if imgCount > maxPromptImages {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("too many image attachments (max %d)", maxPromptImages),
-				}
-			}
-			mime := strings.ToLower(strings.TrimSpace(att.MIMEType))
-			if !allowedImageMIMEs[mime] {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("unsupported image mime_type %q", att.MIMEType),
-				}
-			}
-			b64 := strings.TrimSpace(att.DataBase64)
-			if b64 == "" {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: "image attachment data_base64 is required",
-				}
-			}
-			if strings.ContainsAny(b64, "\r\n\t ") {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: "image attachment data_base64 must not contain whitespace or newlines",
-				}
-			}
-			if base64.StdEncoding.DecodedLen(len(b64)) > maxSingleImageBytes+2 {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("image attachment exceeds %d bytes limit", maxSingleImageBytes),
-				}
-			}
-			decoded, err := base64.StdEncoding.DecodeString(b64)
-			if err != nil || len(decoded) == 0 {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: "image attachment contains invalid base64 data",
-				}
-			}
-			if len(decoded) > maxSingleImageBytes {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("image attachment exceeds %d bytes limit", maxSingleImageBytes),
-				}
-			}
-			totalImgBytes += len(decoded)
-			if totalImgBytes > maxTotalImageBytes {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("total image attachments exceed %d bytes limit", maxTotalImageBytes),
-				}
-			}
-			detected := http.DetectContentType(decoded)
-			if detected != mime {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("image content type mismatch: declared %q, detected %q", mime, detected),
-				}
-			}
-			input.Images = append(input.Images, runtime.ResolvedImage{
-				MIMEType:   mime,
-				DataBase64: base64.StdEncoding.EncodeToString(decoded),
-				Name:       strings.TrimSpace(att.Name),
-				SizeBytes:  len(decoded),
-			})
-
-		case "project_file":
-			fileCount++
-			if fileCount > maxPromptFiles {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("too many project file attachments (max %d)", maxPromptFiles),
-				}
-			}
-			if resolver == nil {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrInternal,
-					Message: "file context resolver not configured",
-				}
-			}
-			budget := maxSingleFileEmbedBytes
-			if remainingEmbed < budget {
-				budget = remainingEmbed
-			}
-			cf, rpcErr := resolver.ResolveContextFile(projectPath, att.Path, att.StartLine, att.EndLine, budget)
-			if rpcErr != nil {
-				return runtime.PromptInput{}, rpcErr
-			}
-			if cf.Mode == "embedded" {
-				remainingEmbed -= len(cf.Content)
-				if remainingEmbed < 0 {
-					remainingEmbed = 0
-				}
-			}
-			input.Files = append(input.Files, runtime.ResolvedFile{
-				RelPath:   cf.RelPath,
-				AbsPath:   cf.AbsPath,
-				URI:       cf.URI,
-				MIMEType:  cf.MIMEType,
-				StartLine: cf.StartLine,
-				EndLine:   cf.EndLine,
-				Mode:      cf.Mode,
-				Content:   cf.Content,
-				SizeBytes: cf.SizeBytes,
-			})
-
-		default:
-			return runtime.PromptInput{}, &protocol.RPCError{
-				Code:    protocol.ErrBadRequest,
-				Message: fmt.Sprintf("unsupported attachment type %q", att.Type),
-			}
-		}
-	}
-	return input, nil
+	return promptinput.Resolve(m.fileResolver(), projectPath, text, attachments)
 }
 
 func derivePromptTitle(input runtime.PromptInput) string {

@@ -742,6 +742,7 @@ func (m *Manager) ArchiveWorkroom(ctx context.Context, req protocol.ArchiveWorkr
 		m.mu.Unlock()
 	}
 
+	m.clearEphemeralImagesForRoom(room.ID)
 	m.CleanupRoomTokenFile(room.ID)
 
 	if req.RemoveWorktrees {
@@ -839,6 +840,8 @@ func (m *Manager) RemoveWorkroomMember(ctx context.Context, req protocol.RemoveW
 		delete(m.members, mk)
 	}
 	m.mu.Unlock()
+
+	m.releaseEphemeralImagesForMember(room.ID, member.CoworkerID)
 
 	if err := m.store.RemoveWorkroomMember(room.ID, member.CoworkerID); err != nil {
 		return nil, err

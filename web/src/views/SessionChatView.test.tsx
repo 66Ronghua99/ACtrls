@@ -567,4 +567,66 @@ describe("SessionChatView composer textarea sizing and scrollbar containment", (
     expect(html).toContain("Enter to send · Shift+Enter for newline");
     expect(html).toContain('title="Send (Enter)"');
   });
+
+  it("gates composer attachment buttons on customSendSupportsAttachments and session.project_path", () => {
+    const isButtonDisabled = (html: string, ariaLabel: string): boolean => {
+      const re = new RegExp(`<button\\b[^>]*aria-label="${ariaLabel}"[^>]*>`);
+      const match = html.match(re);
+      expect(match).not.toBeNull();
+      return /\bdisabled=""/.test(match![0]);
+    };
+
+    const customDisabledHtml = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({ status: "idle", control_mode: "native", project_path: "/tmp/Hydra" })}
+        pinnedSessions={[]}
+        onCustomSendPrompt={async () => ({ ok: true })}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(isButtonDisabled(customDisabledHtml, "Attach image")).toBe(true);
+    expect(isButtonDisabled(customDisabledHtml, "Attach project file")).toBe(true);
+
+    const customEnabledHtml = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({ status: "idle", control_mode: "native", project_path: "/tmp/Hydra" })}
+        pinnedSessions={[]}
+        onCustomSendPrompt={async () => ({ ok: true })}
+        customSendSupportsAttachments={true}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(isButtonDisabled(customEnabledHtml, "Attach image")).toBe(false);
+    expect(isButtonDisabled(customEnabledHtml, "Attach project file")).toBe(false);
+
+    const customNoProjectHtml = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({ status: "idle", control_mode: "native", project_path: "" })}
+        pinnedSessions={[]}
+        onCustomSendPrompt={async () => ({ ok: true })}
+        customSendSupportsAttachments={true}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(isButtonDisabled(customNoProjectHtml, "Attach image")).toBe(false);
+    expect(isButtonDisabled(customNoProjectHtml, "Attach project file")).toBe(true);
+  });
 });

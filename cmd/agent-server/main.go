@@ -459,9 +459,10 @@ func runServe(args []string) {
 		SockPath:         cwSockPath,
 		TurnStallTimeout: cwStallTimeout,
 		Store:            cwStore,
-		Roster:    cwRoster,
-		Runtime:   rtMgr,
-		Guard:     g,
+		Roster:           cwRoster,
+		Runtime:          rtMgr,
+		Files:            fileSvc,
+		Guard:            g,
 		OnEvent: func(action string, payload any) {
 			_ = tc.EmitEvent(context.Background(), action, payload)
 		},

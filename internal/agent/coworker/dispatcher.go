@@ -11,6 +11,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/promptinput"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -27,6 +28,7 @@ type RuntimeBridge interface {
 	PendingInteractions(agentType, sessionID string) []protocol.PendingInteraction
 	GetSessionLiveState(ctx context.Context, agentType, sessionID, projectPath string, openIfInactive bool) (*protocol.SessionLiveState, *protocol.RPCError)
 	LastCompletedMarkdown(agentType, sessionID string) string
+	CachedImageSupport(agentType string) (supported bool, known bool)
 	AddTurnFinishedListener(fn func(key runtime.SessionKey, err error))
 	AddInteractionRequestedListener(fn func(key runtime.SessionKey, item protocol.PendingInteraction))
 	AddInteractionResolvedListener(fn func(key runtime.SessionKey, interactionID string))
@@ -46,13 +48,16 @@ type ManagerConfig struct {
 	GlobalDir             string
 	SockPath              string
 	HydraBin              string
-	TurnStallTimeout      time.Duration
-	TurnStallPollInterval time.Duration
-	AbortSettleTimeout    time.Duration
-	Store                 *Store
-	Roster                *Roster
-	Runtime               RuntimeBridge
-	Guard                 *guard.Guard
+	TurnStallTimeout       time.Duration
+	TurnStallPollInterval  time.Duration
+	AbortSettleTimeout     time.Duration
+	EphemeralImageTTL      time.Duration
+	EphemeralImageMaxBytes int
+	Store                  *Store
+	Roster                 *Roster
+	Runtime                RuntimeBridge
+	Files                  promptinput.ContextFileResolver
+	Guard                  *guard.Guard
 	OnEvent               func(eventType string, payload any)
 	OnNotifyOwner         func(roomID, title, body string)
 }
@@ -121,32 +126,39 @@ type Manager struct {
 	sockPath              string
 	hydraBin              string
 	internalRoots         []string
-	turnStallTimeout      time.Duration
-	turnStallPollInterval time.Duration
-	abortSettleTimeout    time.Duration
-	store                 *Store
-	roster                *Roster
-	rt                    RuntimeBridge
-	guard                 *guard.Guard
-	onEvent               func(eventType string, payload any)
-	onNotifyOwner         func(roomID, title, body string)
+	turnStallTimeout       time.Duration
+	turnStallPollInterval  time.Duration
+	abortSettleTimeout     time.Duration
+	ephemeralImageTTL      time.Duration
+	ephemeralImageMaxBytes int
+	nowFn                  func() time.Time
+	store                  *Store
+	roster                 *Roster
+	rt                     RuntimeBridge
+	files                  promptinput.ContextFileResolver
+	guard                  *guard.Guard
+	onEvent                func(eventType string, payload any)
+	onNotifyOwner          func(roomID, title, body string)
 
-	mu                    sync.Mutex
-	ctx                   context.Context
-	cancel                context.CancelFunc
-	wg                    sync.WaitGroup
-	listenersAttached     bool
-	readOnly              bool
-	members               map[memberKey]*memberTurnState
-	sessionIndex          map[runtime.SessionKey]memberKey
-	knownSessions         map[runtime.SessionKey]struct{}
-	knownSessionsHydrated bool
-	pendingCreates        int
-	earlyTurnFinished     map[runtime.SessionKey]error
-	earlyInteractions     map[runtime.SessionKey][]protocol.PendingInteraction
-	draftSessions         map[runtime.SessionKey]chan draftTurnResult
-	knownDraftSessions    map[runtime.SessionKey]struct{}
-	draftJobs             map[string]*draftJobRecord
+	mu                       sync.Mutex
+	ctx                      context.Context
+	cancel                   context.CancelFunc
+	wg                       sync.WaitGroup
+	listenersAttached        bool
+	readOnly                 bool
+	members                  map[memberKey]*memberTurnState
+	sessionIndex             map[runtime.SessionKey]memberKey
+	knownSessions            map[runtime.SessionKey]struct{}
+	knownSessionsHydrated    bool
+	pendingCreates           int
+	earlyTurnFinished        map[runtime.SessionKey]error
+	earlyInteractions        map[runtime.SessionKey][]protocol.PendingInteraction
+	draftSessions            map[runtime.SessionKey]chan draftTurnResult
+	knownDraftSessions       map[runtime.SessionKey]struct{}
+	draftJobs                map[string]*draftJobRecord
+	ephemeralImages             map[int64]*ephemeralImageEntry
+	ephemeralImageTotalBytes    int
+	ephemeralImageReservedBytes int
 }
 
 // NewManager creates a Coworker Workroom orchestration Manager.
@@ -192,26 +204,30 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		sockPath:              filepath.Clean(sockPath),
 		hydraBin:              resolveHydraBinary(cfg.HydraBin),
 		internalRoots:         computeInternalRoots(cleanGlobal),
-		turnStallTimeout:      stallTimeout,
-		turnStallPollInterval: stallPoll,
-		abortSettleTimeout:    abortSettle,
-		store:                 cfg.Store,
-		roster:                cfg.Roster,
-		rt:                    cfg.Runtime,
-		guard:                 cfg.Guard,
-		onEvent:               cfg.OnEvent,
-		onNotifyOwner:         cfg.OnNotifyOwner,
-		ctx:                   baseCtx,
-		cancel:                cancel,
-		readOnly:              readOnly,
-		members:               make(map[memberKey]*memberTurnState),
-		sessionIndex:          make(map[runtime.SessionKey]memberKey),
-		knownSessions:         make(map[runtime.SessionKey]struct{}),
-		earlyTurnFinished:     make(map[runtime.SessionKey]error),
-		earlyInteractions:     make(map[runtime.SessionKey][]protocol.PendingInteraction),
-		draftSessions:         make(map[runtime.SessionKey]chan draftTurnResult),
-		knownDraftSessions:    make(map[runtime.SessionKey]struct{}),
-		draftJobs:             make(map[string]*draftJobRecord),
+		turnStallTimeout:       stallTimeout,
+		turnStallPollInterval:  stallPoll,
+		abortSettleTimeout:     abortSettle,
+		ephemeralImageTTL:      cfg.EphemeralImageTTL,
+		ephemeralImageMaxBytes: cfg.EphemeralImageMaxBytes,
+		store:                  cfg.Store,
+		roster:                 cfg.Roster,
+		rt:                     cfg.Runtime,
+		files:                  cfg.Files,
+		guard:                  cfg.Guard,
+		onEvent:                cfg.OnEvent,
+		onNotifyOwner:          cfg.OnNotifyOwner,
+		ctx:                    baseCtx,
+		cancel:                 cancel,
+		readOnly:               readOnly,
+		members:                make(map[memberKey]*memberTurnState),
+		sessionIndex:           make(map[runtime.SessionKey]memberKey),
+		knownSessions:          make(map[runtime.SessionKey]struct{}),
+		earlyTurnFinished:      make(map[runtime.SessionKey]error),
+		earlyInteractions:      make(map[runtime.SessionKey][]protocol.PendingInteraction),
+		draftSessions:          make(map[runtime.SessionKey]chan draftTurnResult),
+		knownDraftSessions:     make(map[runtime.SessionKey]struct{}),
+		draftJobs:              make(map[string]*draftJobRecord),
+		ephemeralImages:        make(map[int64]*ephemeralImageEntry),
 	}
 	mgr.hydrateKnownSessions()
 	return mgr, nil
@@ -440,6 +456,7 @@ func (m *Manager) Shutdown() {
 		cancel()
 	}
 	m.wg.Wait()
+	m.clearAllEphemeralImages()
 }
 
 // OnModeChange reacts immediately to machine control-mode changes ("readonly" vs "control").
@@ -511,6 +528,20 @@ func (m *Manager) PostMessage(ctx context.Context, in PostMessageInput) (protoco
 		return protocol.WorkroomMessage{}, protocol.WorkroomSummary{}, err
 	}
 
+	preTargets := resolveDeliveryTargets(room, protocol.WorkroomMessage{
+		RoomID:     room.ID,
+		SenderType: in.SenderType,
+		SenderID:   in.SenderID,
+		Recipients: recipients,
+		Kind:       kind,
+	})
+
+	storedAttachments, resolvedImages, imgReservation, err := m.validateAndPrepareMessageAttachments(room, preTargets, in.Attachments)
+	if err != nil {
+		return protocol.WorkroomMessage{}, protocol.WorkroomSummary{}, err
+	}
+	defer imgReservation.release()
+
 	msg, err := m.store.AppendMessage(protocol.WorkroomMessage{
 		RoomID:      room.ID,
 		SenderType:  in.SenderType,
@@ -519,11 +550,17 @@ func (m *Manager) PostMessage(ctx context.Context, in PostMessageInput) (protoco
 		Kind:        kind,
 		RefMsgID:    in.RefMsgID,
 		BodyMD:      body,
-		Attachments: in.Attachments,
+		Attachments: storedAttachments,
 	})
 	if err != nil {
 		return protocol.WorkroomMessage{}, protocol.WorkroomSummary{}, err
 	}
+
+	// Atomically promote reserved capacity into the ephemeral in-memory image pool
+	// strictly BEFORE scheduling any delivery so concurrent deliverTurn goroutines
+	// never observe a missing entry and concurrent PostMessage calls cannot bypass the cap.
+	targets := resolveDeliveryTargets(room, msg)
+	imgReservation.commit(room.ID, msg.ID, resolvedImages, targets)
 
 	// Reset watchdog flag on any new message.
 	watchdogFalse := false
@@ -565,7 +602,6 @@ func (m *Manager) PostMessage(ctx context.Context, in PostMessageInput) (protoco
 
 	scheduledAny := false
 	if room.Status == WorkroomStatusActive && !m.isReadOnly() {
-		targets := resolveDeliveryTargets(room, msg)
 		coworkerTriggered := in.SenderType == SenderTypeCoworker
 		for _, targetID := range targets {
 			m.scheduleDelivery(room.ID, targetID, coworkerTriggered)
@@ -657,6 +693,7 @@ func (m *Manager) InboxForCoworker(roomID, coworkerID string, peek bool, limit i
 			return InboxResult{}, err
 		}
 		lastRead = advanced
+		m.releaseEphemeralImagesForTarget(unread, coworkerID)
 		if updatedMember, gerr := m.store.GetWorkroomMember(roomID, coworkerID); gerr == nil {
 			m.emitMemberStatus(roomID, updatedMember)
 		}
@@ -1135,6 +1172,18 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		return
 	}
 
+	// Collect in-memory images (truncating unread at message boundaries to stay within
+	// per-turn caps) and resolve project_file references fresh from disk.
+	var (
+		batchUnread = unread
+		batchImages []runtime.ResolvedImage
+		batchFiles  []runtime.ResolvedFile
+		formatOpts  InboxFormatOptions
+	)
+	if len(unread) > 0 {
+		batchUnread, batchImages, batchFiles, formatOpts = m.collectBatchAttachments(room, unread, member.CoworkerID)
+	}
+
 	// Build prompt: one-time bootstrap preamble + unread batch, or incremental unread batch only.
 	var promptParts []string
 	needsBootstrap := !memberRT.BootstrapSent || member.SessionID == ""
@@ -1164,11 +1213,16 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 	if strings.TrimSpace(extraPrompt) != "" {
 		promptParts = append(promptParts, strings.TrimSpace(extraPrompt))
 	}
-	if len(unread) > 0 {
-		promptParts = append(promptParts, FormatInboxBatch(unread))
+	if len(batchUnread) > 0 {
+		promptParts = append(promptParts, FormatInboxBatchWithOptions(batchUnread, formatOpts))
 	}
 	promptText := strings.Join(promptParts, "\n\n")
-	if strings.TrimSpace(promptText) == "" {
+	promptInput := runtime.PromptInput{
+		Text:   promptText,
+		Images: batchImages,
+		Files:  batchFiles,
+	}
+	if !promptInput.HasContent() {
 		m.revertMemberIdle(room.ID, member.CoworkerID)
 		return
 	}
@@ -1188,8 +1242,14 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 	if member.SessionID == "" {
 		m.beginPendingCreate()
 		creatingSession = true
-		sessionID, _, rpcErr = m.rt.CreateSession(ctx, cli, primaryDir, runtime.PromptInput{Text: promptText}, patch)
+		sessionID, _, rpcErr = m.rt.CreateSession(ctx, cli, primaryDir, promptInput, patch)
 		if rpcErr != nil {
+			// Layer 2 cold-start guard: if the CLI handshake revealed image attachments are unsupported,
+			// drop this member from the batch's pending image targets so subsequent plain-text recovery
+			// turns are not stuck retrying the rejected image in an infinite loop.
+			if len(batchImages) > 0 && isUnsupportedImageError(rpcErr) {
+				m.releaseEphemeralImagesForTarget(batchUnread, member.CoworkerID)
+			}
 			// Watermark is intentionally NOT advanced on CreateSession failure.
 			m.handleDeliveryError(room, member, errors.New(rpcErr.Message))
 			return
@@ -1212,7 +1272,7 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		st.deferredTurnErr = nil
 		m.mu.Unlock()
 
-		rpcErr = m.rt.SendPrompt(ctx, cli, sessionID, primaryDir, runtime.PromptInput{Text: promptText}, patch)
+		rpcErr = m.rt.SendPrompt(ctx, cli, sessionID, primaryDir, promptInput, patch)
 		if rpcErr != nil {
 			m.mu.Lock()
 			if st, ok := m.members[mk]; ok {
@@ -1221,6 +1281,9 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 				st.deferredTurnErr = nil
 			}
 			m.mu.Unlock()
+			if len(batchImages) > 0 && isUnsupportedImageError(rpcErr) {
+				m.releaseEphemeralImagesForTarget(batchUnread, member.CoworkerID)
+			}
 			// Watermark is intentionally NOT advanced on SendPrompt failure.
 			m.handleDeliveryError(room, member, errors.New(rpcErr.Message))
 			return
@@ -1234,8 +1297,9 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		emptySummary := ""
 		_ = m.store.UpdateMemberRuntimeState(room.ID, member.CoworkerID, &bootTrue, &emptySummary, nil)
 	}
-	if len(unread) > 0 {
-		if _, advErr := m.store.AdvanceMemberWatermark(room.ID, member.CoworkerID, unread[len(unread)-1].ID); advErr == nil {
+	if len(batchUnread) > 0 {
+		if _, advErr := m.store.AdvanceMemberWatermark(room.ID, member.CoworkerID, batchUnread[len(batchUnread)-1].ID); advErr == nil {
+			m.releaseEphemeralImagesForTarget(batchUnread, member.CoworkerID)
 			if updatedMember, gerr := m.store.GetWorkroomMember(room.ID, member.CoworkerID); gerr == nil {
 				m.emitMemberStatus(room.ID, updatedMember)
 			}

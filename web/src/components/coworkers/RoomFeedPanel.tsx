@@ -4,12 +4,16 @@ import {
   Archive,
   ArrowDown,
   ArrowRight,
+  AtSign,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   CornerUpRight,
+  FileCode2,
+  Image as ImageIcon,
+  ImagePlus,
   Loader2,
   PauseCircle,
   Play,
@@ -25,6 +29,7 @@ import {
   ActionPostWorkroomMessage,
   ActionResumeWorkroom,
   ActionUnarchiveWorkroom,
+  type FileTreeEntry,
   type HydraClient,
   type ParsedFileLink,
   type PostWorkroomMessageRequest,
@@ -34,8 +39,24 @@ import {
   type WorkroomMessage,
   type WorkroomSummary,
 } from "@hydra/protocol";
+import { ComposerAttachmentBar } from "../ComposerAttachmentBar.js";
 import { MarkdownContent } from "../MarkdownContent.js";
+import { FeedFilePickerPopover } from "./FeedFilePickerPopover.js";
 import { useChatComposerKeyboard } from "../../utils/composerKeyboard.js";
+import {
+  ALLOWED_IMAGE_MIMES,
+  MAX_PROMPT_FILES,
+  MAX_PROMPT_IMAGES,
+  MAX_TOTAL_IMAGE_BYTES,
+  fileDraftKey,
+  formatAttachmentBytes,
+  processImageFile,
+  revokeImageDraft,
+  revokeImageDrafts,
+  toProtocolAttachments,
+  type ComposerFileDraft,
+  type ComposerImageDraft,
+} from "../../utils/imageAttachment.js";
 import {
   dispatchSignedCoworkerAction,
   formatRelativeTime,
@@ -154,11 +175,12 @@ export function resolveComposerRecipients(opts: {
 
 export function getBusyTargetedMembers(opts: {
   draftBody: string;
+  hasAttachments?: boolean;
   effectiveRecipients: ReadonlyArray<string>;
   room: Pick<WorkroomSummary, "status" | "members">;
 }): WorkroomSummary["members"] {
-  const { draftBody, effectiveRecipients, room } = opts;
-  if (room.status === "archived" || draftBody.trim().length === 0) {
+  const { draftBody, hasAttachments = false, effectiveRecipients, room } = opts;
+  if (room.status === "archived" || (draftBody.trim().length === 0 && !hasAttachments)) {
     return [];
   }
   const targetSet = effectiveRecipients.includes("all")
@@ -396,6 +418,17 @@ export function RoomFeedPanel({
   const [recipientsManuallySet, setRecipientsManuallySet] = useState(false);
   const [quotedMsg, setQuotedMsg] = useState<WorkroomMessage | null>(null);
   const [draftBody, setDraftBody] = useState("");
+  const [attachedImages, setAttachedImages] = useState<ComposerImageDraft[]>([]);
+  const attachedImagesRef = useRef<ComposerImageDraft[]>([]);
+  const [attachedFiles, setAttachedFiles] = useState<ComposerFileDraft[]>([]);
+  const attachedFilesRef = useRef<ComposerFileDraft[]>([]);
+  const [processingImages, setProcessingImages] = useState(false);
+  const processingImagesCountRef = useRef(0);
+  const attachmentGenRef = useRef(0);
+  const [dragActive, setDragActive] = useState(false);
+  const [filePickerOpen, setFilePickerOpen] = useState(false);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [bannerBusy, setBannerBusy] = useState<
@@ -452,6 +485,10 @@ export function RoomFeedPanel({
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      attachmentGenRef.current += 1;
+      revokeImageDrafts(attachedImagesRef.current);
+      attachedImagesRef.current = [];
+      attachedFilesRef.current = [];
       programmaticJumpUntilRef.current = 0;
       programmaticBottomScrollUntilRef.current = 0;
       clearHighlightTimer();
@@ -640,6 +677,16 @@ export function RoomFeedPanel({
   );
 
   useEffect(() => {
+    attachmentGenRef.current += 1;
+    processingImagesCountRef.current = 0;
+    setProcessingImages(false);
+    revokeImageDrafts(attachedImagesRef.current);
+    attachedImagesRef.current = [];
+    attachedFilesRef.current = [];
+    setAttachedImages([]);
+    setAttachedFiles([]);
+    setFilePickerOpen(false);
+    setDragActive(false);
     setRecipients(getDefaultComposerRecipients(workroom));
     setRecipientsManuallySet(false);
     setQuotedMsg(null);
@@ -789,6 +836,14 @@ export function RoomFeedPanel({
   const showActionBanner = shouldShowWorkroomActionBanner(workroom);
   const isArchived = workroom.status === "archived";
 
+  const attachedFilePathSet = useMemo(
+    () => new Set(attachedFiles.filter((f) => !f.startLine).map((f) => f.path)),
+    [attachedFiles]
+  );
+
+  const hasAttachments = attachedImages.length > 0 || attachedFiles.length > 0;
+  const hasSendableContent = draftBody.trim().length > 0 || hasAttachments;
+
   const { recipients: effectiveRecipients, fromMention: recipientsFromMention } = useMemo(
     () =>
       resolveComposerRecipients({
@@ -804,11 +859,132 @@ export function RoomFeedPanel({
     () =>
       getBusyTargetedMembers({
         draftBody,
+        hasAttachments,
         effectiveRecipients,
         room: workroom,
       }),
-    [draftBody, effectiveRecipients, workroom]
+    [draftBody, hasAttachments, effectiveRecipients, workroom]
   );
+
+  const addImageFiles = useCallback(
+    async (rawFiles: FileList | File[]) => {
+      const list = Array.from(rawFiles);
+      if (list.length === 0) return;
+      const gen = attachmentGenRef.current;
+      processingImagesCountRef.current += 1;
+      setProcessingImages(true);
+      setError("");
+      const processed: ComposerImageDraft[] = [];
+      try {
+        for (const file of list) {
+          if (gen !== attachmentGenRef.current || unmountedRef.current) {
+            revokeImageDrafts(processed);
+            return;
+          }
+          const draft = await processImageFile(file);
+          if (gen !== attachmentGenRef.current || unmountedRef.current) {
+            revokeImageDraft(draft);
+            revokeImageDrafts(processed);
+            return;
+          }
+          processed.push(draft);
+        }
+
+        const current = attachedImagesRef.current;
+        let currentCount = current.length;
+        let currentBytes = current.reduce((sum, img) => sum + img.sizeBytes, 0);
+        const accepted: ComposerImageDraft[] = [];
+        let limitErr = "";
+
+        for (const draft of processed) {
+          if (currentCount >= MAX_PROMPT_IMAGES) {
+            revokeImageDraft(draft);
+            if (!limitErr) {
+              limitErr = t("chat.view.errMaxImages", { max: MAX_PROMPT_IMAGES });
+            }
+            continue;
+          }
+          if (currentBytes + draft.sizeBytes > MAX_TOTAL_IMAGE_BYTES) {
+            revokeImageDraft(draft);
+            if (!limitErr) {
+              limitErr = t("chat.view.errImageBytesLimit");
+            }
+            continue;
+          }
+          accepted.push(draft);
+          currentCount += 1;
+          currentBytes += draft.sizeBytes;
+        }
+        if (limitErr) {
+          setError(limitErr);
+        }
+        if (accepted.length > 0) {
+          const next = [...current, ...accepted];
+          attachedImagesRef.current = next;
+          setAttachedImages(next);
+        }
+      } catch (e) {
+        revokeImageDrafts(processed);
+        if (!unmountedRef.current && gen === attachmentGenRef.current) {
+          setError(e instanceof Error ? e.message : t("chat.view.errAttachImage"));
+        }
+      } finally {
+        if (!unmountedRef.current && gen === attachmentGenRef.current) {
+          processingImagesCountRef.current = Math.max(0, processingImagesCountRef.current - 1);
+          setProcessingImages(processingImagesCountRef.current > 0);
+        }
+      }
+    },
+    [t]
+  );
+
+  const removeAttachedImage = useCallback((id: string) => {
+    const next = attachedImagesRef.current.filter((img) => {
+      if (img.id === id) {
+        revokeImageDraft(img);
+        return false;
+      }
+      return true;
+    });
+    attachedImagesRef.current = next;
+    setAttachedImages(next);
+  }, []);
+
+  const addProjectFile = useCallback(
+    (entry: FileTreeEntry) => {
+      const cleanPath = entry.path.trim();
+      if (!cleanPath) return;
+      const key = fileDraftKey(cleanPath);
+      const current = attachedFilesRef.current;
+      if (current.some((f) => fileDraftKey(f.path, f.startLine, f.endLine) === key)) {
+        setFilePickerOpen(false);
+        return;
+      }
+      if (current.length >= MAX_PROMPT_FILES) {
+        setError(t("chat.view.errMaxFiles", { max: MAX_PROMPT_FILES }));
+        setFilePickerOpen(false);
+        return;
+      }
+      const next: ComposerFileDraft[] = [
+        ...current,
+        {
+          id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          path: cleanPath,
+        },
+      ];
+      attachedFilesRef.current = next;
+      setAttachedFiles(next);
+      setFilePickerOpen(false);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    },
+    [t]
+  );
+
+  const removeAttachedFile = useCallback((id: string) => {
+    const next = attachedFilesRef.current.filter((f) => f.id !== id);
+    attachedFilesRef.current = next;
+    setAttachedFiles(next);
+  }, []);
 
   const toggleRefreshMarker = (msgId: number) => {
     setExpandedRefreshes((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
@@ -836,9 +1012,17 @@ export function RoomFeedPanel({
   };
 
   const handleSend = async () => {
-    const body = draftBody.trim();
-    if (!body || isArchived || writesDisabled || sendingRef.current) return;
+    const rawDraft = draftBody;
+    const body = rawDraft.trim();
+    const sentImages = attachedImagesRef.current;
+    const sentFiles = attachedFilesRef.current;
+    const attachments = toProtocolAttachments(sentImages, sentFiles);
+    if ((!body && attachments.length === 0) || isArchived || writesDisabled || sendingRef.current || processingImages) {
+      return;
+    }
     const targetRoomId = workroom.id;
+    const sentImageIds = new Set(sentImages.map((img) => img.id));
+    const sentFileIds = new Set(sentFiles.map((f) => f.id));
     sendingRef.current = true;
     setSending(true);
     setError("");
@@ -848,6 +1032,7 @@ export function RoomFeedPanel({
         recipients: effectiveRecipients,
         body_md: body,
         ref_msg_id: quotedMsg?.id,
+        ...(attachments.length > 0 ? { attachments } : {}),
       };
       const res = await dispatchSignedCoworkerAction<PostWorkroomMessageResponse>({
         client,
@@ -867,7 +1052,25 @@ export function RoomFeedPanel({
       }
       pendingOwnSendScrollRef.current = true;
       isNearBottomRef.current = true;
-      setDraftBody("");
+      setDraftBody((prev) => (prev === rawDraft ? "" : prev));
+      if (sentImageIds.size > 0) {
+        const remainingImages: ComposerImageDraft[] = [];
+        for (const img of attachedImagesRef.current) {
+          if (sentImageIds.has(img.id)) {
+            revokeImageDraft(img);
+          } else {
+            remainingImages.push(img);
+          }
+        }
+        attachedImagesRef.current = remainingImages;
+        setAttachedImages(remainingImages);
+      }
+      if (sentFileIds.size > 0) {
+        const remainingFiles = attachedFilesRef.current.filter((f) => !sentFileIds.has(f.id));
+        attachedFilesRef.current = remainingFiles;
+        setAttachedFiles(remainingFiles);
+      }
+      setFilePickerOpen(false);
       setQuotedMsg(null);
       setRecipientsManuallySet(false);
       setRecipients(getDefaultComposerRecipients(workroom));
@@ -887,7 +1090,7 @@ export function RoomFeedPanel({
   };
 
   const composerKeyboard = useChatComposerKeyboard({
-    canSubmit: !isArchived && !writesDisabled && !sending && draftBody.trim().length > 0,
+    canSubmit: !isArchived && !writesDisabled && !sending && !processingImages && hasSendableContent,
     onSubmit: () => void handleSend(),
   });
 
@@ -1343,14 +1546,84 @@ export function RoomFeedPanel({
                     </div>
                   )}
 
-                  {/* Markdown Body */}
-                  <div className="text-xs text-fg leading-relaxed">
-                    <MarkdownContent
-                      markdown={msg.body_md}
-                      projectPath={primaryPath}
-                      onOpenFileLink={onOpenFileLink ?? (() => {})}
-                    />
-                  </div>
+                  {/* Markdown Body (omitted for pure-attachment messages) */}
+                  {msg.body_md.trim().length > 0 && (
+                    <div className="text-xs text-fg leading-relaxed">
+                      <MarkdownContent
+                        markdown={msg.body_md}
+                        projectPath={primaryPath}
+                        onOpenFileLink={onOpenFileLink ?? (() => {})}
+                      />
+                    </div>
+                  )}
+
+                  {/* Lightweight Message Attachments (never depends on data_base64) */}
+                  {msg.attachments && msg.attachments.length > 0 && (
+                    <div
+                      data-testid={`workroom-msg-attachments-${msg.id}`}
+                      aria-label={t("feed.attachmentsAria")}
+                      className="flex flex-wrap items-center gap-1.5"
+                    >
+                      {msg.attachments.map((att, attIdx) => {
+                        if (att.type === "image") {
+                          const label = att.name?.trim() || t("feed.attachmentImageFallback");
+                          const sizeText =
+                            typeof att.size_bytes === "number" && att.size_bytes > 0
+                              ? formatAttachmentBytes(att.size_bytes)
+                              : "";
+                          return (
+                            <span
+                              key={`img-${attIdx}-${label}`}
+                              data-testid={`workroom-msg-image-${msg.id}-${attIdx}`}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-elevated px-2 py-1 text-[11px] text-fg-secondary max-w-[240px]"
+                              title={sizeText ? `${label} (${sizeText})` : label}
+                            >
+                              <ImageIcon className="h-3.5 w-3.5 text-fg-muted shrink-0" />
+                              <span className="truncate font-medium text-fg">{label}</span>
+                              {sizeText && (
+                                <span className="text-[10px] text-fg-muted tabular-nums shrink-0">
+                                  {sizeText}
+                                </span>
+                              )}
+                            </span>
+                          );
+                        }
+                        if (att.type === "project_file") {
+                          const lineLabel =
+                            att.start_line && att.start_line > 0
+                              ? att.end_line && att.end_line > att.start_line
+                                ? `:L${att.start_line}-L${att.end_line}`
+                                : `:L${att.start_line}`
+                              : "";
+                          return (
+                            <button
+                              key={`file-${attIdx}-${att.path}`}
+                              type="button"
+                              data-testid={`workroom-msg-file-${msg.id}-${attIdx}`}
+                              onClick={() =>
+                                onOpenFileLink?.({
+                                  path: att.path,
+                                  startLine: att.start_line,
+                                  endLine: att.end_line,
+                                })
+                              }
+                              title={t("feed.openAttachedFileTitle", {
+                                path: `${att.path}${lineLabel}`,
+                              })}
+                              className="inline-flex items-center gap-1 rounded-lg border border-accent-line bg-accent-subtle hover:opacity-90 px-2 py-1 font-mono text-[11px] text-accent-text max-w-[260px] transition"
+                            >
+                              <FileCode2 className="h-3.5 w-3.5 shrink-0" />
+                              <span className="truncate">
+                                @{att.path}
+                                {lineLabel && <span className="opacity-80">{lineLabel}</span>}
+                              </span>
+                            </button>
+                          );
+                        }
+                        return null;
+                      })}
+                    </div>
+                  )}
                 </article>
               );
             })
@@ -1417,7 +1690,50 @@ export function RoomFeedPanel({
       </div>
 
       {/* Bottom Composer */}
-      <div className="border-t border-line-subtle bg-surface p-3 flex flex-col gap-2">
+      <div
+        className={`border-t border-line-subtle bg-surface p-3 flex flex-col gap-2 transition ${
+          dragActive ? "ring-2 ring-inset ring-accent bg-accent-subtle" : ""
+        }`}
+        onDragOver={(e) => {
+          if (
+            isArchived ||
+            writesDisabled ||
+            sending ||
+            !Array.from(e.dataTransfer.types).includes("Files")
+          ) {
+            return;
+          }
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          if (!dragActive) setDragActive(true);
+        }}
+        onDragLeave={(e) => {
+          if (!dragActive) return;
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragActive(false);
+          }
+        }}
+        onDrop={(e) => {
+          if (
+            isArchived ||
+            writesDisabled ||
+            sending ||
+            !Array.from(e.dataTransfer.types).includes("Files")
+          ) {
+            return;
+          }
+          e.preventDefault();
+          setDragActive(false);
+          const dropped = Array.from(e.dataTransfer.files).filter((f) =>
+            f.type.startsWith("image/")
+          );
+          if (dropped.length > 0) {
+            void addImageFiles(dropped);
+          } else {
+            setError(t("chat.view.errOnlyImagesDrop"));
+          }
+        }}
+      >
         {error && (
           <div
             role="alert"
@@ -1510,13 +1826,121 @@ export function RoomFeedPanel({
           </div>
         )}
 
+        {dragActive && (
+          <div className="rounded-lg border border-dashed border-accent-line bg-accent-subtle/60 px-2.5 py-1 text-[11px] font-medium text-accent-text">
+            {t("feed.dropImagesHint")}
+          </div>
+        )}
+
+        <ComposerAttachmentBar
+          images={attachedImages}
+          files={attachedFiles}
+          disabled={sending}
+          onRemoveImage={removeAttachedImage}
+          onRemoveFile={removeAttachedFile}
+        />
+
+        <input
+          ref={imageInputRef}
+          type="file"
+          data-testid="feed-image-input"
+          accept={ALLOWED_IMAGE_MIMES.join(",")}
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void addImageFiles(e.target.files);
+            }
+            e.target.value = "";
+          }}
+        />
+
         {/* Input & Send */}
-        <div className="flex items-end gap-2">
+        <div className="relative flex items-end gap-1.5 sm:gap-2">
+          {filePickerOpen && primaryPath && !isArchived && !writesDisabled && (
+            <FeedFilePickerPopover
+              client={client}
+              machineId={machineId}
+              projectPath={primaryPath}
+              attachedPaths={attachedFilePathSet}
+              onSelect={addProjectFile}
+              onClose={() => {
+                setFilePickerOpen(false);
+                requestAnimationFrame(() => textareaRef.current?.focus());
+              }}
+            />
+          )}
+
+          <button
+            type="button"
+            data-testid="feed-attach-image-btn"
+            disabled={
+              isArchived ||
+              writesDisabled ||
+              sending ||
+              processingImages ||
+              attachedImages.length >= MAX_PROMPT_IMAGES
+            }
+            onClick={() => imageInputRef.current?.click()}
+            title={t("chat.view.attachImageCount", {
+              count: attachedImages.length,
+              max: MAX_PROMPT_IMAGES,
+            })}
+            aria-label={t("chat.view.attachImageAria")}
+            className="h-9 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface-subtle hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+          >
+            {processingImages ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <ImagePlus className="h-4 w-4" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="feed-attach-file-btn"
+            disabled={
+              !primaryPath ||
+              isArchived ||
+              writesDisabled ||
+              sending ||
+              attachedFiles.length >= MAX_PROMPT_FILES
+            }
+            onClick={() => setFilePickerOpen((v) => !v)}
+            title={
+              !primaryPath
+                ? t("feed.attachFileNoWorkspace")
+                : t("chat.view.mentionFileCount", {
+                    count: attachedFiles.length,
+                    max: MAX_PROMPT_FILES,
+                  })
+            }
+            aria-label={t("chat.view.attachFileAria")}
+            className={`h-9 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border text-fg-muted hover:text-fg disabled:opacity-40 transition ${
+              filePickerOpen
+                ? "border-accent-line bg-accent-subtle text-accent-text"
+                : "border-line bg-surface-subtle hover:bg-hover"
+            }`}
+          >
+            <AtSign className="h-4 w-4" />
+          </button>
+
           <textarea
+            ref={textareaRef}
             aria-label={t("feed.inputAria")}
             disabled={isArchived || writesDisabled || sending}
             value={draftBody}
             onChange={(e) => setDraftBody(e.target.value)}
+            onPaste={(e) => {
+              if (isArchived || writesDisabled || sending) return;
+              const pasted = Array.from(e.clipboardData?.files ?? []).filter((f) =>
+                f.type.startsWith("image/")
+              );
+              if (pasted.length > 0) {
+                e.preventDefault();
+                void addImageFiles(pasted);
+              }
+            }}
             onCompositionStart={composerKeyboard.onCompositionStart}
             onCompositionEnd={composerKeyboard.onCompositionEnd}
             onBlur={composerKeyboard.onBlur}
@@ -1525,11 +1949,11 @@ export function RoomFeedPanel({
             placeholder={
               isArchived ? t("feed.placeholderArchived") : t("feed.placeholderActive")
             }
-            className="flex-1 rounded-xl border border-line bg-input px-3 py-2 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line resize-none disabled:opacity-60"
+            className="flex-1 min-w-0 rounded-xl border border-line bg-input px-3 py-2 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line resize-none disabled:opacity-60"
           />
           <button
             type="button"
-            disabled={isArchived || writesDisabled || sending || !draftBody.trim()}
+            disabled={isArchived || writesDisabled || sending || processingImages || !hasSendableContent}
             onClick={() => void handleSend()}
             title={t("feed.sendTitle")}
             className="inline-flex items-center gap-1.5 rounded-xl bg-accent hover:bg-accent-hover px-3.5 py-2 text-xs font-medium text-accent-fg disabled:opacity-50 transition shrink-0"

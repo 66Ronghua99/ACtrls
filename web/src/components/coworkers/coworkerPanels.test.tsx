@@ -939,6 +939,118 @@ describe("RoomFeedPanel", () => {
     expect(html).toContain("@all");
     expect(html).toContain("Duplicate recipient badge test");
   });
+
+  it("renders Feed image/file attach buttons, disables @file when 0 workspaces, renders lightweight attachment chips, and supports attachment-only messages", () => {
+    const roomWithWs = makeWorkroom();
+    const roomNoWs = makeWorkroom({ id: "rm-no-ws", workspaces: [] });
+    const messagesWithAttachments: WorkroomMessage[] = [
+      {
+        id: 21,
+        room_id: "rm-1",
+        sender_type: "owner",
+        sender_id: "owner",
+        recipients: ["staff-eng"],
+        kind: "message",
+        body_md: "Check this screenshot and file",
+        attachments: [
+          {
+            type: "image",
+            mime_type: "image/png",
+            name: "screenshot.png",
+            size_bytes: 2048,
+          },
+          {
+            type: "project_file",
+            path: "src/app.ts",
+            start_line: 10,
+            end_line: 25,
+          },
+        ],
+        created_at: 1700000300,
+      },
+      {
+        id: 22,
+        room_id: "rm-1",
+        sender_type: "owner",
+        sender_id: "owner",
+        recipients: ["staff-eng"],
+        kind: "message",
+        body_md: "",
+        attachments: [
+          {
+            type: "image",
+            mime_type: "image/jpeg",
+            name: "pure.jpg",
+            size_bytes: 512,
+          },
+        ],
+        created_at: 1700000310,
+      },
+    ];
+
+    const htmlWithWs = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={roomWithWs}
+        messages={messagesWithAttachments}
+        onOpenFileLink={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(htmlWithWs).toContain('data-testid="feed-attach-image-btn"');
+    expect(htmlWithWs).toContain('data-testid="feed-image-input"');
+    expect(htmlWithWs).toContain('data-testid="feed-attach-file-btn"');
+    expect(htmlWithWs).not.toMatch(/data-testid="feed-attach-file-btn"[^>]*disabled=""/);
+    expect(htmlWithWs).toContain('data-testid="workroom-msg-attachments-21"');
+    expect(htmlWithWs).toContain('data-testid="workroom-msg-image-21-0"');
+    expect(htmlWithWs).toContain("screenshot.png");
+    expect(htmlWithWs).toContain("2 KB");
+    expect(htmlWithWs).toContain('data-testid="workroom-msg-file-21-1"');
+    expect(htmlWithWs).toContain("@src/app.ts");
+    expect(htmlWithWs).toContain(":L10-L25");
+    expect(htmlWithWs).toContain('data-testid="workroom-msg-attachments-22"');
+    expect(htmlWithWs).toContain('data-testid="workroom-msg-image-22-0"');
+    expect(htmlWithWs).toContain("pure.jpg");
+    expect(htmlWithWs).toContain("512 B");
+    // Pure-attachment message #22 must not render an empty markdown body container.
+    const msg22Start = htmlWithWs.indexOf('data-testid="workroom-message-22"');
+    expect(msg22Start).toBeGreaterThan(-1);
+    const msg22Slice = htmlWithWs.slice(msg22Start, htmlWithWs.indexOf("</article>", msg22Start));
+    expect(msg22Slice).not.toContain("prose-invert");
+
+    const htmlNoWs = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={roomNoWs}
+        messages={[]}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(htmlNoWs).toMatch(/<button[^>]*data-testid="feed-attach-file-btn"[^>]*disabled=""|<button[^>]*disabled=""[^>]*data-testid="feed-attach-file-btn"/);
+    expect(htmlNoWs).toContain('title="Mount a workspace to attach project files"');
+
+    // Pure-attachment drafts targeting busy members trigger the busy queue hint.
+    expect(
+      getBusyTargetedMembers({
+        draftBody: "",
+        hasAttachments: true,
+        effectiveRecipients: ["staff-eng"],
+        room: roomWithWs,
+      }).map((m) => m.coworker_id)
+    ).toEqual(["staff-eng"]);
+    expect(
+      getBusyTargetedMembers({
+        draftBody: "",
+        hasAttachments: false,
+        effectiveRecipients: ["staff-eng"],
+        room: roomWithWs,
+      })
+    ).toEqual([]);
+  });
 });
 
 describe("WorkroomRightRail", () => {
