@@ -33,7 +33,7 @@ import {
   type WorkroomSummary,
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
-import { getAddressedMembersForMessage } from "./RoomFeedPanel.js";
+import { getAddressedMembersForMessage } from "./roomFeedHelpers.js";
 import {
   coworkerCompositeKey,
   dispatchSignedCoworkerAction,

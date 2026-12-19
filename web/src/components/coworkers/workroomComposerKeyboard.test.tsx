@@ -70,7 +70,11 @@ function findElements(
     if (React.isValidElement(n)) {
       const el = n as React.ReactElement<Record<string, unknown>>;
       if (predicate(el)) out.push(el);
-      walk(el.props.children as React.ReactNode);
+      if (typeof el.type === "function" && el.type.name.startsWith("RoomFeed")) {
+        walk((el.type as (props: Record<string, unknown>) => React.ReactNode)(el.props));
+      } else {
+        walk(el.props.children as React.ReactNode);
+      }
     }
   };
   walk(node);
