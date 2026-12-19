@@ -1,24 +1,5 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import {
-  AlertTriangle,
-  Archive,
-  ArrowDown,
-  ArrowRight,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  ChevronUp,
-  CornerUpRight,
-  Loader2,
-  PauseCircle,
-  Play,
-  RefreshCw,
-  RotateCcw,
-  Send,
-  Star,
-  X,
-} from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, ChevronDown, ChevronUp, Loader2 } from "lucide-react";
 import {
   ActionAcknowledgeWorkroom,
   ActionArchiveWorkroom,
@@ -34,309 +15,21 @@ import {
   type WorkroomMessage,
   type WorkroomSummary,
 } from "@hydra/protocol";
-import { MarkdownContent } from "../MarkdownContent.js";
 import { useChatComposerKeyboard } from "../../utils/composerKeyboard.js";
+import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
 import {
-  dispatchSignedCoworkerAction,
-  formatRelativeTime,
-  getCoworkerColorToken,
-  getCoworkerInitials,
-} from "./coworkerUtils.js";
-import {
-  FEED_BOTTOM_SMOOTH_LOCK_MS,
-  FEED_BOTTOM_STICKY_PX,
-  OWNER_JUMP_HIGHLIGHT_MS,
-  OWNER_JUMP_PROGRAMMATIC_LOCK_MS,
-  computeOwnerViewportState,
-  computePrependScrollTop,
-  computeScrollTopForTarget,
-  doMessagesMatchWorkroom,
-  getOwnerAddressedMessageIds,
-  isMessageAddressedToOwner,
-  isNearFeedBottom,
-  isOwnerRecipientToken,
-  resolveNextOwnerJumpId,
-  scrollContainerTo,
-  shouldShowFeedJumpBottom,
-} from "./roomFeedNavigation.js";
-import { translate, useTranslation, type Locale } from "../../i18n/index.js";
-
-const useIsomorphicLayoutEffect =
-  typeof window !== "undefined" ? useLayoutEffect : useEffect;
-
-export function shouldShowWorkroomActionBanner(room: WorkroomSummary): boolean {
-  if (room.status === "archived") return false;
-  return (
-    room.needs_owner_attention ||
-    room.status === "completed" ||
-    room.status === "paused"
-  );
-}
-
-export function getDefaultComposerRecipients(room: WorkroomSummary): string[] {
-  if (
-    room.lead_coworker_id &&
-    room.members.some((m) => m.coworker_id === room.lead_coworker_id)
-  ) {
-    return [room.lead_coworker_id];
-  }
-  if (room.members.length === 1 && room.members[0]) {
-    return [room.members[0].coworker_id];
-  }
-  return ["all"];
-}
-
-export function reconcileComposerRecipients(
-  current: ReadonlyArray<string>,
-  room: WorkroomSummary
-): string[] {
-  if (current.includes("all")) {
-    return ["all"];
-  }
-  const validIds = new Set(room.members.map((m) => m.coworker_id));
-  const filtered = current.filter((id) => validIds.has(id));
-  return filtered.length > 0 ? filtered : getDefaultComposerRecipients(room);
-}
-
-const BODY_MENTION_RE = /(^|[^a-zA-Z0-9._%+-])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,47})\b/g;
-
-export function parseBodyMentions(
-  body: string,
-  room: Pick<WorkroomSummary, "members" | "lead_coworker_id">
-): string[] {
-  if (!body || !body.includes("@")) return [];
-  const memberIds = new Map<string, string>();
-  for (const m of room.members) {
-    memberIds.set(m.coworker_id.toLowerCase(), m.coworker_id);
-  }
-  const seen = new Set<string>();
-  const matched: string[] = [];
-  let match: RegExpExecArray | null;
-  BODY_MENTION_RE.lastIndex = 0;
-  while ((match = BODY_MENTION_RE.exec(body)) !== null) {
-    const rawToken = (match[2] ?? "").toLowerCase();
-    if (!rawToken) continue;
-    if (rawToken === "all") {
-      return ["all"];
-    }
-    let resolved: string | undefined;
-    if (rawToken === "lead" && room.lead_coworker_id) {
-      resolved = memberIds.get(room.lead_coworker_id.toLowerCase());
-    } else {
-      resolved = memberIds.get(rawToken);
-    }
-    if (resolved && !seen.has(resolved)) {
-      seen.add(resolved);
-      matched.push(resolved);
-    }
-  }
-  return matched;
-}
-
-export function resolveComposerRecipients(opts: {
-  draftBody: string;
-  selectedRecipients: ReadonlyArray<string>;
-  manuallySet: boolean;
-  room: WorkroomSummary;
-}): { recipients: string[]; fromMention: boolean } {
-  const { draftBody, selectedRecipients, manuallySet, room } = opts;
-  if (!manuallySet) {
-    const mentions = parseBodyMentions(draftBody, room);
-    if (mentions.length > 0) {
-      return { recipients: mentions, fromMention: true };
-    }
-  }
-  return {
-    recipients: reconcileComposerRecipients(selectedRecipients, room),
-    fromMention: false,
-  };
-}
-
-export function getAddressedMembersForMessage(
-  msg: Pick<WorkroomMessage, "kind" | "sender_type" | "sender_id" | "recipients">,
-  room: Pick<WorkroomSummary, "members" | "lead_coworker_id">
-): WorkroomSummary["members"] {
-  if (msg.kind === "context_refresh") return [];
-  const raw = msg.recipients ?? [];
-  return room.members.filter((m) => {
-    if (msg.sender_type === "coworker" && msg.sender_id === m.coworker_id) {
-      return false;
-    }
-    if (raw.length === 0) {
-      if (msg.sender_type === "owner") {
-        if (room.lead_coworker_id) return m.coworker_id === room.lead_coworker_id;
-        return true;
-      }
-      return false;
-    }
-    return raw.some((r) => {
-      const clean = r.trim().toLowerCase();
-      if (clean === "@all" || clean === "all") return true;
-      if (clean === "@lead" || clean === "lead") {
-        return Boolean(room.lead_coworker_id && room.lead_coworker_id === m.coworker_id);
-      }
-      return clean.replace(/^@/, "") === m.coworker_id;
-    });
-  });
-}
-
-export interface MessageDeliveryStatus {
-  state: "delivered" | "queued" | "unread";
-  label: string;
-}
-
-export function getMessageDeliveryStatus(
-  msg: Pick<WorkroomMessage, "id" | "kind" | "sender_type" | "sender_id" | "recipients">,
-  room: WorkroomSummary,
-  locale: Locale = "en"
-): MessageDeliveryStatus | null {
-  const targets = getAddressedMembersForMessage(msg, room);
-  if (targets.length === 0) return null;
-
-  const pending = targets.filter((m) => m.last_read_msg_id < msg.id);
-  if (pending.length === 0) {
-    return { state: "delivered", label: translate(locale, "feed.delivery.delivered") };
-  }
-
-  const busy = pending.filter(
-    (m) => m.status === "running" || m.status === "waiting_input"
-  );
-  if (busy.length > 0) {
-    if (busy.length === 1 && busy[0]) {
-      const verb =
-        busy[0].status === "waiting_input"
-          ? translate(locale, "feed.memberStatusWaiting")
-          : translate(locale, "feed.memberStatusRunning");
-      return {
-        state: "queued",
-        label: translate(locale, "feed.delivery.queuedSingle", {
-          id: busy[0].coworker_id,
-          verb,
-        }),
-      };
-    }
-    return {
-      state: "queued",
-      label: translate(locale, "feed.delivery.queuedMulti", { count: busy.length }),
-    };
-  }
-
-  if (pending.length === 1 && pending[0]) {
-    const suffix =
-      room.status === "paused"
-        ? translate(locale, "feed.delivery.suffixPaused")
-        : pending[0].status === "error"
-          ? translate(locale, "feed.delivery.suffixError")
-          : translate(locale, "feed.delivery.suffixUnread");
-    return {
-      state: "unread",
-      label: translate(locale, "feed.delivery.unreadSingle", {
-        id: pending[0].coworker_id,
-        suffix,
-      }),
-    };
-  }
-  return {
-    state: "unread",
-    label: translate(locale, "feed.delivery.unreadMulti", { count: pending.length }),
-  };
-}
-
-export function getQuoteForwardRecipients(
-  msg: Pick<WorkroomMessage, "sender_type" | "sender_id">,
-  room: WorkroomSummary
-): string[] {
-  if (
-    msg.sender_type === "coworker" &&
-    msg.sender_id &&
-    room.members.some((m) => m.coworker_id === msg.sender_id)
-  ) {
-    return [msg.sender_id];
-  }
-  return getDefaultComposerRecipients(room);
-}
-
-export function resolveSenderLabel(
-  msg: Pick<WorkroomMessage, "sender_type" | "sender_id">,
-  room: WorkroomSummary,
-  locale: Locale = "en"
-): { label: string; isLead: boolean; color?: string; avatar?: string } {
-  if (msg.sender_type === "owner") {
-    return { label: translate(locale, "feed.senderOwner"), isLead: false, color: "accent" };
-  }
-  if (msg.sender_type === "system") {
-    return { label: translate(locale, "feed.senderSystem"), isLead: false, color: "neutral" };
-  }
-  const member = room.members.find((m) => m.coworker_id === msg.sender_id);
-  return {
-    label: member?.display_name || `@${msg.sender_id}`,
-    isLead: Boolean(room.lead_coworker_id && room.lead_coworker_id === msg.sender_id),
-    color: member?.color,
-    avatar: member?.avatar,
-  };
-}
-
-export function formatRecipientBadge(
-  recipient: string,
-  room: WorkroomSummary
-): { label: string; isLead: boolean } {
-  const cleanLower = recipient.trim().toLowerCase();
-  if (cleanLower === "all" || cleanLower === "@all") {
-    return { label: "@all", isLead: false };
-  }
-  if (isOwnerRecipientToken(recipient)) {
-    return { label: "@owner", isLead: false };
-  }
-  const cleanId = recipient.trim().replace(/^@/, "");
-  const isLead = Boolean(room.lead_coworker_id && room.lead_coworker_id === cleanId);
-  return {
-    label: `@${cleanId}`,
-    isLead,
-  };
-}
-
-function getPrimaryWorkspacePath(room: WorkroomSummary): string {
-  const primary = room.workspaces.find((w) => w.is_primary) ?? room.workspaces[0];
-  return primary?.git_worktree?.worktree_path || primary?.path || "";
-}
-
-function kindBadgeLabel(
-  kind: WorkroomMessage["kind"],
-  locale: Locale = "en"
-): {
-  label: string;
-  className: string;
-} | null {
-  switch (kind) {
-    case "handoff":
-      return {
-        label: translate(locale, "feed.kind.handoff"),
-        className: "border-info-line bg-info-subtle text-info",
-      };
-    case "escalation":
-      return {
-        label: translate(locale, "feed.kind.escalation"),
-        className: "border-warning-line bg-warning-subtle text-warning",
-      };
-    case "completion":
-      return {
-        label: translate(locale, "feed.kind.completion"),
-        className: "border-success-line bg-success-subtle text-success",
-      };
-    case "fallback_reply":
-      return {
-        label: translate(locale, "feed.kind.fallback"),
-        className: "border-line bg-elevated text-fg-muted",
-      };
-    case "system_notice":
-      return {
-        label: translate(locale, "feed.kind.system"),
-        className: "border-line bg-elevated text-fg-muted",
-      };
-    default:
-      return null;
-  }
-}
+  getDefaultComposerRecipients,
+  getPrimaryWorkspacePath,
+  getQuoteForwardRecipients,
+  reconcileComposerRecipients,
+  resolveComposerRecipients,
+  shouldShowWorkroomActionBanner,
+} from "./roomFeedHelpers.js";
+import { useRoomFeedScrollNavigation } from "./useRoomFeedScrollNavigation.js";
+import { RoomFeedBanners, type WorkroomBannerActionKind } from "./RoomFeedBanners.js";
+import { RoomFeedMessageCard } from "./RoomFeedMessageCard.js";
+import { RoomFeedComposer } from "./RoomFeedComposer.js";
+import { useTranslation } from "../../i18n/index.js";
 
 export interface RoomFeedPanelProps {
   client: HydraClient;
@@ -379,246 +72,40 @@ export function RoomFeedPanel({
   const [draftBody, setDraftBody] = useState("");
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
-  const [bannerBusy, setBannerBusy] = useState<
-    "acknowledge" | "resume" | "archive" | "unarchive" | null
-  >(null);
+  const [bannerBusy, setBannerBusy] = useState<WorkroomBannerActionKind | null>(null);
   const [bannerError, setBannerError] = useState("");
   const [error, setError] = useState("");
-  const [showJumpBottom, setShowJumpBottom] = useState(false);
-  const [activeOwnerMsgId, setActiveOwnerMsgId] = useState<number | null>(null);
-  const [highlightedOwnerMsgId, setHighlightedOwnerMsgId] = useState<number | null>(null);
 
-  const timelineRef = useRef<HTMLDivElement | null>(null);
-  const msgNodeRefs = useRef<Map<number, HTMLElement>>(new Map());
   const activeRoomIdRef = useRef<string>(workroom.id);
   activeRoomIdRef.current = workroom.id;
   const unmountedRef = useRef<boolean>(false);
-  const isNearBottomRef = useRef<boolean>(true);
-  const needsInitialScrollRef = useRef<boolean>(true);
-  const pendingOwnSendScrollRef = useRef<boolean>(false);
-  const programmaticJumpUntilRef = useRef<number>(0);
-  const programmaticBottomScrollUntilRef = useRef<number>(0);
-  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const prependAnchorRef = useRef<{
-    roomId: string;
-    prevScrollHeight: number;
-    prevScrollTop: number;
-    prevFirstId: number | null;
-  } | null>(null);
-  const lastKnownMetricsRef = useRef<{
-    roomId: string;
-    scrollHeight: number;
-    scrollTop: number;
-  } | null>(null);
-  const prevScrollMetaRef = useRef<{
-    roomId: string;
-    count: number;
-    firstId: number | null;
-    lastId: number | null;
-  }>({
-    roomId: "",
-    count: 0,
-    firstId: null,
-    lastId: null,
-  });
-
-  const clearHighlightTimer = useCallback(() => {
-    if (highlightTimerRef.current !== null) {
-      clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = null;
-    }
-  }, []);
 
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
-      programmaticJumpUntilRef.current = 0;
-      programmaticBottomScrollUntilRef.current = 0;
-      clearHighlightTimer();
     };
-  }, [clearHighlightTimer]);
+  }, []);
 
-  const ownerMessageIds = useMemo(
-    () => getOwnerAddressedMessageIds(messages),
-    [messages]
-  );
-
-  const activeOwnerIndex = useMemo(
-    () => (activeOwnerMsgId !== null ? ownerMessageIds.indexOf(activeOwnerMsgId) : -1),
-    [activeOwnerMsgId, ownerMessageIds]
-  );
-
-  const syncViewportIndicators = useCallback(
-    (allowActiveUpdate: boolean) => {
-      const el = timelineRef.current;
-      if (!el) return;
-      const nearBottom = isNearFeedBottom(el, FEED_BOTTOM_STICKY_PX);
-      const bottomScrollLocked = Date.now() < programmaticBottomScrollUntilRef.current;
-      if (nearBottom) {
-        programmaticBottomScrollUntilRef.current = 0;
-        isNearBottomRef.current = true;
-        setShowJumpBottom(false);
-      } else if (!bottomScrollLocked) {
-        isNearBottomRef.current = false;
-        setShowJumpBottom(shouldShowFeedJumpBottom(el, FEED_BOTTOM_STICKY_PX));
-      }
-      lastKnownMetricsRef.current = {
-        roomId: activeRoomIdRef.current,
-        scrollHeight: el.scrollHeight,
-        scrollTop: el.scrollTop,
-      };
-
-      if (!allowActiveUpdate) return;
-      if (ownerMessageIds.length === 0) {
-        setActiveOwnerMsgId(null);
-        return;
-      }
-      const viewport = computeOwnerViewportState(
-        el.getBoundingClientRect(),
-        ownerMessageIds,
-        (id) => msgNodeRefs.current.get(id)?.getBoundingClientRect()
-      );
-      if (!viewport) return;
-      if (viewport.visibleIds.length === 0) {
-        setActiveOwnerMsgId((prev) => (prev === null ? prev : null));
-        return;
-      }
-      setActiveOwnerMsgId((prev) => {
-        if (prev !== null && viewport.visibleIds.includes(prev)) {
-          return prev;
-        }
-        return viewport.visibleIds[viewport.visibleIds.length - 1] ?? null;
-      });
-    },
-    [ownerMessageIds]
-  );
-
-  const scrollToBottom = useCallback(
-    (behavior: ScrollBehavior = "instant", userTriggered = false) => {
-      const el = timelineRef.current;
-      if (!el) return;
-      if (userTriggered) {
-        programmaticJumpUntilRef.current = 0;
-        setActiveOwnerMsgId(null);
-      }
-      programmaticBottomScrollUntilRef.current =
-        behavior === "smooth" ? Date.now() + FEED_BOTTOM_SMOOTH_LOCK_MS : 0;
-      isNearBottomRef.current = true;
-      setShowJumpBottom(false);
-      scrollContainerTo(el, el.scrollHeight, behavior);
-      lastKnownMetricsRef.current = {
-        roomId: activeRoomIdRef.current,
-        scrollHeight: el.scrollHeight,
-        scrollTop: el.scrollTop,
-      };
-    },
-    []
-  );
-
-  const handleTimelineScroll = useCallback(() => {
-    const allowActiveUpdate = Date.now() >= programmaticJumpUntilRef.current;
-    syncViewportIndicators(allowActiveUpdate);
-  }, [syncViewportIndicators]);
-
-  const handleUserScrollInterrupt = useCallback(
-    (e?: React.WheelEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
-      if (e && "deltaX" in e && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-        return;
-      }
-      programmaticJumpUntilRef.current = 0;
-      programmaticBottomScrollUntilRef.current = 0;
-      const el = timelineRef.current;
-      if (!el) return;
-      if (!isNearFeedBottom(el, FEED_BOTTOM_STICKY_PX)) {
-        isNearBottomRef.current = false;
-        setShowJumpBottom(shouldShowFeedJumpBottom(el, FEED_BOTTOM_STICKY_PX));
-      }
-    },
-    []
-  );
-
-  const handleLoadMoreClick = useCallback(() => {
-    if (!onLoadMore || loadingMore) return;
-    const el = timelineRef.current;
-    if (el) {
-      prependAnchorRef.current = {
-        roomId: activeRoomIdRef.current,
-        prevScrollHeight: el.scrollHeight,
-        prevScrollTop: el.scrollTop,
-        prevFirstId: messages[0]?.id ?? null,
-      };
-    }
-    onLoadMore();
-  }, [onLoadMore, loadingMore, messages]);
-
-  const jumpToOwnerMessage = useCallback(
-    (direction: "prev" | "next") => {
-      if (ownerMessageIds.length === 0) return;
-      const container = timelineRef.current;
-      const viewport = container
-        ? computeOwnerViewportState(
-            container.getBoundingClientRect(),
-            ownerMessageIds,
-            (id) => msgNodeRefs.current.get(id)?.getBoundingClientRect()
-          )
-        : null;
-      const activeLocked = Date.now() < programmaticJumpUntilRef.current;
-      const resolved = resolveNextOwnerJumpId({
-        ownerMessageIds,
-        direction,
-        activeId: activeOwnerMsgId,
-        viewport,
-        activeLocked,
-      });
-      if (!resolved) return;
-
-      const targetId = resolved.targetId;
-      const targetRoomId = activeRoomIdRef.current;
-      programmaticBottomScrollUntilRef.current = 0;
-      programmaticJumpUntilRef.current = Date.now() + OWNER_JUMP_PROGRAMMATIC_LOCK_MS;
-      setActiveOwnerMsgId(targetId);
-
-      clearHighlightTimer();
-      setHighlightedOwnerMsgId(targetId);
-      highlightTimerRef.current = setTimeout(() => {
-        highlightTimerRef.current = null;
-        if (unmountedRef.current || activeRoomIdRef.current !== targetRoomId) return;
-        setHighlightedOwnerMsgId((prev) => (prev === targetId ? null : prev));
-      }, OWNER_JUMP_HIGHLIGHT_MS);
-
-      const targetEl = msgNodeRefs.current.get(targetId);
-      if (container && targetEl) {
-        const containerRect = container.getBoundingClientRect();
-        const targetRect = targetEl.getBoundingClientRect();
-        const targetTop = computeScrollTopForTarget(
-          container.scrollTop,
-          containerRect.top,
-          targetRect.top
-        );
-        scrollContainerTo(container, targetTop, "smooth");
-        isNearBottomRef.current = isNearFeedBottom(
-          {
-            scrollHeight: container.scrollHeight,
-            scrollTop: targetTop,
-            clientHeight: container.clientHeight,
-          },
-          FEED_BOTTOM_STICKY_PX
-        );
-        setShowJumpBottom(
-          shouldShowFeedJumpBottom(
-            {
-              scrollHeight: container.scrollHeight,
-              scrollTop: targetTop,
-              clientHeight: container.clientHeight,
-            },
-            FEED_BOTTOM_STICKY_PX
-          )
-        );
-      }
-    },
-    [ownerMessageIds, activeOwnerMsgId, clearHighlightTimer]
-  );
+  const {
+    timelineRef,
+    msgNodeRefs,
+    showJumpBottom,
+    activeOwnerIndex,
+    highlightedOwnerMsgId,
+    ownerMessageIds,
+    scrollToBottom,
+    markPendingOwnSendScroll,
+    handleTimelineScroll,
+    handleUserScrollInterrupt,
+    handleLoadMoreClick,
+    jumpToOwnerMessage,
+  } = useRoomFeedScrollNavigation({
+    roomId: workroom.id,
+    messages,
+    loadingMore,
+    onLoadMore,
+  });
 
   useEffect(() => {
     setRecipients(getDefaultComposerRecipients(workroom));
@@ -632,120 +119,6 @@ export function RoomFeedPanel({
     setError("");
     setExpandedRefreshes({});
   }, [workroom.id]);
-
-  useEffect(() => {
-    if (!loadingMore && prependAnchorRef.current?.roomId === workroom.id) {
-      // Clear stale anchor if load-more completed without prepending messages.
-      if (messages[0]?.id === prependAnchorRef.current.prevFirstId) {
-        prependAnchorRef.current = null;
-      }
-    }
-  }, [loadingMore, messages, workroom.id]);
-
-  useEffect(() => {
-    if (activeOwnerMsgId !== null && !ownerMessageIds.includes(activeOwnerMsgId)) {
-      setActiveOwnerMsgId(null);
-    }
-  }, [activeOwnerMsgId, ownerMessageIds]);
-
-  useIsomorphicLayoutEffect(() => {
-    const prev = prevScrollMetaRef.current;
-    const firstId = messages[0]?.id ?? null;
-    const lastId = messages[messages.length - 1]?.id ?? null;
-    const el = timelineRef.current;
-    const roomChanged = prev.roomId !== workroom.id;
-    const messagesMatchRoom = doMessagesMatchWorkroom(messages, workroom.id);
-
-    if (roomChanged) {
-      clearHighlightTimer();
-      setHighlightedOwnerMsgId(null);
-      setActiveOwnerMsgId(null);
-      setShowJumpBottom(false);
-      needsInitialScrollRef.current = true;
-      isNearBottomRef.current = true;
-      pendingOwnSendScrollRef.current = false;
-      programmaticJumpUntilRef.current = 0;
-      programmaticBottomScrollUntilRef.current = 0;
-      prependAnchorRef.current = null;
-      lastKnownMetricsRef.current = null;
-    }
-
-    if (!messagesMatchRoom) {
-      // Transition frame while switching workrooms: messages still belong to the
-      // previous room. Preserve needsInitialScrollRef and do not pollute prevScrollMetaRef.
-      return;
-    }
-
-    if (el) {
-      if (messages.length === 0) {
-        setShowJumpBottom(false);
-      } else if (needsInitialScrollRef.current) {
-        scrollToBottom("instant");
-        needsInitialScrollRef.current = false;
-        syncViewportIndicators(true);
-      } else {
-        const isPrepend =
-          !roomChanged &&
-          prev.firstId !== null &&
-          firstId !== null &&
-          firstId !== prev.firstId &&
-          lastId === prev.lastId &&
-          messages.length > prev.count;
-        const isAppend = !roomChanged && lastId !== null && lastId !== prev.lastId;
-
-        if (isPrepend) {
-          const anchor =
-            prependAnchorRef.current && prependAnchorRef.current.roomId === workroom.id
-              ? prependAnchorRef.current
-              : lastKnownMetricsRef.current &&
-                  lastKnownMetricsRef.current.roomId === workroom.id
-                ? {
-                    prevScrollHeight: lastKnownMetricsRef.current.scrollHeight,
-                    prevScrollTop: lastKnownMetricsRef.current.scrollTop,
-                  }
-                : null;
-          if (anchor) {
-            const nextTop = computePrependScrollTop(
-              anchor.prevScrollTop,
-              anchor.prevScrollHeight,
-              el.scrollHeight
-            );
-            scrollContainerTo(el, nextTop, "instant");
-          }
-          prependAnchorRef.current = null;
-          syncViewportIndicators(false);
-        } else if (isAppend) {
-          const lastMsg = messages[messages.length - 1];
-          const shouldScroll =
-            pendingOwnSendScrollRef.current ||
-            lastMsg?.sender_type === "owner" ||
-            isNearBottomRef.current;
-          pendingOwnSendScrollRef.current = false;
-          if (shouldScroll) {
-            scrollToBottom("smooth");
-          } else {
-            setShowJumpBottom(
-              shouldShowFeedJumpBottom(el, FEED_BOTTOM_STICKY_PX) ||
-                el.scrollHeight > el.clientHeight + FEED_BOTTOM_STICKY_PX
-            );
-          }
-        }
-      }
-
-      lastKnownMetricsRef.current = {
-        roomId: workroom.id,
-        scrollHeight: el.scrollHeight,
-        scrollTop: el.scrollTop,
-      };
-    }
-
-    prevScrollMetaRef.current = {
-      roomId: workroom.id,
-      count: messages.length,
-      firstId,
-      lastId,
-    };
-  }, [workroom.id, messages, clearHighlightTimer, scrollToBottom, syncViewportIndicators]);
 
   useEffect(() => {
     setRecipients((prev) => {
@@ -792,6 +165,14 @@ export function RoomFeedPanel({
         (m.status === "running" || m.status === "waiting_input")
     );
   }, [isArchived, effectiveRecipients, workroom.members]);
+
+  const registerMessageNode = useCallback((msgId: number, node: HTMLElement | null) => {
+    if (node) {
+      msgNodeRefs.current.set(msgId, node);
+    } else {
+      msgNodeRefs.current.delete(msgId);
+    }
+  }, [msgNodeRefs]);
 
   const toggleRefreshMarker = (msgId: number) => {
     setExpandedRefreshes((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
@@ -848,8 +229,7 @@ export function RoomFeedPanel({
         setError(res.error ?? t("feed.errSendMessage"));
         return;
       }
-      pendingOwnSendScrollRef.current = true;
-      isNearBottomRef.current = true;
+      markPendingOwnSendScroll();
       setDraftBody("");
       setQuotedMsg(null);
       setRecipientsManuallySet(false);
@@ -874,9 +254,7 @@ export function RoomFeedPanel({
     onSubmit: () => void handleSend(),
   });
 
-  const handleBannerAction = async (
-    kind: "acknowledge" | "resume" | "archive" | "unarchive"
-  ) => {
+  const handleBannerAction = async (kind: WorkroomBannerActionKind) => {
     if (writesDisabled) return;
     const targetRoomId = workroom.id;
     setBannerBusy(kind);
@@ -911,167 +289,19 @@ export function RoomFeedPanel({
     }
   };
 
-  const showContinueAction =
-    workroom.status === "paused" || workroom.status === "completed";
-
   return (
     <div className="flex flex-col h-full min-h-0 bg-canvas rounded-2xl border border-line overflow-hidden">
-      {/* Needs-Boss / Completion / Paused Action Banner */}
-      {showActionBanner && (
-        <div
-          data-testid="workroom-action-banner"
-          className={`px-4 py-3 border-b flex flex-col gap-2 ${
-            workroom.status === "completed"
-              ? "border-success-line bg-success-subtle"
-              : "border-warning-line bg-warning-subtle"
-          }`}
-        >
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="flex items-start gap-2 min-w-0 flex-1">
-              {workroom.status === "completed" ? (
-                <CheckCircle2 className="h-4 w-4 text-success shrink-0 mt-0.5" />
-              ) : workroom.pause_reason === "owner_paused" ? (
-                <PauseCircle className="h-4 w-4 text-warning shrink-0 mt-0.5" />
-              ) : (
-                <AlertTriangle className="h-4 w-4 text-warning shrink-0 mt-0.5" />
-              )}
-              <div className="min-w-0">
-                <div
-                  className={`text-xs font-semibold ${
-                    workroom.status === "completed" ? "text-success" : "text-warning"
-                  }`}
-                >
-                  {workroom.status === "completed"
-                    ? t("feed.banner.completedTitle")
-                    : workroom.pause_reason === "hard_fuse"
-                      ? t("feed.banner.hardFuseTitle", {
-                          current: workroom.autonomous_turns_since_owner,
-                          max: workroom.max_autonomous_turns,
-                        })
-                      : workroom.pause_reason === "owner_paused"
-                        ? t("feed.banner.pausedTitle")
-                        : workroom.pause_reason === "readonly_mode"
-                          ? t("feed.banner.readOnlyTitle")
-                          : t("feed.banner.needsBossTitle")}
-                </div>
-                {workroom.completion_summary ? (
-                  <p className="text-[11px] text-fg-secondary mt-0.5 leading-relaxed">
-                    {workroom.completion_summary}
-                  </p>
-                ) : workroom.pause_reason === "hard_fuse" ? (
-                  <p className="text-[11px] text-fg-secondary mt-0.5">
-                    {t("feed.banner.hardFuseDesc")}
-                  </p>
-                ) : (
-                  <p className="text-[11px] text-fg-secondary mt-0.5">
-                    {t("feed.banner.defaultDesc")}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              {workroom.needs_owner_attention && (
-                <button
-                  type="button"
-                  data-testid="workroom-acknowledge-btn"
-                  disabled={bannerBusy !== null || writesDisabled}
-                  onClick={() => void handleBannerAction("acknowledge")}
-                  title={t("feed.banner.acknowledgeTitle")}
-                  className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition"
-                >
-                  {bannerBusy === "acknowledge" ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <Check className="h-3 w-3" />
-                  )}
-                  <span>{t("feed.banner.acknowledge")}</span>
-                </button>
-              )}
-              {showContinueAction && (
-                <button
-                  type="button"
-                  data-testid="workroom-continue-btn"
-                  disabled={bannerBusy !== null || writesDisabled}
-                  onClick={() => void handleBannerAction("resume")}
-                  className="inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover px-2.5 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50 transition"
-                >
-                  {bannerBusy === "resume" ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <Play className="h-3 w-3" />
-                  )}
-                  <span>{t("feed.banner.continue")}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                data-testid="workroom-archive-btn"
-                disabled={bannerBusy !== null || writesDisabled}
-                onClick={() => void handleBannerAction("archive")}
-                className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg-secondary disabled:opacity-50 transition"
-              >
-                {bannerBusy === "archive" ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Archive className="h-3 w-3" />
-                )}
-                <span>{t("workroom.action.archive")}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Archived Banner with Unarchive Action */}
-      {isArchived && (
-        <div
-          data-testid="workroom-archived-banner"
-          className="px-4 py-3 border-b border-line bg-surface-subtle flex flex-wrap items-center justify-between gap-2"
-        >
-          <div className="flex items-start gap-2 min-w-0 flex-1">
-            <Archive className="h-4 w-4 text-fg-muted shrink-0 mt-0.5" />
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-fg">{t("feed.banner.archivedTitle")}</div>
-              <p className="text-[11px] text-fg-muted mt-0.5">{t("feed.banner.archivedDesc")}</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            data-testid="workroom-unarchive-btn"
-            disabled={bannerBusy !== null || writesDisabled}
-            onClick={() => void handleBannerAction("unarchive")}
-            title={t("feed.banner.unarchiveTitle")}
-            className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition shrink-0"
-          >
-            {bannerBusy === "unarchive" ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <RotateCcw className="h-3 w-3" />
-            )}
-            <span>{t("workroom.action.unarchive")}</span>
-          </button>
-        </div>
-      )}
-
-      {/* In-place Top Banner Action Error */}
-      {bannerError && (
-        <div
-          role="alert"
-          data-testid="workroom-banner-error"
-          className="px-4 py-2 border-b border-danger-line bg-danger-subtle flex items-center justify-between gap-2 text-xs text-danger"
-        >
-          <span className="min-w-0 break-words">{bannerError}</span>
-          <button
-            type="button"
-            onClick={() => setBannerError("")}
-            aria-label={t("feed.banner.dismissErrorAria")}
-            className="h-5 w-5 inline-flex items-center justify-center rounded hover:bg-hover shrink-0"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+      <RoomFeedBanners
+        workroom={workroom}
+        showActionBanner={showActionBanner}
+        isArchived={isArchived}
+        writesDisabled={writesDisabled}
+        bannerBusy={bannerBusy}
+        bannerError={bannerError}
+        t={t}
+        onBannerAction={(kind) => void handleBannerAction(kind)}
+        onDismissBannerError={() => setBannerError("")}
+      />
 
       {/* Message Timeline + Floating Jump Controls */}
       <div className="relative flex-1 min-h-0 flex flex-col">
@@ -1110,233 +340,24 @@ export function RoomFeedPanel({
               </p>
             </div>
           ) : (
-            messages.map((msg) => {
-              if (msg.kind === "context_refresh") {
-                const expanded = Boolean(expandedRefreshes[msg.id]);
-                const sender = resolveSenderLabel(msg, workroom, locale);
-                return (
-                  <div
-                    key={msg.id}
-                    data-testid={`context-refresh-marker-${msg.id}`}
-                    className="rounded-xl border border-line-subtle bg-surface-subtle px-3 py-2 flex flex-col gap-1.5"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleRefreshMarker(msg.id)}
-                      aria-expanded={expanded}
-                      className="flex items-center justify-between gap-2 text-left w-full"
-                    >
-                      <div className="flex items-center gap-1.5 min-w-0 text-[11px] font-medium text-fg-secondary">
-                        <RefreshCw className="h-3 w-3 text-info shrink-0" />
-                        <span>{t("feed.contextRefreshed")}</span>
-                        <span className="text-fg-muted font-normal truncate">
-                          · {sender.label}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5 text-[10.5px] text-fg-muted shrink-0">
-                        <span>{formatRelativeTime(msg.created_at, Date.now(), locale)}</span>
-                        {expanded ? (
-                          <ChevronDown className="h-3.5 w-3.5" />
-                        ) : (
-                          <ChevronRight className="h-3.5 w-3.5" />
-                        )}
-                      </div>
-                    </button>
-                    {expanded && (
-                      <div className="pt-1.5 border-t border-line-subtle text-xs text-fg-secondary">
-                        <MarkdownContent
-                          markdown={msg.body_md || t("feed.noHandoffSummary")}
-                          projectPath={primaryPath}
-                          onOpenFileLink={onOpenFileLink ?? (() => {})}
-                        />
-                      </div>
-                    )}
-                  </div>
-                );
-              }
-
-              const sender = resolveSenderLabel(msg, workroom, locale);
-              const senderToken = getCoworkerColorToken(sender.color, msg.sender_id);
-              const kindBadge = kindBadgeLabel(msg.kind, locale);
-              const deliveryStatus = getMessageDeliveryStatus(msg, workroom, locale);
-              const referencedMsg = msg.ref_msg_id
-                ? messagesById.get(msg.ref_msg_id)
-                : undefined;
-              const isOwner = msg.sender_type === "owner";
-              const isToOwner = isMessageAddressedToOwner(msg);
-              const isJumpHighlighted = highlightedOwnerMsgId === msg.id;
-
-              const cardToneClass = isOwner
-                ? "border-accent-line bg-accent-subtle/30"
-                : isToOwner
-                  ? msg.kind === "escalation"
-                    ? "border-warning-line border-l-[3px] border-l-warning-solid bg-warning-subtle/35"
-                    : msg.kind === "completion"
-                      ? "border-success-line border-l-[3px] border-l-success-solid bg-success-subtle/35"
-                      : "border-info-line border-l-[3px] border-l-info-solid bg-info-subtle/30"
-                  : "border-line bg-surface";
-
-              const jumpHighlightClass = isJumpHighlighted
-                ? msg.kind === "escalation"
-                  ? "ring-2 ring-warning-solid/80 ring-offset-1 ring-offset-canvas"
-                  : msg.kind === "completion"
-                    ? "ring-2 ring-success-solid/80 ring-offset-1 ring-offset-canvas"
-                    : "ring-2 ring-info-solid/80 ring-offset-1 ring-offset-canvas"
-                : "";
-
-              const leadToYouToneClass =
-                msg.kind === "escalation"
-                  ? "border-warning-line bg-warning-subtle text-warning"
-                  : msg.kind === "completion"
-                    ? "border-success-line bg-success-subtle text-success"
-                    : "border-info-line bg-info-subtle text-info";
-
-              return (
-                <article
-                  key={msg.id}
-                  ref={(node) => {
-                    if (node) {
-                      msgNodeRefs.current.set(msg.id, node);
-                    } else {
-                      msgNodeRefs.current.delete(msg.id);
-                    }
-                  }}
-                  data-testid={`workroom-message-${msg.id}`}
-                  data-workroom-msg-id={msg.id}
-                  data-addressed-to-owner={isToOwner ? "true" : undefined}
-                  className={`rounded-xl border p-3.5 flex flex-col gap-2 transition-shadow ${cardToneClass} ${jumpHighlightClass}`}
-                >
-                  {/* From -> To Header */}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                      <span
-                        className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-semibold ${senderToken.badge}`}
-                      >
-                        {sender.isLead && <Star className="h-2.5 w-2.5 fill-current" />}
-                        <span>
-                          {sender.avatar || getCoworkerInitials(sender.label, msg.sender_id)}
-                        </span>
-                        <span>{sender.label}</span>
-                      </span>
-
-                      <ArrowRight className="h-3 w-3 text-fg-faint shrink-0" />
-
-                      <div className="flex flex-wrap items-center gap-1">
-                        {((msg.recipients && msg.recipients.length > 0)
-                          ? msg.recipients
-                          : ["all"]
-                        ).map((r, idx) => {
-                          const formatted = formatRecipientBadge(r, workroom);
-                          const isOwnerRecipient = isOwnerRecipientToken(r);
-                          const ownerPillClass =
-                            msg.kind === "escalation"
-                              ? "border-warning-line bg-warning-subtle text-warning font-semibold"
-                              : msg.kind === "completion"
-                                ? "border-success-line bg-success-subtle text-success font-semibold"
-                                : "border-info-line bg-info-subtle text-info font-semibold";
-                          return (
-                            <span
-                              key={`${r}-${idx}`}
-                              data-recipient={isOwnerRecipient ? "owner" : undefined}
-                              className={`inline-flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] ${
-                                isOwnerRecipient
-                                  ? ownerPillClass
-                                  : "border-line-subtle bg-surface-subtle text-fg-secondary"
-                              }`}
-                            >
-                              {formatted.isLead && (
-                                <Star className="h-2.5 w-2.5 text-accent-text fill-current" />
-                              )}
-                              <span>{formatted.label}</span>
-                            </span>
-                          );
-                        })}
-                      </div>
-
-                      {isToOwner && sender.isLead && (
-                        <span
-                          data-testid={`lead-to-owner-badge-${msg.id}`}
-                          className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${leadToYouToneClass}`}
-                        >
-                          <Star className="h-2.5 w-2.5 fill-current" />
-                          <span>{t("feed.leadToYou")}</span>
-                        </span>
-                      )}
-
-                      {kindBadge && (
-                        <span
-                          className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${kindBadge.className}`}
-                        >
-                          {kindBadge.label}
-                        </span>
-                      )}
-
-                      {deliveryStatus && (
-                        <span
-                          data-testid={`msg-delivery-status-${msg.id}`}
-                          className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
-                            deliveryStatus.state === "delivered"
-                              ? "border-success-line/60 bg-success-subtle/60 text-success"
-                              : deliveryStatus.state === "queued"
-                                ? "border-warning-line bg-warning-subtle text-warning"
-                                : "border-line bg-elevated text-fg-muted"
-                          }`}
-                        >
-                          {deliveryStatus.label}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span className="font-mono text-[10px] text-fg-faint">#{msg.id}</span>
-                      <span className="text-[10.5px] text-fg-muted">
-                        {formatRelativeTime(msg.created_at, Date.now(), locale)}
-                      </span>
-                      {!isArchived && (
-                        <button
-                          type="button"
-                          onClick={() => handleQuoteForward(msg)}
-                          title={t("feed.quoteForwardTitle")}
-                          className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-canvas hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg transition"
-                        >
-                          <CornerUpRight className="h-3 w-3" />
-                          <span>{t("feed.quoteForward")}</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Quoted ref_msg_id block */}
-                  {msg.ref_msg_id !== undefined && msg.ref_msg_id > 0 && (
-                    <div
-                      data-testid={`quoted-ref-${msg.id}`}
-                      className="rounded-lg border-l-2 border-accent-line bg-surface-subtle px-2.5 py-1.5 text-[11px] text-fg-muted"
-                    >
-                      <div className="font-mono text-[10px] text-fg-secondary">
-                        Re: #{msg.ref_msg_id}
-                        {referencedMsg
-                          ? ` · ${resolveSenderLabel(referencedMsg, workroom, locale).label}`
-                          : ""}
-                      </div>
-                      {referencedMsg && (
-                        <p className="line-clamp-2 text-fg-muted mt-0.5">
-                          {referencedMsg.body_md}
-                        </p>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Markdown Body */}
-                  <div className="text-xs text-fg leading-relaxed">
-                    <MarkdownContent
-                      markdown={msg.body_md}
-                      projectPath={primaryPath}
-                      onOpenFileLink={onOpenFileLink ?? (() => {})}
-                    />
-                  </div>
-                </article>
-              );
-            })
+            messages.map((msg) => (
+              <RoomFeedMessageCard
+                key={msg.id}
+                msg={msg}
+                workroom={workroom}
+                primaryPath={primaryPath}
+                isArchived={isArchived}
+                expanded={Boolean(expandedRefreshes[msg.id])}
+                referencedMsg={msg.ref_msg_id ? messagesById.get(msg.ref_msg_id) : undefined}
+                isJumpHighlighted={highlightedOwnerMsgId === msg.id}
+                locale={locale}
+                t={t}
+                onToggleRefreshMarker={toggleRefreshMarker}
+                onQuoteForward={handleQuoteForward}
+                onOpenFileLink={onOpenFileLink}
+                registerMessageNode={registerMessageNode}
+              />
+            ))
           )}
         </div>
 
@@ -1399,133 +420,24 @@ export function RoomFeedPanel({
         )}
       </div>
 
-      {/* Bottom Composer */}
-      <div className="border-t border-line-subtle bg-surface p-3 flex flex-col gap-2">
-        {error && (
-          <div
-            role="alert"
-            className="rounded-lg border border-danger-line bg-danger-subtle px-2.5 py-1.5 text-[11px] text-danger"
-          >
-            {error}
-          </div>
-        )}
-
-        {quotedMsg && (
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-accent-line bg-accent-subtle/40 px-2.5 py-1.5 text-[11px]">
-            <div className="min-w-0 truncate text-fg-secondary">
-              <span className="font-mono font-medium text-accent-text">
-                {t("feed.quoting", { id: quotedMsg.id })}
-              </span>{" "}
-              · {quotedMsg.body_md.slice(0, 100)}
-            </div>
-            <button
-              type="button"
-              onClick={() => setQuotedMsg(null)}
-              aria-label={t("feed.clearQuoteAria")}
-              className="h-5 w-5 inline-flex items-center justify-center rounded text-fg-muted hover:text-fg shrink-0"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-
-        {/* Recipient Selector */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-medium text-fg-muted">{t("feed.toLabel")}</span>
-          {workroom.members.map((m) => {
-            const isLead = workroom.lead_coworker_id === m.coworker_id;
-            const selected = effectiveRecipients.includes(m.coworker_id);
-            return (
-              <button
-                key={m.coworker_id}
-                type="button"
-                disabled={isArchived}
-                onClick={() => toggleRecipient(m.coworker_id)}
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] transition disabled:opacity-50 ${
-                  selected
-                    ? "border-accent-line bg-accent-subtle text-accent-text font-medium"
-                    : "border-line-subtle bg-surface-subtle text-fg-muted hover:text-fg"
-                }`}
-              >
-                {isLead && <Star className="h-2.5 w-2.5 fill-current" />}
-                <span>@{m.coworker_id}</span>
-              </button>
-            );
-          })}
-          <button
-            type="button"
-            disabled={isArchived}
-            onClick={() => toggleRecipient("all")}
-            className={`rounded-full border px-2 py-0.5 font-mono text-[11px] transition disabled:opacity-50 ${
-              effectiveRecipients.includes("all")
-                ? "border-accent-line bg-accent-subtle text-accent-text font-medium"
-                : "border-line-subtle bg-surface-subtle text-fg-muted hover:text-fg"
-            }`}
-          >
-            @all
-          </button>
-          {recipientsFromMention && (
-            <span
-              data-testid="composer-mention-sync-hint"
-              className="text-[10.5px] text-accent-text"
-            >
-              {t("feed.routedFromMention")}
-            </span>
-          )}
-        </div>
-
-        {busyTargetedMembers.length > 0 && (
-          <div
-            data-testid="composer-busy-queue-hint"
-            className="rounded-lg border border-warning-line bg-warning-subtle/70 px-2.5 py-1.5 text-[11px] text-warning"
-          >
-            {busyTargetedMembers.length === 1
-              ? t("feed.queuedDeliverySingle", {
-                  members: busyTargetedMembers.map((m) => `@${m.coworker_id}`).join(", "),
-                  status:
-                    busyTargetedMembers[0]?.status === "waiting_input"
-                      ? t("feed.memberStatusWaiting")
-                      : t("feed.memberStatusRunning"),
-                })
-              : t("feed.queuedDeliveryMulti", {
-                  members: busyTargetedMembers.map((m) => `@${m.coworker_id}`).join(", "),
-                })}
-          </div>
-        )}
-
-        {/* Input & Send */}
-        <div className="flex items-end gap-2">
-          <textarea
-            aria-label={t("feed.inputAria")}
-            disabled={isArchived || writesDisabled || sending}
-            value={draftBody}
-            onChange={(e) => setDraftBody(e.target.value)}
-            onCompositionStart={composerKeyboard.onCompositionStart}
-            onCompositionEnd={composerKeyboard.onCompositionEnd}
-            onBlur={composerKeyboard.onBlur}
-            onKeyDown={composerKeyboard.onKeyDown}
-            rows={2}
-            placeholder={
-              isArchived ? t("feed.placeholderArchived") : t("feed.placeholderActive")
-            }
-            className="flex-1 rounded-xl border border-line bg-input px-3 py-2 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line resize-none disabled:opacity-60"
-          />
-          <button
-            type="button"
-            disabled={isArchived || writesDisabled || sending || !draftBody.trim()}
-            onClick={() => void handleSend()}
-            title={t("feed.sendTitle")}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-accent hover:bg-accent-hover px-3.5 py-2 text-xs font-medium text-accent-fg disabled:opacity-50 transition shrink-0"
-          >
-            {sending ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Send className="h-3.5 w-3.5" />
-            )}
-            <span>{t("common.send")}</span>
-          </button>
-        </div>
-      </div>
+      <RoomFeedComposer
+        workroom={workroom}
+        isArchived={isArchived}
+        writesDisabled={writesDisabled}
+        sending={sending}
+        error={error}
+        quotedMsg={quotedMsg}
+        draftBody={draftBody}
+        effectiveRecipients={effectiveRecipients}
+        recipientsFromMention={recipientsFromMention}
+        busyTargetedMembers={busyTargetedMembers}
+        composerKeyboard={composerKeyboard}
+        t={t}
+        onDraftBodyChange={setDraftBody}
+        onClearQuote={() => setQuotedMsg(null)}
+        onToggleRecipient={toggleRecipient}
+        onSend={() => void handleSend()}
+      />
     </div>
   );
 }
