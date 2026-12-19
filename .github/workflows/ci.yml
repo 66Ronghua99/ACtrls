@@ -58,3 +58,55 @@ jobs:
 
       - name: Go test (with race detector)
         run: go test -race ./...
+
+  e2e:
+    name: Full-Stack Deterministic E2E (Playwright)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck E2E package
+        run: pnpm --dir e2e typecheck
+
+      - name: Build web frontend
+        run: pnpm --dir web build
+
+      - name: Install Playwright Chromium
+        run: pnpm --dir e2e exec playwright install --with-deps chromium
+
+      - name: Run full-stack E2E suite
+        env:
+          HYDRA_QA_SKIP_BUILD: "1"
+        run: pnpm --dir e2e test
+
+      - name: Upload QA artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-e2e-artifacts
+          path: artifacts/qa/
+          retention-days: 7
+          if-no-files-found: ignore

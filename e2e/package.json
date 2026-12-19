@@ -1,0 +1,22 @@
+{
+  "name": "@hydra/e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "playwright test",
+    "test:smoke": "playwright test tests/smoke.spec.ts",
+    "test:live-agy": "HYDRA_QA_MODE=live-agy playwright test tests/live-agy.spec.ts",
+    "env:up": "tsx src/cli.ts up",
+    "env:up:live-agy": "tsx src/cli.ts up --mode live-agy",
+    "env:down": "tsx src/cli.ts down"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.0",
+    "yaml": "^2.7.0"
+  }
+}
