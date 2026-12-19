@@ -36,8 +36,8 @@ const (
 	handshakeTimeout     = 10 * time.Second
 	writeTimeout         = 20 * time.Second
 	rpcTimeout            = 25 * time.Second
-	refreshAccountTimeout = 60 * time.Second
-	aiDraftCoworkerTimeout = 90 * time.Second
+	refreshAccountTimeout  = 60 * time.Second
+	aiDraftCoworkerTimeout = 120 * time.Second
 	selfUpdateRPCTimeout  = 6 * time.Minute
 	pingInterval         = 25 * time.Second
 	pingTimeout          = 20 * time.Second

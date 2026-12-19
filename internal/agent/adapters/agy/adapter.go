@@ -318,15 +318,38 @@ func workspacePaths(urisRaw string) []string {
 }
 
 func selectWorkspacePath(ctx context.Context, paths []string, allowedRoots []string) string {
-	for _, p := range paths {
+	// Keep only the most specific (leaf) workspace paths so an ancestor such as $HOME
+	// does not shadow a nested project or sensitive/internal directory (e.g. ~/.hydra/...).
+	leaves := make([]string, 0, len(paths))
+	for i, p := range paths {
+		shadowed := false
+		for j, other := range paths {
+			if i != j && isSubpath(p, other) {
+				shadowed = true
+				break
+			}
+		}
+		if !shadowed {
+			leaves = append(leaves, p)
+		}
+	}
+	for _, p := range leaves {
 		if adapters.IsProjectPathAllowedInContext(ctx, p, allowedRoots) {
 			return p
 		}
 	}
-	if len(paths) > 0 {
-		return paths[0]
+	if len(leaves) > 0 {
+		return leaves[0]
 	}
 	return ""
+}
+
+func isSubpath(parent, candidate string) bool {
+	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(candidate))
+	if err != nil || rel == "." || rel == ".." {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func parseSQLiteTimestamp(raw string) int64 {

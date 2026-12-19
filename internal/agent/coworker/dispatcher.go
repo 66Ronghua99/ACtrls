@@ -130,6 +130,7 @@ type Manager struct {
 	earlyTurnFinished  map[runtime.SessionKey]error
 	earlyInteractions  map[runtime.SessionKey][]protocol.PendingInteraction
 	draftSessions      map[runtime.SessionKey]chan draftTurnResult
+	knownDraftSessions map[runtime.SessionKey]struct{}
 }
 
 // NewManager creates a Coworker Workroom orchestration Manager.
@@ -165,9 +166,10 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		readOnly:          readOnly,
 		members:           make(map[memberKey]*memberTurnState),
 		sessionIndex:      make(map[runtime.SessionKey]memberKey),
-		earlyTurnFinished: make(map[runtime.SessionKey]error),
-		earlyInteractions: make(map[runtime.SessionKey][]protocol.PendingInteraction),
-		draftSessions:     make(map[runtime.SessionKey]chan draftTurnResult),
+		earlyTurnFinished:  make(map[runtime.SessionKey]error),
+		earlyInteractions:  make(map[runtime.SessionKey][]protocol.PendingInteraction),
+		draftSessions:      make(map[runtime.SessionKey]chan draftTurnResult),
+		knownDraftSessions: make(map[runtime.SessionKey]struct{}),
 	}, nil
 }
 
@@ -1654,6 +1656,7 @@ func (m *Manager) AIDraftCoworker(ctx context.Context, req protocol.AIDraftCowor
 	doneCh := make(chan draftTurnResult, 1)
 
 	m.mu.Lock()
+	m.knownDraftSessions[key] = struct{}{}
 	if earlyErr, ok := m.earlyTurnFinished[key]; ok {
 		delete(m.earlyTurnFinished, key)
 		doneCh <- draftTurnResult{err: earlyErr}
@@ -1663,6 +1666,9 @@ func (m *Manager) AIDraftCoworker(ctx context.Context, req protocol.AIDraftCowor
 	creatingDraft = false
 	m.endPendingCreateLocked()
 	m.mu.Unlock()
+	if m.store != nil {
+		_ = m.store.RecordDraftSession(cli, sessionID)
+	}
 
 	defer func() {
 		m.mu.Lock()
@@ -2270,6 +2276,68 @@ func parseAIDraftOutput(raw, cli, model string) (protocol.CoworkerDetail, error)
 		},
 		SoulMD: soul,
 	}, nil
+}
+
+// IsCoworkerSession reports whether (agentType, sessionID) belongs to a Coworker
+// Workroom member or an ephemeral AI Coworker draft session so watcher.Manager
+// keeps it classified as an automated/bot session out of the human Inbox & Projects.
+func (m *Manager) IsCoworkerSession(agentType, sessionID string) bool {
+	if m == nil {
+		return false
+	}
+	agentType = strings.TrimSpace(agentType)
+	sessionID = strings.TrimSpace(sessionID)
+	if agentType == "" || sessionID == "" {
+		return false
+	}
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	_, inRoom := m.sessionIndex[key]
+	_, inDraft := m.draftSessions[key]
+	_, knownDraft := m.knownDraftSessions[key]
+	m.mu.Unlock()
+	if inRoom || inDraft || knownDraft {
+		return true
+	}
+	if m.store != nil {
+		if ok, err := m.store.IsKnownSession(agentType, sessionID); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
+// IsInternalPath reports whether projectPath lies inside Hydra's internal Coworker
+// workspace directories (<globalDir>/workrooms/ or <globalDir>/workroom-worktrees/).
+func (m *Manager) IsInternalPath(projectPath string) bool {
+	if m == nil || strings.TrimSpace(projectPath) == "" || strings.TrimSpace(m.globalDir) == "" {
+		return false
+	}
+	cleanTarget := filepath.Clean(projectPath)
+	resolvedTarget := cleanTarget
+	if eval, err := filepath.EvalSymlinks(cleanTarget); err == nil {
+		resolvedTarget = filepath.Clean(eval)
+	}
+	cleanGlobal := filepath.Clean(m.globalDir)
+	roots := []string{
+		filepath.Join(cleanGlobal, "workrooms"),
+		filepath.Join(cleanGlobal, workroomWorktreesDirName),
+	}
+	if eval, err := filepath.EvalSymlinks(cleanGlobal); err == nil {
+		resolvedGlobal := filepath.Clean(eval)
+		if resolvedGlobal != cleanGlobal {
+			roots = append(roots,
+				filepath.Join(resolvedGlobal, "workrooms"),
+				filepath.Join(resolvedGlobal, workroomWorktreesDirName),
+			)
+		}
+	}
+	for _, root := range roots {
+		if isPathWithin(root, cleanTarget) || isPathWithin(root, resolvedTarget) {
+			return true
+		}
+	}
+	return false
 }
 
 func minInt(a, b int) int {

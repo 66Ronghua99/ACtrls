@@ -142,6 +142,7 @@ type Manager struct {
 	auditFn            func(action, status, detail string)
 	nowFunc            func() time.Time
 	botSessionLookup   func(agentType, sessionID string) bool
+	internalPathLookup func(projectPath string) bool
 	botSessionResolver func(agentType, sessionID string) (workDir, projectRoot string, ok bool)
 	managedWorktreeDir string
 	debounceInterval   time.Duration
@@ -341,11 +342,20 @@ func (m *Manager) onAdapterBackgroundIdle(ctx context.Context, agentType, sessio
 	_ = ctx
 }
 
-// SetBotSessionLookup attaches a predicate identifying autonomous Task Hub Bot sessions.
+// SetBotSessionLookup attaches a predicate identifying autonomous Task Hub / Coworker Bot sessions.
 // Bot sessions are always treated as automated so they stay out of the human Inbox.
 func (m *Manager) SetBotSessionLookup(fn func(agentType, sessionID string) bool) {
 	m.lifeMu.Lock()
 	m.botSessionLookup = fn
+	m.lifeMu.Unlock()
+}
+
+// SetInternalPathLookup attaches a predicate identifying internal Hydra workspace directories
+// (such as Coworker draft/scratch/worktree directories) whose sessions should always be treated
+// as automated/bot sessions out of the human Inbox & Projects list.
+func (m *Manager) SetInternalPathLookup(fn func(projectPath string) bool) {
+	m.lifeMu.Lock()
+	m.internalPathLookup = fn
 	m.lifeMu.Unlock()
 }
 
@@ -379,6 +389,19 @@ func (m *Manager) isBotSession(agentType, sessionID string) bool {
 		return ok
 	}
 	return false
+}
+
+func (m *Manager) isBotOrInternalSession(agentType, sessionID, projectPath string) bool {
+	if m.isBotSession(agentType, sessionID) {
+		return true
+	}
+	if strings.TrimSpace(projectPath) == "" {
+		return false
+	}
+	m.lifeMu.Lock()
+	pathFn := m.internalPathLookup
+	m.lifeMu.Unlock()
+	return pathFn != nil && pathFn(projectPath)
 }
 
 func (m *Manager) resolveAuthorizedBotSession(agentType, sessionID, sessionPath string) (string, bool) {
@@ -1345,7 +1368,7 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 				rec.LastError = ""
 				rec.LastErrorAt = 0
 			}
-			isBot := m.isBotSession(rec.AgentType, rec.SessionID)
+			isBot := m.isBotOrInternalSession(rec.AgentType, rec.SessionID, rec.ProjectPath)
 			effectiveAutomated := (rec.IsAutomated || wasChildAuto) && !everRemote
 			var ov runtime.SessionOverlay
 			var hasOverlay bool
@@ -2131,7 +2154,7 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 			lastUser = pendingSeq
 		}
 	}
-	isBot := m.isBotSession(cs.rec.AgentType, cs.rec.SessionID)
+	isBot := m.isBotOrInternalSession(cs.rec.AgentType, cs.rec.SessionID, cs.rec.ProjectPath)
 	effectiveAutomated := (cs.rec.IsAutomated || m.isChildAutomated(key)) && !everRemote
 	status := cs.rec.Status
 	lastError := cs.rec.LastError
@@ -2286,7 +2309,13 @@ func (m *Manager) NotifySessionStateChanged(ctx context.Context, agentType, sess
 	}
 	var emitCS cachedSession
 	var found bool
-	isBot := m.isBotSession(agentType, sessionID)
+	var curProjectPath string
+	m.mu.RLock()
+	if cur, ok := m.sessions[key]; ok {
+		curProjectPath = cur.rec.ProjectPath
+	}
+	m.mu.RUnlock()
+	isBot := m.isBotOrInternalSession(agentType, sessionID, curProjectPath)
 	m.mu.Lock()
 	if cur, ok := m.sessions[key]; ok {
 		prevStatus := cur.rec.Status
@@ -2577,7 +2606,7 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 	}
 	// Do not eagerly spawn an isolated CLI process (e.g. Orca agy-sessions/<hash>) merely
 	// to view or monitor a session; attach lazily only when the user actually sends a write RPC.
-	openIfInactive := cs.mode != "local_tmux" && cs.rec.AppDataDir == "" && !m.isBotSession(agentType, sessionID)
+	openIfInactive := cs.mode != "local_tmux" && cs.rec.AppDataDir == "" && !m.isBotOrInternalSession(agentType, sessionID, cs.rec.ProjectPath)
 	live, rpcErr := rt.GetSessionLiveState(ctx, agentType, sessionID, cs.rec.ProjectPath, openIfInactive)
 	if rpcErr == nil && live != nil {
 		ov, hasOv := rt.OverlaySummary(agentType, sessionID)

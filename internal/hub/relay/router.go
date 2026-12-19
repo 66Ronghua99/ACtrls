@@ -31,9 +31,12 @@ const (
 	wsHandshakeTimeout    = 10 * time.Second
 	wsPingInterval        = 25 * time.Second
 	wsPingTimeout         = 20 * time.Second
-	agentWriteTimeout     = 20 * time.Second
-	rpcTimeout            = 20 * time.Second
-	streamSessionTimeout  = 8 * time.Second
+	agentWriteTimeout         = 20 * time.Second
+	rpcTimeout                = 20 * time.Second
+	refreshAccountRPCTimeout  = 65 * time.Second
+	aiDraftCoworkerRPCTimeout = 125 * time.Second
+	selfUpdateRPCTimeout      = 6*time.Minute + 15*time.Second
+	streamSessionTimeout      = 8 * time.Second
 	notifyTimeout         = 15 * time.Second
 	clientSendBuffer      = 64
 	clientWriteTimeout    = 5 * time.Second
@@ -549,7 +552,7 @@ func (rt *Router) handleMachineRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), rpcTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), rpcTimeoutForAction(req.Action))
 	defer cancel()
 	// Forward req.Payload bytes verbatim without re-marshaling SignedWriteEnvelope.
 	resp, err := mc.callRPC(ctx, req.Action, req.Payload)
@@ -1279,6 +1282,19 @@ func isKnownAction(action string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func rpcTimeoutForAction(action string) time.Duration {
+	switch action {
+	case protocol.ActionSelfUpdate:
+		return selfUpdateRPCTimeout
+	case protocol.ActionAIDraftCoworker:
+		return aiDraftCoworkerRPCTimeout
+	case protocol.ActionRefreshCLIAccount:
+		return refreshAccountRPCTimeout
+	default:
+		return rpcTimeout
 	}
 }
 
