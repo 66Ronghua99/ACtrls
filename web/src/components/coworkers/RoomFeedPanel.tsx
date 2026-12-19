@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -29,6 +29,7 @@ import {
   type WorkroomSummary,
 } from "@hydra/protocol";
 import { MarkdownContent } from "../MarkdownContent.js";
+import { useChatComposerKeyboard } from "../../utils/composerKeyboard.js";
 import {
   dispatchSignedCoworkerAction,
   formatRelativeTime,
@@ -332,6 +333,7 @@ export function RoomFeedPanel({
   const [quotedMsg, setQuotedMsg] = useState<WorkroomMessage | null>(null);
   const [draftBody, setDraftBody] = useState("");
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const [bannerBusy, setBannerBusy] = useState<"resume" | "archive" | null>(null);
   const [error, setError] = useState("");
 
@@ -417,41 +419,51 @@ export function RoomFeedPanel({
 
   const handleSend = async () => {
     const body = draftBody.trim();
-    if (!body || isArchived) return;
+    if (!body || isArchived || sendingRef.current) return;
+    sendingRef.current = true;
     setSending(true);
     setError("");
-    const payload: PostWorkroomMessageRequest = {
-      room_id: workroom.id,
-      recipients: effectiveRecipients,
-      body_md: body,
-      ref_msg_id: quotedMsg?.id,
-    };
-    const res = await dispatchSignedCoworkerAction<PostWorkroomMessageResponse>({
-      client,
-      vault,
-      machineId,
-      action: ActionPostWorkroomMessage,
-      payload,
-      onRequestUnlock,
-    });
-    setSending(false);
-    if (res.locked) return;
-    if (!res.ok) {
-      setError(res.error ?? "Failed to send message");
-      return;
-    }
-    setDraftBody("");
-    setQuotedMsg(null);
-    setRecipientsManuallySet(false);
-    setRecipients(getDefaultComposerRecipients(workroom));
-    if (res.payload) {
-      if (onMessagePosted) {
-        onMessagePosted(res.payload);
-      } else if (res.payload.workroom) {
-        onWorkroomUpdated?.(res.payload.workroom);
+    try {
+      const payload: PostWorkroomMessageRequest = {
+        room_id: workroom.id,
+        recipients: effectiveRecipients,
+        body_md: body,
+        ref_msg_id: quotedMsg?.id,
+      };
+      const res = await dispatchSignedCoworkerAction<PostWorkroomMessageResponse>({
+        client,
+        vault,
+        machineId,
+        action: ActionPostWorkroomMessage,
+        payload,
+        onRequestUnlock,
+      });
+      if (res.locked) return;
+      if (!res.ok) {
+        setError(res.error ?? "Failed to send message");
+        return;
       }
+      setDraftBody("");
+      setQuotedMsg(null);
+      setRecipientsManuallySet(false);
+      setRecipients(getDefaultComposerRecipients(workroom));
+      if (res.payload) {
+        if (onMessagePosted) {
+          onMessagePosted(res.payload);
+        } else if (res.payload.workroom) {
+          onWorkroomUpdated?.(res.payload.workroom);
+        }
+      }
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
     }
   };
+
+  const composerKeyboard = useChatComposerKeyboard({
+    canSubmit: !isArchived && !sending && draftBody.trim().length > 0,
+    onSubmit: () => void handleSend(),
+  });
 
   const handleBannerAction = async (kind: "resume" | "archive") => {
     setBannerBusy(kind);
@@ -858,17 +870,15 @@ export function RoomFeedPanel({
             disabled={isArchived || sending}
             value={draftBody}
             onChange={(e) => setDraftBody(e.target.value)}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                e.preventDefault();
-                void handleSend();
-              }
-            }}
+            onCompositionStart={composerKeyboard.onCompositionStart}
+            onCompositionEnd={composerKeyboard.onCompositionEnd}
+            onBlur={composerKeyboard.onBlur}
+            onKeyDown={composerKeyboard.onKeyDown}
             rows={2}
             placeholder={
               isArchived
                 ? "This workroom is archived."
-                : "Write an instruction or reply (Cmd/Ctrl+Enter to send)..."
+                : "Write an instruction or reply... (Enter to send · Shift+Enter for newline)"
             }
             className="flex-1 rounded-xl border border-line bg-input px-3 py-2 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line resize-none disabled:opacity-60"
           />
@@ -876,6 +886,7 @@ export function RoomFeedPanel({
             type="button"
             disabled={isArchived || sending || !draftBody.trim()}
             onClick={() => void handleSend()}
+            title="Send (Enter)"
             className="inline-flex items-center gap-1.5 rounded-xl bg-accent hover:bg-accent-hover px-3.5 py-2 text-xs font-medium text-accent-fg disabled:opacity-50 transition shrink-0"
           >
             {sending ? (

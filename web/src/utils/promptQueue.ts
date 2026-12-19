@@ -323,8 +323,8 @@ export function getComposerQueuePresentation(
     return {
       willQueue: true,
       placeholder: params.queuePaused
-        ? "Queue a follow-up message... (queue paused)"
-        : "Queue a follow-up message...",
+        ? "Queue a follow-up message... (queue paused · Enter to queue · Shift+Enter for newline)"
+        : "Queue a follow-up message... (Enter to queue · Shift+Enter for newline)",
       submitLabel: "Queue",
       submitTitle: params.queuePaused
         ? "Add message to paused queue"
@@ -334,17 +334,17 @@ export function getComposerQueuePresentation(
 
   const placeholder = params.supportsSlashCommands
     ? params.allowDollarSkill
-      ? "Send instruction... (/ commands & skills, $ skills, @ files, paste images)"
-      : "Send instruction... (/ commands & skills, @ files, paste images)"
+      ? "Send instruction... (Enter to send · Shift+Enter for newline · / commands, $ skills, @ files)"
+      : "Send instruction... (Enter to send · Shift+Enter for newline · / commands, @ files)"
     : params.supportsFileContext
-      ? "Send instruction... (@ for project files, paste or drop images)"
-      : "Send next instruction...";
+      ? "Send instruction... (Enter to send · Shift+Enter for newline · @ files, paste or drop images)"
+      : "Send next instruction... (Enter to send · Shift+Enter for newline)";
 
   return {
     willQueue: false,
     placeholder,
     submitLabel: "Send",
-    submitTitle: "Send",
+    submitTitle: "Send (Enter)",
   };
 }
 

@@ -1,10 +1,43 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { FileCode2, FileText, Loader2 } from "lucide-react";
 import type { HydraClient, FileSearchResponse, FileTreeEntry } from "@hydra/protocol";
+import { hasModifierKey } from "../utils/composerKeyboard.js";
 import { formatAttachmentBytes } from "../utils/imageAttachment.js";
 
 export interface FileMentionPopoverHandle {
   handleKeyDown: (e: React.KeyboardEvent) => boolean;
+}
+
+export type FileMentionPopoverKeyAction =
+  | { type: "close" }
+  | { type: "move"; nextIdx: number }
+  | { type: "select"; entry: FileTreeEntry }
+  | { type: "passthrough" };
+
+export function resolveFileMentionPopoverKeyAction(
+  key: string,
+  entries: FileTreeEntry[],
+  activeIdx: number,
+  hasModifier: boolean = false
+): FileMentionPopoverKeyAction {
+  if (key === "Escape") {
+    return { type: "close" };
+  }
+  if (entries.length === 0) {
+    return { type: "passthrough" };
+  }
+  if (key === "ArrowDown") {
+    return { type: "move", nextIdx: (activeIdx + 1) % entries.length };
+  }
+  if (key === "ArrowUp") {
+    return { type: "move", nextIdx: (activeIdx - 1 + entries.length) % entries.length };
+  }
+  if (key === "Enter" || key === "Tab") {
+    if (hasModifier) return { type: "passthrough" };
+    const chosen = entries[activeIdx] ?? entries[0];
+    return chosen ? { type: "select", entry: chosen } : { type: "passthrough" };
+  }
+  return { type: "passthrough" };
 }
 
 interface Props {
@@ -85,29 +118,22 @@ export const FileMentionPopover = forwardRef<FileMentionPopoverHandle, Props>(
       ref,
       () => ({
         handleKeyDown(e: React.KeyboardEvent): boolean {
-          if (e.key === "Escape") {
-            e.preventDefault();
+          const action = resolveFileMentionPopoverKeyAction(
+            e.key,
+            entries,
+            activeIdx,
+            hasModifierKey(e)
+          );
+          if (action.type === "passthrough") return false;
+          e.preventDefault();
+          if (action.type === "close") {
             onClose();
-            return true;
+          } else if (action.type === "move") {
+            setActiveIdx(action.nextIdx);
+          } else if (action.type === "select") {
+            onSelect(action.entry);
           }
-          if (entries.length === 0) return false;
-          if (e.key === "ArrowDown") {
-            e.preventDefault();
-            setActiveIdx((i) => (i + 1) % entries.length);
-            return true;
-          }
-          if (e.key === "ArrowUp") {
-            e.preventDefault();
-            setActiveIdx((i) => (i - 1 + entries.length) % entries.length);
-            return true;
-          }
-          if (e.key === "Enter" || e.key === "Tab") {
-            e.preventDefault();
-            const chosen = entries[activeIdx] ?? entries[0];
-            if (chosen) onSelect(chosen);
-            return true;
-          }
-          return false;
+          return true;
         },
       }),
       [entries, activeIdx, onSelect, onClose]

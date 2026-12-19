@@ -687,6 +687,11 @@ describe("RoomFeedPanel", () => {
     expect(html).toContain("Context Refreshed");
     // Collapsed by default so handoff summary body is hidden until expanded
     expect(html).not.toContain("completed T5 roster");
+    // Composer placeholder advertises Enter to send · Shift+Enter for newline
+    expect(html).toContain(
+      "Write an instruction or reply... (Enter to send · Shift+Enter for newline)"
+    );
+    expect(html).not.toContain("Cmd/Ctrl+Enter to send");
   });
 
   it("reconciles composer recipients on member removal, guards quote-forward for removed members, and tolerates missing/duplicate recipients", () => {

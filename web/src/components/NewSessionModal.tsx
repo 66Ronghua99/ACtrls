@@ -26,6 +26,7 @@ import {
   removeMentionToken,
   type ActiveFileMention,
 } from "../utils/fileMention.js";
+import { useImeCompositionGuard } from "../utils/composerKeyboard.js";
 import {
   applySlashCommand,
   detectActiveSlashTrigger,
@@ -110,6 +111,7 @@ export function NewSessionModal({
   const mentionPopoverRef = useRef<FileMentionPopoverHandle | null>(null);
   const slashPopoverRef = useRef<SlashCommandPopoverHandle | null>(null);
   const projectCatalogKeyRef = useRef("");
+  const promptIme = useImeCompositionGuard();
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -843,8 +845,11 @@ export function NewSessionModal({
                       void addImageFiles(items);
                     }
                   }}
+                  onCompositionStart={promptIme.onCompositionStart}
+                  onCompositionEnd={promptIme.onCompositionEnd}
+                  onBlur={promptIme.onBlur}
                   onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing) return;
+                    if (promptIme.isComposingKeyDown(e)) return;
                     if (activeSlash && slashPopoverRef.current?.handleKeyDown(e)) {
                       return;
                     }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, History, Info, RefreshCw, Send, Square, Star } from "lucide-react";
 import {
   ActionAbortWorkroomMember,
@@ -15,6 +15,10 @@ import {
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
 import { SessionChatView } from "../../views/SessionChatView.js";
+import {
+  handleImeSafeFormInputKeyDown,
+  useImeCompositionGuard,
+} from "../../utils/composerKeyboard.js";
 import {
   buildMemberSessionSummary,
   getHistoricalMemberSessions,
@@ -79,6 +83,8 @@ export function WorkroomMemberView({
     useState<string>(initialHistorySessionId);
   const [memberWakeDraft, setMemberWakeDraft] = useState("");
   const [memberWakeSending, setMemberWakeSending] = useState(false);
+  const memberWakeSendingRef = useRef(false);
+  const wakeIme = useImeCompositionGuard();
 
   const inspectedMemberCoworkerId = inspectedMember?.coworker_id ?? null;
 
@@ -305,7 +311,7 @@ export function WorkroomMemberView({
                     ? "Machine is offline"
                     : isReadOnly
                       ? "Machine is in read-only mode"
-                      : `Message @${inspectedMember?.coworker_id ?? "member"} in this workroom… (⌘↵ / Ctrl↵ to send)`
+                      : `Message @${inspectedMember?.coworker_id ?? "member"} in this workroom… (Enter to send · Shift+Enter for newline)`
             }
           />
         </div>
@@ -322,16 +328,21 @@ export function WorkroomMemberView({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                if (!memberWakeDraft.trim() || memberWakeSending) return;
+                if (!memberWakeDraft.trim() || memberWakeSendingRef.current) return;
+                memberWakeSendingRef.current = true;
                 setMemberWakeSending(true);
-                void handleSendToInspectedMember(memberWakeDraft.trim()).then((res) => {
-                  setMemberWakeSending(false);
-                  if (res.ok) {
-                    setMemberWakeDraft("");
-                  } else if (res.error) {
-                    onRoomActionErr(res.error);
-                  }
-                });
+                void handleSendToInspectedMember(memberWakeDraft.trim())
+                  .then((res) => {
+                    if (res.ok) {
+                      setMemberWakeDraft("");
+                    } else if (res.error) {
+                      onRoomActionErr(res.error);
+                    }
+                  })
+                  .finally(() => {
+                    memberWakeSendingRef.current = false;
+                    setMemberWakeSending(false);
+                  });
               }}
               className="flex gap-2"
             >
@@ -339,6 +350,12 @@ export function WorkroomMemberView({
                 type="text"
                 value={memberWakeDraft}
                 onChange={(e) => setMemberWakeDraft(e.target.value)}
+                onCompositionStart={wakeIme.onCompositionStart}
+                onCompositionEnd={wakeIme.onCompositionEnd}
+                onBlur={wakeIme.onBlur}
+                onKeyDown={(e) => {
+                  handleImeSafeFormInputKeyDown(e, wakeIme.stateRef.current);
+                }}
                 disabled={workroom.status === "archived" || writesDisabled}
                 placeholder={`Send instructions to @${inspectedMember?.coworker_id}…`}
                 className="flex-1 rounded-lg border border-line bg-input px-3 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"

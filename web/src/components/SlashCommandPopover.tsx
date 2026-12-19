@@ -1,6 +1,7 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Sparkles, Terminal } from "lucide-react";
 import type { SlashCommand } from "@hydra/protocol";
+import { hasModifierKey } from "../utils/composerKeyboard.js";
 import { filterSlashCommands } from "../utils/slashCommand.js";
 
 export interface SlashCommandPopoverHandle {
@@ -16,7 +17,8 @@ export type SlashPopoverKeyAction =
 export function resolveSlashPopoverKeyAction(
   key: string,
   entries: SlashCommand[],
-  activeIdx: number
+  activeIdx: number,
+  hasModifier: boolean = false
 ): SlashPopoverKeyAction {
   if (key === "Escape") {
     return { type: "close" };
@@ -33,6 +35,7 @@ export function resolveSlashPopoverKeyAction(
     return { type: "move", nextIdx: (activeIdx - 1 + entries.length) % entries.length };
   }
   if (key === "Enter" || key === "Tab") {
+    if (hasModifier) return { type: "passthrough" };
     const chosen = entries[activeIdx] ?? entries[0];
     return chosen ? { type: "select", cmd: chosen } : { type: "passthrough" };
   }
@@ -81,7 +84,12 @@ export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
       ref,
       () => ({
         handleKeyDown(e: React.KeyboardEvent): boolean {
-          const action = resolveSlashPopoverKeyAction(e.key, entries, activeIdx);
+          const action = resolveSlashPopoverKeyAction(
+            e.key,
+            entries,
+            activeIdx,
+            hasModifierKey(e)
+          );
           if (action.type === "passthrough") return false;
           e.preventDefault();
           if (action.type === "close") {

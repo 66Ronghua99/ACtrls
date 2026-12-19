@@ -273,7 +273,8 @@ describe("promptQueue state reconciliation helpers", () => {
     });
     expect(busyNative).toEqual({
       willQueue: true,
-      placeholder: "Queue a follow-up message...",
+      placeholder:
+        "Queue a follow-up message... (Enter to queue · Shift+Enter for newline)",
       submitLabel: "Queue",
       submitTitle: "Queue message (auto-sends after current turn)",
     });
@@ -286,6 +287,7 @@ describe("promptQueue state reconciliation helpers", () => {
     });
     expect(busyPaused.willQueue).toBe(true);
     expect(busyPaused.placeholder).toContain("queue paused");
+    expect(busyPaused.placeholder).toContain("Enter to queue · Shift+Enter for newline");
     expect(busyPaused.submitTitle).toContain("paused queue");
 
     // Pending interactions keep Send/blocked behavior, never queue mode.
@@ -317,7 +319,29 @@ describe("promptQueue state reconciliation helpers", () => {
     });
     expect(idleNative.willQueue).toBe(false);
     expect(idleNative.submitLabel).toBe("Send");
+    expect(idleNative.submitTitle).toBe("Send (Enter)");
     expect(idleNative.placeholder).toContain("Send instruction...");
+    expect(idleNative.placeholder).toContain("Enter to send · Shift+Enter for newline");
+
+    const idleDollar = getComposerQueuePresentation({
+      isActiveTurn: false,
+      hasPendingInteractions: false,
+      controlMode: "native",
+      supportsSlashCommands: true,
+      allowDollarSkill: true,
+      supportsFileContext: true,
+    });
+    expect(idleDollar.placeholder).toContain("Enter to send · Shift+Enter for newline");
+    expect(idleDollar.placeholder).toContain("$ skills");
+
+    const idlePlain = getComposerQueuePresentation({
+      isActiveTurn: false,
+      hasPendingInteractions: false,
+      controlMode: "native",
+      supportsSlashCommands: false,
+      supportsFileContext: false,
+    });
+    expect(idlePlain.placeholder).toContain("Enter to send · Shift+Enter for newline");
   });
 
   it("filters session.queue_updated events by machine, agent, and session with frameMachineId fallback", () => {

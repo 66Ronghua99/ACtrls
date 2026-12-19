@@ -91,4 +91,17 @@ describe("SlashCommandPopover", () => {
       type: "close",
     });
   });
+
+  it("passes modified Enter/Tab through so Shift+Enter inserts newline instead of selecting", () => {
+    expect(resolveSlashPopoverKeyAction("Enter", COMMANDS, 0, true)).toEqual({
+      type: "passthrough",
+    });
+    expect(resolveSlashPopoverKeyAction("Tab", COMMANDS, 1, true)).toEqual({
+      type: "passthrough",
+    });
+    expect(resolveSlashPopoverKeyAction("Enter", COMMANDS, 0, false)).toEqual({
+      type: "select",
+      cmd: COMMANDS[0],
+    });
+  });
 });
