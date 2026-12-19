@@ -62,7 +62,7 @@ export function buildUpdateCoworkerPayload(
   fields: CoworkerEditorFields
 ): UpdateCoworkerRequest {
   return {
-    coworker_id: summary.id,
+    id: summary.id,
     scope_root: summary.scope_root || undefined,
     name: fields.name.trim(),
     title: fields.title.trim(),
@@ -87,9 +87,10 @@ export function buildTrustCoworkerPayload(
   summary: Pick<CoworkerSummary, "id" | "scope_root" | "config_hash">
 ): TrustCoworkerRequest {
   return {
-    coworker_id: summary.id,
+    id: summary.id,
     scope_root: summary.scope_root,
     config_hash: summary.config_hash,
+    trusted: true,
   };
 }
 
@@ -214,7 +215,7 @@ export function CoworkerProfileDrawer({
     setLoading(true);
     void client
       .getCoworker(machineId, {
-        coworker_id: coworkerId,
+        id: coworkerId,
         scope_root: coworkerScopeRoot || undefined,
       })
       .then((resp) => {
@@ -323,7 +324,7 @@ export function CoworkerProfileDrawer({
       machineId,
       action: ActionDeleteCoworker,
       payload: {
-        coworker_id: summary.id,
+        id: summary.id,
         scope_root: summary.scope_root || undefined,
       },
       onRequestUnlock,

@@ -111,7 +111,7 @@ function makeMember(overrides: Partial<WorkroomMember> = {}): WorkroomMember {
     title: "Architecture & Builder",
     avatar: "🛠️",
     color: "info",
-    workspace_access: "rw",
+    workspace_access: { "ws-hydra": "rw" },
     status: "idle",
     consecutive_failures: 0,
     last_read_msg_id: 1,
@@ -152,7 +152,7 @@ function makeWorkroom(overrides: Partial<WorkroomSummary> = {}): WorkroomSummary
       makeMember({
         coworker_id: "sec-rev",
         display_name: "Security Reviewer",
-        workspace_access: "ro",
+        workspace_access: { "ws-hydra": "ro" },
         status: "idle",
       }),
     ],
@@ -336,7 +336,7 @@ describe("CoworkerProfileDrawer", () => {
       memoryMd: "# Memory",
     });
     expect(updatePayload).toEqual({
-      coworker_id: "sec-bot",
+      id: "sec-bot",
       scope_root: "/repo/hydra",
       name: "Security Bot",
       title: "AppSec Lead",
@@ -351,9 +351,10 @@ describe("CoworkerProfileDrawer", () => {
     });
 
     expect(buildTrustCoworkerPayload(summary)).toEqual({
-      coworker_id: "sec-bot",
+      id: "sec-bot",
       scope_root: "/repo/hydra",
       config_hash: "sha256-xyz",
+      trusted: true,
     });
   });
 

@@ -173,12 +173,18 @@ export function buildCreateWorkroomPayload(opts: {
   leadCoworkerId: string;
   workspaces: ReadonlyArray<WorkspaceMountDraft>;
 }): CreateWorkroomRequest {
-  const memberSpecs: WorkroomMemberSpec[] = opts.members.map((m) => ({
-    coworker_id: m.coworker_id,
-    scope_root: m.scope_root || undefined,
-    workspace_access: m.workspace_access,
-  }));
   const normalizedWorkspaces = normalizeWorkspaceMounts(opts.workspaces);
+  const memberSpecs: WorkroomMemberSpec[] = opts.members.map((m) => {
+    const accessMap =
+      normalizedWorkspaces.length > 0
+        ? Object.fromEntries(normalizedWorkspaces.map((ws) => [ws.id, m.workspace_access]))
+        : undefined;
+    return {
+      coworker_id: m.coworker_id,
+      scope_root: m.scope_root || undefined,
+      workspace_access: accessMap,
+    };
+  });
   const effectiveLead = reconcileLeadSelection(
     opts.members.map((m) => m.coworker_id),
     opts.leadCoworkerId

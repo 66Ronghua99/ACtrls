@@ -146,7 +146,7 @@ export function dispatchCoworkersEventFrame(
 
   if (frame.action === EventWorkroomMemberStatus) {
     const payload = frame.payload as WorkroomMemberStatusEvent | undefined;
-    if (!payload?.room_id || !payload.coworker_id) return false;
+    if (!payload?.room_id || !payload.member?.coworker_id) return false;
     handlers.setWorkrooms((prev) => prev.map((r) => applyMemberStatusToWorkroom(r, payload)));
     handlers.setSelectedWorkroomDetail((prev) =>
       prev ? applyMemberStatusToWorkroom(prev, payload) : prev

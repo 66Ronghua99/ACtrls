@@ -77,18 +77,15 @@ export function applyMemberStatusToWorkroom(
   room: WorkroomSummary,
   ev: WorkroomMemberStatusEvent
 ): WorkroomSummary {
-  if (room.id !== ev.room_id) return room;
+  if (room.id !== ev.room_id || !ev.member?.coworker_id) return room;
   let changed = false;
   const nextMembers = room.members.map((m) => {
-    if (m.coworker_id !== ev.coworker_id) return m;
+    if (m.coworker_id !== ev.member.coworker_id) return m;
     changed = true;
     return {
       ...m,
-      status: ev.status,
-      session_agent_type: ev.session_agent_type ?? m.session_agent_type,
-      session_id: ev.session_id ?? m.session_id,
-      last_error: ev.last_error !== undefined ? ev.last_error : m.last_error,
-      last_active_at: ev.last_active_at ?? m.last_active_at,
+      ...ev.member,
+      sessions: ev.member.sessions ?? m.sessions,
     };
   });
   return changed ? { ...room, members: nextMembers } : room;

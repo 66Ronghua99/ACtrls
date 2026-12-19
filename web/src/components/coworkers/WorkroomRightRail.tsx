@@ -127,11 +127,15 @@ export function WorkroomRightRail({
     const selected =
       invitable.find((c) => coworkerCompositeKey(c) === inviteId) ?? invitable[0];
     if (!selected) return;
+    const accessMap =
+      workroom.workspaces.length > 0
+        ? Object.fromEntries(workroom.workspaces.map((ws) => [ws.id, inviteAccess]))
+        : undefined;
     const ok = await runAction("invite", ActionInviteWorkroomMember, {
       room_id: workroom.id,
       coworker_id: selected.id,
       scope_root: selected.scope_root || undefined,
-      workspace_access: inviteAccess,
+      workspace_access: accessMap,
     });
     if (ok) {
       setInviteOpen(false);
@@ -297,15 +301,25 @@ export function WorkroomRightRail({
                     </div>
                   </button>
 
-                  <span
-                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium shrink-0 ${
-                      member.workspace_access === "rw"
-                        ? "border-info-line bg-info-subtle text-info"
-                        : "border-line bg-elevated text-fg-secondary"
-                    }`}
-                  >
-                    {member.workspace_access.toUpperCase()}
-                  </span>
+                  {(() => {
+                    const accessValues = member.workspace_access
+                      ? Object.values(member.workspace_access)
+                      : [];
+                    const isRO =
+                      accessValues.length > 0 && accessValues.every((v) => v === "ro");
+                    const label = isRO ? "RO" : "RW";
+                    return (
+                      <span
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium shrink-0 ${
+                          !isRO
+                            ? "border-info-line bg-info-subtle text-info"
+                            : "border-line bg-elevated text-fg-secondary"
+                        }`}
+                      >
+                        {label}
+                      </span>
+                    );
+                  })()}
                 </div>
 
                 {member.last_error && (

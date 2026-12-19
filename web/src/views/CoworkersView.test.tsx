@@ -38,7 +38,7 @@ function createMockClient(): HydraClient {
     rpc: vi.fn().mockResolvedValue({ payload: {} }),
     listCoworkers: vi.fn().mockResolvedValue({ payload: { machine_id: "m1", coworkers: [] } }),
     listWorkrooms: vi.fn().mockResolvedValue({
-      payload: { machine_id: "m1", workrooms: [], needs_owner_count: 0 },
+      payload: { machine_id: "m1", workrooms: [], needs_boss_count: 0 },
     }),
     getWorkroom: vi.fn().mockResolvedValue({ payload: {} }),
     subscribeEvent: vi.fn().mockReturnValue(() => {}),
@@ -140,7 +140,7 @@ const mockWorkrooms: WorkroomSummary[] = [
         display_name: "Staff Engineer",
         avatar: "🛠️",
         color: "info",
-        workspace_access: "rw",
+        workspace_access: { "ws-1": "rw" },
         session_agent_type: "agy",
         session_id: "sess-live-1",
         status: "running",
@@ -467,9 +467,11 @@ describe("CoworkersView state helpers", () => {
     const updatedRoom = applyMemberStatusToWorkroom(room, {
       machine_id: "m1",
       room_id: room.id,
-      coworker_id: "staff-eng",
-      status: "idle",
-      session_id: "sess-live-2",
+      member: {
+        ...member,
+        status: "idle",
+        session_id: "sess-live-2",
+      },
     });
     expect(updatedRoom.members[0]?.status).toBe("idle");
     expect(updatedRoom.members[0]?.session_id).toBe("sess-live-2");
