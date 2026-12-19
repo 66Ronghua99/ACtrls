@@ -1,6 +1,7 @@
 import React, { useRef, useState } from "react";
 import { Map as MapIcon, Minimize2 } from "lucide-react";
 import { getTaskStatusTokens } from "./WorkflowNodeCard.js";
+import { useTranslation } from "../../../i18n/index.js";
 import type {
   ViewportTransform,
   WorkflowGraphBounds,
@@ -71,6 +72,7 @@ export function WorkflowMiniMap({
   onPanToWorldPoint,
   defaultCollapsed,
 }: WorkflowMiniMapProps) {
+  const { t } = useTranslation();
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     if (typeof defaultCollapsed === "boolean") return defaultCollapsed;
     return typeof window !== "undefined" && window.innerWidth < 768;
@@ -147,7 +149,7 @@ export function WorkflowMiniMap({
         <button
           type="button"
           aria-expanded={false}
-          aria-label="Expand minimap"
+          aria-label={t("workflow.minimap.expandAria")}
           onClick={() => setCollapsed(false)}
           className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-medium cursor-pointer transition hover:brightness-110"
           style={{
@@ -158,7 +160,7 @@ export function WorkflowMiniMap({
           }}
         >
           <MapIcon aria-hidden="true" className="h-3.5 w-3.5" />
-          <span>Map</span>
+          <span>{t("workflow.minimap.map")}</span>
         </button>
       </div>
     );
@@ -186,12 +188,12 @@ export function WorkflowMiniMap({
       >
         <span className="inline-flex items-center gap-1">
           <MapIcon aria-hidden="true" className="h-3 w-3" />
-          <span>Overview</span>
+          <span>{t("workflow.minimap.overview")}</span>
         </span>
         <button
           type="button"
           aria-expanded={true}
-          aria-label="Collapse minimap"
+          aria-label={t("workflow.minimap.collapseAria")}
           onClick={() => setCollapsed(true)}
           className="p-0.5 rounded cursor-pointer hover:brightness-125"
           style={{ color: "var(--wf-text-muted)" }}

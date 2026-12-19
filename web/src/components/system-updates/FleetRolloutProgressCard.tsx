@@ -11,6 +11,38 @@ import {
 import type { FleetNodeProgress, FleetUpdateSnapshot } from "@hydra/protocol";
 import { isRolloutInProgress } from "../../utils/systemUpdates.js";
 import type { ReconnectState } from "./useHubReconnectMonitor.js";
+import {
+  DEFAULT_LOCALE,
+  translate,
+  useTranslation,
+  type Locale,
+  type MessageKey,
+} from "../../i18n/index.js";
+
+const ROLLOUT_STATUS_KEYS: Record<string, MessageKey> = {
+  restarting_hub: "updates.rollout.status.restarting_hub",
+  pending: "updates.rollout.status.pending",
+  queued: "updates.rollout.status.queued",
+  downloading: "updates.rollout.status.downloading",
+  updating: "updates.rollout.status.updating",
+  verifying: "updates.rollout.status.verifying",
+  restarting: "updates.rollout.status.restarting",
+  completed: "updates.rollout.status.completed",
+  skipped: "updates.rollout.status.skipped",
+  failed: "updates.rollout.status.failed",
+  aborted: "updates.rollout.status.aborted",
+  running: "updates.rollout.status.running",
+};
+
+const NODE_ROLE_KEYS: Record<string, MessageKey> = {
+  hub: "updates.role.hub",
+  agent: "updates.role.agent",
+};
+
+const ROLLOUT_CHANNEL_KEYS: Record<string, MessageKey> = {
+  release: "updates.channel.release",
+  dev: "updates.channel.dev",
+};
 
 export interface FleetRolloutProgressCardProps {
   rollout: FleetUpdateSnapshot;
@@ -41,35 +73,25 @@ function rolloutStatusPillClass(status: string): string {
   }
 }
 
-function rolloutStatusLabel(status: string): string {
-  switch (status) {
-    case "restarting_hub":
-      return "Restarting Hub";
-    case "pending":
-      return "Pending";
-    case "queued":
-      return "Queued";
-    case "downloading":
-      return "Downloading";
-    case "updating":
-      return "Updating";
-    case "verifying":
-      return "Verifying";
-    case "restarting":
-      return "Restarting";
-    case "completed":
-      return "Completed";
-    case "skipped":
-      return "Skipped";
-    case "failed":
-      return "Failed";
-    case "aborted":
-      return "Aborted";
-    case "running":
-      return "Running";
-    default:
-      return status;
+function rolloutStatusLabel(status: string, locale: Locale = DEFAULT_LOCALE): string {
+  if (Object.hasOwn(ROLLOUT_STATUS_KEYS, status)) {
+    return translate(locale, ROLLOUT_STATUS_KEYS[status]!);
   }
+  return status;
+}
+
+function formatNodeRole(role: string, locale: Locale = DEFAULT_LOCALE): string {
+  if (Object.hasOwn(NODE_ROLE_KEYS, role)) {
+    return translate(locale, NODE_ROLE_KEYS[role]!);
+  }
+  return role;
+}
+
+function formatRolloutChannel(channel: string, locale: Locale = DEFAULT_LOCALE): string {
+  if (Object.hasOwn(ROLLOUT_CHANNEL_KEYS, channel)) {
+    return translate(locale, ROLLOUT_CHANNEL_KEYS[channel]!);
+  }
+  return channel;
 }
 
 function isNodeSpinning(status: string): boolean {
@@ -82,6 +104,7 @@ function isNodeSpinning(status: string): boolean {
 }
 
 function FleetProgressRow({ node }: { node: FleetNodeProgress }) {
+  const { locale } = useTranslation();
   const spinning = isNodeSpinning(node.status);
   return (
     <div className="px-3.5 py-2.5 flex items-start justify-between gap-3">
@@ -89,7 +112,7 @@ function FleetProgressRow({ node }: { node: FleetNodeProgress }) {
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="text-xs font-semibold text-fg">{node.name}</span>
           <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-muted uppercase">
-            {node.role}
+            {formatNodeRole(node.role, locale)}
           </span>
           {(node.previous_version || node.target_version) && (
             <span className="text-[11px] font-mono text-fg-muted">
@@ -110,7 +133,7 @@ function FleetProgressRow({ node }: { node: FleetNodeProgress }) {
         {spinning && <Loader2 className="h-3 w-3 animate-spin" />}
         {node.status === "completed" && <CheckCircle2 className="h-3 w-3" />}
         {node.status === "failed" && <XCircle className="h-3 w-3" />}
-        <span>{rolloutStatusLabel(node.status)}</span>
+        <span>{rolloutStatusLabel(node.status, locale)}</span>
       </span>
     </div>
   );
@@ -123,6 +146,7 @@ export function FleetRolloutProgressCard({
   onDismiss,
   onRetryReconnect,
 }: FleetRolloutProgressCardProps) {
+  const { t, locale } = useTranslation();
   return (
     <div
       data-testid="fleet-rollout-progress"
@@ -138,10 +162,11 @@ export function FleetRolloutProgressCard({
             <ShieldAlert className="h-3.5 w-3.5 text-warning shrink-0" />
           )}
           <span className="text-xs font-semibold text-fg">
-            Fleet Rollout · <code className="font-mono">{rollout.version}</code>
+            {t("updates.rollout.heading")}
+            <code className="font-mono">{rollout.version}</code>
           </span>
           <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
-            {rollout.channel}
+            {formatRolloutChannel(rollout.channel, locale)}
           </span>
         </div>
 
@@ -151,7 +176,7 @@ export function FleetRolloutProgressCard({
               rollout.status
             )}`}
           >
-            {rolloutStatusLabel(rollout.status)}
+            {rolloutStatusLabel(rollout.status, locale)}
           </span>
           {!rolloutRunning && (
             <button
@@ -159,7 +184,7 @@ export function FleetRolloutProgressCard({
               onClick={onDismiss}
               className="text-[11px] text-fg-muted hover:text-fg transition"
             >
-              Dismiss
+              {t("common.dismiss")}
             </button>
           )}
         </div>
@@ -178,8 +203,8 @@ export function FleetRolloutProgressCard({
           <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
           <span>
             {reconnectState.sawDisconnect
-              ? `Hub is restarting… waiting for /healthz reconnect (attempt ${reconnectState.attempts})`
-              : `Waiting for Hub restart to complete (check ${reconnectState.attempts})…`}
+              ? t("updates.rollout.reconnecting", { attempts: reconnectState.attempts })
+              : t("updates.rollout.waitingRestart", { attempts: reconnectState.attempts })}
           </span>
         </div>
       )}
@@ -189,12 +214,12 @@ export function FleetRolloutProgressCard({
           <div className="flex items-center gap-2 min-w-0">
             <CheckCircle2 className="h-4 w-4 text-success shrink-0" />
             <span>
-              Hub reconnected on{" "}
+              {t("updates.rollout.verifiedPrefix")}
               <code className="font-mono font-semibold">{reconnectState.version.version}</code>
               {reconnectState.version.short_commit
                 ? ` (${reconnectState.version.short_commit})`
                 : ""}
-              . Reload to load the updated Web UI.
+              {t("updates.rollout.verifiedSuffix")}
             </span>
           </div>
           <button
@@ -203,7 +228,7 @@ export function FleetRolloutProgressCard({
             className="h-7 inline-flex items-center gap-1.5 rounded-lg bg-success-solid hover:opacity-90 px-3 text-xs font-semibold text-fg dark:text-canvas transition shrink-0"
           >
             <RotateCw className="h-3.5 w-3.5" />
-            <span>Reload Web UI</span>
+            <span>{t("updates.rollout.reloadWebUI")}</span>
           </button>
         </div>
       )}
@@ -213,10 +238,11 @@ export function FleetRolloutProgressCard({
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="h-4 w-4 text-warning shrink-0" />
             <span>
-              Hub reconnected on{" "}
-              <code className="font-mono">{reconnectState.version.version}</code> (expected{" "}
-              <code className="font-mono">{reconnectState.expectedVersion}</code>). Automatic
-              rollback may have occurred — inspect Hub logs.
+              {t("updates.rollout.rollbackPrefix")}
+              <code className="font-mono">{reconnectState.version.version}</code>
+              {t("updates.rollout.rollbackExpected")}
+              <code className="font-mono">{reconnectState.expectedVersion}</code>
+              {t("updates.rollout.rollbackSuffix")}
             </span>
           </div>
           <button
@@ -225,14 +251,14 @@ export function FleetRolloutProgressCard({
             className="h-7 inline-flex items-center gap-1.5 rounded-lg border border-warning-line bg-surface hover:bg-hover px-2.5 text-xs font-medium text-warning transition shrink-0"
           >
             <RotateCw className="h-3.5 w-3.5" />
-            <span>Reload Web UI</span>
+            <span>{t("updates.rollout.reloadWebUI")}</span>
           </button>
         </div>
       )}
 
       {reconnectState.phase === "timeout" && (
         <div className="px-3.5 py-2.5 border-t border-danger-line bg-danger-subtle flex flex-wrap items-center justify-between gap-2 text-xs text-danger">
-          <span>Timed out waiting for Hub to reconnect after restart.</span>
+          <span>{t("updates.rollout.timeout")}</span>
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -240,7 +266,7 @@ export function FleetRolloutProgressCard({
               className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 text-xs text-fg-secondary hover:bg-hover hover:text-fg transition"
             >
               <RefreshCw className="h-3 w-3" />
-              <span>Retry Connection</span>
+              <span>{t("updates.rollout.retryConnection")}</span>
             </button>
             <button
               type="button"
@@ -248,7 +274,7 @@ export function FleetRolloutProgressCard({
               className="h-7 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover px-2.5 text-xs font-semibold text-accent-fg transition"
             >
               <RotateCw className="h-3 w-3" />
-              <span>Reload Web UI</span>
+              <span>{t("updates.rollout.reloadWebUI")}</span>
             </button>
           </div>
         </div>

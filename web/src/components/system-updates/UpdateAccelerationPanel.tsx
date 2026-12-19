@@ -7,6 +7,7 @@ import type {
   VaultKeyManager,
 } from "@hydra/protocol";
 import { NetworkAccelCard } from "../NetworkAccelCard.js";
+import { useTranslation } from "../../i18n/index.js";
 
 export interface UpdateAccelerationPanelProps {
   client: HydraClient;
@@ -25,6 +26,7 @@ export function UpdateAccelerationPanel({
   initialHubNetworkConfig = null,
   initialMachineNetworkConfigs,
 }: UpdateAccelerationPanelProps) {
+  const { t } = useTranslation();
   const accelMachineSelectId = useId();
   const [accelOpen, setAccelOpen] = useState(true);
   const [hubNetConfig, setHubNetConfig] = useState<NetworkAccelConfigView | null>(
@@ -78,13 +80,13 @@ export function UpdateAccelerationPanel({
       >
         <div className="flex items-center gap-2 min-w-0">
           <Globe className="h-3.5 w-3.5 text-accent-text shrink-0" />
-          <span className="text-xs font-semibold text-fg">
-            Update Acceleration — Hub &amp; Machines
-          </span>
+          <span className="text-xs font-semibold text-fg">{t("updates.accel.heading")}</span>
         </div>
         <div className="flex items-center gap-2 shrink-0 text-[11px] text-fg-muted">
           <span>
-            Hub + {onlineMachineCount} online machine{onlineMachineCount === 1 ? "" : "s"}
+            {onlineMachineCount === 1
+              ? t("updates.accel.summaryOne")
+              : t("updates.accel.summaryMany", { count: onlineMachineCount })}
           </span>
           {accelOpen ? (
             <ChevronDown className="h-3.5 w-3.5" />
@@ -113,11 +115,11 @@ export function UpdateAccelerationPanel({
                   className="text-[11.5px] font-medium text-fg-secondary flex items-center gap-1.5"
                 >
                   <Server className="h-3 w-3 text-accent-text shrink-0" />
-                  <span>Machine Acceleration</span>
+                  <span>{t("updates.accel.machineLabel")}</span>
                 </label>
                 <select
                   id={accelMachineSelectId}
-                  aria-label="Select machine for network acceleration"
+                  aria-label={t("updates.accel.selectMachineAria")}
                   value={selectedAccelMachine?.machine_id ?? ""}
                   onChange={(e) => setSelectedAccelMachineId(e.target.value)}
                   className="h-7 rounded-lg border border-line bg-input px-2 text-xs text-fg focus:border-accent-line focus:outline-none max-w-full"
@@ -126,10 +128,10 @@ export function UpdateAccelerationPanel({
                     <option key={m.machine_id} value={m.machine_id}>
                       {m.name}
                       {!m.online
-                        ? " (offline)"
+                        ? t("updates.accel.optionOffline")
                         : m.mode === "readonly"
-                        ? " (read-only)"
-                        : " (online)"}
+                        ? t("updates.accel.optionReadOnly")
+                        : t("updates.accel.optionOnline")}
                     </option>
                   ))}
                 </select>
@@ -150,14 +152,13 @@ export function UpdateAccelerationPanel({
                       [selectedAccelMachine.machine_id]: cfg,
                     }))
                   }
-                  title={`Machine Acceleration — ${selectedAccelMachine.name}`}
+                  title={t("updates.accel.machineTitle", { name: selectedAccelMachine.name })}
                 />
               )}
             </div>
           ) : (
             <div className="rounded-lg border border-dashed border-line px-3 py-2.5 text-xs text-fg-muted">
-              No machines enrolled yet. Enroll a machine to configure per-machine proxy or mirror
-              acceleration.
+              {t("updates.accel.noMachines")}
             </div>
           )}
         </div>

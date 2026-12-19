@@ -1,5 +1,6 @@
 import React, { useId } from "react";
 import type { WorkflowEdge, WorkflowNode } from "./workflowTypes.js";
+import { useTranslation } from "../../../i18n/index.js";
 
 export interface WorkflowEdgeLayerProps {
   edges: readonly WorkflowEdge[];
@@ -71,6 +72,7 @@ export function WorkflowEdgeLayer({
   highlightedEdgeIds = null,
   compactFx = false,
 }: WorkflowEdgeLayerProps) {
+  const { t } = useTranslation();
   const rawId = useId();
   const scopeId = rawId.replace(/[^a-zA-Z0-9_-]/g, "");
 
@@ -318,7 +320,7 @@ export function WorkflowEdgeLayer({
               renderEdgeLabelPill({
                 x: edge.labelX,
                 y: edge.labelY,
-                text: "↻ rework",
+                text: t("workflow.edge.rework"),
                 color: "var(--wf-edge-rework)",
                 pillWidth: 64,
                 testId: `workflow-edge-label-${edge.id}`,
@@ -328,7 +330,7 @@ export function WorkflowEdgeLayer({
               renderEdgeLabelPill({
                 x: edge.labelX,
                 y: edge.labelY,
-                text: "chain",
+                text: t("workflow.edge.chain"),
                 color: edge.satisfied
                   ? "var(--wf-edge-dep-satisfied)"
                   : "var(--wf-edge-dep)",
@@ -341,7 +343,7 @@ export function WorkflowEdgeLayer({
               renderEdgeLabelPill({
                 x: edge.labelX,
                 y: edge.labelY,
-                text: "dep",
+                text: t("workflow.edge.dep"),
                 color: edge.satisfied
                   ? "var(--wf-edge-dep-satisfied)"
                   : "var(--wf-edge-dep)",

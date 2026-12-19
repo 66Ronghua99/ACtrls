@@ -12,6 +12,185 @@ import {
   type VaultKeyManager,
   type WireFrame,
 } from "@hydra/protocol";
+import { DEFAULT_LOCALE, translate, type Locale, type MessageKey } from "../../i18n/index.js";
+
+const TASK_STATUS_KEYS: Record<string, MessageKey> = {
+  running: "tasks.status.running",
+  ready: "tasks.status.ready",
+  queued: "tasks.status.queued",
+  staged: "tasks.status.staged",
+  gate_checking: "tasks.status.gate_checking",
+  needs_you: "tasks.status.needs_you",
+  waiting_human: "tasks.status.waiting_human",
+  pending_approval: "tasks.status.pending_approval",
+  completed: "tasks.status.completed",
+  failed: "tasks.status.failed",
+  cancelled: "tasks.status.cancelled",
+};
+
+const TASK_GROUP_STATUS_KEYS: Record<string, MessageKey> = {
+  active: "tasks.groupStatus.active",
+  paused: "tasks.groupStatus.paused",
+  pending_approval: "tasks.groupStatus.pending_approval",
+  draft: "tasks.groupStatus.draft",
+  archived: "tasks.groupStatus.archived",
+  standalone: "tasks.groupStatus.standalone",
+};
+
+const BOT_TRUST_STATUS_KEYS: Record<string, MessageKey> = {
+  trusted: "tasks.botTrust.trusted",
+  modified: "tasks.botTrust.modified",
+  untrusted: "tasks.botTrust.untrusted",
+};
+
+const BOT_INDICATOR_STATUS_KEYS: Record<string, MessageKey> = {
+  error: "tasks.botStatus.error",
+  running: "tasks.botStatus.running",
+  enabled: "tasks.botStatus.enabled",
+  paused: "tasks.botStatus.paused",
+  modified: "tasks.botTrust.modified",
+  untrusted: "tasks.botTrust.untrusted",
+};
+
+const TASK_ASK_KIND_KEYS: Record<string, MessageKey> = {
+  runtime_interaction: "tasks.askKind.runtime_interaction",
+  bot_question: "tasks.askKind.bot_question",
+  gate_exhausted: "tasks.askKind.gate_exhausted",
+  human_finish: "tasks.askKind.human_finish",
+  approval_complete: "tasks.askKind.approval_complete",
+};
+
+const TASK_EVENT_KIND_KEYS: Record<string, MessageKey> = {
+  command: "tasks.eventKind.command",
+  file: "tasks.eventKind.file",
+  gate: "tasks.eventKind.gate",
+  "permission.decision": "tasks.eventKind.permission.decision",
+  ask: "tasks.eventKind.ask",
+  error: "tasks.eventKind.error",
+  emit: "tasks.eventKind.emit",
+  status: "tasks.eventKind.status",
+};
+
+const PERMISSION_VERDICT_KEYS: Record<string, MessageKey> = {
+  allow: "tasks.verdict.allow",
+  allowed: "tasks.verdict.allowed",
+  approve: "tasks.verdict.approve",
+  approved: "tasks.verdict.approved",
+  auto_approved: "tasks.verdict.auto_approved",
+  "auto-approved": "tasks.verdict.auto-approved",
+  deny: "tasks.verdict.deny",
+  denied: "tasks.verdict.denied",
+  reject: "tasks.verdict.reject",
+  rejected: "tasks.verdict.rejected",
+  cancel: "tasks.verdict.cancel",
+  cancelled: "tasks.verdict.cancelled",
+};
+
+export function formatTaskStatus(status: string, locale: Locale = DEFAULT_LOCALE): string {
+  if (Object.hasOwn(TASK_STATUS_KEYS, status)) {
+    return translate(locale, TASK_STATUS_KEYS[status]!);
+  }
+  return status;
+}
+
+export function formatTaskGroupStatus(
+  status: string | undefined,
+  locale: Locale = DEFAULT_LOCALE
+): string {
+  const key = status || "standalone";
+  if (Object.hasOwn(TASK_GROUP_STATUS_KEYS, key)) {
+    return translate(locale, TASK_GROUP_STATUS_KEYS[key]!);
+  }
+  return key;
+}
+
+export function formatBotTrustStatus(status: string, locale: Locale = DEFAULT_LOCALE): string {
+  if (Object.hasOwn(BOT_TRUST_STATUS_KEYS, status)) {
+    return translate(locale, BOT_TRUST_STATUS_KEYS[status]!);
+  }
+  return status;
+}
+
+export function formatBotIndicatorStatus(status: string, locale: Locale = DEFAULT_LOCALE): string {
+  if (Object.hasOwn(BOT_INDICATOR_STATUS_KEYS, status)) {
+    return translate(locale, BOT_INDICATOR_STATUS_KEYS[status]!);
+  }
+  return status;
+}
+
+export function formatTaskAskKind(kind: string, locale: Locale = DEFAULT_LOCALE): string {
+  if (Object.hasOwn(TASK_ASK_KIND_KEYS, kind)) {
+    return translate(locale, TASK_ASK_KIND_KEYS[kind]!);
+  }
+  return kind;
+}
+
+export function formatTaskEventKind(kind: string, locale: Locale = DEFAULT_LOCALE): string {
+  if (Object.hasOwn(TASK_EVENT_KIND_KEYS, kind)) {
+    return translate(locale, TASK_EVENT_KIND_KEYS[kind]!);
+  }
+  return kind;
+}
+
+export function formatPermissionVerdict(
+  verdict: string,
+  locale: Locale = DEFAULT_LOCALE
+): string {
+  const norm = verdict.trim().toLowerCase();
+  if (Object.hasOwn(PERMISSION_VERDICT_KEYS, norm)) {
+    return translate(locale, PERMISSION_VERDICT_KEYS[norm]!);
+  }
+  return verdict;
+}
+
+const STARTER_PACK_META: ReadonlyArray<{
+  id: InitBotPackRequest["pack"];
+  titleKey: MessageKey;
+  descKey: MessageKey;
+}> = [
+  { id: "solo", titleKey: "tasks.pack.solo.title", descKey: "tasks.pack.solo.desc" },
+  {
+    id: "dev-pr-flow",
+    titleKey: "tasks.pack.dev-pr-flow.title",
+    descKey: "tasks.pack.dev-pr-flow.desc",
+  },
+  {
+    id: "feature-branch-flow",
+    titleKey: "tasks.pack.feature-branch-flow.title",
+    descKey: "tasks.pack.feature-branch-flow.desc",
+  },
+  { id: "cron-ops", titleKey: "tasks.pack.cron-ops.title", descKey: "tasks.pack.cron-ops.desc" },
+  {
+    id: "pr-ci-hardened",
+    titleKey: "tasks.pack.pr-ci-hardened.title",
+    descKey: "tasks.pack.pr-ci-hardened.desc",
+  },
+];
+
+export function getStarterPacks(locale: Locale = DEFAULT_LOCALE): Array<{
+  id: InitBotPackRequest["pack"];
+  title: string;
+  desc: string;
+}> {
+  return STARTER_PACK_META.map((p) => ({
+    id: p.id,
+    title: translate(locale, p.titleKey),
+    desc: translate(locale, p.descKey),
+  }));
+}
+
+export function getTaskStatusFilterOptions(
+  locale: Locale = DEFAULT_LOCALE
+): Array<{ value: string; label: string }> {
+  return [
+    { value: "all", label: translate(locale, "tasks.filter.allStatuses") },
+    { value: "running", label: formatTaskStatus("running", locale) },
+    { value: "ready", label: formatTaskStatus("ready", locale) },
+    { value: "needs_you", label: formatTaskStatus("needs_you", locale) },
+    { value: "completed", label: formatTaskStatus("completed", locale) },
+    { value: "failed", label: formatTaskStatus("failed", locale) },
+  ];
+}
 
 export const STARTER_PACKS: Array<{
   id: InitBotPackRequest["pack"];
@@ -244,10 +423,12 @@ export function groupTasksByRoot(
   return chains.map(({ rootId, items }) => ({ rootId, items }));
 }
 
-export function formatDuration(sec: number): string {
+export function formatDuration(sec: number, locale: Locale = DEFAULT_LOCALE): string {
   if (!sec || sec <= 0) return "—";
-  if (sec < 60) return `${Math.round(sec)}s`;
-  return `${(sec / 60).toFixed(1)}m`;
+  if (sec < 60) {
+    return translate(locale, "tasks.duration.seconds", { value: Math.round(sec) });
+  }
+  return translate(locale, "tasks.duration.minutes", { value: (sec / 60).toFixed(1) });
 }
 
 export const MAX_APPROVAL_TOASTS = 3;

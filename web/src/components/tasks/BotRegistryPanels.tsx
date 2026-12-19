@@ -12,7 +12,14 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { BotGroupSummary, BotSummary } from "@hydra/protocol";
-import { botTrustBadgeClass, STARTER_PACKS, summarizeBotsHealth } from "./tasksUtils.js";
+import {
+  botTrustBadgeClass,
+  formatBotIndicatorStatus,
+  formatBotTrustStatus,
+  getStarterPacks,
+  summarizeBotsHealth,
+} from "./tasksUtils.js";
+import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../../i18n/index.js";
 
 export interface ColdStartCardProps {
   targetScope: string;
@@ -29,19 +36,27 @@ export function ColdStartCard({
   onCopyInitPrompt,
   onSignedAction,
 }: ColdStartCardProps) {
+  const { t, locale } = useTranslation();
+  const starterPacks = getStarterPacks(locale);
+  const scopeDisplay = targetScope ? targetScope.split("/").pop() || targetScope : t("common.global");
   return (
     <div className="rounded-2xl border border-line bg-surface p-4 space-y-3">
       <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5 sm:gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2 text-sm font-semibold text-fg">
             <Sparkles className="h-4 w-4 text-accent-text shrink-0" />
-            <span>Initialize Workflow Bots ({targetScope ? targetScope.split("/").pop() : "Global"})</span>
+            <span>{t("tasks.bots.initHeading", { scope: scopeDisplay })}</span>
           </div>
           <p className="text-xs text-fg-muted mt-1">
-            No workflow bots configured in this scope yet. Pick a Starter Pack (defaults to{" "}
-            <code className="font-mono text-code-fg bg-code-inline px-1 rounded">agy · gemini-4-neon · high</code>) or let any
-            coding session generate custom bots via{" "}
-            <code className="font-mono text-code-fg bg-code-inline px-1 rounded">hydra-bot-init</code>.
+            {t("tasks.bots.initDescPrefix")}
+            <code className="font-mono text-code-fg bg-code-inline px-1 rounded">
+              agy · gemini-4-neon · high
+            </code>
+            {t("tasks.bots.initDescMid")}
+            <code className="font-mono text-code-fg bg-code-inline px-1 rounded">
+              hydra-bot-init
+            </code>
+            {t("tasks.bots.initDescSuffix")}
           </p>
         </div>
         <button
@@ -49,12 +64,12 @@ export function ColdStartCard({
           onClick={onCopyInitPrompt}
           className="h-7 shrink-0 self-start sm:self-auto rounded-lg border border-accent-line bg-accent-subtle hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-text"
         >
-          {copiedPrompt ? "Copied Skill Prompt!" : "Copy hydra-bot-init Prompt"}
+          {copiedPrompt ? t("tasks.bots.copiedSkillPrompt") : t("tasks.bots.copyInitPrompt")}
         </button>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-        {STARTER_PACKS.map((p) => (
+        {starterPacks.map((p) => (
           <div
             key={p.id}
             className="rounded-xl border border-line-subtle bg-surface-subtle p-3 flex flex-col justify-between gap-2"
@@ -75,7 +90,7 @@ export function ColdStartCard({
               }
               className="h-7 w-full rounded-lg border border-line bg-elevated hover:bg-accent hover:border-accent hover:text-accent-fg text-xs font-medium text-fg transition disabled:opacity-50"
             >
-              Initialize & Trust {p.id}
+              {t("tasks.bots.initAndTrust", { id: p.id })}
             </button>
           </div>
         ))}
@@ -107,12 +122,29 @@ export function isSoulPreviewTruncated(preview?: string): boolean {
   return Array.from(preview).length >= SOUL_PREVIEW_TRUNCATION_RUNES;
 }
 
-function botStatusIndicator(bot: BotSummary): { dotClass: string; label: string } {
-  if (bot.validation_error) return { dotClass: "bg-danger-solid", label: "error" };
-  if (bot.trust_status !== "trusted") return { dotClass: "bg-warning-solid", label: bot.trust_status };
-  if (bot.active_runs > 0) return { dotClass: "bg-info-solid animate-pulse", label: "running" };
-  if (bot.enabled) return { dotClass: "bg-success-solid", label: "enabled" };
-  return { dotClass: "bg-fg-faint", label: "paused" };
+function botStatusIndicator(
+  bot: BotSummary,
+  locale: Locale = DEFAULT_LOCALE
+): { dotClass: string; label: string } {
+  if (bot.validation_error) {
+    return { dotClass: "bg-danger-solid", label: formatBotIndicatorStatus("error", locale) };
+  }
+  if (bot.trust_status !== "trusted") {
+    return {
+      dotClass: "bg-warning-solid",
+      label: formatBotIndicatorStatus(bot.trust_status, locale),
+    };
+  }
+  if (bot.active_runs > 0) {
+    return {
+      dotClass: "bg-info-solid animate-pulse",
+      label: formatBotIndicatorStatus("running", locale),
+    };
+  }
+  if (bot.enabled) {
+    return { dotClass: "bg-success-solid", label: formatBotIndicatorStatus("enabled", locale) };
+  }
+  return { dotClass: "bg-fg-faint", label: formatBotIndicatorStatus("paused", locale) };
 }
 
 export function BotCardView({
@@ -127,11 +159,12 @@ export function BotCardView({
   onOpenMemory,
   onSignedAction,
 }: BotCardViewProps) {
+  const { t, locale } = useTranslation();
   const scopeLabel = b.scope_root
     ? b.project_name || b.scope_root.split("/").pop() || b.scope_root
-    : "Global";
+    : t("common.global");
   const headerTooltip = [b.id, b.description].filter(Boolean).join(" — ");
-  const status = botStatusIndicator(b);
+  const status = botStatusIndicator(b, locale);
 
   return (
     <div
@@ -169,7 +202,7 @@ export function BotCardView({
           )}
           {!expanded && b.validation_error && (
             <span className="rounded bg-danger-subtle border border-danger-line px-1.5 py-0.5 text-[10px] font-medium text-danger shrink-0">
-              Error
+              {t("common.error")}
             </span>
           )}
         </button>
@@ -178,12 +211,12 @@ export function BotCardView({
           <button
             type="button"
             onClick={() => onOpenMemory({ scopeRoot: b.scope_root, botId: b.id })}
-            aria-label={`Memory for ${b.name}`}
-            title="View/Edit MEMORY.md"
+            aria-label={t("tasks.bots.memoryForAria", { name: b.name })}
+            title={t("tasks.bots.memoryTitle")}
             className="h-6 inline-flex items-center gap-1 rounded border border-line bg-surface-subtle hover:bg-hover px-1.5 text-[10.5px] text-fg-secondary"
           >
             <BookOpen className="h-3 w-3" />
-            <span className="hidden sm:inline">Memory</span>
+            <span className="hidden sm:inline">{t("tasks.bots.memory")}</span>
           </button>
 
           {b.trust_status !== "trusted" ? (
@@ -195,7 +228,9 @@ export function BotCardView({
               className="h-6 inline-flex items-center gap-1 rounded bg-warning-solid hover:opacity-90 px-2 text-[10.5px] font-medium text-accent-fg disabled:opacity-50"
             >
               <ShieldCheck className="h-3 w-3" />
-              <span>{b.trust_status === "modified" ? "Re-Trust" : "Trust"}</span>
+              <span>
+                {b.trust_status === "modified" ? t("tasks.bots.retrust") : t("tasks.bots.trust")}
+              </span>
             </button>
           ) : (
             <button
@@ -213,7 +248,7 @@ export function BotCardView({
                 b.enabled
               )}`}
             >
-              {b.enabled ? "Enabled" : "Paused"}
+              {b.enabled ? t("tasks.bots.enabled") : t("tasks.bots.paused")}
             </button>
           )}
         </div>
@@ -227,27 +262,28 @@ export function BotCardView({
           <div className="flex items-center gap-1.5 text-[11px] font-semibold text-warning">
             <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
             <span>
-              Review permissions &amp; SOUL.md before{" "}
-              {b.trust_status === "modified" ? "Re-Trusting" : "Trusting"} {b.name}
+              {b.trust_status === "modified"
+                ? t("tasks.bots.reviewBeforeRetrust", { name: b.name })
+                : t("tasks.bots.reviewBeforeTrust", { name: b.name })}
             </span>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
             <div className="rounded border border-line-subtle bg-surface px-2 py-1">
-              <span className="text-fg-muted">CLI Permission: </span>
+              <span className="text-fg-muted">{t("tasks.bots.cliPermission")}</span>
               <span className="font-mono font-medium text-fg">
                 {b.permissions.cli_permission || "default"}
               </span>
             </div>
             <div className="rounded border border-line-subtle bg-surface px-2 py-1">
-              <span className="text-fg-muted">Workspace Mode: </span>
+              <span className="text-fg-muted">{t("tasks.bots.workspaceMode")}</span>
               <span className="font-mono font-medium text-fg">{b.workspace.mode}</span>
             </div>
           </div>
 
           <div className="rounded border border-line-subtle bg-surface px-2 py-1.5 space-y-1">
             <div className="text-[10px] font-medium uppercase tracking-wider text-fg-muted">
-              Gate Commands
+              {t("tasks.bots.gateCommands")}
             </div>
             {b.gate_commands && b.gate_commands.length > 0 ? (
               <ul className="space-y-0.5">
@@ -261,19 +297,19 @@ export function BotCardView({
                 ))}
               </ul>
             ) : (
-              <div className="text-[11px] text-fg-muted">None configured</div>
+              <div className="text-[11px] text-fg-muted">{t("tasks.bots.noneConfigured")}</div>
             )}
           </div>
 
           <div className="space-y-1">
             <div className="flex items-center justify-between gap-2 text-[10px] font-medium uppercase tracking-wider text-fg-muted">
-              <span>SOUL.md Preview</span>
+              <span>{t("tasks.bots.soulPreview")}</span>
               {isSoulPreviewTruncated(b.soul_preview) && (
                 <span
                   data-testid={`bot-soul-truncated-${b.id}`}
                   className="normal-case font-normal text-warning"
                 >
-                  Truncated at 1,500 chars
+                  {t("tasks.bots.soulTruncated")}
                 </span>
               )}
             </div>
@@ -283,7 +319,7 @@ export function BotCardView({
               </pre>
             ) : (
               <div className="rounded-lg border border-line-subtle bg-surface px-2.5 py-1.5 text-[11px] text-fg-muted">
-                No SOUL.md content available.
+                {t("tasks.bots.noSoul")}
               </div>
             )}
           </div>
@@ -295,7 +331,7 @@ export function BotCardView({
               onClick={() => onCancelTrustPreview?.()}
               className="h-7 rounded-md border border-line bg-surface hover:bg-hover px-2.5 text-[11px] font-medium text-fg-secondary disabled:opacity-50"
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             <button
               type="button"
@@ -312,7 +348,11 @@ export function BotCardView({
               className="h-7 inline-flex items-center gap-1 rounded-md bg-warning-solid hover:opacity-90 px-3 text-[11px] font-semibold text-accent-fg disabled:opacity-50"
             >
               <ShieldCheck className="h-3 w-3" />
-              <span>{b.trust_status === "modified" ? "Confirm Re-Trust" : "Confirm Trust"}</span>
+              <span>
+                {b.trust_status === "modified"
+                  ? t("tasks.bots.confirmRetrust")
+                  : t("tasks.bots.confirmTrust")}
+              </span>
             </button>
           </div>
         </div>
@@ -332,19 +372,19 @@ export function BotCardView({
               {b.runtime.effort ? ` (${b.runtime.effort})` : ""}
             </span>
             <span className="rounded bg-elevated px-1.5 py-0.5 text-fg-secondary">
-              ws: {b.workspace.mode}
+              {t("tasks.bots.wsChip", { mode: b.workspace.mode })}
             </span>
             <span className="rounded bg-elevated px-1.5 py-0.5 text-fg-secondary">
-              runs: {b.active_runs}/{b.max_concurrency}
+              {t("tasks.bots.runsChip", { active: b.active_runs, max: b.max_concurrency })}
             </span>
             {b.accepts.length > 0 && (
               <span className="rounded bg-accent-subtle border border-accent-line px-1.5 py-0.5 font-mono text-accent-text">
-                in: {b.accepts.join(", ")}
+                {t("tasks.bots.inChip", { types: b.accepts.join(", ") })}
               </span>
             )}
             {b.emits.length > 0 && (
               <span className="rounded bg-info-subtle border border-info-line px-1.5 py-0.5 font-mono text-info">
-                out: {b.emits.join(", ")}
+                {t("tasks.bots.outChip", { types: b.emits.join(", ") })}
               </span>
             )}
             {b.triggers && b.triggers.length > 0 && (
@@ -403,7 +443,10 @@ export function buildTrustAllActions(bots: BotSummary[]): SignedActionItem[] {
   }));
 }
 
-export function trustAllActionLabel(bots: BotSummary[]): {
+export function trustAllActionLabel(
+  bots: BotSummary[],
+  locale: Locale = DEFAULT_LOCALE
+): {
   buttonLabel: string;
   confirmLabel: string;
   verbGerund: string;
@@ -411,15 +454,27 @@ export function trustAllActionLabel(bots: BotSummary[]): {
   const allModified = bots.length > 0 && bots.every((b) => b.trust_status === "modified");
   return allModified
     ? {
-        buttonLabel: `Re-Trust All (${bots.length})`,
-        confirmLabel: `Confirm Re-Trust All (${bots.length})`,
+        buttonLabel: translate(locale, "tasks.bots.retrustAll", { count: bots.length }),
+        confirmLabel: translate(locale, "tasks.bots.confirmRetrustAll", { count: bots.length }),
         verbGerund: "Re-Trusting",
       }
     : {
-        buttonLabel: `Trust All (${bots.length})`,
-        confirmLabel: `Confirm Trust All (${bots.length})`,
+        buttonLabel: translate(locale, "tasks.bots.trustAll", { count: bots.length }),
+        confirmLabel: translate(locale, "tasks.bots.confirmTrustAll", { count: bots.length }),
         verbGerund: "Trusting",
       };
+}
+
+function bulkTrustReviewHeading(bots: BotSummary[], locale: Locale = DEFAULT_LOCALE): string {
+  const allModified = bots.length > 0 && bots.every((b) => b.trust_status === "modified");
+  if (allModified) {
+    return bots.length === 1
+      ? translate(locale, "tasks.bots.reviewBulkRetrustOne")
+      : translate(locale, "tasks.bots.reviewBulkRetrustMany", { count: bots.length });
+  }
+  return bots.length === 1
+    ? translate(locale, "tasks.bots.reviewBulkTrustOne")
+    : translate(locale, "tasks.bots.reviewBulkTrustMany", { count: bots.length });
 }
 
 export interface BulkTrustConfirmPanelProps {
@@ -437,8 +492,10 @@ export function BulkTrustConfirmPanel({
   onConfirm,
   testId = "bulk-trust-preview",
 }: BulkTrustConfirmPanelProps) {
+  const { t, locale } = useTranslation();
   if (bots.length === 0) return null;
-  const labels = trustAllActionLabel(bots);
+  const labels = trustAllActionLabel(bots, locale);
+  const reviewHeading = bulkTrustReviewHeading(bots, locale);
 
   return (
     <div
@@ -447,9 +504,7 @@ export function BulkTrustConfirmPanel({
     >
       <div className="flex items-center gap-1.5 text-[11px] font-semibold text-warning">
         <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-        <span>
-          Review {bots.length} {bots.length === 1 ? "bot" : "bots"} before {labels.verbGerund} all
-        </span>
+        <span>{reviewHeading}</span>
       </div>
 
       <ul className="space-y-1.5 max-h-56 overflow-auto">
@@ -464,19 +519,24 @@ export function BulkTrustConfirmPanel({
                 <span className="font-mono text-[10px] text-fg-muted">({b.id})</span>
               </div>
               <span className="rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] font-medium text-warning">
-                {b.trust_status}
+                {formatBotTrustStatus(b.trust_status, locale)}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2 text-[10.5px] text-fg-muted">
               <span>
-                CLI: <span className="font-mono text-fg">{b.permissions.cli_permission || "default"}</span>
+                {t("tasks.bots.cliShort")}
+                <span className="font-mono text-fg">
+                  {b.permissions.cli_permission || "default"}
+                </span>
               </span>
               <span>
-                WS: <span className="font-mono text-fg">{b.workspace.mode}</span>
+                {t("tasks.bots.wsShort")}
+                <span className="font-mono text-fg">{b.workspace.mode}</span>
               </span>
               {b.gate_commands && b.gate_commands.length > 0 && (
                 <span>
-                  Gates: <span className="font-mono text-fg">{b.gate_commands.length}</span>
+                  {t("tasks.bots.gatesShort")}
+                  <span className="font-mono text-fg">{b.gate_commands.length}</span>
                 </span>
               )}
             </div>
@@ -491,7 +551,7 @@ export function BulkTrustConfirmPanel({
           onClick={onCancel}
           className="h-7 rounded-md border border-line bg-surface hover:bg-hover px-2.5 text-[11px] font-medium text-fg-secondary disabled:opacity-50"
         >
-          Cancel
+          {t("common.cancel")}
         </button>
         <button
           type="button"
@@ -536,9 +596,10 @@ export function GlobalBotsSection({
   bulkTrustOpen = false,
   onBulkTrustOpenChange,
 }: GlobalBotsSectionProps) {
+  const { t, locale } = useTranslation();
   const health = summarizeBotsHealth(bots);
   const trustableBots = getTrustableBots(bots);
-  const trustLabels = trustAllActionLabel(trustableBots);
+  const trustLabels = trustAllActionLabel(trustableBots, locale);
   const defaultExpanded = health.needsAttention || (bots.length === 0 && !hasAnyTasksOrGroups);
   const expanded = expandedOverride ?? defaultExpanded;
 
@@ -580,27 +641,31 @@ export function GlobalBotsSection({
           )}
           <Bot className="h-3.5 w-3.5 text-accent-text shrink-0" />
           <span className="text-xs font-semibold uppercase tracking-wider text-fg-secondary">
-            Workflow Bots
+            {t("tasks.bots.workflowBots")}
           </span>
           <span className="text-xs text-fg-muted tabular-nums">
-            {health.total > 0 ? `(${health.total} · ${health.enabled} enabled)` : "(0)"}
+            {health.total > 0
+              ? t("tasks.bots.healthCounts", { total: health.total, enabled: health.enabled })
+              : "(0)"}
           </span>
         </button>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           {health.running > 0 && (
             <span className="rounded bg-info-subtle border border-info-line px-1.5 py-0.5 text-[10px] font-medium text-info tabular-nums">
-              {health.running} running
+              {t("tasks.bots.runningBadge", { count: health.running })}
             </span>
           )}
           {health.untrusted > 0 && (
             <span className="rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] font-semibold text-warning tabular-nums">
-              {health.untrusted} needs trust
+              {t("tasks.bots.needsTrustBadge", { count: health.untrusted })}
             </span>
           )}
           {health.errored > 0 && (
             <span className="rounded bg-danger-subtle border border-danger-line px-1.5 py-0.5 text-[10px] font-semibold text-danger tabular-nums">
-              {health.errored} {health.errored === 1 ? "error" : "errors"}
+              {health.errored === 1
+                ? t("tasks.bots.errorBadgeOne")
+                : t("tasks.bots.errorBadgeMany", { count: health.errored })}
             </span>
           )}
           {trustableBots.length > 0 && (
@@ -683,11 +748,12 @@ export function BotGroupCard({
   bulkTrustOpen = false,
   onBulkTrustOpenChange,
 }: BotGroupCardProps) {
+  const { t, locale } = useTranslation();
   const memberBots = g.bot_ids
     .map((bid) => botById.get(`${g.scope_root}|${bid}`))
     .filter((b): b is BotSummary => Boolean(b));
   const trustableBots = getTrustableBots(memberBots);
-  const trustLabels = trustAllActionLabel(trustableBots);
+  const trustLabels = trustAllActionLabel(trustableBots, locale);
 
   const handleConfirmTrustAll = async () => {
     const actions = buildTrustAllActions(trustableBots);
@@ -710,7 +776,7 @@ export function BotGroupCard({
           <span className="text-xs font-semibold text-fg">{g.name}</span>
           {g.has_cycle && (
             <span className="rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] text-warning">
-              cyclic (hop-bounded)
+              {t("tasks.bots.cyclicBadge")}
             </span>
           )}
         </div>
@@ -739,7 +805,7 @@ export function BotGroupCard({
               className="h-6 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2 text-[11px] font-medium text-accent-fg"
             >
               <Plus className="h-3 w-3" />
-              <span>Dispatch {g.entry_types[0]}</span>
+              <span>{t("tasks.bots.dispatchEntry", { type: g.entry_types[0] })}</span>
             </button>
           )}
         </div>
@@ -759,7 +825,7 @@ export function BotGroupCard({
       {g.edges.length > 0 && (
         <div className="rounded-lg border border-line-subtle bg-surface-subtle p-2 overflow-x-auto">
           <div className="text-[10px] uppercase tracking-wider text-fg-muted mb-1">
-            I/O Flow Graph (accepts → emits)
+            {t("tasks.bots.flowGraphHeading")}
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
             {g.edges.map((edge, idx) => (
@@ -768,7 +834,7 @@ export function BotGroupCard({
                 className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface px-1.5 py-0.5"
               >
                 <span className="font-mono text-fg-secondary">
-                  {edge.from_bot_id ? `[${edge.from_bot_id}]` : "Entry"}
+                  {edge.from_bot_id ? `[${edge.from_bot_id}]` : t("tasks.bots.entryNode")}
                 </span>
                 <ArrowRight className="h-2.5 w-2.5 text-fg-faint" />
                 <span className="rounded bg-accent-subtle px-1 py-0.5 font-mono text-[10px] text-accent-text">
@@ -779,7 +845,7 @@ export function BotGroupCard({
                     <ArrowRight className="h-2.5 w-2.5 text-fg-faint" />
                     {edge.to_bot_id === "human" ? (
                       <span className="rounded bg-warning-subtle border border-warning-line px-1 py-0.5 font-mono text-[10px] text-warning">
-                        Human
+                        {t("tasks.bots.humanNode")}
                       </span>
                     ) : (
                       <span className="font-mono text-success">[{edge.to_bot_id}]</span>

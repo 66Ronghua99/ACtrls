@@ -23,6 +23,7 @@ import {
   type VaultKeyManager,
   type WireFrame,
 } from "@hydra/protocol";
+import { DEFAULT_LOCALE, translate, type Locale } from "../i18n/index.js";
 
 export type UpdateTab = "release" | "dev";
 
@@ -110,13 +111,21 @@ export function countActiveSessions(sessions: SessionSummary[]): number {
   return count;
 }
 
-export function formatTargetSummary(selectHub: boolean, machineCount: number): string {
+export function formatTargetSummary(
+  selectHub: boolean,
+  machineCount: number,
+  locale: Locale = DEFAULT_LOCALE
+): string {
   const parts: string[] = [];
   if (machineCount > 0) {
-    parts.push(`${machineCount} ${machineCount === 1 ? "Agent" : "Agents"}`);
+    parts.push(
+      machineCount === 1
+        ? translate(locale, "updates.target.agentOne")
+        : translate(locale, "updates.target.agentMany", { count: machineCount })
+    );
   }
   if (selectHub) {
-    parts.push("Hub");
+    parts.push(translate(locale, "updates.target.hub"));
   }
   return parts.join(" + ");
 }
@@ -513,19 +522,24 @@ export interface NetworkAccelFormInput {
   noProxy?: string;
 }
 
-export function validateNetworkAccelForm(input: NetworkAccelFormInput): string | null {
+export function validateNetworkAccelForm(
+  input: NetworkAccelFormInput,
+  locale: Locale = DEFAULT_LOCALE
+): string | null {
   const { mode, proxyUrl, mirrorUrl, preserveProxyCredentials = false, noProxy } = input;
 
   if (mode !== "direct" && mode !== "proxy" && mode !== "mirror") {
-    return `Unsupported network acceleration mode: ${String(mode)}`;
+    return translate(locale, "networkAccel.val.unsupportedMode", { mode: String(mode) });
   }
 
   if (noProxy !== undefined) {
     if (CONTROL_CHAR_RE.test(noProxy)) {
-      return "No Proxy list must not contain control characters";
+      return translate(locale, "networkAccel.val.noProxyControlChars");
     }
     if (noProxy.length > MAX_NO_PROXY_LENGTH) {
-      return `No Proxy list exceeds maximum length of ${MAX_NO_PROXY_LENGTH} characters`;
+      return translate(locale, "networkAccel.val.noProxyMaxLen", {
+        max: MAX_NO_PROXY_LENGTH,
+      });
     }
   }
 
@@ -535,92 +549,92 @@ export function validateNetworkAccelForm(input: NetworkAccelFormInput): string |
 
   if (mode === "proxy") {
     if (CONTROL_CHAR_RE.test(proxyUrl)) {
-      return "Proxy URL must not contain control characters";
+      return translate(locale, "networkAccel.val.proxyControlChars");
     }
     if (preserveProxyCredentials) {
       return null;
     }
     const trimmed = proxyUrl.trim();
     if (!trimmed) {
-      return "Proxy URL is required when Proxy mode is selected";
+      return translate(locale, "networkAccel.val.proxyRequired");
     }
     if (!PROXY_SCHEME_RE.test(trimmed)) {
-      return "Proxy URL must start with http://, https://, socks5://, or socks5h://";
+      return translate(locale, "networkAccel.val.proxyScheme");
     }
     if (trimmed.includes("?") || trimmed.includes("#")) {
-      return "Proxy URL must not contain a query string or fragment";
+      return translate(locale, "networkAccel.val.proxyQuery");
     }
     const { authority } = splitUrlAuthorityAndPath(trimmed);
     const atIdx = authority.lastIndexOf("@");
     const hostPart = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
     if (!hostPart || hasEmptyPortSuffix(hostPart)) {
-      return "Proxy URL must include a valid host and port";
+      return translate(locale, "networkAccel.val.proxyHostPort");
     }
     let parsed: URL;
     try {
       parsed = new URL(trimmed);
     } catch {
-      return "Invalid proxy URL";
+      return translate(locale, "networkAccel.val.proxyInvalid");
     }
     if (!ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
-      return "Proxy URL must start with http://, https://, socks5://, or socks5h://";
+      return translate(locale, "networkAccel.val.proxyScheme");
     }
     if (!parsed.hostname.trim()) {
-      return "Proxy URL must include a non-empty hostname";
+      return translate(locale, "networkAccel.val.proxyHostname");
     }
     if (parsed.search || parsed.hash) {
-      return "Proxy URL must not contain a query string or fragment";
+      return translate(locale, "networkAccel.val.proxyQuery");
     }
     if (!isValidPortString(parsed.port)) {
-      return "Proxy URL port must be between 1 and 65535";
+      return translate(locale, "networkAccel.val.proxyPort");
     }
     return null;
   }
 
   // mode === "mirror"
   if (CONTROL_CHAR_RE.test(mirrorUrl)) {
-    return "Mirror URL must not contain control characters";
+    return translate(locale, "networkAccel.val.mirrorControlChars");
   }
   const trimmed = mirrorUrl.trim();
   if (!trimmed) {
-    return "Mirror URL is required when Mirror mode is selected";
+    return translate(locale, "networkAccel.val.mirrorRequired");
   }
   if (!MIRROR_SCHEME_RE.test(trimmed)) {
-    return "Mirror URL must use https://";
+    return translate(locale, "networkAccel.val.mirrorScheme");
   }
   if (trimmed.includes("?") || trimmed.includes("#")) {
-    return "Mirror URL must not contain a query string or fragment";
+    return translate(locale, "networkAccel.val.mirrorQuery");
   }
   const { authority, path } = splitUrlAuthorityAndPath(trimmed);
   if (authority.includes("@")) {
-    return "Mirror URL must not contain credentials (userinfo)";
+    return translate(locale, "networkAccel.val.mirrorCreds");
   }
   if (!authority || hasEmptyPortSuffix(authority)) {
-    return "Mirror URL must include a valid host and port";
+    return translate(locale, "networkAccel.val.mirrorHostPort");
   }
   if (hasPathTraversalSegment(path)) {
-    return "Mirror URL must not contain path traversal segments";
+    return translate(locale, "networkAccel.val.mirrorTraversal");
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return "Invalid mirror URL";
+    return translate(locale, "networkAccel.val.mirrorInvalid");
   }
   if (parsed.protocol.toLowerCase() !== "https:") {
-    return "Mirror URL must use https://";
+    return translate(locale, "networkAccel.val.mirrorScheme");
   }
   if (parsed.username || parsed.password) {
-    return "Mirror URL must not contain credentials (userinfo)";
+    return translate(locale, "networkAccel.val.mirrorCreds");
   }
   if (parsed.search || parsed.hash) {
-    return "Mirror URL must not contain a query string or fragment";
+    return translate(locale, "networkAccel.val.mirrorQuery");
   }
   if (!parsed.hostname.trim()) {
-    return "Mirror URL must include a non-empty hostname";
+    return translate(locale, "networkAccel.val.mirrorHostname");
   }
   if (!isValidPortString(parsed.port)) {
-    return "Mirror URL port must be between 1 and 65535";
+    return translate(locale, "networkAccel.val.mirrorPort");
   }
   return null;
 }

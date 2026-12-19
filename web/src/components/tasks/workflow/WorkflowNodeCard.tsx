@@ -12,7 +12,9 @@ import {
 import type { SessionSummary, TaskStatus } from "@hydra/protocol";
 import { AgentIcon } from "../../AgentBadge.js";
 import { formatWaitingReason, type WaitingReasonMeta } from "../../TaskDetailDrawer.js";
+import { formatTaskStatus } from "../tasksUtils.js";
 import type { WorkflowNode } from "./workflowTypes.js";
+import { DEFAULT_LOCALE, useTranslation, type Locale } from "../../../i18n/index.js";
 
 export interface WorkflowStatusTokens {
   accent: string;
@@ -22,7 +24,11 @@ export interface WorkflowStatusTokens {
   label: string;
 }
 
-export function getTaskStatusTokens(status: TaskStatus): WorkflowStatusTokens {
+export function getTaskStatusTokens(
+  status: TaskStatus,
+  locale: Locale = DEFAULT_LOCALE
+): WorkflowStatusTokens {
+  const label = formatTaskStatus(status, locale);
   switch (status) {
     case "running":
     case "gate_checking":
@@ -31,7 +37,7 @@ export function getTaskStatusTokens(status: TaskStatus): WorkflowStatusTokens {
         surface: "var(--wf-running-surface)",
         border: "var(--wf-running-border)",
         glow: "var(--wf-running-glow)",
-        label: status,
+        label,
       };
     case "needs_you":
     case "pending_approval":
@@ -40,7 +46,7 @@ export function getTaskStatusTokens(status: TaskStatus): WorkflowStatusTokens {
         surface: "var(--wf-attention-surface)",
         border: "var(--wf-attention-border)",
         glow: "var(--wf-attention-glow)",
-        label: status,
+        label,
       };
     case "completed":
       return {
@@ -48,7 +54,7 @@ export function getTaskStatusTokens(status: TaskStatus): WorkflowStatusTokens {
         surface: "var(--wf-done-surface)",
         border: "var(--wf-done-border)",
         glow: "var(--wf-done-glow)",
-        label: status,
+        label,
       };
     case "ready":
       return {
@@ -56,7 +62,7 @@ export function getTaskStatusTokens(status: TaskStatus): WorkflowStatusTokens {
         surface: "var(--wf-ready-surface)",
         border: "var(--wf-ready-border)",
         glow: "var(--wf-ready-glow)",
-        label: status,
+        label,
       };
     case "failed":
       return {
@@ -64,7 +70,7 @@ export function getTaskStatusTokens(status: TaskStatus): WorkflowStatusTokens {
         surface: "var(--wf-failed-surface)",
         border: "var(--wf-failed-border)",
         glow: "var(--wf-failed-glow)",
-        label: status,
+        label,
       };
     case "staged":
     case "cancelled":
@@ -74,7 +80,7 @@ export function getTaskStatusTokens(status: TaskStatus): WorkflowStatusTokens {
         surface: "var(--wf-muted-surface)",
         border: "var(--wf-muted-border)",
         glow: "var(--wf-muted-glow)",
-        label: status,
+        label,
       };
   }
 }
@@ -173,8 +179,9 @@ export function WorkflowNodeCard({
   onHoverChange,
   shouldSuppressClick,
 }: WorkflowNodeCardProps) {
+  const { t, locale } = useTranslation();
   const { task } = node;
-  const tokens = getTaskStatusTokens(task.status);
+  const tokens = getTaskStatusTokens(task.status, locale);
   const isRunning = task.status === "running" || task.status === "gate_checking";
   const isAttention = task.status === "needs_you" || task.status === "pending_approval";
   const showHalo = isRunning || isAttention;
@@ -182,7 +189,7 @@ export function WorkflowNodeCard({
   const botLabel = task.assigned_bot_id || task.target_bot_id;
   const isHumanFinish = task.type === "finish" && !botLabel;
 
-  const waiting = task.status === "ready" ? formatWaitingReason(task.waiting_reason) : null;
+  const waiting = task.status === "ready" ? formatWaitingReason(task.waiting_reason, locale) : null;
   const showNeedsYouStrip = !waiting && ((task.open_ask_count ?? 0) > 0 || task.status === "needs_you");
   const showHiddenDepsStrip = !waiting && !showNeedsYouStrip && node.hiddenDeps.length > 0;
 
@@ -228,7 +235,7 @@ export function WorkflowNodeCard({
       data-node-status={task.status}
       role="button"
       tabIndex={0}
-      aria-label={`${task.title} (${task.status})`}
+      aria-label={`${task.title} (${tokens.label})`}
       onClick={handleCardClick}
       onKeyDown={handleCardKeyDown}
       onMouseEnter={() => onHoverChange?.(task.id)}
@@ -376,7 +383,7 @@ export function WorkflowNodeCard({
                 }}
               >
                 <User aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
-                <span>Human</span>
+                <span>{t("workflow.node.human")}</span>
               </span>
             ) : (
               <span
@@ -387,14 +394,14 @@ export function WorkflowNodeCard({
                   border: "1px solid var(--wf-chip-border)",
                   color: "var(--wf-text-secondary)",
                 }}
-                title={botLabel || "pending"}
+                title={botLabel || t("workflow.node.pendingBot")}
               >
                 {task.assigned_cli ? (
                   <AgentIcon agent={task.assigned_cli} size="xs" decorative />
                 ) : (
                   <Bot aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
                 )}
-                <span className="truncate">{botLabel || "pending"}</span>
+                <span className="truncate">{botLabel || t("workflow.node.pendingBot")}</span>
               </span>
             )}
 
@@ -427,9 +434,9 @@ export function WorkflowNodeCard({
                 border: "1px solid var(--wf-running-border)",
                 color: "var(--wf-running-accent)",
               }}
-              title="Open live bot session"
+              title={t("workflow.node.liveTitle")}
             >
-              <span>Live ↗</span>
+              <span>{t("workflow.node.live")}</span>
             </button>
           )}
         </div>
@@ -466,7 +473,7 @@ export function WorkflowNodeCard({
             }}
           >
             <AlertTriangle aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
-            <span className="truncate">Needs You · Action required</span>
+            <span className="truncate">{t("workflow.node.needsYouStrip")}</span>
           </div>
         )}
 
@@ -479,10 +486,10 @@ export function WorkflowNodeCard({
               border: "1px solid var(--wf-chip-border)",
               color: "var(--wf-text-muted)",
             }}
-            title={`dep: ${node.hiddenDeps.join(", ")} (filtered)`}
+            title={t("workflow.node.hiddenDeps", { deps: node.hiddenDeps.join(", ") })}
           >
             <span className="truncate">
-              dep: {node.hiddenDeps.join(", ")} (filtered)
+              {t("workflow.node.hiddenDeps", { deps: node.hiddenDeps.join(", ") })}
             </span>
           </div>
         )}

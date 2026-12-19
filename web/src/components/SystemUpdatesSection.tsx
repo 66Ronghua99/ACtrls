@@ -34,6 +34,12 @@ import {
   useHubReconnectMonitor,
   type ReconnectState,
 } from "./system-updates/useHubReconnectMonitor.js";
+import { useTranslation, type MessageKey } from "../i18n/index.js";
+
+const CHANNEL_LABEL_KEYS: Record<string, MessageKey> = {
+  release: "updates.channel.release",
+  dev: "updates.channel.dev",
+};
 
 export type { ReconnectState, UpdateTab };
 
@@ -74,6 +80,9 @@ export function SystemUpdatesSection({
   initialHubNetworkConfig = null,
   initialMachineNetworkConfigs,
 }: SystemUpdatesSectionProps) {
+  const { t, locale } = useTranslation();
+  const formatChannel = (ch: string) =>
+    Object.hasOwn(CHANNEL_LABEL_KEYS, ch) ? t(CHANNEL_LABEL_KEYS[ch]!) : ch;
   const [activeTab, setActiveTab] = useState<UpdateTab>(initialTab);
   const [channels, setChannels] = useState<Record<UpdateTab, ChannelState>>(() => ({
     release: { data: initialReleaseData, loading: false, error: "" },
@@ -177,9 +186,7 @@ export function SystemUpdatesSection({
       } catch (e) {
         if (seq !== reqSeqRef.current[channel]) return;
         const fallback =
-          channel === "release"
-            ? "Failed to check release updates"
-            : "Failed to check dev updates";
+          channel === "release" ? t("updates.errCheckRelease") : t("updates.errCheckDev");
         setChannels((prev) => ({
           ...prev,
           [channel]: { ...prev[channel], error: e instanceof Error ? e.message : fallback },
@@ -193,7 +200,7 @@ export function SystemUpdatesSection({
         }
       }
     },
-    [client, applyRolloutSnapshot]
+    [client, applyRolloutSnapshot, t]
   );
 
   onHubReconnectedRef.current = () => {
@@ -284,7 +291,8 @@ export function SystemUpdatesSection({
   const selectedCount = (selection.selectHub ? 1 : 0) + selection.selectedMachineIds.length;
   const targetSummary = formatTargetSummary(
     selection.selectHub,
-    selection.selectedMachineIds.length
+    selection.selectedMachineIds.length,
+    locale
   );
 
   const handleStartFleetUpdate = async () => {
@@ -320,7 +328,7 @@ export function SystemUpdatesSection({
       const snap = await client.startFleetUpdate(req);
       applyRolloutSnapshot(snap, "start");
     } catch (e) {
-      setSubmitErr(e instanceof Error ? e.message : "Failed to start fleet update");
+      setSubmitErr(e instanceof Error ? e.message : t("updates.errStartFleet"));
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
@@ -364,7 +372,7 @@ export function SystemUpdatesSection({
                     : "text-fg-muted hover:text-fg-secondary"
                 }`}
               >
-                <span>{isRelease ? "Release" : "Dev"}</span>
+                <span>{isRelease ? t("updates.tab.release") : t("updates.tab.dev")}</span>
                 {hasDot && (
                   <span
                     aria-hidden="true"
@@ -381,9 +389,12 @@ export function SystemUpdatesSection({
         <div className="flex items-center gap-2">
           {hubSummaryNode && (
             <span className="text-[11px] font-mono text-fg-muted hidden sm:inline">
-              Hub {hubSummaryNode.version || "dev-local"}
-              {hubSummaryNode.channel ? ` (${hubSummaryNode.channel})` : ""} ·{" "}
-              {onlineMachineCount}/{machines.length} machines online
+              {t("updates.headerSummary", {
+                version: hubSummaryNode.version || "dev-local",
+                channel: hubSummaryNode.channel ? ` (${formatChannel(hubSummaryNode.channel)})` : "",
+                online: onlineMachineCount,
+                total: machines.length,
+              })}
             </span>
           )}
           {activeTab === "release" && (
@@ -391,12 +402,12 @@ export function SystemUpdatesSection({
               type="button"
               disabled={releaseState.loading || submitting}
               onClick={() => void loadChannelUpdates("release", true)}
-              title="Refresh Release updates"
-              aria-label="Refresh Release updates"
+              title={t("updates.refreshReleaseTitle")}
+              aria-label={t("updates.refreshReleaseTitle")}
               className="h-7 px-2 inline-flex items-center gap-1.5 rounded-lg border border-line text-[11px] text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition"
             >
               <RefreshCw className={`h-3 w-3 ${releaseState.loading ? "animate-spin" : ""}`} />
-              <span>Refresh</span>
+              <span>{t("common.refresh")}</span>
             </button>
           )}
         </div>
@@ -409,11 +420,11 @@ export function SystemUpdatesSection({
           <div className="rounded-xl border border-line-subtle bg-surface-subtle px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
               <Server className="h-3.5 w-3.5 text-accent-text shrink-0" />
-              <span className="font-semibold text-fg">Current Hub:</span>
+              <span className="font-semibold text-fg">{t("updates.currentHub")}</span>
               <code className="font-mono text-fg-secondary">{hubSummaryNode.version || "dev-local"}</code>
               {hubSummaryNode.channel && (
                 <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
-                  {hubSummaryNode.channel}
+                  {formatChannel(hubSummaryNode.channel)}
                 </span>
               )}
               {hubSummaryNode.commit && (
@@ -428,7 +439,12 @@ export function SystemUpdatesSection({
               )}
             </div>
             <span className="text-[11px] text-fg-muted tabular-nums">
-              {onlineMachineCount}/{machines.length} machine{machines.length === 1 ? "" : "s"} online
+              {machines.length === 1
+                ? t("updates.machinesOnlineOne", { online: onlineMachineCount })
+                : t("updates.machinesOnlineMany", {
+                    online: onlineMachineCount,
+                    total: machines.length,
+                  })}
             </span>
           </div>
         )}
@@ -503,9 +519,7 @@ export function SystemUpdatesSection({
 
       {/* Section Footer */}
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle bg-surface-subtle px-5 py-3">
-        <div className="text-[11px] text-fg-muted">
-          Every node independently verifies your Owner Ed25519 signature &amp; SHA-256 digest.
-        </div>
+        <div className="text-[11px] text-fg-muted">{t("updates.footerVerify")}</div>
 
         <button
           type="button"
@@ -527,10 +541,10 @@ export function SystemUpdatesSection({
           )}
           <span>
             {submitting
-              ? "Signing & Starting..."
+              ? t("updates.signingAndStarting")
               : targetSummary
-              ? `Update Selected (${targetSummary})`
-              : "Update Selected"}
+              ? t("updates.updateSelectedWithTargets", { targets: targetSummary })
+              : t("updates.updateSelected")}
           </span>
         </button>
       </div>

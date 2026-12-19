@@ -7,6 +7,8 @@ import type {
   TaskTypeSummary,
   VaultKeyManager,
 } from "@hydra/protocol";
+import { useTranslation } from "../i18n/index.js";
+import { formatTaskGroupStatus } from "./tasks/tasksUtils.js";
 
 export function filterSelectableTaskGroups(
   taskGroups: ReadonlyArray<TaskGroupSummary> | undefined,
@@ -86,6 +88,7 @@ export function NewTaskModal({
   onCreated,
   onRequestUnlock,
 }: Props) {
+  const { t, locale } = useTranslation();
   const [scopeRoot, setScopeRoot] = useState(defaultScopeRoot);
   const availableTaskGroups = useMemo(
     () => filterSelectableTaskGroups(taskGroups, scopeRoot),
@@ -140,7 +143,7 @@ export function NewTaskModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) {
-      setErr("Task title is required");
+      setErr(t("tasks.newModal.titleRequired"));
       return;
     }
     if (!vault.isUnlocked()) {
@@ -163,7 +166,7 @@ export function NewTaskModal({
         } else if (schema.type === "number") {
           const num = Number(raw);
           if (!Number.isFinite(num)) {
-            setErr(`Field "${k}" must be a valid finite number`);
+            setErr(t("tasks.newModal.invalidNumber", { field: k }));
             return;
           }
           fieldsPayload[k] = num;
@@ -198,7 +201,7 @@ export function NewTaskModal({
       onCreated();
       onClose();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : "Failed to create task");
+      setErr(ex instanceof Error ? ex.message : t("tasks.newModal.createFailed"));
     } finally {
       setSubmitting(false);
     }
@@ -211,18 +214,19 @@ export function NewTaskModal({
     >
       <div
         role="dialog"
-        aria-label="New Task"
+        aria-label={t("tasks.newModal.dialogAria")}
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-lg rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden"
       >
         <div className="px-4 py-3 border-b border-line-subtle flex items-center justify-between">
           <div className="flex items-center gap-2 text-sm font-semibold text-fg">
             <Plus className="h-4 w-4 text-accent-text" />
-            <span>Dispatch Task</span>
+            <span>{t("tasks.newModal.heading")}</span>
           </div>
           <button
             type="button"
             onClick={onClose}
+            aria-label={t("common.close")}
             className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
           >
             <X className="h-4 w-4" />
@@ -238,7 +242,7 @@ export function NewTaskModal({
 
           <div className="grid grid-cols-2 gap-2.5">
             <label className="space-y-1 text-xs">
-              <span className="text-fg-muted">Scope / Project</span>
+              <span className="text-fg-muted">{t("tasks.newModal.scopeProject")}</span>
               <select
                 value={scopeRoot}
                 onChange={(e) => {
@@ -249,22 +253,22 @@ export function NewTaskModal({
               >
                 {scopes.map((sc) => (
                   <option key={sc.scope_root || "__global"} value={sc.scope_root}>
-                    {sc.scope_root ? sc.name : "Global"}
+                    {sc.scope_root ? sc.name : t("common.global")}
                   </option>
                 ))}
               </select>
             </label>
 
             <label className="space-y-1 text-xs">
-              <span className="text-fg-muted">Task Type</span>
+              <span className="text-fg-muted">{t("tasks.newModal.taskType")}</span>
               <select
                 value={selectedTypeSpec?.name || taskType}
                 onChange={(e) => setTaskType(e.target.value)}
                 className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 font-mono text-xs text-fg"
               >
-                {availableTypes.map((t) => (
-                  <option key={t.name} value={t.name}>
-                    {t.name}
+                {availableTypes.map((tItem) => (
+                  <option key={tItem.name} value={tItem.name}>
+                    {tItem.name}
                   </option>
                 ))}
               </select>
@@ -272,17 +276,17 @@ export function NewTaskModal({
           </div>
 
           <label className="block space-y-1 text-xs">
-            <span className="text-fg-muted">Task Group (optional)</span>
+            <span className="text-fg-muted">{t("tasks.newModal.taskGroupOptional")}</span>
             <select
-              aria-label="Task Group"
+              aria-label={t("tasks.newModal.taskGroupAria")}
               value={effectiveTaskGroupId}
               onChange={(e) => setTaskGroupId(e.target.value)}
               className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg"
             >
-              <option value="">Standalone (None)</option>
+              <option value="">{t("tasks.newModal.standaloneNone")}</option>
               {availableTaskGroups.map((g) => (
                 <option key={g.id} value={g.id}>
-                  {g.title} ({g.status})
+                  {g.title} ({formatTaskGroupStatus(g.status, locale)})
                 </option>
               ))}
             </select>
@@ -293,11 +297,11 @@ export function NewTaskModal({
           )}
 
           <label className="block space-y-1 text-xs">
-            <span className="text-fg-muted">Title *</span>
+            <span className="text-fg-muted">{t("tasks.newModal.titleLabel")}</span>
             <input
               type="text"
               required
-              placeholder="Short, clear task title..."
+              placeholder={t("tasks.newModal.titlePlaceholder")}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               className="w-full rounded-lg border border-line bg-input px-3 py-2 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
@@ -308,7 +312,7 @@ export function NewTaskModal({
           {selectedTypeSpec?.fields && Object.keys(selectedTypeSpec.fields).length > 0 && (
             <div className="space-y-2 rounded-xl border border-line-subtle bg-surface-subtle p-3">
               <div className="text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
-                Typed Fields
+                {t("tasks.newModal.typedFields")}
               </div>
               {Object.entries(selectedTypeSpec.fields).map(([fname, fschema]) => (
                 <label key={fname} className="block space-y-1 text-xs">
@@ -329,7 +333,7 @@ export function NewTaskModal({
                       }
                       className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg"
                     >
-                      <option value="">(default)</option>
+                      <option value="">{t("tasks.newModal.defaultOption")}</option>
                       {fschema.values.map((v) => (
                         <option key={v} value={v}>
                           {v}
@@ -344,7 +348,7 @@ export function NewTaskModal({
                       }
                       className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg"
                     >
-                      <option value="">(default)</option>
+                      <option value="">{t("tasks.newModal.defaultOption")}</option>
                       <option value="true">true</option>
                       <option value="false">false</option>
                     </select>
@@ -354,7 +358,7 @@ export function NewTaskModal({
                       required={Boolean(fschema.required && fschema.default === undefined)}
                       placeholder={
                         fschema.type === "string[]"
-                          ? "comma-separated values..."
+                          ? t("tasks.newModal.commaSeparatedPlaceholder")
                           : fschema.default !== undefined
                           ? String(fschema.default)
                           : fschema.type
@@ -372,10 +376,10 @@ export function NewTaskModal({
           )}
 
           <label className="block space-y-1 text-xs">
-            <span className="text-fg-muted">Specification (Markdown)</span>
+            <span className="text-fg-muted">{t("tasks.newModal.specLabel")}</span>
             <textarea
               rows={4}
-              placeholder="Context, goals, constraints, acceptance details..."
+              placeholder={t("tasks.newModal.specPlaceholder")}
               value={bodyMD}
               onChange={(e) => setBodyMD(e.target.value)}
               className="w-full rounded-lg border border-line bg-input px-3 py-2 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
@@ -387,33 +391,33 @@ export function NewTaskModal({
             onClick={() => setShowAdvanced((v) => !v)}
             className="text-[11px] text-fg-muted hover:text-fg underline"
           >
-            {showAdvanced ? "Hide" : "Show"} permission narrowing & runtime override
+            {showAdvanced ? t("tasks.newModal.hideAdvanced") : t("tasks.newModal.showAdvanced")}
           </button>
 
           {showAdvanced && (
             <div className="space-y-2.5 rounded-xl border border-line-subtle bg-surface-subtle p-3">
               <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-1 text-xs">
-                  <span className="text-fg-muted">Narrow Workspace</span>
+                  <span className="text-fg-muted">{t("tasks.newModal.narrowWorkspace")}</span>
                   <select
                     value={narrowWorkspace}
                     onChange={(e) => setNarrowWorkspace(e.target.value)}
                     className="w-full rounded-lg border border-line bg-input px-2 py-1.5 text-xs text-fg"
                   >
-                    <option value="">Inherit Bot Default</option>
+                    <option value="">{t("tasks.newModal.inheritBotDefault")}</option>
                     <option value="none">none</option>
                     <option value="readonly">readonly</option>
                     <option value="worktree">worktree</option>
                   </select>
                 </label>
                 <label className="space-y-1 text-xs">
-                  <span className="text-fg-muted">Effort Override</span>
+                  <span className="text-fg-muted">{t("tasks.newModal.effortOverride")}</span>
                   <select
                     value={effortOverride}
                     onChange={(e) => setEffortOverride(e.target.value)}
                     className="w-full rounded-lg border border-line bg-input px-2 py-1.5 text-xs text-fg"
                   >
-                    <option value="">Bot Default</option>
+                    <option value="">{t("tasks.newModal.botDefault")}</option>
                     <option value="low">low</option>
                     <option value="medium">medium</option>
                     <option value="high">high</option>
@@ -422,10 +426,10 @@ export function NewTaskModal({
                 </label>
               </div>
               <label className="block space-y-1 text-xs">
-                <span className="text-fg-muted">Model Override (optional)</span>
+                <span className="text-fg-muted">{t("tasks.newModal.modelOverride")}</span>
                 <input
                   type="text"
-                  placeholder="e.g. gemini-4-neon"
+                  placeholder={t("tasks.newModal.modelPlaceholder")}
                   value={modelOverride}
                   onChange={(e) => setModelOverride(e.target.value)}
                   className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-faint"
@@ -437,7 +441,7 @@ export function NewTaskModal({
                   checked={requireCompleteApproval}
                   onChange={(e) => setRequireCompleteApproval(e.target.checked)}
                 />
-                <span>Require Owner approval before completion (Needs You)</span>
+                <span>{t("tasks.newModal.requireApproval")}</span>
               </label>
             </div>
           )}
@@ -448,14 +452,14 @@ export function NewTaskModal({
               onClick={onClose}
               className="h-8 rounded-lg border border-line px-3 text-xs text-fg-secondary hover:bg-hover"
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             <button
               type="submit"
               disabled={submitting}
               className="h-8 rounded-lg bg-accent hover:bg-accent-hover px-4 text-xs font-medium text-accent-fg disabled:opacity-50"
             >
-              {submitting ? "Dispatching..." : "Create Task"}
+              {submitting ? t("tasks.newModal.dispatching") : t("tasks.newModal.createTask")}
             </button>
           </div>
         </form>

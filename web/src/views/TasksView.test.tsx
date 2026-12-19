@@ -2007,7 +2007,7 @@ describe("Tasks & Bots mobile responsive layout regressions", () => {
 
     // Insights strip horizontally scrollable on mobile and keyboard accessible
     expect(tasksViewSource).toContain('role="region"');
-    expect(tasksViewSource).toContain('aria-label="Task insights"');
+    expect(tasksViewSource).toContain('aria-label={t("tasks.insights.regionAria")}');
     expect(tasksViewSource).toContain("tabIndex={0}");
     expect(tasksViewSource).toContain(
       "px-3 sm:px-4 py-1.5 border-b border-line-subtle bg-surface flex flex-nowrap sm:flex-wrap items-center gap-3 sm:gap-4 overflow-x-auto text-[11px] text-fg-muted shrink-0"
@@ -2031,9 +2031,11 @@ describe("Tasks & Bots mobile responsive layout regressions", () => {
     expect(drawerHtml).toContain(
       "px-3 sm:px-4 py-2.5 sm:py-3 border-b border-line-subtle flex items-center justify-between gap-2 shrink-0 bg-surface-subtle"
     );
-    expect(taskDetailDrawerSource).toContain('<span className="sm:hidden">Session</span>');
     expect(taskDetailDrawerSource).toContain(
-      '<span className="hidden sm:inline">Open Bot Session</span>'
+      '<span className="sm:hidden">{t("tasks.detail.sessionShort")}</span>'
+    );
+    expect(taskDetailDrawerSource).toContain(
+      '<span className="hidden sm:inline">{t("tasks.detail.openBotSession")}</span>'
     );
   });
 
@@ -2065,7 +2067,9 @@ describe("Tasks & Bots mobile responsive layout regressions", () => {
 
     expect(filterActiveWorktrees(sample)).toEqual([sample[0]]);
     expect(filterActiveWorktrees([sample[1]])).toEqual([]);
-    expect(tasksViewSource).toContain("Worktrees (${activeWorktrees.length})");
+    expect(tasksViewSource).toContain(
+      't("tasks.subtab.worktrees", { count: activeWorktrees.length })'
+    );
     expect(tasksViewSource).toContain("activeWorktrees.map((wt) =>");
     expect(tasksViewSource).not.toContain("(cleaned)");
   });

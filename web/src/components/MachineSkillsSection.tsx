@@ -21,6 +21,22 @@ import type {
   VaultKeyManager,
 } from "@hydra/protocol";
 import { NetworkAccelCard } from "./NetworkAccelCard.js";
+import {
+  DEFAULT_LOCALE,
+  translate,
+  useTranslation,
+  type Locale,
+  type MessageKey,
+} from "../i18n/index.js";
+
+const SKILL_STATUS_KEYS: Record<string, MessageKey> = {
+  installed: "skills.status.installed",
+  outdated: "skills.status.outdated",
+  partial: "skills.status.partial",
+  conflict: "skills.status.conflict",
+  missing: "skills.status.missing",
+  not_installed: "skills.status.not_installed",
+};
 
 export interface MachineSkillsSectionProps {
   client: HydraClient;
@@ -47,22 +63,11 @@ function statusPillClass(status: string): string {
   }
 }
 
-function statusLabel(status: string): string {
-  switch (status) {
-    case "installed":
-      return "Up to date";
-    case "outdated":
-      return "Update available";
-    case "partial":
-      return "Partial";
-    case "conflict":
-      return "Conflict";
-    case "missing":
-    case "not_installed":
-      return "Not installed";
-    default:
-      return status;
+function statusLabel(status: string, locale: Locale = DEFAULT_LOCALE): string {
+  if (Object.hasOwn(SKILL_STATUS_KEYS, status)) {
+    return translate(locale, SKILL_STATUS_KEYS[status]!);
   }
+  return status;
 }
 
 export function defaultSelectedAgents(targets: AgentSkillsTargetStatus[]): string[] {
@@ -89,6 +94,7 @@ export function MachineSkillsSection({
   initialStatus = null,
   initialNetworkConfig = null,
 }: MachineSkillsSectionProps) {
+  const { t, locale } = useTranslation();
   const [status, setStatus] = useState<MachineSkillsStatusResponse | null>(initialStatus);
   const [selectedAgents, setSelectedAgents] = useState<string[]>(() =>
     initialStatus ? defaultSelectedAgents(initialStatus.targets) : []
@@ -134,13 +140,13 @@ export function MachineSkillsSection({
       }
     } catch (e) {
       if (seq !== reqSeqRef.current) return;
-      setErr(e instanceof Error ? e.message : "Failed to inspect machine skills");
+      setErr(e instanceof Error ? e.message : t("skills.errInspect"));
     } finally {
       if (seq === reqSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [client, machineId, machineOnline]);
+  }, [client, machineId, machineOnline, t]);
 
   useEffect(() => {
     if (!machineId) {
@@ -223,12 +229,15 @@ export function MachineSkillsSection({
         onStatusUpdatedRef.current?.(machine.machine_id, resp.payload);
         setNotice(
           kind === "sync"
-            ? `Synced ${resp.payload.skills.length} Hydra skills to ${selectedAgents.join(", ")}.`
-            : `Removed Hydra-managed skill links from ${selectedAgents.join(", ")}.`
+            ? t("skills.noticeSynced", {
+                count: resp.payload.skills.length,
+                agents: selectedAgents.join(", "),
+              })
+            : t("skills.noticeUninstalled", { agents: selectedAgents.join(", ") })
         );
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to update machine skills");
+      setErr(e instanceof Error ? e.message : t("skills.errUpdate"));
     } finally {
       setBusy(null);
     }
@@ -240,10 +249,9 @@ export function MachineSkillsSection({
         <div className="flex-1 min-h-0 overflow-y-auto px-5 py-8 flex items-center justify-center">
           <div className="max-w-sm text-center space-y-2 rounded-xl border border-dashed border-line bg-surface-subtle p-6">
             <Server className="h-6 w-6 text-fg-muted mx-auto" />
-            <div className="text-xs font-semibold text-fg">No Machine Selected</div>
+            <div className="text-xs font-semibold text-fg">{t("skills.noMachineTitle")}</div>
             <p className="text-[11.5px] text-fg-muted leading-relaxed">
-              Enroll or select a machine from the top bar to manage its control mode and install
-              Hydra Platform Skills.
+              {t("skills.noMachineDesc")}
             </p>
           </div>
         </div>
@@ -282,12 +290,12 @@ export function MachineSkillsSection({
             type="button"
             disabled={loading || busy !== null}
             onClick={() => void loadStatus()}
-            title="Refresh machine status"
-            aria-label="Refresh machine status"
+            title={t("skills.refreshTitle")}
+            aria-label={t("skills.refreshTitle")}
             className="h-7 px-2 inline-flex items-center gap-1.5 rounded-lg border border-line text-[11px] text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition shrink-0"
           >
             <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-            <span className="hidden sm:inline">Refresh</span>
+            <span className="hidden sm:inline">{t("common.refresh")}</span>
           </button>
         )}
       </div>
@@ -299,10 +307,10 @@ export function MachineSkillsSection({
           <div className="rounded-xl border border-line-subtle bg-surface-subtle p-3 flex items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
-                Control Mode
+                {t("skills.controlMode")}
               </div>
               <div className="text-xs font-medium text-fg mt-0.5">
-                {isRO ? "Read-Only (Writes & Bots Frozen)" : "Control Enabled"}
+                {isRO ? t("skills.modeReadOnlyDesc") : t("skills.modeControlDesc")}
               </div>
             </div>
             {machine.online && (
@@ -318,7 +326,7 @@ export function MachineSkillsSection({
                 }`}
               >
                 {isRO ? <ShieldOff className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
-                <span>{isRO ? "Enable Control" : "Set Read-Only"}</span>
+                <span>{isRO ? t("skills.enableControl") : t("skills.setReadOnly")}</span>
               </button>
             )}
           </div>
@@ -326,13 +334,13 @@ export function MachineSkillsSection({
           <div className="rounded-xl border border-line-subtle bg-surface-subtle p-3 min-w-0">
             <div className="flex items-center gap-1.5 text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
               <Terminal className="h-3 w-3" />
-              <span>Local hydra CLI</span>
+              <span>{t("skills.localCli")}</span>
             </div>
             {!machine.online ? (
-              <div className="text-xs text-fg-muted mt-0.5">Machine is offline</div>
+              <div className="text-xs text-fg-muted mt-0.5">{t("skills.machineOffline")}</div>
             ) : !status ? (
               <div className="text-xs text-fg-muted mt-0.5">
-                {loading ? "Checking..." : "Unavailable"}
+                {loading ? t("skills.checking") : t("skills.unavailable")}
               </div>
             ) : status.actrl_cli_available ? (
               <div className="flex items-center gap-1.5 text-xs text-success mt-0.5 truncate">
@@ -344,7 +352,7 @@ export function MachineSkillsSection({
             ) : (
               <div className="flex items-center gap-1.5 text-xs text-warning mt-0.5">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span>`hydra` binary not found in PATH</span>
+                <span>{t("skills.cliNotFound")}</span>
               </div>
             )}
           </div>
@@ -379,14 +387,13 @@ export function MachineSkillsSection({
 
         {!machine.online ? (
           <div className="rounded-xl border border-dashed border-line p-6 text-center text-xs text-fg-muted">
-            Bring <strong>{machine.name}</strong> online to inspect or install Hydra Platform
-            Skills.
+            {t("skills.offlinePromptPrefix")}
+            <strong>{machine.name}</strong>
+            {t("skills.offlinePromptSuffix")}
           </div>
         ) : !status ? (
           <div className="rounded-xl border border-line-subtle bg-surface-subtle p-6 text-center text-xs text-fg-muted">
-            {loading
-              ? "Inspecting bundled skills and local agent directories..."
-              : "No status available."}
+            {loading ? t("skills.inspecting") : t("skills.noStatus")}
           </div>
         ) : (
           <>
@@ -395,7 +402,7 @@ export function MachineSkillsSection({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
                   <Sparkles className="h-3.5 w-3.5 text-accent-text" />
-                  <span>Hydra Platform Skills</span>
+                  <span>{t("skills.bundledHeading")}</span>
                 </div>
                 <span className="text-[10.5px] font-mono text-fg-muted truncate">
                   {status.managed_dir} · #{status.bundle_hash.slice(0, 8)}
@@ -428,7 +435,7 @@ export function MachineSkillsSection({
                         sk.managed_status
                       )}`}
                     >
-                      {statusLabel(sk.managed_status)}
+                      {statusLabel(sk.managed_status, locale)}
                     </span>
                   </div>
                 ))}
@@ -439,10 +446,11 @@ export function MachineSkillsSection({
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-xs font-semibold text-fg">
-                  Agent Skills Directories (Per-Skill Symlinks)
+                  {t("skills.targetDirsHeading")}
                 </div>
                 <span className="text-[11px] text-fg-muted">
-                  Links into <code className="font-mono text-fg-secondary">~/.hydra/skills/</code>
+                  {t("skills.linksIntoPrefix")}
+                  <code className="font-mono text-fg-secondary">~/.hydra/skills/</code>
                 </span>
               </div>
 
@@ -474,20 +482,26 @@ export function MachineSkillsSection({
                               </span>
                               {tg.enabled && (
                                 <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
-                                  enabled
+                                  {t("skills.enabledBadge")}
                                 </span>
                               )}
                               {tg.shared_with && tg.shared_with.length > 0 && (
                                 <span className="inline-flex items-center gap-1 rounded bg-info-subtle border border-info-line px-1.5 py-0.5 text-[10px] text-info">
                                   <FolderSymlink className="h-2.5 w-2.5" />
-                                  <span>shares dir with {tg.shared_with.join(", ")}</span>
+                                  <span>
+                                    {t("skills.sharesDirWith", {
+                                      agents: tg.shared_with.join(", "),
+                                    })}
+                                  </span>
                                 </span>
                               )}
                             </div>
                             <div className="text-[11px] font-mono text-fg-muted mt-1 break-all">
                               {tg.skills_dir}
                               {!tg.dir_exists && (
-                                <span className="text-fg-faint ml-1.5">(will be created)</span>
+                                <span className="text-fg-faint ml-1.5">
+                                  {t("skills.willBeCreated")}
+                                </span>
                               )}
                             </div>
                             {tg.is_symlink_dir && tg.resolved_dir !== tg.skills_dir && (
@@ -503,7 +517,7 @@ export function MachineSkillsSection({
                             tg.status
                           )}`}
                         >
-                          {statusLabel(tg.status)}
+                          {statusLabel(tg.status, locale)}
                         </span>
                       </div>
 
@@ -511,7 +525,10 @@ export function MachineSkillsSection({
                         <div className="mt-2 rounded-lg border border-danger-line bg-danger-subtle px-2.5 py-1.5 text-[11px] text-danger space-y-0.5">
                           {conflicts.map((c) => (
                             <div key={c.skill} className="font-mono break-all">
-                              Skipped {c.skill}: {c.existing_target || "existing non-managed entry"}
+                              {t("skills.skippedConflict", {
+                                skill: c.skill,
+                                target: c.existing_target || t("skills.existingNonManaged"),
+                              })}
                             </div>
                           ))}
                         </div>
@@ -528,9 +545,7 @@ export function MachineSkillsSection({
       {/* Section Footer */}
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle bg-surface-subtle px-5 py-3">
         <div className="text-[11px] text-fg-muted">
-          {isRO
-            ? "Switch machine to Control mode to install or update skills."
-            : "Signed with Owner Ed25519 key. Never overwrites custom user skills."}
+          {isRO ? t("skills.footerRO") : t("skills.footerControl")}
         </div>
 
         <div className="flex items-center gap-2">
@@ -542,7 +557,7 @@ export function MachineSkillsSection({
               className="h-8 inline-flex items-center gap-1.5 rounded-lg border border-danger-line bg-danger-subtle hover:opacity-90 disabled:opacity-40 px-3 text-xs font-medium text-danger transition"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              <span>{busy === "uninstall" ? "Removing..." : "Uninstall"}</span>
+              <span>{busy === "uninstall" ? t("skills.removing") : t("skills.uninstall")}</span>
             </button>
           )}
           {machine.online && (
@@ -555,10 +570,10 @@ export function MachineSkillsSection({
               <Download className="h-3.5 w-3.5" />
               <span>
                 {busy === "sync"
-                  ? "Syncing..."
+                  ? t("skills.syncing")
                   : anyUpdateInSelection
-                  ? "Install / Update Skills"
-                  : "Re-Sync Skills"}
+                  ? t("skills.installOrUpdate")
+                  : t("skills.resync")}
               </span>
             </button>
           )}

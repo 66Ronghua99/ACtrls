@@ -15,10 +15,11 @@ import {
   type TaskGroupSummary,
   type TaskSummary,
 } from "@hydra/protocol";
-import { formatContextChips } from "../tasksUtils.js";
+import { formatContextChips, formatTaskGroupStatus } from "../tasksUtils.js";
 import { WorkflowEdgeLayer } from "./WorkflowEdgeLayer.js";
 import { WorkflowMiniMap } from "./WorkflowMiniMap.js";
 import { WorkflowNodeCard, type WorkflowStatusTokens } from "./WorkflowNodeCard.js";
+import { DEFAULT_LOCALE, useTranslation, type Locale } from "../../../i18n/index.js";
 import {
   CANVAS_PAD,
   computeFitViewport,
@@ -149,7 +150,11 @@ export function computeBoundsForNodes(
   };
 }
 
-export function getGroupStatusTokens(status?: string): WorkflowStatusTokens {
+export function getGroupStatusTokens(
+  status?: string,
+  locale: Locale = DEFAULT_LOCALE
+): WorkflowStatusTokens {
+  const label = formatTaskGroupStatus(status, locale);
   switch (status) {
     case "active":
       return {
@@ -157,7 +162,7 @@ export function getGroupStatusTokens(status?: string): WorkflowStatusTokens {
         surface: "var(--wf-done-surface)",
         border: "var(--wf-done-border)",
         glow: "var(--wf-done-glow)",
-        label: "active",
+        label,
       };
     case "pending_approval":
       return {
@@ -165,7 +170,7 @@ export function getGroupStatusTokens(status?: string): WorkflowStatusTokens {
         surface: "var(--wf-attention-surface)",
         border: "var(--wf-attention-border)",
         glow: "var(--wf-attention-glow)",
-        label: "pending_approval",
+        label,
       };
     case "paused":
       return {
@@ -173,7 +178,7 @@ export function getGroupStatusTokens(status?: string): WorkflowStatusTokens {
         surface: "var(--wf-attention-surface)",
         border: "var(--wf-attention-border)",
         glow: "var(--wf-attention-glow)",
-        label: "paused",
+        label,
       };
     case "draft":
       return {
@@ -181,7 +186,7 @@ export function getGroupStatusTokens(status?: string): WorkflowStatusTokens {
         surface: "var(--wf-ready-surface)",
         border: "var(--wf-ready-border)",
         glow: "var(--wf-ready-glow)",
-        label: "draft",
+        label,
       };
     case "archived":
     default:
@@ -190,7 +195,7 @@ export function getGroupStatusTokens(status?: string): WorkflowStatusTokens {
         surface: "var(--wf-muted-surface)",
         border: "var(--wf-muted-border)",
         glow: "var(--wf-muted-glow)",
-        label: status || "standalone",
+        label,
       };
   }
 }
@@ -212,9 +217,14 @@ export function WorkflowGroupFrameCard({
   onFocusFrame,
   onSignedAction,
 }: WorkflowGroupFrameCardProps) {
+  const { t, locale } = useTranslation();
   const group = frame.group;
   const isPendingApproval = group?.status === "pending_approval";
-  const statusTokens = getGroupStatusTokens(group?.status);
+  const statusTokens = getGroupStatusTokens(group?.status, locale);
+  const displayTitle =
+    frame.isStandalone && frame.title === "Standalone Tasks"
+      ? formatTaskGroupStatus("standalone", locale)
+      : frame.title;
   const contextChips = formatContextChips(group?.context);
 
   let total = group?.counts.total ?? 0;
@@ -305,9 +315,9 @@ export function WorkflowGroupFrameCard({
           <span
             className="text-[12px] font-semibold truncate"
             style={{ color: "var(--wf-text-primary)" }}
-            title={frame.title}
+            title={displayTitle}
           >
-            {frame.title}
+            {displayTitle}
           </span>
 
           {!frame.isStandalone && group && (
@@ -326,7 +336,7 @@ export function WorkflowGroupFrameCard({
                   color: statusTokens.accent,
                 }}
               >
-                {group.status}
+                {statusTokens.label}
               </span>
             </>
           )}
@@ -379,7 +389,7 @@ export function WorkflowGroupFrameCard({
                 color: "var(--wf-running-accent)",
               }}
             >
-              {running} running
+              {t("workflow.group.runningCount", { count: running })}
             </span>
           )}
 
@@ -392,7 +402,7 @@ export function WorkflowGroupFrameCard({
                 color: "var(--wf-attention-accent)",
               }}
             >
-              {needsYou} needs you
+              {t("workflow.group.needsYouCount", { count: needsYou })}
             </span>
           )}
 
@@ -405,7 +415,7 @@ export function WorkflowGroupFrameCard({
                 color: "var(--wf-failed-accent)",
               }}
             >
-              {failed} failed
+              {t("workflow.group.failedCount", { count: failed })}
             </span>
           )}
 
@@ -431,7 +441,7 @@ export function WorkflowGroupFrameCard({
               }}
             >
               <CheckCircle2 aria-hidden="true" className="h-3 w-3 shrink-0" />
-              <span>Approve Group</span>
+              <span>{t("tasks.needsYou.approveGroup")}</span>
             </button>
           )}
 
@@ -450,10 +460,10 @@ export function WorkflowGroupFrameCard({
               border: "1px solid var(--wf-chip-border)",
               color: "var(--wf-text-secondary)",
             }}
-            title={`Focus ${frame.title}`}
+            title={t("workflow.group.focusTitle", { title: displayTitle })}
           >
             <Crosshair aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
-            <span>Focus</span>
+            <span>{t("workflow.group.focus")}</span>
           </button>
         </div>
       </div>
@@ -463,7 +473,7 @@ export function WorkflowGroupFrameCard({
           className="flex items-center justify-center h-[calc(100%-52px)] text-[11px]"
           style={{ color: "var(--wf-text-muted)" }}
         >
-          No tasks in this group yet
+          {t("workflow.group.empty")}
         </div>
       )}
     </div>
@@ -543,6 +553,7 @@ export function WorkflowGraphPanel({
   onCreateTask,
   onClearFilters,
 }: WorkflowGraphPanelProps) {
+  const { t, locale } = useTranslation();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({
     width: DEFAULT_CONTAINER_W,
@@ -1165,12 +1176,10 @@ export function WorkflowGraphPanel({
               className="text-sm font-semibold"
               style={{ color: "var(--wf-text-primary)" }}
             >
-              {hasActiveFilter ? "No matching workflow tasks" : "No workflow tasks yet"}
+              {hasActiveFilter ? t("workflow.empty.filteredTitle") : t("workflow.empty.title")}
             </h3>
             <p className="text-xs leading-relaxed" style={{ color: "var(--wf-text-secondary)" }}>
-              {hasActiveFilter
-                ? "Clear or adjust the active filters to inspect tasks in the workflow graph."
-                : "Create a task or dispatch a Task Group to watch autonomous bot pipelines flow here."}
+              {hasActiveFilter ? t("workflow.empty.filteredDesc") : t("workflow.empty.desc")}
             </p>
           </div>
 
@@ -1188,7 +1197,7 @@ export function WorkflowGraphPanel({
                 }}
               >
                 <FilterX aria-hidden="true" className="h-3.5 w-3.5" />
-                <span>Clear Filters</span>
+                <span>{t("workflow.empty.clearFilters")}</span>
               </button>
             )}
             {!hasActiveFilter && onCreateTask && (
@@ -1204,7 +1213,7 @@ export function WorkflowGraphPanel({
                 }}
               >
                 <Plus aria-hidden="true" className="h-3.5 w-3.5" />
-                <span>+ New Task</span>
+                <span>{t("workflow.empty.newTask")}</span>
               </button>
             )}
           </div>
@@ -1226,7 +1235,7 @@ export function WorkflowGraphPanel({
             <label className="inline-flex items-center gap-1.5 text-[11px]" style={{ color: "var(--wf-text-secondary)" }}>
               <Layers aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
               <select
-                aria-label="Focus task group"
+                aria-label={t("workflow.topBar.focusGroupAria")}
                 data-testid="workflow-focus-group-select"
                 value={effectiveSelectedGroup}
                 onChange={(e) => handleFocusGroupSelect(e.target.value)}
@@ -1237,12 +1246,18 @@ export function WorkflowGraphPanel({
                   color: "var(--wf-text-primary)",
                 }}
               >
-                <option value="all">All Groups</option>
-                {layout.frames.map((frame) => (
-                  <option key={frame.id} value={frame.id}>
-                    {frame.title} ({frame.nodeIds.length})
-                  </option>
-                ))}
+                <option value="all">{t("workflow.topBar.allGroups")}</option>
+                {layout.frames.map((frame) => {
+                  const optTitle =
+                    frame.isStandalone && frame.title === "Standalone Tasks"
+                      ? formatTaskGroupStatus("standalone", locale)
+                      : frame.title;
+                  return (
+                    <option key={frame.id} value={frame.id}>
+                      {optTitle} ({frame.nodeIds.length})
+                    </option>
+                  );
+                })}
               </select>
             </label>
 
@@ -1259,15 +1274,15 @@ export function WorkflowGraphPanel({
             >
               <span className="inline-flex items-center gap-1">
                 <span style={{ color: "var(--wf-edge-causal-active)" }}>━</span>
-                <span>Flow</span>
+                <span>{t("workflow.legend.flow")}</span>
               </span>
               <span className="inline-flex items-center gap-1">
                 <span style={{ color: "var(--wf-edge-rework)" }}>↻</span>
-                <span>Rework</span>
+                <span>{t("workflow.legend.rework")}</span>
               </span>
               <span className="inline-flex items-center gap-1">
                 <span style={{ color: "var(--wf-edge-dep)" }}>╌</span>
-                <span>Dep / Chain</span>
+                <span>{t("workflow.legend.depChain")}</span>
               </span>
             </div>
           </div>
@@ -1342,33 +1357,33 @@ export function WorkflowGraphPanel({
           >
             <button
               type="button"
-              aria-label="Zoom out"
+              aria-label={t("workflow.dock.zoomOut")}
               onClick={() => handleZoomBy(1 / 1.2)}
               className="h-7 w-7 inline-flex items-center justify-center rounded-lg cursor-pointer transition hover:brightness-125"
               style={{ color: "var(--wf-text-secondary)" }}
-              title="Zoom out"
+              title={t("workflow.dock.zoomOut")}
             >
               <Minus aria-hidden="true" className="h-3.5 w-3.5" />
             </button>
 
             <button
               type="button"
-              aria-label="Reset zoom to 100%"
+              aria-label={t("workflow.dock.resetZoom")}
               onClick={handleResetZoom}
               className="h-7 px-1.5 inline-flex items-center justify-center rounded-lg font-mono text-[11px] tabular-nums cursor-pointer transition hover:brightness-125"
               style={{ color: "var(--wf-text-primary)" }}
-              title="Reset zoom to 100%"
+              title={t("workflow.dock.resetZoom")}
             >
               {zoomPct}%
             </button>
 
             <button
               type="button"
-              aria-label="Zoom in"
+              aria-label={t("workflow.dock.zoomIn")}
               onClick={() => handleZoomBy(1.2)}
               className="h-7 w-7 inline-flex items-center justify-center rounded-lg cursor-pointer transition hover:brightness-125"
               style={{ color: "var(--wf-text-secondary)" }}
-              title="Zoom in"
+              title={t("workflow.dock.zoomIn")}
             >
               <Plus aria-hidden="true" className="h-3.5 w-3.5" />
             </button>
@@ -1391,7 +1406,7 @@ export function WorkflowGraphPanel({
               }}
             >
               <Maximize2 aria-hidden="true" className="h-3 w-3 shrink-0" />
-              <span>Fit View</span>
+              <span>{t("workflow.dock.fitView")}</span>
             </button>
 
             <button
@@ -1417,7 +1432,7 @@ export function WorkflowGraphPanel({
               }}
             >
               <Crosshair aria-hidden="true" className="h-3 w-3 shrink-0" />
-              <span>Focus Active</span>
+              <span>{t("workflow.dock.focusActive")}</span>
             </button>
           </div>
 

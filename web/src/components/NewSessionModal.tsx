@@ -45,6 +45,7 @@ import {
   type ComposerFileDraft,
   type ComposerImageDraft,
 } from "../utils/imageAttachment.js";
+import { useTranslation } from "../i18n/index.js";
 
 const SUPPORTED_CLIS = ["codex", "agy", "omp", "kimi-code"] as const;
 
@@ -73,6 +74,7 @@ export function NewSessionModal({
   onRequestUnlock,
   onCreated,
 }: Props) {
+  const { t } = useTranslation();
   const onlineMachines = useMemo(() => machines.filter((m) => m.online), [machines]);
   const selectedMachine = useMemo(() => {
     if (defaultMachineId) {
@@ -287,7 +289,7 @@ export function NewSessionModal({
       const list = Array.from(rawFiles);
       if (list.length === 0) return;
       if (!supportsImages) {
-        setErr("This CLI does not support image attachments.");
+        setErr(t("newSession.errNoImageSupport"));
         return;
       }
       processingImagesCountRef.current += 1;
@@ -317,12 +319,14 @@ export function NewSessionModal({
         for (const draft of processed) {
           if (count >= MAX_PROMPT_IMAGES) {
             revokeImageDraft(draft);
-            if (!limitErr) limitErr = `At most ${MAX_PROMPT_IMAGES} images can be attached.`;
+            if (!limitErr) {
+              limitErr = t("newSession.errMaxImages", { max: MAX_PROMPT_IMAGES });
+            }
             continue;
           }
           if (total + draft.sizeBytes > MAX_TOTAL_IMAGE_BYTES) {
             revokeImageDraft(draft);
-            if (!limitErr) limitErr = "Total attached images exceed the 6 MB limit.";
+            if (!limitErr) limitErr = t("newSession.errTotalImageBytes");
             continue;
           }
           accepted.push(draft);
@@ -338,7 +342,7 @@ export function NewSessionModal({
       } catch (e2) {
         revokeImageDrafts(processed);
         if (!unmountedRef.current) {
-          setErr(e2 instanceof Error ? e2.message : "Failed to attach image");
+          setErr(e2 instanceof Error ? e2.message : t("newSession.errAttachImage"));
         }
       } finally {
         if (!unmountedRef.current) {
@@ -347,7 +351,7 @@ export function NewSessionModal({
         }
       }
     },
-    [supportsImages]
+    [supportsImages, t]
   );
 
   const handleSelectMention = useCallback(
@@ -387,7 +391,7 @@ export function NewSessionModal({
     const attachments = toProtocolAttachments(attachedImages, attachedFiles);
     if (!machineId || !trimmedPath || (!trimmedPrompt && attachments.length === 0)) return;
     if (!trimmedPath.startsWith("/")) {
-      setErr("Project path must be an absolute path starting with '/', or pick a folder with Browse.");
+      setErr(t("newSession.errAbsolutePath"));
       return;
     }
     if (!vault.isUnlocked()) {
@@ -421,7 +425,7 @@ export function NewSessionModal({
         onCreated(resp.payload);
       }
     } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : "Failed to create session");
+      setErr(e2 instanceof Error ? e2.message : t("newSession.errCreateSession"));
     } finally {
       setBusy(false);
     }
@@ -432,19 +436,19 @@ export function NewSessionModal({
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="New Session"
+      aria-label={t("newSession.dialogAria")}
     >
       <form
         onSubmit={submit}
         className="w-full sm:max-w-lg max-h-[92dvh] overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-line bg-surface p-5 space-y-4 shadow-2xl safe-pb"
       >
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold tracking-tight text-fg">New Agent Session</h2>
+          <h2 className="text-sm font-semibold tracking-tight text-fg">{t("newSession.heading")}</h2>
           <button
             type="button"
             disabled={busy}
             onClick={onClose}
-            aria-label="Close"
+            aria-label={t("common.close")}
             className="rounded-lg p-1.5 text-fg-muted hover:bg-hover hover:text-fg transition"
           >
             <X className="h-4 w-4" />
@@ -463,13 +467,13 @@ export function NewSessionModal({
         {!targetMachine ? (
           <p className="text-xs text-warning">
             {selectedMachine
-              ? `${selectedMachine.name} is currently offline. Close this modal and switch to an online machine in the header to start a new session.`
-              : "No online machines available. Connect an agent-server before creating a session."}
+              ? t("newSession.machineOffline", { name: selectedMachine.name })
+              : t("newSession.noOnlineMachines")}
           </p>
         ) : (
           <>
             <div className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-surface-subtle px-3 py-2 text-xs">
-              <span className="text-fg-muted">Machine</span>
+              <span className="text-fg-muted">{t("newSession.machineLabel")}</span>
               <span className="inline-flex items-center gap-1.5 font-medium text-fg min-w-0">
                 <span className="h-2 w-2 rounded-full bg-success-solid shrink-0" />
                 <span className="truncate">{targetMachine.name}</span>
@@ -483,7 +487,7 @@ export function NewSessionModal({
 
             <div className="grid grid-cols-2 gap-3">
               <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-fg-muted">CLI Agent</span>
+                <span className="text-[11px] font-medium text-fg-muted">{t("newSession.cliAgent")}</span>
                 <select
                   value={agent}
                   onChange={(e) => setAgent(e.target.value)}
@@ -498,15 +502,17 @@ export function NewSessionModal({
               </label>
 
               <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-fg-muted">Permission</span>
+                <span className="text-[11px] font-medium text-fg-muted">{t("newSession.permission")}</span>
                 <select
                   value={allowFullAccess ? permMode : "default"}
                   onChange={(e) => setPermMode(e.target.value as "default" | "full-access")}
                   className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg focus:border-line-strong focus:outline-none"
                 >
-                  <option value="default">Default (Ask to confirm)</option>
+                  <option value="default">{t("newSession.permDefault")}</option>
                   <option value="full-access" disabled={!allowFullAccess}>
-                    {allowFullAccess ? "Full Access" : "Full Access (Disabled)"}
+                    {allowFullAccess
+                      ? t("newSession.permFullAccess")
+                      : t("newSession.permFullAccessDisabled")}
                   </option>
                 </select>
               </label>
@@ -524,7 +530,7 @@ export function NewSessionModal({
             <div className="grid grid-cols-2 gap-3">
               <label className="block space-y-1.5">
                 <span className="text-[11px] font-medium text-fg-muted">
-                  Model {catalogLoading ? "(loading...)" : ""}
+                  {catalogLoading ? t("newSession.modelLoading") : t("newSession.model")}
                 </span>
                 <select
                   value={model}
@@ -544,7 +550,7 @@ export function NewSessionModal({
                   }}
                   className="w-full rounded-lg bg-input border border-line px-3 py-2 text-xs text-fg disabled:opacity-55 focus:border-line-strong focus:outline-none"
                 >
-                  <option value="">CLI Default</option>
+                  <option value="">{t("newSession.cliDefault")}</option>
                   {(catalog?.models ?? []).map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.name}
@@ -554,14 +560,16 @@ export function NewSessionModal({
               </label>
 
               <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-fg-muted">Reasoning Effort</span>
+                <span className="text-[11px] font-medium text-fg-muted">
+                  {t("newSession.reasoningEffort")}
+                </span>
                 <select
                   value={effort}
                   disabled={catalogLoading || availableEfforts.length === 0}
                   onChange={(e) => setEffort(e.target.value)}
                   className="w-full rounded-lg bg-input border border-line px-3 py-2 text-xs text-fg disabled:opacity-55 focus:border-line-strong focus:outline-none"
                 >
-                  <option value="">Default</option>
+                  <option value="">{t("common.default")}</option>
                   {availableEfforts.map((eff) => (
                     <option key={eff} value={eff}>
                       {eff}
@@ -577,7 +585,7 @@ export function NewSessionModal({
                   htmlFor="hydra-project-path-input"
                   className="text-[11px] font-medium text-fg-muted"
                 >
-                  Project Folder
+                  {t("newSession.projectFolder")}
                 </label>
                 <button
                   type="button"
@@ -590,7 +598,7 @@ export function NewSessionModal({
                   }`}
                 >
                   <FolderOpen className="h-3 w-3" />
-                  <span>{pickerOpen ? "Hide Browser" : "Browse..."}</span>
+                  <span>{pickerOpen ? t("newSession.hideBrowser") : t("newSession.browse")}</span>
                 </button>
               </div>
               <input
@@ -622,7 +630,9 @@ export function NewSessionModal({
 
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-fg-muted">Initial Prompt</span>
+                <span className="text-[11px] font-medium text-fg-muted">
+                  {t("newSession.initialPrompt")}
+                </span>
                 <div className="flex items-center gap-1">
                   <input
                     ref={imageInputRef}
@@ -664,14 +674,14 @@ export function NewSessionModal({
                     title={
                       supportsSlashCommands
                         ? allowDollarSkill
-                          ? "Insert slash command or skill (/ or $)"
-                          : "Insert slash command or skill (/)"
-                        : "No slash commands reported for this CLI yet"
+                          ? t("newSession.cmdTitleDollar")
+                          : t("newSession.cmdTitle")
+                        : t("newSession.cmdNone")
                     }
                     className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle hover:bg-hover px-2 py-0.5 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
                   >
                     <Slash className="h-3 w-3" />
-                    <span>Cmd</span>
+                    <span>{t("newSession.cmdLabel")}</span>
                   </button>
                   <button
                     type="button"
@@ -682,7 +692,10 @@ export function NewSessionModal({
                       attachedImages.length >= MAX_PROMPT_IMAGES
                     }
                     onClick={() => imageInputRef.current?.click()}
-                    title={`Attach image (${attachedImages.length}/${MAX_PROMPT_IMAGES})`}
+                    title={t("newSession.attachImageTitle", {
+                      count: attachedImages.length,
+                      max: MAX_PROMPT_IMAGES,
+                    })}
                     className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle hover:bg-hover px-2 py-0.5 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
                   >
                     {processingImages ? (
@@ -690,7 +703,7 @@ export function NewSessionModal({
                     ) : (
                       <ImagePlus className="h-3 w-3" />
                     )}
-                    <span>Image</span>
+                    <span>{t("newSession.imageLabel")}</span>
                   </button>
                   <button
                     type="button"
@@ -713,13 +726,16 @@ export function NewSessionModal({
                     }}
                     title={
                       supportsFiles
-                        ? `Attach project file (${attachedFiles.length}/${MAX_PROMPT_FILES})`
-                        : "Select a project folder first to attach files"
+                        ? t("newSession.attachFileTitle", {
+                            count: attachedFiles.length,
+                            max: MAX_PROMPT_FILES,
+                          })
+                        : t("newSession.selectFolderFirstTitle")
                     }
                     className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle hover:bg-hover px-2 py-0.5 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
                   >
                     <AtSign className="h-3 w-3" />
-                    <span>File</span>
+                    <span>{t("newSession.fileLabel")}</span>
                   </button>
                 </div>
               </div>
@@ -859,8 +875,8 @@ export function NewSessionModal({
                   }}
                   placeholder={
                     supportsSlashCommands
-                      ? "Describe the task to start... (/ commands & skills, @ files, paste images)"
-                      : "Describe the task to start... (@ for project files, paste images)"
+                      ? t("newSession.promptPlaceholderSlash")
+                      : t("newSession.promptPlaceholderFiles")
                   }
                   className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
                 />
@@ -874,14 +890,14 @@ export function NewSessionModal({
                 onClick={onClose}
                 className="rounded-lg px-3 py-2 text-xs text-fg-muted hover:text-fg transition"
               >
-                Cancel
+                {t("common.cancel")}
               </button>
               <button
                 type="submit"
                 disabled={busy || processingImages || !projectPath.trim() || !hasPromptOrAttachments}
                 className="rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-4 py-2 text-xs font-semibold text-accent-fg transition"
               >
-                {busy ? "Creating..." : "Create Session"}
+                {busy ? t("common.creating") : t("newSession.createSession")}
               </button>
             </div>
           </>

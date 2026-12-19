@@ -25,6 +25,19 @@ import {
   buildSignedSetMachineNetworkConfig,
   validateNetworkAccelForm,
 } from "../utils/systemUpdates.js";
+import {
+  DEFAULT_LOCALE,
+  translate,
+  useTranslation,
+  type Locale,
+  type MessageKey,
+} from "../i18n/index.js";
+
+const MODE_BADGE_KEYS: Record<string, MessageKey> = {
+  direct: "networkAccel.mode.direct",
+  proxy: "networkAccel.mode.proxy",
+  mirror: "networkAccel.mode.mirror",
+};
 
 export interface NetworkAccelCardProps {
   target: "hub" | "machine";
@@ -37,15 +50,14 @@ export interface NetworkAccelCardProps {
   title?: string;
 }
 
-function modeBadgeLabel(mode: NetworkAccelMode | string | undefined): string {
-  switch (mode) {
-    case "proxy":
-      return "Proxy";
-    case "mirror":
-      return "Mirror";
-    default:
-      return "Direct";
-  }
+function modeBadgeLabel(
+  mode: NetworkAccelMode | string | undefined,
+  locale: Locale = DEFAULT_LOCALE
+): string {
+  const key = mode && Object.hasOwn(MODE_BADGE_KEYS, mode)
+    ? MODE_BADGE_KEYS[mode]!
+    : "networkAccel.mode.direct";
+  return translate(locale, key);
 }
 
 function modeBadgeClass(mode: NetworkAccelMode | string | undefined): string {
@@ -61,27 +73,27 @@ function modeBadgeClass(mode: NetworkAccelMode | string | undefined): string {
 
 const MODE_OPTIONS: Array<{
   id: NetworkAccelMode;
-  label: string;
-  hubHint: string;
-  machineHint: string;
+  labelKey: MessageKey;
+  hubHintKey: MessageKey;
+  machineHintKey: MessageKey;
 }> = [
   {
     id: "direct",
-    label: "Direct",
-    hubHint: "Standard direct connection to GitHub (SSRF-guarded).",
-    machineHint: "Standard direct connection to GitHub (SSRF-guarded).",
+    labelKey: "networkAccel.option.direct.label",
+    hubHintKey: "networkAccel.option.direct.hubHint",
+    machineHintKey: "networkAccel.option.direct.machineHint",
   },
   {
     id: "proxy",
-    label: "Local / Custom Proxy",
-    hubHint: "Route update checks & downloads via HTTP/SOCKS5 proxy.",
-    machineHint: "Route updates & optional CLI runtimes via HTTP/SOCKS5 proxy.",
+    labelKey: "networkAccel.option.proxy.label",
+    hubHintKey: "networkAccel.option.proxy.hubHint",
+    machineHintKey: "networkAccel.option.proxy.machineHint",
   },
   {
     id: "mirror",
-    label: "GitHub Mirror Prefix",
-    hubHint: "Download releases through an HTTPS GitHub mirror.",
-    machineHint: "Download releases through an HTTPS GitHub mirror.",
+    labelKey: "networkAccel.option.mirror.label",
+    hubHintKey: "networkAccel.option.mirror.hubHint",
+    machineHintKey: "networkAccel.option.mirror.machineHint",
   },
 ];
 
@@ -95,6 +107,7 @@ export function NetworkAccelCard({
   onConfigSaved,
   title,
 }: NetworkAccelCardProps) {
+  const { t, locale } = useTranslation();
   const idPrefix = useId();
   const machineId = target === "machine" ? (machine?.machine_id ?? null) : null;
   const machineOnline = target === "machine" ? Boolean(machine?.online) : true;
@@ -169,13 +182,13 @@ export function NetworkAccelCard({
       }
     } catch (e) {
       if (seq !== reqSeqRef.current || ctrl.signal.aborted) return;
-      setErr(e instanceof Error ? e.message : "Failed to load network acceleration config");
+      setErr(e instanceof Error ? e.message : t("networkAccel.errLoad"));
     } finally {
       if (seq === reqSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [client, hydrateFromConfig, machineId, machineOnline, target]);
+  }, [client, hydrateFromConfig, machineId, machineOnline, target, t]);
 
   useEffect(() => {
     reqSeqRef.current += 1;
@@ -226,13 +239,16 @@ export function NetworkAccelCard({
     }
 
     const effectivePreserve = mode === "proxy" && preserveCredentials;
-    const preErr = validateNetworkAccelForm({
-      mode,
-      proxyUrl,
-      mirrorUrl,
-      preserveProxyCredentials: effectivePreserve,
-      noProxy: target === "machine" && mode === "proxy" ? noProxy : undefined,
-    });
+    const preErr = validateNetworkAccelForm(
+      {
+        mode,
+        proxyUrl,
+        mirrorUrl,
+        preserveProxyCredentials: effectivePreserve,
+        noProxy: target === "machine" && mode === "proxy" ? noProxy : undefined,
+      },
+      locale
+    );
     if (preErr) {
       setValidationErr(preErr);
       setNotice("");
@@ -266,7 +282,7 @@ export function NetworkAccelCard({
         if (activeTargetKeyRef.current !== saveTargetKey) return;
         hydrateFromConfig(updated);
         onConfigSavedRef.current?.(updated);
-        setNotice("Saved Hub update acceleration settings.");
+        setNotice(t("networkAccel.noticeHubSaved"));
       } else if (machine) {
         const trimmedProxy = proxyUrl.trim();
         const trimmedMirror = mirrorUrl.trim();
@@ -301,12 +317,12 @@ export function NetworkAccelCard({
         if (resp.payload) {
           hydrateFromConfig(resp.payload);
           onConfigSavedRef.current?.(resp.payload);
-          setNotice(`Saved network acceleration settings for ${machine.name}.`);
+          setNotice(t("networkAccel.noticeMachineSaved", { name: machine.name }));
         }
       }
     } catch (e) {
       if (activeTargetKeyRef.current !== saveTargetKey) return;
-      setErr(e instanceof Error ? e.message : "Failed to save network acceleration config");
+      setErr(e instanceof Error ? e.message : t("networkAccel.errSave"));
     } finally {
       if (activeTargetKeyRef.current === saveTargetKey) {
         setSaving(false);
@@ -318,7 +334,7 @@ export function NetworkAccelCard({
   const vaultUnlocked = vault.isUnlocked();
   const displayMode = config?.mode ?? mode;
   const cardTitle =
-    title ?? (target === "hub" ? "Hub Update Acceleration" : "Network & Proxy Acceleration");
+    title ?? (target === "hub" ? t("networkAccel.titleHub") : t("networkAccel.titleMachine"));
   const proxyInputId = `${idPrefix}-proxy-url`;
   const noProxyInputId = `${idPrefix}-no-proxy`;
   const mirrorInputId = `${idPrefix}-mirror-url`;
@@ -339,12 +355,12 @@ export function NetworkAccelCard({
               displayMode
             )}`}
           >
-            {modeBadgeLabel(displayMode)}
+            {modeBadgeLabel(displayMode, locale)}
           </span>
           {config?.effective_source && (
             <span
               data-testid={`${target}-network-source-badge`}
-              title={`Effective source: ${config.effective_source}`}
+              title={t("networkAccel.effectiveSourceTitle", { source: config.effective_source })}
               className="rounded-md border border-line-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-fg-muted"
             >
               {config.effective_source}
@@ -356,12 +372,20 @@ export function NetworkAccelCard({
           type="button"
           disabled={loading || saving || isOffline}
           onClick={() => void loadConfig()}
-          title={`Refresh ${target === "hub" ? "Hub" : "machine"} network config`}
-          aria-label={`Refresh ${target === "hub" ? "Hub" : "machine"} network config`}
+          title={
+            target === "hub"
+              ? t("networkAccel.refreshHubAria")
+              : t("networkAccel.refreshMachineAria")
+          }
+          aria-label={
+            target === "hub"
+              ? t("networkAccel.refreshHubAria")
+              : t("networkAccel.refreshMachineAria")
+          }
           className="h-7 px-2 inline-flex items-center gap-1.5 rounded-lg border border-line text-[11px] text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition shrink-0"
         >
           <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-          <span>Refresh</span>
+          <span>{t("common.refresh")}</span>
         </button>
       </div>
 
@@ -371,8 +395,8 @@ export function NetworkAccelCard({
           <AlertTriangle className="h-3.5 w-3.5 text-fg-muted shrink-0" />
           <span>
             {machine
-              ? `${machine.name} is offline. Bring it online to inspect or edit network acceleration settings.`
-              : "Select an online machine to edit network acceleration settings."}
+              ? t("networkAccel.offlineNamed", { name: machine.name })
+              : t("networkAccel.offlineSelect")}
           </span>
         </div>
       )}
@@ -380,17 +404,14 @@ export function NetworkAccelCard({
       {isReadOnly && (
         <div className="rounded-lg border border-warning-line bg-warning-subtle px-3 py-2.5 text-xs text-warning flex items-center gap-2">
           <ShieldOff className="h-3.5 w-3.5 text-warning shrink-0" />
-          <span>
-            Machine is in read-only mode. Switch to Control mode to modify network acceleration
-            settings.
-          </span>
+          <span>{t("networkAccel.roBanner")}</span>
         </div>
       )}
 
       {/* Mode Selector */}
       <div
         role="radiogroup"
-        aria-label={`${cardTitle} mode`}
+        aria-label={t("networkAccel.modeGroupAria", { title: cardTitle })}
         className="grid grid-cols-1 sm:grid-cols-3 gap-2"
       >
         {MODE_OPTIONS.map((opt) => {
@@ -409,9 +430,9 @@ export function NetworkAccelCard({
                   : "border-line-subtle bg-canvas text-fg-secondary hover:border-line"
               }`}
             >
-              <div className="text-xs font-semibold">{opt.label}</div>
+              <div className="text-xs font-semibold">{t(opt.labelKey)}</div>
               <div className="text-[11px] text-fg-muted mt-0.5 leading-snug">
-                {target === "hub" ? opt.hubHint : opt.machineHint}
+                {target === "hub" ? t(opt.hubHintKey) : t(opt.machineHintKey)}
               </div>
             </button>
           );
@@ -422,9 +443,7 @@ export function NetworkAccelCard({
       {mode === "direct" && (
         <div className="rounded-lg border border-line-subtle bg-canvas px-3 py-2 text-[11.5px] text-fg-muted flex items-center gap-2">
           <ShieldCheck className="h-3.5 w-3.5 text-success shrink-0" />
-          <span>
-            Connects directly to GitHub release endpoints with strict SSRF protection enabled.
-          </span>
+          <span>{t("networkAccel.directDesc")}</span>
         </div>
       )}
 
@@ -433,7 +452,7 @@ export function NetworkAccelCard({
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label htmlFor={proxyInputId} className="text-[11.5px] font-medium text-fg-secondary">
-                Proxy URL
+                {t("networkAccel.proxyUrlLabel")}
               </label>
               {preserveCredentials && (
                 <span
@@ -441,7 +460,7 @@ export function NetworkAccelCard({
                   className="inline-flex items-center gap-1 rounded-md border border-success-line bg-success-subtle px-2 py-0.5 text-[10.5px] font-medium text-success"
                 >
                   <KeyRound className="h-3 w-3 shrink-0" />
-                  <span>Saved credentials preserved</span>
+                  <span>{t("networkAccel.savedCredsPreserved")}</span>
                 </span>
               )}
             </div>
@@ -457,11 +476,13 @@ export function NetworkAccelCard({
               className="w-full h-8 rounded-lg border border-line bg-input px-2.5 font-mono text-xs text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
             />
             <p className="text-[11px] text-fg-muted leading-relaxed">
-              Supports <code className="font-mono text-fg-secondary">http://</code>,{" "}
+              {t("networkAccel.proxyHelpPrefix")}
+              <code className="font-mono text-fg-secondary">http://</code>,{" "}
               <code className="font-mono text-fg-secondary">https://</code>,{" "}
-              <code className="font-mono text-fg-secondary">socks5://</code>, or{" "}
-              <code className="font-mono text-fg-secondary">socks5h://</code>. Stored proxy credentials
-              are never returned in plaintext; edit the URL to replace them.
+              <code className="font-mono text-fg-secondary">socks5://</code>
+              {t("networkAccel.proxyHelpOr")}
+              <code className="font-mono text-fg-secondary">socks5h://</code>
+              {t("networkAccel.proxyHelpSuffix")}
             </p>
           </div>
 
@@ -484,24 +505,29 @@ export function NetworkAccelCard({
                 />
                 <div className="space-y-0.5">
                   <div className="text-xs font-medium text-fg">
-                    Apply proxy to spawned CLI runtimes (
+                    {t("networkAccel.applyToRuntimesPrefix")}
                     <code className="font-mono text-[11px] text-fg-secondary">agy</code>,{" "}
                     <code className="font-mono text-[11px] text-fg-secondary">codex</code>,{" "}
                     <code className="font-mono text-[11px] text-fg-secondary">omp</code>,{" "}
-                    <code className="font-mono text-[11px] text-fg-secondary">kimi-code</code>)
+                    <code className="font-mono text-[11px] text-fg-secondary">kimi-code</code>
+                    {t("networkAccel.applyToRuntimesSuffix")}
                   </div>
                   <p className="text-[11px] text-fg-muted">
-                    Injects <code className="font-mono text-fg-secondary">HTTP_PROXY</code> /{" "}
+                    {t("networkAccel.applyToRuntimesDescPrefix")}
+                    <code className="font-mono text-fg-secondary">HTTP_PROXY</code> /{" "}
                     <code className="font-mono text-fg-secondary">HTTPS_PROXY</code> /{" "}
-                    <code className="font-mono text-fg-secondary">ALL_PROXY</code> into newly spawned
-                    agent processes.
+                    <code className="font-mono text-fg-secondary">ALL_PROXY</code>
+                    {t("networkAccel.applyToRuntimesDescSuffix")}
                   </p>
                 </div>
               </label>
 
               <div className="space-y-1.5">
                 <label htmlFor={noProxyInputId} className="text-[11.5px] font-medium text-fg-secondary">
-                  No Proxy <span className="text-fg-muted font-normal">(optional, comma-separated)</span>
+                  {t("networkAccel.noProxyLabel")}{" "}
+                  <span className="text-fg-muted font-normal">
+                    {t("networkAccel.noProxyOptional")}
+                  </span>
                 </label>
                 <input
                   id={noProxyInputId}
@@ -519,9 +545,7 @@ export function NetworkAccelCard({
                   className="w-full h-8 rounded-lg border border-line bg-input px-2.5 font-mono text-xs text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
                 />
                 <p className="text-[11px] text-fg-muted leading-relaxed">
-                  Loopback (127.0.0.1, localhost, ::1) and Hub address are always bypassed so your
-                  machine never disconnects from Hub. Newly spawned CLI sessions inherit proxy env
-                  immediately.
+                  {t("networkAccel.noProxyDesc")}
                 </p>
               </div>
             </>
@@ -532,7 +556,7 @@ export function NetworkAccelCard({
       {mode === "mirror" && (
         <div className="space-y-1.5 rounded-lg border border-line-subtle bg-canvas p-3">
           <label htmlFor={mirrorInputId} className="text-[11.5px] font-medium text-fg-secondary">
-            Mirror URL Prefix
+            {t("networkAccel.mirrorUrlLabel")}
           </label>
           <input
             id={mirrorInputId}
@@ -552,10 +576,7 @@ export function NetworkAccelCard({
           />
           <p className="text-[11px] text-fg-muted leading-relaxed flex items-start gap-1.5">
             <ShieldCheck className="h-3.5 w-3.5 text-success shrink-0 mt-0.5" />
-            <span>
-              HTTPS only without embedded credentials, query string, or fragment. SHA-256 checksum
-              verification and Owner Ed25519 signature checks remain strictly enforced.
-            </span>
+            <span>{t("networkAccel.mirrorDesc")}</span>
           </p>
         </div>
       )}
@@ -581,9 +602,7 @@ export function NetworkAccelCard({
       {/* Card Footer Actions */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-line-subtle">
         <span className="text-[11px] text-fg-muted">
-          {target === "hub"
-            ? "Signed with Owner Ed25519 key (Hub)."
-            : "Signed with Owner Ed25519 key & verified locally by ControlGuard."}
+          {target === "hub" ? t("networkAccel.footerHub") : t("networkAccel.footerMachine")}
         </span>
 
         {!vaultUnlocked && !isOffline && !isReadOnly ? (
@@ -593,7 +612,7 @@ export function NetworkAccelCard({
             className="h-7 inline-flex items-center gap-1.5 rounded-lg border border-warning-line bg-warning-subtle hover:opacity-90 px-3 text-xs font-medium text-warning transition"
           >
             <Lock className="h-3 w-3" />
-            <span>Unlock Vault to Save</span>
+            <span>{t("networkAccel.unlockToSave")}</span>
           </button>
         ) : (
           <button
@@ -607,7 +626,7 @@ export function NetworkAccelCard({
             ) : (
               <Save className="h-3 w-3" />
             )}
-            <span>{saving ? "Saving..." : "Save Network Config"}</span>
+            <span>{saving ? t("networkAccel.saving") : t("networkAccel.saveButton")}</span>
           </button>
         )}
       </div>
