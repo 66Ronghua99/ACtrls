@@ -467,4 +467,181 @@ describe("RoomFeedPanel scroll, prepend anchor, @owner jump, timer cleanup, and 
     const alerts = findElements(tree, (el) => el.props.role === "alert");
     expect(alerts).toHaveLength(0);
   });
+
+  it("keeps sticky-bottom during intermediate smooth-scroll frames without flashing Latest, and immediately releases lock on user wheel", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(1_700_000_000_000));
+
+    // Simulate real browser smooth scroll: scrollTo records target but does NOT jump scrollTop instantly
+    const smoothCalls: ScrollToOptions[] = [];
+    const fakeTimeline = {
+      scrollHeight: 2000,
+      clientHeight: 400,
+      scrollTop: 0,
+      scrollTo: (opts: ScrollToOptions) => {
+        smoothCalls.push(opts);
+      },
+      getBoundingClientRect: () => ({ top: 0, bottom: 400, height: 400 }),
+    };
+
+    const room = makeRoom("rm-smooth");
+    let messages: WorkroomMessage[] = [
+      makeMsg(1, { room_id: "rm-smooth", sender_id: "dev", recipients: ["lead"] }),
+      makeMsg(2, { room_id: "rm-smooth", sender_id: "lead", recipients: ["@owner"] }),
+    ];
+
+    const render = (msgs = messages) => {
+      hookState.cursor = 0;
+      hookState.effectCursor = 0;
+      hookState.layoutCursor = 0;
+      const tree = RoomFeedPanel({
+        client: makeStubClient(),
+        vault: makeStubVault(),
+        machineId: "m1",
+        workroom: room,
+        messages: msgs,
+        onRequestUnlock: vi.fn(),
+      });
+      const timeline = findElements(
+        tree,
+        (el) => el.props["data-testid"] === "room-feed-timeline"
+      )[0]!;
+      const timelineRefObj = timeline.props.ref as { current: unknown } | undefined;
+      if (timelineRefObj && "current" in timelineRefObj) {
+        timelineRefObj.current = fakeTimeline;
+      }
+      flushEffects();
+      return { tree, timeline };
+    };
+
+    // Initial mount lands at bottom instantly
+    render();
+    expect(fakeTimeline.scrollTop).toBe(2000);
+
+    // User scrolls far up -> Latest button appears
+    let { tree, timeline } = render();
+    fakeTimeline.scrollTop = 200;
+    (timeline.props.onScroll as () => void)();
+    ({ tree, timeline } = render());
+    const latestBtn = findElements(
+      tree,
+      (el) => el.props["data-testid"] === "feed-jump-bottom-btn"
+    )[0];
+    expect(latestBtn).toBeDefined();
+
+    // User clicks Latest -> smooth scroll starts & Latest hides
+    (latestBtn!.props.onClick as () => void)();
+    expect(smoothCalls).toEqual([{ top: 2000, behavior: "smooth" }]);
+    ({ tree, timeline } = render());
+    expect(
+      findElements(tree, (el) => el.props["data-testid"] === "feed-jump-bottom-btn")
+    ).toHaveLength(0);
+
+    // Mid-animation at +100ms: browser fires intermediate scroll event while still >100px from bottom
+    vi.advanceTimersByTime(100);
+    fakeTimeline.scrollTop = 600;
+    (timeline.props.onScroll as () => void)();
+    ({ tree, timeline } = render());
+    // Must NOT flash Latest back
+    expect(
+      findElements(tree, (el) => el.props["data-testid"] === "feed-jump-bottom-btn")
+    ).toHaveLength(0);
+
+    // A second live message arrives mid-animation -> must STILL stay sticky and smooth-scroll to new bottom!
+    fakeTimeline.scrollHeight = 2200;
+    messages = [
+      ...messages,
+      makeMsg(3, { room_id: "rm-smooth", sender_id: "dev", recipients: ["lead"] }),
+    ];
+    ({ tree, timeline } = render(messages));
+    expect(smoothCalls).toEqual([
+      { top: 2000, behavior: "smooth" },
+      { top: 2200, behavior: "smooth" },
+    ]);
+
+    // User actively wheels up -> smooth-scroll lock clears immediately, Latest appears, and next live msg does NOT yank
+    (timeline.props.onWheel as (e: { deltaX: number; deltaY: number }) => void)({
+      deltaX: 0,
+      deltaY: -120,
+    });
+    ({ tree } = render(messages));
+    expect(
+      findElements(tree, (el) => el.props["data-testid"] === "feed-jump-bottom-btn")
+    ).toHaveLength(1);
+
+    const smoothCallsBeforeThird = smoothCalls.length;
+    fakeTimeline.scrollHeight = 2400;
+    messages = [
+      ...messages,
+      makeMsg(4, { room_id: "rm-smooth", sender_id: "dev", recipients: ["lead"] }),
+    ];
+    render(messages);
+    expect(smoothCalls.length).toBe(smoothCallsBeforeThird);
+    expect(fakeTimeline.scrollTop).toBe(600);
+  });
+
+  it("does not consume initial bottom-scroll on stale previous-room transition frame and scrolls instantly once target room messages arrive", () => {
+    const smoothCalls: ScrollToOptions[] = [];
+    const fakeTimeline = {
+      scrollHeight: 1800,
+      clientHeight: 400,
+      scrollTop: 0,
+      scrollTo: (opts: ScrollToOptions) => {
+        smoothCalls.push(opts);
+      },
+      getBoundingClientRect: () => ({ top: 0, bottom: 400, height: 400 }),
+    };
+
+    const roomA = makeRoom("rm-A");
+    const roomB = makeRoom("rm-B");
+    const roomAMsgs = [
+      makeMsg(1, { room_id: "rm-A", sender_id: "dev", recipients: ["lead"] }),
+      makeMsg(2, { room_id: "rm-A", sender_id: "lead", recipients: ["@owner"] }),
+    ];
+    const roomBMsgs = [
+      makeMsg(101, { room_id: "rm-B", sender_id: "dev", recipients: ["lead"] }),
+      makeMsg(102, { room_id: "rm-B", sender_id: "lead", recipients: ["@owner"] }),
+    ];
+
+    const render = (room: WorkroomSummary, msgs: WorkroomMessage[]) => {
+      hookState.cursor = 0;
+      hookState.effectCursor = 0;
+      hookState.layoutCursor = 0;
+      const tree = RoomFeedPanel({
+        client: makeStubClient(),
+        vault: makeStubVault(),
+        machineId: "m1",
+        workroom: room,
+        messages: msgs,
+        onRequestUnlock: vi.fn(),
+      });
+      const timeline = findElements(
+        tree,
+        (el) => el.props["data-testid"] === "room-feed-timeline"
+      )[0]!;
+      const timelineRefObj = timeline.props.ref as { current: unknown } | undefined;
+      if (timelineRefObj && "current" in timelineRefObj) {
+        timelineRefObj.current = fakeTimeline;
+      }
+      flushEffects();
+      return tree;
+    };
+
+    // 1. Mount in Room A -> instant scroll to 1800
+    render(roomA, roomAMsgs);
+    expect(fakeTimeline.scrollTop).toBe(1800);
+
+    // 2. Switch to Room B while first transition frame still carries Room A's stale messages
+    fakeTimeline.scrollTop = 0;
+    fakeTimeline.scrollHeight = 2400;
+    render(roomB, roomAMsgs);
+    // Must NOT scroll on stale Room A messages or consume initial scroll flag
+    expect(fakeTimeline.scrollTop).toBe(0);
+    expect(smoothCalls).toHaveLength(0);
+
+    // 3. Next frame delivers Room B's real messages -> executes instant scroll to 2400
+    render(roomB, roomBMsgs);
+    expect(fakeTimeline.scrollTop).toBe(2400);
+    expect(smoothCalls).toHaveLength(0);
+  });
 });

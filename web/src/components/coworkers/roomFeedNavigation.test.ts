@@ -6,6 +6,7 @@ import {
   computeOwnerViewportState,
   computePrependScrollTop,
   computeScrollTopForTarget,
+  doMessagesMatchWorkroom,
   getOwnerAddressedMessageIds,
   isMessageAddressedToOwner,
   isNearFeedBottom,
@@ -269,5 +270,23 @@ describe("roomFeedNavigation prev/next jump resolution", () => {
     expect(withoutScrollTo.scrollTop).toBe(280);
     scrollContainerTo(withoutScrollTo, -20, "smooth");
     expect(withoutScrollTo.scrollTop).toBe(0);
+
+    // doMessagesMatchWorkroom guards stale room_id frames on room switch
+    expect(doMessagesMatchWorkroom([], "rm-B")).toBe(true);
+    expect(
+      doMessagesMatchWorkroom([makeMsg(1, { room_id: "rm-B" })], "rm-B")
+    ).toBe(true);
+    expect(
+      doMessagesMatchWorkroom([makeMsg(1, { room_id: "" })], "rm-B")
+    ).toBe(true);
+    expect(
+      doMessagesMatchWorkroom([makeMsg(1, { room_id: "rm-A" })], "rm-B")
+    ).toBe(false);
+    expect(
+      doMessagesMatchWorkroom(
+        [makeMsg(1, { room_id: "rm-B" }), makeMsg(2, { room_id: "rm-A" })],
+        "rm-B"
+      )
+    ).toBe(false);
   });
 });

@@ -1,8 +1,19 @@
 import type { WorkroomMessage } from "@hydra/protocol";
 
 export const FEED_BOTTOM_STICKY_PX = 100;
+export const FEED_BOTTOM_SMOOTH_LOCK_MS = 600;
 export const OWNER_JUMP_HIGHLIGHT_MS = 1500;
 export const OWNER_JUMP_PROGRAMMATIC_LOCK_MS = 450;
+
+export function doMessagesMatchWorkroom(
+  messages: ReadonlyArray<Pick<WorkroomMessage, "room_id">>,
+  workroomId: string
+): boolean {
+  return (
+    messages.length === 0 ||
+    messages.every((m) => !m.room_id || m.room_id === workroomId)
+  );
+}
 
 export function isOwnerRecipientToken(recipient: string): boolean {
   const clean = recipient.trim().toLowerCase();

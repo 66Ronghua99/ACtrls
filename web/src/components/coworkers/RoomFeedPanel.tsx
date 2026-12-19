@@ -38,12 +38,14 @@ import {
   getCoworkerInitials,
 } from "./coworkerUtils.js";
 import {
+  FEED_BOTTOM_SMOOTH_LOCK_MS,
   FEED_BOTTOM_STICKY_PX,
   OWNER_JUMP_HIGHLIGHT_MS,
   OWNER_JUMP_PROGRAMMATIC_LOCK_MS,
   computeOwnerViewportState,
   computePrependScrollTop,
   computeScrollTopForTarget,
+  doMessagesMatchWorkroom,
   getOwnerAddressedMessageIds,
   isMessageAddressedToOwner,
   isNearFeedBottom,
@@ -368,6 +370,7 @@ export function RoomFeedPanel({
   const needsInitialScrollRef = useRef<boolean>(true);
   const pendingOwnSendScrollRef = useRef<boolean>(false);
   const programmaticJumpUntilRef = useRef<number>(0);
+  const programmaticBottomScrollUntilRef = useRef<number>(0);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prependAnchorRef = useRef<{
     roomId: string;
@@ -403,6 +406,8 @@ export function RoomFeedPanel({
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      programmaticJumpUntilRef.current = 0;
+      programmaticBottomScrollUntilRef.current = 0;
       clearHighlightTimer();
     };
   }, [clearHighlightTimer]);
@@ -422,8 +427,15 @@ export function RoomFeedPanel({
       const el = timelineRef.current;
       if (!el) return;
       const nearBottom = isNearFeedBottom(el, FEED_BOTTOM_STICKY_PX);
-      isNearBottomRef.current = nearBottom;
-      setShowJumpBottom(shouldShowFeedJumpBottom(el, FEED_BOTTOM_STICKY_PX));
+      const bottomScrollLocked = Date.now() < programmaticBottomScrollUntilRef.current;
+      if (nearBottom) {
+        programmaticBottomScrollUntilRef.current = 0;
+        isNearBottomRef.current = true;
+        setShowJumpBottom(false);
+      } else if (!bottomScrollLocked) {
+        isNearBottomRef.current = false;
+        setShowJumpBottom(shouldShowFeedJumpBottom(el, FEED_BOTTOM_STICKY_PX));
+      }
       lastKnownMetricsRef.current = {
         roomId: activeRoomIdRef.current,
         scrollHeight: el.scrollHeight,
@@ -463,6 +475,8 @@ export function RoomFeedPanel({
         programmaticJumpUntilRef.current = 0;
         setActiveOwnerMsgId(null);
       }
+      programmaticBottomScrollUntilRef.current =
+        behavior === "smooth" ? Date.now() + FEED_BOTTOM_SMOOTH_LOCK_MS : 0;
       isNearBottomRef.current = true;
       setShowJumpBottom(false);
       scrollContainerTo(el, el.scrollHeight, behavior);
@@ -486,6 +500,7 @@ export function RoomFeedPanel({
         return;
       }
       programmaticJumpUntilRef.current = 0;
+      programmaticBottomScrollUntilRef.current = 0;
       const el = timelineRef.current;
       if (!el) return;
       if (!isNearFeedBottom(el, FEED_BOTTOM_STICKY_PX)) {
@@ -533,6 +548,7 @@ export function RoomFeedPanel({
 
       const targetId = resolved.targetId;
       const targetRoomId = activeRoomIdRef.current;
+      programmaticBottomScrollUntilRef.current = 0;
       programmaticJumpUntilRef.current = Date.now() + OWNER_JUMP_PROGRAMMATIC_LOCK_MS;
       setActiveOwnerMsgId(targetId);
 
@@ -609,6 +625,7 @@ export function RoomFeedPanel({
     const lastId = messages[messages.length - 1]?.id ?? null;
     const el = timelineRef.current;
     const roomChanged = prev.roomId !== workroom.id;
+    const messagesMatchRoom = doMessagesMatchWorkroom(messages, workroom.id);
 
     if (roomChanged) {
       clearHighlightTimer();
@@ -619,8 +636,15 @@ export function RoomFeedPanel({
       isNearBottomRef.current = true;
       pendingOwnSendScrollRef.current = false;
       programmaticJumpUntilRef.current = 0;
+      programmaticBottomScrollUntilRef.current = 0;
       prependAnchorRef.current = null;
       lastKnownMetricsRef.current = null;
+    }
+
+    if (!messagesMatchRoom) {
+      // Transition frame while switching workrooms: messages still belong to the
+      // previous room. Preserve needsInitialScrollRef and do not pollute prevScrollMetaRef.
+      return;
     }
 
     if (el) {
@@ -929,6 +953,7 @@ export function RoomFeedPanel({
           onScroll={handleTimelineScroll}
           onWheel={handleUserScrollInterrupt}
           onTouchStart={handleUserScrollInterrupt}
+          onTouchMove={handleUserScrollInterrupt}
           className="flex-1 overflow-y-auto p-4 pb-14 flex flex-col gap-3 min-h-0"
         >
           {hasMore && onLoadMore && (
