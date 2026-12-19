@@ -305,6 +305,7 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
     ).toBeVisible();
     await page.getByRole("button", { name: /Coworkers/i }).first().click();
     await expect(page.getByTestId("coworkers-view")).toBeVisible();
+    await page.getByRole("button", { name: /Feed Nav Audit Room/i }).first().click();
     await expect(timeline).toBeVisible();
     await expect(
       page
