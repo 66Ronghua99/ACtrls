@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   createAgySession,
   expect,
@@ -12,7 +13,9 @@ import type { Page } from "@playwright/test";
 async function expectNoRawI18nLeaks(page: Page): Promise<void> {
   const bodyText = await page.locator("body").innerText();
   expect(bodyText).not.toMatch(/\{\{[a-zA-Z0-9_]+\}\}/);
-  expect(bodyText).not.toMatch(/\b(nav|coworkers|workrooms|workroom|feed|rightRail|roster|settings|appearance|login)\.[a-zA-Z]+\b/);
+  expect(bodyText).not.toMatch(
+    /\b(nav|coworkers|workrooms|workroom|feed|rightRail|roster|settings|appearance|login|tasks|workflow|botMemory|newSession|dirPicker|accounts|skills|networkAccel|updates|stall|markdown|media|mermaid)\.[a-zA-Z]+\b/,
+  );
 }
 
 test.describe("Issue #10: Global i18n (EN / zh-CN) Switching, Persistence & Content Boundary", () => {
@@ -240,6 +243,157 @@ test.describe("Issue #10: Global i18n (EN / zh-CN) Switching, Persistence & Cont
     } finally {
       await page2.close();
     }
+  });
+
+  test("renders Workflow/Tasks/Bots/NeedsYou, NewSessionModal + DirectoryPicker, and all Settings sections (Machine & Skills, CLI Accounts, System Updates) cleanly in zh-CN with zero raw status enums", async ({
+    page,
+    qaEnv,
+  }) => {
+    test.setTimeout(120_000);
+
+    await loginAndUnlock(page, qaEnv);
+    await setMachineMode(page, "control");
+
+    // Switch to zh-CN via desktop header toggle.
+    await page.getByTestId("header-locale-toggle").click();
+    expect(await page.evaluate(() => document.documentElement.lang)).toBe("zh-CN");
+
+    // 1. Workflow / Tasks / Bots / Needs You / NewTaskModal / Workflow Graph in zh-CN.
+    await page.getByRole("button", { name: /任务流/ }).first().click();
+    await expect(page.getByTestId("tasks-main-pane")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "任务流" })).toBeVisible();
+    await expect(page.getByText("任务驱动的自动化 Bot 流水线")).toBeVisible();
+    await expect(page.getByRole("button", { name: "列表" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "关系图" })).toBeVisible();
+    await expect(page.getByText("概览：")).toBeVisible();
+
+    // Expand seeded Workflow Bots panel and verify Chinese labels + BotMemoryModal + verbatim Bot name.
+    const botsToggle = page.getByRole("button", { name: /任务流 Bot/ });
+    await expect(botsToggle).toBeVisible();
+    await expect(botsToggle).toContainText("已启用");
+    await botsToggle.click();
+    await expect(page.getByText("QA Worker Bot").first()).toBeVisible();
+    const memoryBtn = page.getByRole("button", { name: "QA Worker Bot 的记忆" });
+    await expect(memoryBtn).toBeVisible();
+    await memoryBtn.click();
+    const memoryDialog = page.getByRole("dialog", { name: "qa-worker-bot 的记忆" });
+    await expect(memoryDialog).toBeVisible();
+    await expect(memoryDialog.getByRole("button", { name: "保存记忆" })).toBeVisible();
+    await expectNoRawI18nLeaks(page);
+    await memoryDialog.getByRole("button", { name: "关闭" }).last().click();
+    await expect(memoryDialog).toBeHidden();
+    const botsRegionText = await page.getByTestId("tasks-main-pane").innerText();
+    expect(botsRegionText).not.toMatch(/\b(waiting_human|pending_approval|needs_you|gate_checking)\b/);
+    await expectNoRawI18nLeaks(page);
+
+    // Open New Task modal in zh-CN and verify localized labels.
+    await page.getByRole("button", { name: /新建任务/ }).first().click();
+    const newTaskDialog = page.getByRole("dialog", { name: "新建任务" });
+    await expect(newTaskDialog).toBeVisible();
+    await expect(newTaskDialog.getByText("派发任务")).toBeVisible();
+    await expect(newTaskDialog.getByText("作用域 / 项目")).toBeVisible();
+    await expect(newTaskDialog.getByText("任务类型")).toBeVisible();
+    await expect(newTaskDialog.getByPlaceholder("简明清晰的任务标题...")).toBeVisible();
+    await expect(newTaskDialog.getByRole("button", { name: "创建任务" })).toBeVisible();
+    await expectNoRawI18nLeaks(page);
+    await newTaskDialog.getByRole("button", { name: "取消" }).click();
+    await expect(newTaskDialog).toBeHidden();
+
+    // Dispatch a live CLI task to trigger Needs You approval in zh-CN and resolve it in Chinese UI.
+    const cliTaskTitle = "I18N_TASK_KEEP_VERBATIM";
+    const taskRes = spawnSync(
+      qaEnv.hydraBin,
+      [
+        "--sock",
+        qaEnv.controlSockPath,
+        "task",
+        "create",
+        "--type",
+        "qa.check",
+        "--title",
+        cliTaskTitle,
+        "--bot",
+        "qa-worker-bot",
+      ],
+      { encoding: "utf8" },
+    );
+    expect(taskRes.status, `hydra task create failed: ${taskRes.stdout}\n${taskRes.stderr}`).toBe(0);
+
+    await expect(page.getByText(cliTaskTitle).first()).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText(/待你处理（\d+）/)).toBeVisible({ timeout: 20_000 });
+    const tasksTextWithAsk = await page.getByTestId("tasks-main-pane").innerText();
+    expect(tasksTextWithAsk).not.toMatch(/\b(waiting_human|pending_approval|needs_you)\b/);
+    await expectNoRawI18nLeaks(page);
+
+    // Approve in zh-CN mode so the approval resolves cleanly and leaves no pending ask.
+    const approveBtn = page.getByRole("button", { name: "批准", exact: true }).first();
+    await expect(approveBtn).toBeVisible();
+    await approveBtn.click();
+    await expect(page.getByText(`Approve starting task "${cliTaskTitle}"`)).toBeHidden({
+      timeout: 20_000,
+    });
+
+    // Switch to Workflow Graph view in zh-CN and verify localized legend/controls + verbatim title.
+    await page.getByRole("button", { name: "关系图" }).click();
+    await expect(page.getByText("流转").first()).toBeVisible();
+    await expect(page.getByText("返工").first()).toBeVisible();
+    await expect(page.getByText(cliTaskTitle).first()).toBeVisible();
+    await expectNoRawI18nLeaks(page);
+
+    // 2. New Session Modal + DirectoryPicker in zh-CN.
+    await page.getByRole("button", { name: "新建会话" }).click();
+    const newSessionDialog = page.getByRole("dialog", { name: "新建会话" });
+    await expect(newSessionDialog).toBeVisible();
+    await expect(newSessionDialog.getByText("新建 Agent 会话")).toBeVisible();
+    await expect(newSessionDialog.getByText("CLI 代理")).toBeVisible();
+    await expect(newSessionDialog.getByText("权限模式")).toBeVisible();
+    await expect(newSessionDialog.getByText("项目目录")).toBeVisible();
+    await expect(newSessionDialog.getByRole("button", { name: "创建会话" })).toBeVisible();
+
+    const browseBtn = newSessionDialog.getByRole("button", { name: "浏览..." });
+    if (await browseBtn.isVisible().catch(() => false)) {
+      await browseBtn.click();
+    }
+    await expect(newSessionDialog.getByPlaceholder("筛选目录...")).toBeVisible();
+    await expect(newSessionDialog.getByRole("button", { name: "选择此目录" })).toBeVisible();
+    await expectNoRawI18nLeaks(page);
+    await newSessionDialog.getByRole("button", { name: "取消" }).click();
+    await expect(newSessionDialog).toBeHidden();
+
+    // 3. Settings Modal: Machine & Skills, CLI Accounts, and System Updates in zh-CN.
+    await page.getByRole("button", { name: "设置" }).first().click();
+    const settingsDialog = page.getByRole("dialog", { name: "设置" });
+    await expect(settingsDialog).toBeVisible();
+
+    // Machine & Skills tab
+    await settingsDialog.getByRole("button", { name: "主机与 Skills" }).click();
+    await expect(settingsDialog.getByText("网络与代理加速").first()).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(settingsDialog.getByText("直连").first()).toBeVisible();
+    await expect(settingsDialog.getByRole("button", { name: "保存网络配置" })).toBeVisible();
+    await expect(settingsDialog.getByText(qaEnv.machineName).first()).toBeVisible();
+    await expectNoRawI18nLeaks(page);
+
+    // CLI Accounts tab
+    await settingsDialog.getByRole("button", { name: "CLI 账号" }).click();
+    await expect(
+      settingsDialog.getByText(`CLI 账号 — ${qaEnv.machineName}`).first(),
+    ).toBeVisible({ timeout: 15_000 });
+    await expect(settingsDialog.getByText("账号管理未启用").first()).toBeVisible();
+    await expectNoRawI18nLeaks(page);
+
+    // System Updates tab
+    await settingsDialog.getByRole("button", { name: "系统更新" }).click();
+    await expect(settingsDialog.getByRole("tab", { name: "正式版" }).first()).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(settingsDialog.getByRole("tab", { name: "开发版" }).first()).toBeVisible();
+    await expect(settingsDialog.getByText("更新加速 — Hub 与主机").first()).toBeVisible();
+    await expectNoRawI18nLeaks(page);
+
+    await settingsDialog.getByRole("button", { name: "关闭设置" }).click();
+    await expect(settingsDialog).toBeHidden();
   });
 });
 
