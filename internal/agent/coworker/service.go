@@ -65,6 +65,7 @@ func (m *Manager) ListCoworkers(_ context.Context, req protocol.ListCoworkersReq
 	resp := &protocol.ListCoworkersResponse{
 		MachineID: m.machineID,
 		Coworkers: coworkers,
+		DraftJobs: m.ListDraftJobs(),
 	}
 	if req.IncludeTemplates {
 		resp.Templates = StarterTemplates()
@@ -180,26 +181,33 @@ func (m *Manager) TrustCoworker(_ context.Context, req protocol.TrustCoworkerReq
 	}, nil
 }
 
-func (m *Manager) AIDraftCoworkerRPC(ctx context.Context, req protocol.AIDraftCoworkerRequest) (*protocol.AIDraftCoworkerResponse, error) {
-	detail, err := m.AIDraftCoworker(ctx, req)
+func (m *Manager) AIDraftCoworkerRPC(_ context.Context, req protocol.AIDraftCoworkerRequest) (*protocol.AIDraftCoworkerResponse, error) {
+	job, err := m.StartAIDraftCoworker(req)
 	if err != nil {
 		return nil, err
 	}
 	return &protocol.AIDraftCoworkerResponse{
-		Draft: protocol.CoworkerTemplate{
-			ID:          detail.Summary.ID,
-			Category:    "draft",
-			Name:        detail.Summary.Name,
-			Title:       detail.Summary.Title,
-			Avatar:      detail.Summary.Avatar,
-			Color:       detail.Summary.Color,
-			Description: detail.Summary.Description,
-			Runtime:     detail.Summary.Runtime,
-			Permissions: detail.Summary.Permissions,
-			Skills:      detail.Summary.Skills,
-			SoulMD:      detail.SoulMD,
-		},
+		OK:  true,
+		Job: job,
 	}, nil
+}
+
+func (m *Manager) CancelCoworkerDraftRPC(_ context.Context, req protocol.CancelCoworkerDraftRequest) (*protocol.CancelCoworkerDraftResponse, error) {
+	job, err := m.CancelCoworkerDraft(req.JobID)
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.CancelCoworkerDraftResponse{
+		OK:  true,
+		Job: job,
+	}, nil
+}
+
+func (m *Manager) DismissCoworkerDraftRPC(_ context.Context, req protocol.DismissCoworkerDraftRequest) (*protocol.DismissCoworkerDraftResponse, error) {
+	if err := m.DismissCoworkerDraft(req.JobID); err != nil {
+		return nil, err
+	}
+	return &protocol.DismissCoworkerDraftResponse{OK: true}, nil
 }
 
 func (m *Manager) prepareWorkroomMounts(ctx context.Context, roomID string, mounts []protocol.WorkroomWorkspaceMount, existing []protocol.WorkroomWorkspaceMount) ([]protocol.WorkroomWorkspaceMount, []RemoveWorktreeOptions, error) {

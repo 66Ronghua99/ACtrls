@@ -1,5 +1,6 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  CheckCircle2,
   Loader2,
   Menu,
   MessageSquare,
@@ -12,7 +13,12 @@ import {
   X,
 } from "lucide-react";
 import {
+  ActionAIDraftCoworker,
+  ActionCancelCoworkerDraft,
+  ActionDismissCoworkerDraft,
+  type AIDraftCoworkerResponse,
   type CoworkerDetail,
+  type CoworkerDraftJob,
   type CoworkerSummary,
   type HydraClient,
   type MachineInfo,
@@ -45,7 +51,10 @@ import {
 } from "../components/coworkers/coworkerUtils.js";
 import { FileViewerModal } from "../components/FileViewerModal.js";
 import { GitDiffModal } from "../components/GitDiffModal.js";
-import { useCoworkersData } from "../hooks/useCoworkersData.js";
+import {
+  upsertDraftJobInList,
+  useCoworkersData,
+} from "../hooks/useCoworkersData.js";
 
 export {
   appendUniqueWorkroomMessage,
@@ -135,11 +144,21 @@ export function CoworkersView({
   const isReadOnly = activeMachine?.mode === "readonly";
   const writesDisabled = !isOnline || isReadOnly;
 
+  const [completedDraftToast, setCompletedDraftToast] = useState<CoworkerSummary | null>(null);
+
+  useEffect(() => {
+    if (!completedDraftToast) return;
+    const timer = window.setTimeout(() => setCompletedDraftToast(null), 10000);
+    return () => window.clearTimeout(timer);
+  }, [completedDraftToast]);
+
   const {
     workrooms,
     coworkers,
     setCoworkers,
     templates,
+    draftJobs,
+    setDraftJobs,
     loading,
     error,
     setError,
@@ -167,11 +186,98 @@ export function CoworkersView({
     isOnline,
     syncGeneration,
     onNeedsBossCountChange,
+    onDraftJobCompleted: (created) => {
+      setCompletedDraftToast(created);
+    },
     initialWorkrooms,
     initialCoworkers,
     initialSelectedWorkroomId,
     initialMessages,
   });
+
+  const runningDraftCount = useMemo(
+    () => draftJobs.filter((j) => j.status === "running").length,
+    [draftJobs]
+  );
+
+  const handleCancelDraftJob = useCallback(
+    async (jobId: string) => {
+      const res = await dispatchSignedCoworkerAction({
+        client,
+        vault,
+        machineId: activeMachineId,
+        action: ActionCancelCoworkerDraft,
+        payload: { job_id: jobId },
+        onRequestUnlock,
+      });
+      if (res.locked) return;
+      if (!res.ok) {
+        setError(res.error ?? "Failed to cancel coworker generation");
+        return;
+      }
+      setDraftJobs((prev) => prev.filter((j) => j.job_id !== jobId));
+    },
+    [client, vault, activeMachineId, onRequestUnlock, setError, setDraftJobs]
+  );
+
+  const handleDismissDraftJob = useCallback(
+    async (jobId: string) => {
+      const res = await dispatchSignedCoworkerAction({
+        client,
+        vault,
+        machineId: activeMachineId,
+        action: ActionDismissCoworkerDraft,
+        payload: { job_id: jobId },
+        onRequestUnlock,
+      });
+      if (res.locked) return;
+      if (!res.ok) {
+        setError(res.error ?? "Failed to dismiss failed draft");
+        return;
+      }
+      setDraftJobs((prev) => prev.filter((j) => j.job_id !== jobId));
+    },
+    [client, vault, activeMachineId, onRequestUnlock, setError, setDraftJobs]
+  );
+
+  const handleRetryDraftJob = useCallback(
+    async (job: CoworkerDraftJob) => {
+      const res = await dispatchSignedCoworkerAction<AIDraftCoworkerResponse>({
+        client,
+        vault,
+        machineId: activeMachineId,
+        action: ActionAIDraftCoworker,
+        payload: {
+          prompt: job.prompt,
+          cli: job.cli || undefined,
+          model: job.model || undefined,
+          scope_root: job.scope_root || undefined,
+        },
+        onRequestUnlock,
+      });
+      if (res.locked) return;
+      if (!res.ok || !res.payload?.job) {
+        setError(res.error ?? "Failed to retry coworker generation");
+        return;
+      }
+      setDraftJobs((prev) =>
+        upsertDraftJobInList(
+          prev.filter((j) => j.job_id !== job.job_id),
+          res.payload!.job,
+          false
+        )
+      );
+      void dispatchSignedCoworkerAction({
+        client,
+        vault,
+        machineId: activeMachineId,
+        action: ActionDismissCoworkerDraft,
+        payload: { job_id: job.job_id },
+        onRequestUnlock,
+      });
+    },
+    [client, vault, activeMachineId, onRequestUnlock, setError, setDraftJobs]
+  );
 
   const [subView, setSubView] = useState<CoworkersSubView>(initialSubView);
   const [perspective, setPerspective] = useState<WorkroomCenterPerspective>(initialPerspective);
@@ -406,6 +512,12 @@ export function CoworkersView({
               }`}
             >
               <span>Team Roster</span>
+              {runningDraftCount > 0 && (
+                <span className="inline-flex items-center gap-0.5 tabular-nums rounded-full bg-accent-subtle px-1.5 py-0.25 text-[10px] font-semibold text-accent-text">
+                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  {runningDraftCount}
+                </span>
+              )}
               {untrustedCoworkerCount > 0 && (
                 <span className="tabular-nums rounded-full bg-warning-subtle px-1.5 py-0.25 text-[10px] font-semibold text-warning">
                   {untrustedCoworkerCount}
@@ -502,12 +614,49 @@ export function CoworkersView({
         </div>
       )}
 
+      {completedDraftToast && (
+        <div
+          role="status"
+          data-testid="coworker-draft-completed-toast"
+          className="px-4 py-2 bg-success-subtle border-b border-success-line text-xs text-success flex items-center justify-between gap-2 shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">
+              Coworker <strong className="font-semibold">{completedDraftToast.name}</strong> is ready in Team Roster.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setSubView("roster");
+                setSelectedRosterKey(coworkerCompositeKey(completedDraftToast));
+                setCompletedDraftToast(null);
+              }}
+              className="rounded-md border border-success-line bg-surface px-2 py-0.5 text-[11px] font-medium text-fg hover:bg-hover transition"
+            >
+              View Profile
+            </button>
+            <button
+              type="button"
+              onClick={() => setCompletedDraftToast(null)}
+              aria-label="Dismiss notification"
+              className="text-success hover:opacity-80"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Content */}
       {subView === "roster" ? (
         <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4">
           <div className="max-w-6xl mx-auto">
             <TeamRosterPanel
               coworkers={coworkers}
+              draftJobs={draftJobs}
               loading={loading}
               error={error || undefined}
               selectedCoworkerKey={selectedRosterKey}
@@ -517,6 +666,9 @@ export function CoworkersView({
                 setNewWorkroomInitialMemberIds([c.id]);
                 setShowNewWorkroomModal(true);
               }}
+              onCancelDraftJob={(jobId) => void handleCancelDraftJob(jobId)}
+              onDismissDraftJob={(jobId) => void handleDismissDraftJob(jobId)}
+              onRetryDraftJob={(job) => void handleRetryDraftJob(job)}
             />
           </div>
         </div>
@@ -811,6 +963,9 @@ export function CoworkersView({
           machineId={activeMachineId}
           templates={templates}
           onClose={() => setShowRecruitModal(false)}
+          onDraftStarted={(job) => {
+            setDraftJobs((prev) => upsertDraftJobInList(prev, job, false));
+          }}
           onCreated={(detail) => {
             setShowRecruitModal(false);
             setCoworkers((prev) => {

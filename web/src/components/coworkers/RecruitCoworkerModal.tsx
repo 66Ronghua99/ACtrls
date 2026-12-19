@@ -15,6 +15,7 @@ import {
   ActionCreateCoworker,
   type AIDraftCoworkerResponse,
   type CoworkerDetail,
+  type CoworkerDraftJob,
   type CoworkerTemplate,
   type CreateCoworkerRequest,
   type CreateCoworkerResponse,
@@ -69,28 +70,6 @@ export function createBlankRecruitForm(defaultScopeRoot = ""): RecruitFormState 
     cliPermission: "default",
     skillsText: "",
     soulMd: "# Mission\n\nDescribe this coworker's expertise, principles, and boundaries.\n",
-    memoryMd: "",
-  };
-}
-
-export function draftToFormState(
-  draft: AIDraftCoworkerResponse,
-  defaultScopeRoot = ""
-): RecruitFormState {
-  return {
-    id: draft.id || slugifyCoworkerId(draft.name),
-    scopeRoot: defaultScopeRoot,
-    name: draft.name,
-    title: draft.title,
-    avatar: draft.avatar ?? "",
-    color: draft.color ?? "accent",
-    description: draft.description ?? "",
-    cli: draft.runtime.cli || "agy",
-    model: draft.runtime.model ?? "",
-    effort: draft.runtime.effort ?? "",
-    cliPermission: draft.permissions.cli_permission || "default",
-    skillsText: formatSkillsInput(draft.skills),
-    soulMd: draft.soul_md,
     memoryMd: "",
   };
 }
@@ -188,6 +167,7 @@ export interface RecruitCoworkerModalProps {
   initialTab?: RecruitTab;
   onClose: () => void;
   onCreated: (detail: CoworkerDetail) => void;
+  onDraftStarted?: (job: CoworkerDraftJob) => void;
   onRequestUnlock: () => void;
 }
 
@@ -200,6 +180,7 @@ export function RecruitCoworkerModal({
   initialTab = "ai_draft",
   onClose,
   onCreated,
+  onDraftStarted,
   onRequestUnlock,
 }: RecruitCoworkerModalProps) {
   const [tab, setTab] = useState<RecruitTab>(initialTab);
@@ -207,7 +188,6 @@ export function RecruitCoworkerModal({
   const [draftCli, setDraftCli] = useState("agy");
   const [draftModel, setDraftModel] = useState("");
   const [drafting, setDrafting] = useState(false);
-  const [hasDraftPreview, setHasDraftPreview] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState("All");
   const [form, setForm] = useState<RecruitFormState>(() =>
     createBlankRecruitForm(defaultScopeRoot)
@@ -246,18 +226,18 @@ export function RecruitCoworkerModal({
         prompt: prompt.trim(),
         cli: draftCli || undefined,
         model: draftModel.trim() || undefined,
+        scope_root: defaultScopeRoot || undefined,
       },
       onRequestUnlock,
     });
     setDrafting(false);
     if (res.locked) return;
-    if (!res.ok || !res.payload) {
-      setError(res.error ?? "AI draft failed");
+    if (!res.ok || !res.payload?.job) {
+      setError(res.error ?? "Failed to start background coworker generation");
       return;
     }
-    setForm(draftToFormState(res.payload, defaultScopeRoot));
-    setIdTouched(false);
-    setHasDraftPreview(true);
+    onDraftStarted?.(res.payload.job);
+    onClose();
   };
 
   const handleSelectTemplate = (tpl: CoworkerTemplate) => {
@@ -299,7 +279,7 @@ export function RecruitCoworkerModal({
     onClose();
   };
 
-  const showEditableForm = tab === "custom" || (tab === "ai_draft" && hasDraftPreview);
+  const showEditableForm = tab === "custom";
 
   return (
     <div
@@ -382,7 +362,7 @@ export function RecruitCoworkerModal({
                     Describe the teammate you need
                   </h3>
                   <p className="text-[11px] text-fg-muted mt-0.5">
-                    Hydra will draft a structured <code className="font-mono">coworker.yaml</code> and <code className="font-mono">SOUL.md</code> blueprint that you can refine before saving.
+                    Hydra will generate <code className="font-mono">coworker.yaml</code> and <code className="font-mono">SOUL.md</code> in the background and add the coworker directly to your Team Roster. You can keep working while it runs and refine it anytime from its profile.
                   </p>
                 </div>
               </div>
@@ -430,7 +410,7 @@ export function RecruitCoworkerModal({
                   ) : (
                     <Wand2 className="h-3.5 w-3.5" />
                   )}
-                  <span>{hasDraftPreview ? "Regenerate Draft" : "Generate Draft"}</span>
+                  <span>{drafting ? "Starting..." : "Generate in Background"}</span>
                 </button>
               </div>
             </div>
@@ -527,7 +507,7 @@ export function RecruitCoworkerModal({
           {showEditableForm && (
             <div className="rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-3">
               <div className="text-xs font-semibold text-fg">
-                {tab === "ai_draft" ? "Editable AI Draft Blueprint" : "Coworker Blueprint"}
+                Coworker Blueprint
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

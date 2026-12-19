@@ -12,6 +12,8 @@ export const ActionUpdateCoworker = "update_coworker" as const;
 export const ActionDeleteCoworker = "delete_coworker" as const;
 export const ActionTrustCoworker = "trust_coworker" as const;
 export const ActionAIDraftCoworker = "ai_draft_coworker" as const;
+export const ActionCancelCoworkerDraft = "cancel_coworker_draft" as const;
+export const ActionDismissCoworkerDraft = "dismiss_coworker_draft" as const;
 export const ActionCreateWorkroom = "create_workroom" as const;
 export const ActionUpdateWorkroom = "update_workroom" as const;
 export const ActionPostWorkroomMessage = "post_workroom_message" as const;
@@ -26,6 +28,7 @@ export const ActionAbortWorkroomMember = "abort_workroom_member" as const;
 
 // WebSocket event constants
 export const EventCoworkerRosterUpdated = "coworker.roster_updated" as const;
+export const EventCoworkerDraftJobUpdated = "coworker.draft_job_updated" as const;
 export const EventWorkroomUpdated = "workroom.updated" as const;
 export const EventWorkroomMessage = "workroom.message" as const;
 export const EventWorkroomMemberStatus = "workroom.member_status" as const;
@@ -193,6 +196,7 @@ export interface ListCoworkersResponse {
   machine_id: string;
   coworkers: CoworkerSummary[];
   templates?: CoworkerTemplate[];
+  draft_jobs?: CoworkerDraftJob[];
 }
 
 export interface GetCoworkerRequest {
@@ -265,23 +269,54 @@ export interface TrustCoworkerResponse {
   coworker: CoworkerSummary;
 }
 
+export type CoworkerDraftJobStatus =
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | (string & {});
+
+export interface CoworkerDraftJob {
+  job_id: string;
+  machine_id: string;
+  status: CoworkerDraftJobStatus;
+  prompt: string;
+  cli: string;
+  model?: string;
+  scope_root?: string;
+  started_at: number;
+  updated_at: number;
+  error?: string;
+  coworker?: CoworkerSummary;
+}
+
 export interface AIDraftCoworkerRequest {
   prompt: string;
   cli?: string;
   model?: string;
+  scope_root?: string;
 }
 
 export interface AIDraftCoworkerResponse {
-  id: string;
-  name: string;
-  title: string;
-  avatar?: string;
-  color?: string;
-  description: string;
-  runtime: CoworkerRuntimeSpec;
-  permissions: CoworkerPermissionsSpec;
-  skills?: string[];
-  soul_md: string;
+  ok: boolean;
+  job: CoworkerDraftJob;
+}
+
+export interface CancelCoworkerDraftRequest {
+  job_id: string;
+}
+
+export interface CancelCoworkerDraftResponse {
+  ok: boolean;
+  job?: CoworkerDraftJob;
+}
+
+export interface DismissCoworkerDraftRequest {
+  job_id: string;
+}
+
+export interface DismissCoworkerDraftResponse {
+  ok: boolean;
 }
 
 export interface ListWorkroomsRequest {
@@ -402,6 +437,12 @@ export interface AbortWorkroomMemberRequest {
 export interface CoworkerRosterUpdatedEvent {
   machine_id: string;
   coworkers: CoworkerSummary[];
+}
+
+export interface CoworkerDraftJobEvent {
+  machine_id: string;
+  job: CoworkerDraftJob;
+  removed?: boolean;
 }
 
 export interface WorkroomUpdatedEvent {

@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  EventCoworkerDraftJobUpdated,
   EventCoworkerRosterUpdated,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
   EventWorkroomUpdated,
+  type CoworkerDraftJob,
+  type CoworkerDraftJobEvent,
   type CoworkerRosterUpdatedEvent,
   type CoworkerSummary,
   type CoworkerTemplate,
@@ -52,11 +55,25 @@ export function mergeOlderWorkroomMessages(
   return merged.sort((a, b) => a.id - b.id);
 }
 
+export function upsertDraftJobInList(
+  prev: ReadonlyArray<CoworkerDraftJob>,
+  job: CoworkerDraftJob,
+  removed = false
+): CoworkerDraftJob[] {
+  const without = prev.filter((item) => item.job_id !== job.job_id);
+  if (removed || job.status === "cancelled" || job.status === "completed") {
+    return without;
+  }
+  return [job, ...without].sort((a, b) => b.started_at - a.started_at);
+}
+
 export interface CoworkersEventHandlers {
   getSelectedWorkroomId: () => string | null;
   seenMessageIdsByRoom: Map<string, Set<number>>;
   markWorkroomsInitialized: (machineId: string) => void;
   setCoworkers: (coworkers: CoworkerSummary[]) => void;
+  setDraftJobs?: (updater: (prev: CoworkerDraftJob[]) => CoworkerDraftJob[]) => void;
+  onDraftJobCompleted?: (coworker: CoworkerSummary) => void;
   setWorkrooms: (updater: (prev: WorkroomSummary[]) => WorkroomSummary[]) => void;
   setSelectedWorkroomDetail: (
     updater:
@@ -84,6 +101,18 @@ export function dispatchCoworkersEventFrame(
       return true;
     }
     return false;
+  }
+
+  if (frame.action === EventCoworkerDraftJobUpdated) {
+    const payload = frame.payload as CoworkerDraftJobEvent | undefined;
+    if (!payload?.job?.job_id) return false;
+    handlers.setDraftJobs?.((prev) =>
+      upsertDraftJobInList(prev, payload.job, Boolean(payload.removed))
+    );
+    if (payload.job.status === "completed" && payload.job.coworker) {
+      handlers.onDraftJobCompleted?.(payload.job.coworker);
+    }
+    return true;
   }
 
   if (frame.action === EventWorkroomUpdated) {
@@ -151,6 +180,7 @@ export async function fetchCoworkersSnapshot(opts: {
   setSelectedWorkroomId: (updater: (prev: string | null) => string | null) => void;
   setCoworkers: (coworkers: CoworkerSummary[]) => void;
   setTemplates: (templates: CoworkerTemplate[]) => void;
+  setDraftJobs?: (jobs: CoworkerDraftJob[]) => void;
 }): Promise<void> {
   const {
     client,
@@ -163,6 +193,7 @@ export async function fetchCoworkersSnapshot(opts: {
     setSelectedWorkroomId,
     setCoworkers,
     setTemplates,
+    setDraftJobs,
   } = opts;
   const seq = ++refs.loadAllSeqRef.current;
   if (!activeMachineId || !isOnline) {
@@ -190,6 +221,7 @@ export async function fetchCoworkersSnapshot(opts: {
       if (rosterResp.payload.templates) {
         setTemplates(rosterResp.payload.templates);
       }
+      setDraftJobs?.(rosterResp.payload.draft_jobs ?? []);
     }
   } catch (e: unknown) {
     if (refs.unmountedRef.current || refs.loadAllSeqRef.current !== seq) return;
@@ -358,6 +390,7 @@ export interface UseCoworkersDataOptions {
     count: number,
     rooms?: ReadonlyArray<WorkroomSummary>
   ) => void;
+  onDraftJobCompleted?: (coworker: CoworkerSummary) => void;
   initialWorkrooms?: WorkroomSummary[];
   initialCoworkers?: CoworkerSummary[];
   initialSelectedWorkroomId?: string | null;
@@ -370,6 +403,7 @@ export function useCoworkersData({
   isOnline,
   syncGeneration,
   onNeedsBossCountChange,
+  onDraftJobCompleted,
   initialWorkrooms,
   initialCoworkers,
   initialSelectedWorkroomId,
@@ -378,6 +412,7 @@ export function useCoworkersData({
   const [workrooms, setWorkrooms] = useState<WorkroomSummary[]>(initialWorkrooms ?? []);
   const [coworkers, setCoworkers] = useState<CoworkerSummary[]>(initialCoworkers ?? []);
   const [templates, setTemplates] = useState<CoworkerTemplate[]>([]);
+  const [draftJobs, setDraftJobs] = useState<CoworkerDraftJob[]>([]);
   const [loading, setLoading] = useState(
     initialWorkrooms === undefined && initialCoworkers === undefined
   );
@@ -400,6 +435,8 @@ export function useCoworkersData({
 
   const onNeedsBossCountChangeRef = useRef(onNeedsBossCountChange);
   onNeedsBossCountChangeRef.current = onNeedsBossCountChange;
+  const onDraftJobCompletedRef = useRef(onDraftJobCompleted);
+  onDraftJobCompletedRef.current = onDraftJobCompleted;
   const selectedWorkroomIdRef = useRef(selectedWorkroomId);
   selectedWorkroomIdRef.current = selectedWorkroomId;
   const unmountedRef = useRef(false);
@@ -479,6 +516,7 @@ export function useCoworkersData({
       setSelectedWorkroomId,
       setCoworkers,
       setTemplates,
+      setDraftJobs,
     });
   }, [client, activeMachineId, isOnline]);
 
@@ -561,6 +599,10 @@ export function useCoworkersData({
           workroomsInitializedForMachineRef.current = machineId;
         },
         setCoworkers,
+        setDraftJobs,
+        onDraftJobCompleted: (coworker) => {
+          onDraftJobCompletedRef.current?.(coworker);
+        },
         setWorkrooms,
         setSelectedWorkroomDetail,
         setMessages,
@@ -636,6 +678,8 @@ export function useCoworkersData({
     coworkers,
     setCoworkers,
     templates,
+    draftJobs,
+    setDraftJobs,
     loading,
     error,
     setError,

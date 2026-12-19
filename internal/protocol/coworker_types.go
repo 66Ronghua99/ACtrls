@@ -147,11 +147,12 @@ type ListCoworkersRequest struct {
 	IncludeTemplates bool   `json:"include_templates,omitempty"`
 }
 
-// ListCoworkersResponse returns discovered Coworkers and starter templates for a machine.
+// ListCoworkersResponse returns discovered Coworkers, starter templates, and active/failed draft jobs for a machine.
 type ListCoworkersResponse struct {
 	MachineID string             `json:"machine_id"`
 	Coworkers []CoworkerSummary  `json:"coworkers"`
 	Templates []CoworkerTemplate `json:"templates,omitempty"`
+	DraftJobs []CoworkerDraftJob `json:"draft_jobs,omitempty"`
 }
 
 // GetCoworkerRequest fetches a single Coworker blueprint including SOUL.md and MEMORY.md.
@@ -265,16 +266,54 @@ type TrustCoworkerResponse struct {
 	Coworker CoworkerSummary `json:"coworker"`
 }
 
-// AIDraftCoworkerRequest asks the agent-server to draft a Coworker blueprint from a natural-language prompt.
-type AIDraftCoworkerRequest struct {
-	Prompt string `json:"prompt"`
-	CLI    string `json:"cli,omitempty"`
-	Model  string `json:"model,omitempty"`
+// CoworkerDraftJob tracks an asynchronous background AI Coworker generation job.
+type CoworkerDraftJob struct {
+	JobID     string           `json:"job_id"`
+	MachineID string           `json:"machine_id"`
+	Status    string           `json:"status"` // "running" | "completed" | "failed" | "cancelled"
+	Prompt    string           `json:"prompt"`
+	CLI       string           `json:"cli"`
+	Model     string           `json:"model,omitempty"`
+	ScopeRoot string           `json:"scope_root,omitempty"`
+	StartedAt int64            `json:"started_at"`
+	UpdatedAt int64            `json:"updated_at"`
+	Error     string           `json:"error,omitempty"`
+	Coworker  *CoworkerSummary `json:"coworker,omitempty"`
 }
 
-// AIDraftCoworkerResponse returns the AI-generated Coworker blueprint draft.
+// AIDraftCoworkerRequest asks the agent-server to asynchronously draft and create a Coworker from a natural-language prompt.
+type AIDraftCoworkerRequest struct {
+	Prompt    string `json:"prompt"`
+	CLI       string `json:"cli,omitempty"`
+	Model     string `json:"model,omitempty"`
+	ScopeRoot string `json:"scope_root,omitempty"`
+}
+
+// AIDraftCoworkerResponse returns the newly started asynchronous AI Coworker draft job.
 type AIDraftCoworkerResponse struct {
-	Draft CoworkerTemplate `json:"draft"`
+	OK  bool             `json:"ok"`
+	Job CoworkerDraftJob `json:"job"`
+}
+
+// CancelCoworkerDraftRequest cancels an in-flight asynchronous AI Coworker generation job.
+type CancelCoworkerDraftRequest struct {
+	JobID string `json:"job_id"`
+}
+
+// CancelCoworkerDraftResponse returns the updated draft job after cancellation.
+type CancelCoworkerDraftResponse struct {
+	OK  bool              `json:"ok"`
+	Job *CoworkerDraftJob `json:"job,omitempty"`
+}
+
+// DismissCoworkerDraftRequest dismisses a finished/failed AI Coworker draft job card.
+type DismissCoworkerDraftRequest struct {
+	JobID string `json:"job_id"`
+}
+
+// DismissCoworkerDraftResponse confirms dismissal of a draft job.
+type DismissCoworkerDraftResponse struct {
+	OK bool `json:"ok"`
 }
 
 // WorkroomMemberInviteSpec specifies a Coworker to add when creating a Workroom.
@@ -442,6 +481,13 @@ type CoworkerRosterUpdatedEvent struct {
 	MachineID string            `json:"machine_id"`
 	ScopeRoot string            `json:"scope_root,omitempty"`
 	Coworkers []CoworkerSummary `json:"coworkers"`
+}
+
+// CoworkerDraftJobEvent notifies clients when a background AI Coworker draft job changes state.
+type CoworkerDraftJobEvent struct {
+	MachineID string           `json:"machine_id"`
+	Job       CoworkerDraftJob `json:"job"`
+	Removed   bool             `json:"removed,omitempty"`
 }
 
 // WorkroomUpdatedEvent notifies clients when a Workroom's metadata, status, or membership changes.
