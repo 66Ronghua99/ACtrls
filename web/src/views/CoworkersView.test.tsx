@@ -246,9 +246,13 @@ describe("CoworkersView 3-pane assembly & states", () => {
     expect(html).toContain("UI Polish Sprint");
     expect(html).toContain("Q3 Retrospective");
     expect(html).toContain("Need your sign-off before rolling out v0.9.");
-    // Mobile responsive drawer buttons exist
+    // Mobile responsive drawer buttons exist & top/stage bars stay single-row
     expect(html).toContain('data-testid="mobile-workrooms-drawer-btn"');
     expect(html).toContain('data-testid="mobile-right-rail-btn"');
+    expect(html).toMatch(/<header[^>]*data-testid="coworkers-top-bar"[^>]*flex-nowrap/);
+    expect(html).not.toMatch(/<header[^>]*data-testid="coworkers-top-bar"[^>]*flex-wrap/);
+    expect(html).toMatch(/<div[^>]*data-testid="workroom-stage-header"[^>]*flex-nowrap/);
+    expect(html).not.toMatch(/<div[^>]*data-testid="workroom-stage-header"[^>]*flex-wrap/);
   });
 
   it("renders Team Roster sub-view with coworkers and untrusted badge", () => {
@@ -289,15 +293,25 @@ describe("CoworkersView 3-pane assembly & states", () => {
     );
 
     expect(html).toContain('data-testid="coworkers-member-view"');
+    expect(html).toContain('data-testid="member-view-control-bar"');
+    expect(html).toContain('data-testid="member-view-back-btn"');
+    expect(html).toContain('data-testid="member-view-right-rail-btn"');
     expect(html).toContain('data-testid="member-session-history-select"');
     expect(html).toContain("Current live session");
     expect(html).toContain('data-testid="member-view-abort-btn"');
     expect(html).toContain('data-testid="member-view-refresh-btn"');
+    // Duplicate SessionChatHeader Stop button and h-dvh overflow are eliminated
+    expect(html).not.toContain('data-testid="session-stop-button"');
+    expect(html).not.toContain("h-dvh");
+    // Mobile immersive mode hides outer top bar, left rail, and stage header below lg
+    expect(html).toMatch(/<header[^>]*data-testid="coworkers-top-bar"[^>]*hidden lg:flex/);
+    expect(html).toMatch(/<aside[^>]*data-testid="workrooms-left-rail"[^>]*hidden lg:flex/);
+    expect(html).toMatch(/<div[^>]*data-testid="workroom-stage-header"[^>]*hidden lg:flex/);
     // SessionChatView composer is rendered with member-specific placeholder
     expect(html).toContain("Message @staff-eng in this workroom");
   });
 
-  it("renders empty, offline, readonly, and mobile padded states gracefully", () => {
+  it("renders empty, offline, and readonly states without legacy mobileBottomPad spacing", () => {
     const noMachinesHtml = renderToStaticMarkup(
       <CoworkersView
         client={createMockClient()}
@@ -309,6 +323,7 @@ describe("CoworkersView 3-pane assembly & states", () => {
     );
     expect(noMachinesHtml).toContain('data-testid="coworkers-no-machines"');
     expect(noMachinesHtml).toContain("No machines are enrolled yet");
+    expect(noMachinesHtml).not.toContain("pb-24");
 
     const offlineHtml = renderToStaticMarkup(
       <CoworkersView
@@ -319,12 +334,11 @@ describe("CoworkersView 3-pane assembly & states", () => {
         onRequestUnlock={vi.fn()}
         initialWorkrooms={[]}
         initialCoworkers={[]}
-        mobileBottomPad={true}
       />
     );
     expect(offlineHtml).toContain('data-testid="coworkers-offline-banner"');
     expect(offlineHtml).toContain("Linux Build Box");
-    expect(offlineHtml).toContain("pb-14");
+    expect(offlineHtml).not.toContain("pb-14");
 
     const readonlyHtml = renderToStaticMarkup(
       <CoworkersView

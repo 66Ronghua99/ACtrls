@@ -10,7 +10,9 @@ import type {
 import {
   COMPOSER_TEXTAREA_MAX_HEIGHT,
   OptimisticUserMessageBubble,
+  SMOOTH_SCROLL_LOCK_MS,
   SessionChatView,
+  reconcileChatBottomScrollState,
   syncComposerTextareaSize,
 } from "./SessionChatView.js";
 import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
@@ -566,5 +568,98 @@ describe("SessionChatView composer textarea sizing and scrollbar containment", (
     expect(html).toContain("overflow-y-hidden composer-textarea-scrollbar");
     expect(html).toContain("Enter to send · Shift+Enter for newline");
     expect(html).toContain('title="Send (Enter)"');
+  });
+
+  it("uses flex-parent h-full min-h-0 without h-dvh and respects hideAbortButton/hidePinButton when embedded", () => {
+    const embeddedHtml = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({ status: "running", control_mode: "native" })}
+        pinnedSessions={[]}
+        embeddedInTab={true}
+        hideAbortButton={true}
+        hidePinButton={true}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(embeddedHtml).toContain("flex flex-col h-full min-h-0 bg-canvas");
+    expect(embeddedHtml).not.toContain("h-dvh");
+    expect(embeddedHtml).not.toContain('data-testid="session-stop-button"');
+    expect(embeddedHtml).not.toContain('aria-label="Pin session"');
+
+    const standaloneRunningHtml = renderToStaticMarkup(
+      <SessionChatView
+        client={mockClient}
+        vault={mockVault}
+        session={makeSession({ status: "running", control_mode: "native" })}
+        pinnedSessions={[]}
+        embeddedInTab={false}
+        onBack={() => {}}
+        onSelectSession={() => {}}
+        onTogglePin={() => {}}
+        onRequestUnlock={() => {}}
+        onSessionChanged={() => {}}
+      />
+    );
+    expect(standaloneRunningHtml).toContain("flex flex-col h-full min-h-0 bg-canvas");
+    expect(standaloneRunningHtml).not.toContain("h-dvh");
+    expect(standaloneRunningHtml).toContain('data-testid="session-stop-button"');
+  });
+
+  it("reconcileChatBottomScrollState preserves sticky bottom during programmatic smooth scroll and unlocks upon reaching bottom or expiry", () => {
+    const lockUntil = 10_000 + SMOOTH_SCROLL_LOCK_MS;
+
+    // Mid-smooth-scroll: 700px from bottom while lock is active -> does NOT drop sticky bottom or pop Jump Latest.
+    expect(
+      reconcileChatBottomScrollState({
+        scrollHeight: 11276,
+        scrollTop: 9971,
+        clientHeight: 605,
+        nowMs: 10_200,
+        programmaticBottomScrollUntil: lockUntil,
+      })
+    ).toEqual({
+      nearBottom: false,
+      nextLockUntil: lockUntil,
+      nextIsNearBottom: null,
+      nextShowJumpLatest: null,
+    });
+
+    // Arrives near bottom -> clears lock and confirms near-bottom sticky state.
+    expect(
+      reconcileChatBottomScrollState({
+        scrollHeight: 11276,
+        scrollTop: 10640,
+        clientHeight: 605,
+        nowMs: 10_350,
+        programmaticBottomScrollUntil: lockUntil,
+      })
+    ).toEqual({
+      nearBottom: true,
+      nextLockUntil: 0,
+      nextIsNearBottom: true,
+      nextShowJumpLatest: false,
+    });
+
+    // After lock expires (or user manually interrupts with lock=0): far from bottom shows Jump Latest.
+    expect(
+      reconcileChatBottomScrollState({
+        scrollHeight: 11276,
+        scrollTop: 9971,
+        clientHeight: 605,
+        nowMs: lockUntil + 1,
+        programmaticBottomScrollUntil: lockUntil,
+      })
+    ).toEqual({
+      nearBottom: false,
+      nextLockUntil: 0,
+      nextIsNearBottom: false,
+      nextShowJumpLatest: true,
+    });
   });
 });

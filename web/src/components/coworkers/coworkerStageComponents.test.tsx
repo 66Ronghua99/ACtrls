@@ -252,6 +252,35 @@ describe("WorkroomStageHeader", () => {
     expect(html).toContain('data-testid="header-unarchive-btn"');
     expect(html).not.toMatch(/<button\b[^>]*data-testid="header-unarchive-btn"[^>]*disabled=""/);
   });
+
+  it("hides only the stage header bar on mobile when hideBarOnMobile is true while keeping roomActionErr visible", () => {
+    const room = makeRoom({ status: "active" });
+    const html = renderToStaticMarkup(
+      <WorkroomStageHeader
+        client={createMockClient()}
+        vault={createMockVault()}
+        machineId="m1"
+        workroom={room}
+        perspective="member"
+        inspectedMember={room.members[0]!}
+        writesDisabled={false}
+        roomActionBusy={null}
+        roomActionErr="Abort failed: daemon offline"
+        hideBarOnMobile={true}
+        onSelectFeed={vi.fn()}
+        onSelectMemberView={vi.fn()}
+        onOpenMobileRightRail={vi.fn()}
+        onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
+        onWorkroomUpdated={vi.fn()}
+        onRoomActionErr={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+
+    expect(html).toMatch(/<div[^>]*data-testid="workroom-stage-header"[^>]*hidden lg:flex/);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Abort failed: daemon offline");
+  });
 });
 
 describe("WorkroomMemberView", () => {

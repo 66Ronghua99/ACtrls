@@ -132,6 +132,7 @@ export function App() {
     typeof window !== "undefined" ? parseNavFromHash(window.location.hash) : initialNavState()
   );
   const [fallbackActiveSession, setFallbackActiveSession] = useState<SessionSummary | null>(null);
+  const [coworkersMobileImmersive, setCoworkersMobileImmersive] = useState(false);
   const [bannerErr, setBannerErr] = useState("");
   const [externalOpenTasksSeq, setExternalOpenTasksSeq] = useState(0);
 
@@ -274,6 +275,7 @@ export function App() {
     setEnrollModal(null);
     setNewSessionDefaults(null);
     setFallbackActiveSession(null);
+    setCoworkersMobileImmersive(false);
     setCreatedSessionForDesktop(null);
     setNav(initialNavState());
     setBannerErr("");
@@ -749,6 +751,8 @@ export function App() {
     ? machines.find((m) => m.machine_id === nav.focusedProject?.machineId) ?? null
     : null;
   const onlineCount = machines.filter((m) => m.online).length;
+  const hideMobileChrome =
+    Boolean(syncedActiveSession) || (nav.section === "coworkers" && coworkersMobileImmersive);
 
   return (
     <>
@@ -797,8 +801,11 @@ export function App() {
       ) : (
         /* Mobile (< 1024px): Global Header + Standalone Full-Screen Pages */
         <div className="h-dvh flex flex-col bg-canvas text-fg overflow-hidden">
-          {!syncedActiveSession && (
-            <header className="h-12 shrink-0 border-b border-line-subtle bg-surface-subtle px-2.5 sm:px-3 flex items-center justify-between gap-1.5 sm:gap-2 z-30">
+          {!hideMobileChrome && (
+            <header
+              data-testid="mobile-global-header"
+              className="h-12 shrink-0 border-b border-line-subtle bg-surface-subtle px-2.5 sm:px-3 flex items-center justify-between gap-1.5 sm:gap-2 z-30"
+            >
               <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
                 <div className="flex items-center gap-1.5 shrink-0">
                   <span
@@ -883,7 +890,7 @@ export function App() {
           )}
 
           {syncedActiveSession ? (
-            <div className="flex-1 min-h-0 overflow-hidden">
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
               <SessionChatView
                 client={client}
                 vault={vault}
@@ -907,8 +914,8 @@ export function App() {
               ref={mainScrollRef}
               className={`flex-1 min-h-0 ${
                 nav.section === "tasks" || nav.section === "coworkers"
-                  ? "overflow-hidden"
-                  : "overflow-y-auto pb-20"
+                  ? "flex flex-col overflow-hidden"
+                  : "overflow-y-auto"
               }`}
             >
               {nav.section === "inbox" ? (
@@ -967,8 +974,8 @@ export function App() {
                   selectedMachineId={activeMachineId}
                   onRequestUnlock={() => setShowUnlock(true)}
                   onNeedsBossCountChange={handleCoworkersNeedsBossCountChange}
+                  onMobileImmersiveChange={setCoworkersMobileImmersive}
                   syncGeneration={syncGeneration}
-                  mobileBottomPad={true}
                 />
               ) : nav.focusedProject ? (
                 <ProjectDetailView
@@ -1016,14 +1023,16 @@ export function App() {
             </main>
           )}
 
-          {!syncedActiveSession && (
+          {!hideMobileChrome && (
             <nav
+              data-testid="mobile-bottom-nav"
               aria-label={t("nav.primary")}
-              className="fixed bottom-0 left-0 right-0 z-30 border-t border-line-subtle bg-surface-subtle/95 backdrop-blur safe-nav-pb"
+              className="shrink-0 relative z-30 border-t border-line-subtle bg-surface-subtle/95 backdrop-blur safe-nav-pb"
             >
               <div className="grid grid-cols-4 px-2 pt-1.5">
                 <button
                   type="button"
+                  data-testid="mobile-nav-inbox"
                   onClick={() => {
                     saveCurrentScroll();
                     setNav((prev) => ({ ...prev, section: "inbox" }));
@@ -1044,6 +1053,7 @@ export function App() {
                 </button>
                 <button
                   type="button"
+                  data-testid="mobile-nav-workspace"
                   onClick={() => {
                     saveCurrentScroll();
                     setNav((prev) => ({ ...prev, section: "workspace" }));
@@ -1057,6 +1067,7 @@ export function App() {
                 </button>
                 <button
                   type="button"
+                  data-testid="mobile-nav-tasks"
                   onClick={() => {
                     saveCurrentScroll();
                     setNav((prev) => ({ ...prev, section: "tasks" }));
@@ -1077,6 +1088,7 @@ export function App() {
                 </button>
                 <button
                   type="button"
+                  data-testid="mobile-nav-coworkers"
                   onClick={() => {
                     saveCurrentScroll();
                     setNav((prev) => ({ ...prev, section: "coworkers" }));

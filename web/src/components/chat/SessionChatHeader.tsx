@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bell,
@@ -17,12 +17,84 @@ import { AgentBadge, StatusIndicator } from "../AgentBadge.js";
 import { PinnedStrip } from "../PinnedStrip.js";
 import { useTranslation } from "../../i18n/index.js";
 
+export interface MobileMenuTriggerRect {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+export interface MobileMenuViewport {
+  width: number;
+  height: number;
+}
+
+export interface MobileMenuPositionOptions {
+  menuWidth?: number;
+  menuHeight?: number;
+  gap?: number;
+  margin?: number;
+}
+
+export interface MobileMenuPosition {
+  top: number;
+  right: number;
+}
+
+const DEFAULT_MOBILE_MENU_POS: MobileMenuPosition = { top: 52, right: 10 };
+
+export function computeMobileMenuPosition(
+  triggerRect: MobileMenuTriggerRect | null | undefined,
+  viewport: MobileMenuViewport | null | undefined,
+  opts: MobileMenuPositionOptions = {}
+): MobileMenuPosition {
+  if (
+    !triggerRect ||
+    !viewport ||
+    !Number.isFinite(viewport.width) ||
+    !Number.isFinite(viewport.height) ||
+    viewport.width <= 0 ||
+    viewport.height <= 0
+  ) {
+    return { ...DEFAULT_MOBILE_MENU_POS };
+  }
+
+  const menuWidth = opts.menuWidth ?? 208;
+  const menuHeight = opts.menuHeight ?? 220;
+  const gap = opts.gap ?? 6;
+  const margin = opts.margin ?? 10;
+
+  let top = triggerRect.bottom + gap;
+  if (top + menuHeight > viewport.height - margin) {
+    const flippedTop = triggerRect.top - gap - menuHeight;
+    if (flippedTop >= margin) {
+      top = flippedTop;
+    } else {
+      const maxTop = Math.max(margin, viewport.height - margin - menuHeight);
+      top = Math.min(Math.max(margin, top), maxTop);
+    }
+  } else {
+    top = Math.max(margin, top);
+  }
+
+  const maxRight = Math.max(margin, viewport.width - margin - menuWidth);
+  const rawRight = viewport.width - triggerRect.right;
+  const right = Math.min(Math.max(margin, rawRight), maxRight);
+
+  return {
+    top: Math.round(top),
+    right: Math.round(right),
+  };
+}
+
 export interface SessionChatHeaderProps {
   session: SessionSummary;
   effectiveSession: SessionSummary;
   sessionKey: string;
   pinnedSessions: SessionSummary[];
   embeddedInTab: boolean;
+  hideAbortButton?: boolean;
+  hidePinButton?: boolean;
   externalSourceLabel: string;
   isActiveTurn: boolean;
   isNativeControl: boolean;
@@ -50,6 +122,8 @@ export function SessionChatHeader({
   sessionKey,
   pinnedSessions,
   embeddedInTab,
+  hideAbortButton = false,
+  hidePinButton = false,
   externalSourceLabel,
   isActiveTurn,
   isNativeControl,
@@ -72,15 +146,68 @@ export function SessionChatHeader({
 }: SessionChatHeaderProps) {
   const { t } = useTranslation();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<MobileMenuPosition>(DEFAULT_MOBILE_MENU_POS);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  const updateMenuPosition = useCallback(() => {
+    if (typeof window === "undefined") {
+      setMenuPos((prev) =>
+        prev.top === DEFAULT_MOBILE_MENU_POS.top && prev.right === DEFAULT_MOBILE_MENU_POS.right
+          ? prev
+          : { ...DEFAULT_MOBILE_MENU_POS }
+      );
+      return;
+    }
+    const triggerRect = triggerRef.current?.getBoundingClientRect();
+    const measuredWidth = menuRef.current?.offsetWidth;
+    const measuredHeight = menuRef.current?.offsetHeight;
+    const nextPos = computeMobileMenuPosition(
+      triggerRect,
+      { width: window.innerWidth, height: window.innerHeight },
+      {
+        menuWidth: measuredWidth && measuredWidth > 0 ? measuredWidth : undefined,
+        menuHeight: measuredHeight && measuredHeight > 0 ? measuredHeight : undefined,
+      }
+    );
+    setMenuPos((prev) =>
+      prev.top === nextPos.top && prev.right === nextPos.right ? prev : nextPos
+    );
+  }, []);
 
   useEffect(() => {
     setMenuOpen(false);
   }, [sessionKey]);
 
+  useEffect(() => {
+    if (!menuOpen) return;
+    updateMenuPosition();
+    if (typeof window === "undefined") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMenuOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    window.addEventListener("resize", updateMenuPosition);
+    window.addEventListener("scroll", updateMenuPosition, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("resize", updateMenuPosition);
+      window.removeEventListener("scroll", updateMenuPosition, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen, updateMenuPosition]);
+
   return (
     <>
       {/* Single-row compact Header */}
-      <header className="relative z-20 h-11 md:h-9 shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle/95 backdrop-blur px-2.5 md:px-3">
+      <header
+        className={`relative z-20 ${
+          embeddedInTab ? "h-9" : "h-11 md:h-9"
+        } shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle/95 backdrop-blur px-2.5 md:px-3`}
+      >
         <div className="flex items-center gap-2 min-w-0">
           {!embeddedInTab && (
             <button
@@ -126,19 +253,21 @@ export function SessionChatHeader({
 
         {/* Actions: Desktop inline, Mobile compact (Pin + Stop + overflow menu) */}
         <div className="flex items-center gap-1 shrink-0 relative">
-          <button
-            type="button"
-            onClick={() => onTogglePin(session)}
-            title={session.pinned ? t("workspace.unpin") : t("workspace.pin")}
-            aria-label={session.pinned ? t("workspace.unpin") : t("workspace.pin")}
-            className={`h-7 w-7 inline-flex items-center justify-center rounded-lg transition ${
-              session.pinned
-                ? "bg-active text-fg"
-                : "text-fg-muted hover:bg-hover hover:text-fg"
-            }`}
-          >
-            <Pin className={`h-3.5 w-3.5 ${session.pinned ? "fill-current" : ""}`} />
-          </button>
+          {!hidePinButton && (
+            <button
+              type="button"
+              onClick={() => onTogglePin(session)}
+              title={session.pinned ? t("workspace.unpin") : t("workspace.pin")}
+              aria-label={session.pinned ? t("workspace.unpin") : t("workspace.pin")}
+              className={`h-7 w-7 inline-flex items-center justify-center rounded-lg transition ${
+                session.pinned
+                  ? "bg-active text-fg"
+                  : "text-fg-muted hover:bg-hover hover:text-fg"
+              }`}
+            >
+              <Pin className={`h-3.5 w-3.5 ${session.pinned ? "fill-current" : ""}`} />
+            </button>
+          )}
 
           {/* Desktop inline secondary buttons */}
           <div className="hidden md:flex items-center gap-1">
@@ -234,7 +363,7 @@ export function SessionChatHeader({
             )}
           </div>
 
-          {isActiveTurn && (
+          {isActiveTurn && !hideAbortButton && (
             <button
               type="button"
               data-testid="session-stop-button"
@@ -249,8 +378,16 @@ export function SessionChatHeader({
 
           {/* Mobile-only overflow menu (Watch, Files, Diff, local tmux) */}
           <button
+            ref={triggerRef}
             type="button"
-            onClick={() => setMenuOpen((v) => !v)}
+            data-testid="session-tools-menu-btn"
+            onClick={() => {
+              const next = !menuOpen;
+              if (next) {
+                updateMenuPosition();
+              }
+              setMenuOpen(next);
+            }}
             aria-label={t("chat.header.sessionToolsAria")}
             aria-expanded={menuOpen}
             className="md:hidden h-8 w-8 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition"
@@ -269,9 +406,12 @@ export function SessionChatHeader({
             aria-hidden="true"
           />
           <div
+            ref={menuRef}
             role="menu"
+            data-testid="session-tools-menu"
             aria-label={t("chat.header.sessionToolsMenuAria")}
-            className="fixed right-2.5 top-[52px] z-50 w-52 rounded-xl border border-line bg-surface p-1.5 shadow-2xl space-y-0.5 text-xs"
+            style={{ top: `${menuPos.top}px`, right: `${menuPos.right}px` }}
+            className="fixed z-50 w-52 rounded-xl border border-line bg-surface p-1.5 shadow-2xl space-y-0.5 text-xs"
           >
             <button
               type="button"

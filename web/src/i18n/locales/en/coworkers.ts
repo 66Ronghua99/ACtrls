@@ -4,6 +4,7 @@ export const EN_COWORKERS = {
   "coworkers.sectionsAria": "Coworkers sections",
   "coworkers.tab.workrooms": "Workrooms",
   "coworkers.tab.roster": "Team Roster",
+  "coworkers.tab.rosterShort": "Roster",
   "coworkers.newWorkroom": "New Workroom",
   "coworkers.newRoomShort": "Room",
   "coworkers.recruit": "Recruit",
@@ -62,7 +63,9 @@ export const EN_COWORKERS = {
   // WorkroomStageHeader
   "workroom.perspectiveAria": "Workroom perspective",
   "workroom.perspective.feed": "Room Feed",
+  "workroom.perspective.feedShort": "Feed",
   "workroom.perspective.member": "Member View",
+  "workroom.perspective.memberShort": "Live",
   "workroom.perspective.memberLive": "@{{id}} Live View",
   "workroom.action.pause": "Pause",
   "workroom.action.pauseTitle": "Pause autonomous turns",

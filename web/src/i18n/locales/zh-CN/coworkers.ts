@@ -6,6 +6,7 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   "coworkers.sectionsAria": "AI 同事分区",
   "coworkers.tab.workrooms": "协作室",
   "coworkers.tab.roster": "团队阵容",
+  "coworkers.tab.rosterShort": "阵容",
   "coworkers.newWorkroom": "新建协作室",
   "coworkers.newRoomShort": "协作室",
   "coworkers.recruit": "招募",
@@ -64,7 +65,9 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   // WorkroomStageHeader
   "workroom.perspectiveAria": "协作室视角切换",
   "workroom.perspective.feed": "协作动态",
+  "workroom.perspective.feedShort": "动态",
   "workroom.perspective.member": "成员视角",
+  "workroom.perspective.memberShort": "实时",
   "workroom.perspective.memberLive": "@{{id}} 实时视角",
   "workroom.action.pause": "暂停",
   "workroom.action.pauseTitle": "暂停自主协作轮次",
