@@ -18,6 +18,7 @@ import {
 import { useChatComposerKeyboard } from "../../utils/composerKeyboard.js";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
 import {
+  getBusyTargetedMembers,
   getDefaultComposerRecipients,
   getPrimaryWorkspacePath,
   getQuoteForwardRecipients,
@@ -154,17 +155,15 @@ export function RoomFeedPanel({
     [draftBody, recipients, recipientsManuallySet, workroom]
   );
 
-  const busyTargetedMembers = useMemo(() => {
-    if (isArchived) return [];
-    const targetSet = effectiveRecipients.includes("all")
-      ? null
-      : new Set(effectiveRecipients);
-    return workroom.members.filter(
-      (m) =>
-        (targetSet === null || targetSet.has(m.coworker_id)) &&
-        (m.status === "running" || m.status === "waiting_input")
-    );
-  }, [isArchived, effectiveRecipients, workroom.members]);
+  const busyTargetedMembers = useMemo(
+    () =>
+      getBusyTargetedMembers({
+        draftBody,
+        effectiveRecipients,
+        room: workroom,
+      }),
+    [draftBody, effectiveRecipients, workroom]
+  );
 
   const registerMessageNode = useCallback((msgId: number, node: HTMLElement | null) => {
     if (node) {
