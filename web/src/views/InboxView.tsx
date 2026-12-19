@@ -8,6 +8,7 @@ import {
   sessionCompositeKey,
 } from "./sorting.js";
 import { AgentBadge, StatusIndicator } from "../components/AgentBadge.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   machines: MachineInfo[];
@@ -26,6 +27,7 @@ export function InboxView({
   onTogglePin,
   onDismissError,
 }: Props) {
+  const { t, locale } = useTranslation();
   const [dismissingKeys, setDismissingKeys] = useState<Record<string, boolean>>({});
   const machineNames = Object.fromEntries(machines.map((m) => [m.machine_id, m.name]));
   const items = filterActionableInbox(sessions);
@@ -51,12 +53,12 @@ export function InboxView({
     <div className="px-3 py-4 md:px-6 md:py-5 max-w-3xl mx-auto space-y-3">
       <div className="flex items-center justify-between px-1">
         <div className="flex items-center gap-2">
-          <h1 className="text-sm font-semibold tracking-tight text-fg">Inbox</h1>
+          <h1 className="text-sm font-semibold tracking-tight text-fg">{t("inbox.title")}</h1>
           {items.length > 0 && (
             <span className="tabular-nums text-xs text-fg-muted">{items.length}</span>
           )}
         </div>
-        <span className="text-[11px] text-fg-muted">Human sessions needing attention</span>
+        <span className="text-[11px] text-fg-muted">{t("inbox.subtitle")}</span>
       </div>
 
       {items.length === 0 ? (
@@ -64,17 +66,15 @@ export function InboxView({
           <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-full border border-line-subtle bg-surface-subtle text-fg-faint">
             <InboxIcon className="h-4 w-4" />
           </div>
-          <p className="text-sm font-medium text-fg-secondary">All caught up</p>
-          <p className="text-xs text-fg-muted">
-            No unread replies, errors, input prompts, or active human sessions right now.
-          </p>
+          <p className="text-sm font-medium text-fg-secondary">{t("inbox.emptyTitle")}</p>
+          <p className="text-xs text-fg-muted">{t("inbox.emptyDesc")}</p>
         </div>
       ) : (
         <div className="rounded-xl border border-line-subtle bg-surface divide-y divide-line-subtle overflow-hidden">
           {items.map((s) => {
             const key = sessionCompositeKey(s);
             const selected = activeSessionKey === key;
-            const rel = formatRelativeTime(recencyTimestamp(s));
+            const rel = formatRelativeTime(recencyTimestamp(s), Date.now(), locale);
             return (
               <div
                 key={key}
@@ -130,20 +130,20 @@ export function InboxView({
                       type="button"
                       disabled={Boolean(dismissingKeys[key])}
                       onClick={() => void handleDismiss(s)}
-                      title="Dismiss error"
-                      aria-label="Dismiss error"
+                      title={t("inbox.dismissError")}
+                      aria-label={t("inbox.dismissError")}
                       data-testid="inbox-dismiss-error-button"
                       className="inline-flex items-center gap-1 rounded-lg border border-danger-line bg-danger-subtle hover:opacity-90 disabled:opacity-50 px-1.5 sm:px-2 py-1.5 text-[11px] font-medium text-danger transition mt-0.5"
                     >
                       <X className="h-3 w-3 shrink-0" />
-                      <span className="hidden sm:inline">Dismiss</span>
+                      <span className="hidden sm:inline">{t("common.dismiss")}</span>
                     </button>
                   )}
                   <button
                     type="button"
                     onClick={() => onTogglePin(s)}
-                    title={s.pinned ? "Unpin session" : "Pin session"}
-                    aria-label={s.pinned ? "Unpin session" : "Pin session"}
+                    title={s.pinned ? t("workspace.unpin") : t("workspace.pin")}
+                    aria-label={s.pinned ? t("workspace.unpin") : t("workspace.pin")}
                     className={`rounded-lg p-2.5 transition ${
                       s.pinned
                         ? "text-fg bg-active"

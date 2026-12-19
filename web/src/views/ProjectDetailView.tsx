@@ -10,6 +10,7 @@ import {
   shortenPath,
 } from "./sorting.js";
 import { AgentBadge, AgentIcon, StatusDot } from "../components/AgentBadge.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   machine: MachineInfo | null;
@@ -42,6 +43,7 @@ export function ProjectDetailView({
   onTogglePin,
   onOpenNewSession,
 }: Props) {
+  const { t, locale } = useTranslation();
   const [showInactive, setShowInactive] = useState(false);
 
   useEffect(() => {
@@ -132,7 +134,7 @@ export function ProjectDetailView({
             <button
               type="button"
               onClick={onBack}
-              aria-label="Back to projects"
+              aria-label={t("project.backToProjectsAria")}
               className="rounded-lg p-1.5 text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
             >
               <ArrowLeft className="h-4 w-4" />
@@ -161,7 +163,7 @@ export function ProjectDetailView({
               className="h-8 shrink-0 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover px-2.5 text-xs font-semibold text-accent-fg transition"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>New</span>
+              <span>{t("workspace.new")}</span>
             </button>
           )}
         </div>
@@ -178,7 +180,7 @@ export function ProjectDetailView({
                   : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
               }`}
             >
-              All
+              {t("project.allAgents")}
             </button>
             {availableAgents.map((ag) => (
               <button
@@ -210,7 +212,7 @@ export function ProjectDetailView({
                 }`}
               >
                 <Clock className="h-3.5 w-3.5" />
-                <span>&gt;30d ({inactiveCount})</span>
+                <span>{t("project.over30dCount", { count: inactiveCount })}</span>
               </button>
             )}
             {automatedCount > 0 && (
@@ -225,7 +227,7 @@ export function ProjectDetailView({
                 }`}
               >
                 <Bot className="h-3.5 w-3.5" />
-                <span>Auto ({automatedCount})</span>
+                <span>{t("project.autoCount", { count: automatedCount })}</span>
               </button>
             )}
           </div>
@@ -236,7 +238,9 @@ export function ProjectDetailView({
       <div className="px-3 py-4 md:px-6">
         {visibleSessions.length === 0 ? (
           <div className="rounded-xl border border-line-subtle bg-surface px-6 py-10 text-center space-y-2">
-            <p className="text-sm font-medium text-fg-secondary">No matching sessions</p>
+            <p className="text-sm font-medium text-fg-secondary">
+              {t("project.noMatchingSessions")}
+            </p>
             <div className="flex flex-wrap items-center justify-center gap-3">
               {inactiveCount > 0 && !effectiveShowInactive && (
                 <button
@@ -244,7 +248,7 @@ export function ProjectDetailView({
                   onClick={() => setShowInactive(true)}
                   className="text-xs text-fg-muted hover:text-fg underline"
                 >
-                  Show {inactiveCount} sessions older than 30 days
+                  {t("project.showOlderThan30d", { count: inactiveCount })}
                 </button>
               )}
               {automatedCount > 0 && !showAutomated && (
@@ -253,7 +257,7 @@ export function ProjectDetailView({
                   onClick={onToggleShowAutomated}
                   className="text-xs text-fg-muted hover:text-fg underline"
                 >
-                  Show {automatedCount} automated / subagent sessions
+                  {t("project.showAutomatedSessions", { count: automatedCount })}
                 </button>
               )}
             </div>
@@ -263,7 +267,7 @@ export function ProjectDetailView({
             {visibleSessions.map((s) => {
               const sKey = sessionCompositeKey(s);
               const isSelected = activeSessionKey === sKey;
-              const rel = formatRelativeTime(recencyTimestamp(s));
+              const rel = formatRelativeTime(recencyTimestamp(s), Date.now(), locale);
               return (
                 <div
                   key={sKey}
@@ -288,7 +292,7 @@ export function ProjectDetailView({
                       )}
                       {s.is_automated && (
                         <span className="rounded border border-line bg-elevated px-1.5 py-0.5 text-[10px] font-mono text-fg-muted shrink-0">
-                          auto
+                          {t("project.autoTag")}
                         </span>
                       )}
                       <span className="text-[13.5px] font-medium tracking-tight text-fg truncate flex-1">
@@ -311,7 +315,7 @@ export function ProjectDetailView({
                         </span>
                       ) : (
                         <span className="text-xs text-fg-muted truncate">
-                          {s.preview || "No assistant reply yet"}
+                          {s.preview || t("workspace.noAssistantReplyYet")}
                         </span>
                       )}
                     </div>
@@ -319,8 +323,8 @@ export function ProjectDetailView({
                   <button
                     type="button"
                     onClick={() => onTogglePin(s)}
-                    title={s.pinned ? "Unpin session" : "Pin session"}
-                    aria-label={s.pinned ? "Unpin session" : "Pin session"}
+                    title={s.pinned ? t("workspace.unpin") : t("workspace.pin")}
+                    aria-label={s.pinned ? t("workspace.unpin") : t("workspace.pin")}
                     className={`mr-1.5 rounded-lg p-2.5 transition shrink-0 ${
                       s.pinned
                         ? "text-fg bg-active"

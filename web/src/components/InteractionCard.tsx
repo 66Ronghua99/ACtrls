@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { AlertTriangle, Check, ChevronDown, ChevronUp, HelpCircle, Send } from "lucide-react";
 import type { InteractionOption, PendingInteraction } from "@hydra/protocol";
+import { translate, useTranslation, type Locale } from "../i18n/index.js";
 
 export interface InteractionAnswerPayload {
   interaction_id: string;
@@ -33,23 +34,26 @@ export interface ApprovalOptionAppearance {
   title?: string;
 }
 
-export function approvalOptionAppearance(opt: InteractionOption): ApprovalOptionAppearance {
+export function approvalOptionAppearance(
+  opt: InteractionOption,
+  locale: Locale = "en"
+): ApprovalOptionAppearance {
   if (opt.scope === "session") {
     return {
       buttonClass: "border-warning-line bg-warning-subtle hover:bg-elevated text-warning font-semibold",
-      badgeLabel: "Session",
+      badgeLabel: translate(locale, "chat.interaction.scopeSession"),
       badgeClass:
         "rounded border border-warning-line bg-surface px-1 py-0.5 text-[9.5px] font-mono uppercase tracking-wide text-warning",
-      title: opt.description || "Approves matching actions for this entire session (not just once)",
+      title: opt.description || translate(locale, "chat.interaction.scopeSessionTitle"),
     };
   }
   if (opt.scope === "once") {
     return {
       buttonClass: "border-success-line bg-success-subtle hover:bg-elevated text-success font-semibold",
-      badgeLabel: "Once",
+      badgeLabel: translate(locale, "chat.interaction.scopeOnce"),
       badgeClass:
         "rounded border border-success-line bg-surface px-1 py-0.5 text-[9.5px] font-mono uppercase tracking-wide text-success",
-      title: opt.description || "Approves this action once",
+      title: opt.description || translate(locale, "chat.interaction.scopeOnceTitle"),
     };
   }
   if (opt.scope === "reject") {
@@ -57,7 +61,7 @@ export function approvalOptionAppearance(opt: InteractionOption): ApprovalOption
       buttonClass: "border-danger-line bg-danger-subtle hover:bg-elevated text-danger",
       badgeLabel: null,
       badgeClass: "",
-      title: opt.description || "Rejects this action",
+      title: opt.description || translate(locale, "chat.interaction.scopeRejectTitle"),
     };
   }
   const buttonClass =
@@ -75,6 +79,7 @@ export function approvalOptionAppearance(opt: InteractionOption): ApprovalOption
 }
 
 export function InteractionCard({ interactions, submittingId, onRespond, onCancel }: Props) {
+  const { t, locale } = useTranslation();
   const active = interactions[0];
   const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
   const [customByQ, setCustomByQ] = useState<Record<string, string>>({});
@@ -114,13 +119,15 @@ export function InteractionCard({ interactions, submittingId, onRespond, onCance
     return (
       <section
         role="region"
-        aria-label="Agent question"
+        aria-label={t("chat.interaction.questionRegionAria")}
         className="rounded-xl border border-warning-line bg-surface p-3 space-y-3 shadow-lg"
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-warning min-w-0">
             <HelpCircle className="h-4 w-4 text-warning shrink-0" />
-            <span className="truncate">{active.title || "Agent 提问，等待回复"}</span>
+            <span className="truncate">
+              {active.title || t("chat.interaction.questionDefaultTitle")}
+            </span>
           </div>
           {total > 1 && (
             <span className="rounded-full border border-warning-line bg-warning-subtle px-2 py-0.5 text-[10px] font-mono text-warning shrink-0">
@@ -178,7 +185,7 @@ export function InteractionCard({ interactions, submittingId, onRespond, onCance
                     onChange={(e) =>
                       setCustomByQ((prev) => ({ ...prev, [q.id]: e.target.value }))
                     }
-                    placeholder="或输入自定义回答..."
+                    placeholder={t("chat.interaction.customPlaceholder")}
                     className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:border-warning-line focus:outline-none"
                   />
                 )}
@@ -202,7 +209,7 @@ export function InteractionCard({ interactions, submittingId, onRespond, onCance
             }
             className="inline-flex items-center gap-1 rounded-lg border border-line bg-elevated hover:bg-active disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-fg-secondary transition"
           >
-            Cancel
+            {t("common.cancel")}
           </button>
           <button
             type="button"
@@ -217,7 +224,7 @@ export function InteractionCard({ interactions, submittingId, onRespond, onCance
             className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3.5 py-1.5 text-xs font-semibold text-accent-fg transition"
           >
             <Send className="h-3.5 w-3.5" />
-            <span>{busy ? "提交中..." : "提交回答"}</span>
+            <span>{busy ? t("chat.interaction.submitting") : t("chat.interaction.submitAnswer")}</span>
           </button>
         </div>
       </section>
@@ -229,21 +236,33 @@ export function InteractionCard({ interactions, submittingId, onRespond, onCance
     active.options && active.options.length > 0
       ? active.options
       : [
-          { id: "accept", label: "允许一次", style: "primary", scope: "once" },
-          { id: "decline", label: "拒绝", style: "danger", scope: "reject" },
+          {
+            id: "accept",
+            label: t("chat.interaction.allowOnce"),
+            style: "primary",
+            scope: "once",
+          },
+          {
+            id: "decline",
+            label: t("chat.interaction.decline"),
+            style: "danger",
+            scope: "reject",
+          },
         ];
   const canTogglePreview = shouldOfferPreviewToggle(active.summary, active.detail);
 
   return (
     <section
       role="region"
-      aria-label="Approval required"
+      aria-label={t("chat.interaction.approvalRegionAria")}
       className="rounded-xl border border-warning-line bg-surface p-3 space-y-2.5 shadow-lg"
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-warning min-w-0">
           <AlertTriangle className="h-4 w-4 text-warning shrink-0" />
-          <span className="truncate">{active.title || "等待审批确认"}</span>
+          <span className="truncate">
+            {active.title || t("chat.interaction.approvalDefaultTitle")}
+          </span>
         </div>
         {total > 1 && (
           <span className="rounded-full border border-warning-line bg-warning-subtle px-2 py-0.5 text-[10px] font-mono text-warning shrink-0">
@@ -284,12 +303,12 @@ export function InteractionCard({ interactions, submittingId, onRespond, onCance
             {previewExpanded ? (
               <>
                 <ChevronUp className="h-3 w-3" />
-                <span>Collapse preview</span>
+                <span>{t("chat.interaction.collapsePreview")}</span>
               </>
             ) : (
               <>
                 <ChevronDown className="h-3 w-3" />
-                <span>Expand full command</span>
+                <span>{t("chat.interaction.expandPreview")}</span>
               </>
             )}
           </button>
@@ -298,7 +317,7 @@ export function InteractionCard({ interactions, submittingId, onRespond, onCance
 
       <div className="flex flex-wrap items-center gap-2">
         {options.map((opt) => {
-          const appearance = approvalOptionAppearance(opt);
+          const appearance = approvalOptionAppearance(opt, locale);
           return (
             <button
               key={opt.id}

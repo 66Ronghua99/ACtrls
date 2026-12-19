@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Plus, Server, Settings, Shield, ShieldOff } from "lucide-react";
 import type { MachineInfo } from "@hydra/protocol";
+import { useTranslation } from "../i18n/index.js";
 
 const EMPTY_COUNTS: Record<string, number> = {};
 
@@ -33,6 +34,7 @@ export function GlobalMachineSelector({
   compact = false,
   defaultOpen = false,
 }: Props) {
+  const { t } = useTranslation();
   const [open, setOpen] = useState(defaultOpen);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -129,25 +131,25 @@ export function GlobalMachineSelector({
 
   const settingsTitle =
     showSkillsDot && releaseUpdateAvailable
-      ? "Settings (Platform Skills & System Update available)"
+      ? t("machine.settingsBothUpdates")
       : releaseUpdateAvailable
-      ? "Settings (System Update available)"
+      ? t("machine.settingsSystemUpdate")
       : showSkillsDot
-      ? "Settings (Hydra Platform Skills install/update available)"
-      : "Settings";
+      ? t("machine.settingsSkillsUpdate")
+      : t("nav.settings");
 
   const settingsButton = onOpenSettings ? (
     <button
       type="button"
       onClick={onOpenSettings}
       title={settingsTitle}
-      aria-label="Settings"
+      aria-label={t("nav.settings")}
       className={`relative shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-surface text-fg-muted hover:bg-elevated hover:text-fg text-[11px] font-medium transition ${
         compact ? "h-7 w-7 sm:h-8 sm:w-8" : "h-7 px-2"
       }`}
     >
       <Settings className="h-3.5 w-3.5" />
-      {!compact && <span className="hidden xl:inline">Settings</span>}
+      {!compact && <span className="hidden xl:inline">{t("nav.settings")}</span>}
       {showUpdateDot && (
         <>
           <span
@@ -155,7 +157,7 @@ export function GlobalMachineSelector({
             aria-hidden="true"
             className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warning-solid ring-2 ring-surface-subtle"
           />
-          <span className="sr-only">Update available</span>
+          <span className="sr-only">{t("machine.updateAvailable")}</span>
         </>
       )}
     </button>
@@ -172,7 +174,7 @@ export function GlobalMachineSelector({
           }`}
         >
           <Plus className="h-3.5 w-3.5" />
-          <span>Add Machine</span>
+          <span>{t("nav.addMachine")}</span>
         </button>
         {settingsButton}
       </div>
@@ -193,7 +195,7 @@ export function GlobalMachineSelector({
           onClick={() => setOpen((v) => !v)}
           aria-haspopup="menu"
           aria-expanded={open}
-          aria-label="Select active machine"
+          aria-label={t("machine.selectAria")}
           className={`w-full max-w-full overflow-hidden inline-flex items-center gap-1 sm:gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs text-fg transition min-w-0 ${
             compact ? "h-7 sm:h-8 px-1.5 sm:px-2" : "h-7 px-2.5"
           }`}
@@ -205,7 +207,7 @@ export function GlobalMachineSelector({
           />
           {!compact && <Server className="h-3 w-3 text-fg-muted shrink-0" />}
           <span className={`truncate font-medium min-w-0 ${compact ? "flex-1 text-left" : ""}`}>
-            {activeMachine?.name ?? "Select machine"}
+            {activeMachine?.name ?? t("machine.selectPlaceholder")}
           </span>
           {!compact && activeMachine?.os && (
             <span className="text-[10px] text-fg-muted shrink-0 hidden sm:inline">
@@ -213,30 +215,32 @@ export function GlobalMachineSelector({
             </span>
           )}
           {!activeMachine?.online && (
-            <span className="text-[10px] text-fg-muted shrink-0 hidden sm:inline">offline</span>
+            <span className="text-[10px] text-fg-muted shrink-0 hidden sm:inline">
+              {t("common.offline")}
+            </span>
           )}
           {otherTasksNeedsYouCount > 0 && (
             <>
               <span
                 data-testid="other-machine-needs-you-dot"
-                title={`${otherTasksNeedsYouCount} task approval(s) on other machine(s)`}
+                title={t("machine.otherTasksNeedsYou", { count: otherTasksNeedsYouCount })}
                 aria-hidden="true"
                 className="h-1.5 w-1.5 rounded-full bg-warning-solid shrink-0"
               />
               <span className="sr-only">
-                {otherTasksNeedsYouCount} task approval(s) on other machine(s)
+                {t("machine.otherTasksNeedsYou", { count: otherTasksNeedsYouCount })}
               </span>
             </>
           )}
           {otherUnreadCount > 0 && (
             <>
               <span
-                title={`${otherUnreadCount} unread on other machine(s)`}
+                title={t("machine.otherUnread", { count: otherUnreadCount })}
                 aria-hidden="true"
                 className="h-1.5 w-1.5 rounded-full bg-success-solid shrink-0"
               />
               <span className="sr-only">
-                {otherUnreadCount} unread on other machine(s)
+                {t("machine.otherUnread", { count: otherUnreadCount })}
               </span>
             </>
           )}
@@ -247,15 +251,15 @@ export function GlobalMachineSelector({
           <div
             ref={menuRef}
             role="menu"
-            aria-label="Machines"
+            aria-label={t("machine.menuAria")}
             className={`absolute left-0 z-50 mt-1.5 w-64 max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-4rem)] flex flex-col rounded-xl border border-line bg-surface p-1.5 shadow-2xl ${
               compact ? "top-7 sm:top-8" : "top-7"
             }`}
           >
             <div className="px-2.5 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-fg-muted shrink-0">
-              <span>Machines</span>
+              <span>{t("machine.machines")}</span>
               <span className="tabular-nums">
-                {onlineCount}/{machines.length} online
+                {t("machine.onlineRatio", { online: onlineCount, total: machines.length })}
               </span>
             </div>
 
@@ -291,7 +295,7 @@ export function GlobalMachineSelector({
                       {m.os && <span className="text-[10px] text-fg-muted shrink-0">{m.os}</span>}
                       {m.online && m.mode === "readonly" && (
                         <span className="rounded bg-warning-subtle px-1 py-0.2 text-[9.5px] font-medium text-warning shrink-0">
-                          RO
+                          {t("common.readOnlyShort")}
                         </span>
                       )}
                     </span>
@@ -299,7 +303,7 @@ export function GlobalMachineSelector({
                       {needsYou > 0 && (
                         <span
                           data-testid={`machine-needs-you-${m.machine_id}`}
-                          title={`${needsYou} task(s) need you`}
+                          title={t("machine.tasksNeedYou", { count: needsYou })}
                           className="tabular-nums rounded bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning"
                         >
                           {needsYou}
@@ -328,7 +332,7 @@ export function GlobalMachineSelector({
                 className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-fg-secondary hover:bg-hover hover:text-fg transition focus:outline-none focus:ring-1 focus:ring-accent-line"
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span>Enroll New Machine</span>
+                <span>{t("nav.enrollNewMachine")}</span>
               </button>
             </div>
           </div>
@@ -340,11 +344,9 @@ export function GlobalMachineSelector({
           type="button"
           onClick={() => onToggleMode(activeMachine.machine_id, isRO ? "control" : "readonly")}
           title={
-            isRO
-              ? "Machine is Read-Only; click to enable Control"
-              : "Control enabled; click for Read-Only"
+            isRO ? t("machine.modeReadOnlyTitle") : t("machine.modeControlTitle")
           }
-          aria-label={isRO ? "Switch machine to Control mode" : "Switch machine to Read-Only mode"}
+          aria-label={isRO ? t("machine.switchToControlAria") : t("machine.switchToReadOnlyAria")}
           className={`shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border text-[11px] font-medium transition ${
             compact ? "h-7 w-7 sm:h-8 sm:w-8" : "h-7 px-2"
           } ${
@@ -354,7 +356,11 @@ export function GlobalMachineSelector({
           }`}
         >
           {isRO ? <ShieldOff className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
-          {!compact && <span className="hidden md:inline">{isRO ? "Read-Only" : "Control"}</span>}
+          {!compact && (
+            <span className="hidden md:inline">
+              {isRO ? t("common.readOnly") : t("common.control")}
+            </span>
+          )}
         </button>
       )}
 

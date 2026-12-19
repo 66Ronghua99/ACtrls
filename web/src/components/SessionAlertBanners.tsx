@@ -3,6 +3,7 @@ import { AlertTriangle, Info, Loader2, RefreshCw, Square } from "lucide-react";
 import type { LiveActivity, TurnOutcome } from "@hydra/protocol";
 import { formatRelativeTime } from "../views/sorting.js";
 import { formatSilenceDuration, type StallState } from "../utils/stallDetection.js";
+import { translate, useTranslation, type Locale } from "../i18n/index.js";
 
 export interface SessionAlertBannersProps {
   showTerminalError: boolean;
@@ -32,7 +33,8 @@ interface OutcomePresentation {
 
 function describeTurnOutcome(
   lastOutcome: TurnOutcome | null | undefined,
-  errorMessage: string
+  errorMessage: string,
+  locale: Locale = "en"
 ): OutcomePresentation {
   const stopReason = lastOutcome?.stop_reason?.trim() || "";
   const state = lastOutcome?.state;
@@ -40,47 +42,44 @@ function describeTurnOutcome(
 
   if (state === "truncated" || stopReason === "max_tokens" || stopReason === "incomplete") {
     return {
-      title: "Response truncated",
+      title: translate(locale, "chat.alert.truncatedTitle"),
       badge: stopReason || "max_tokens",
-      message:
-        trimmedErr ||
-        "The model reached its output limit before completing the turn. Click Continue to resume.",
+      message: trimmedErr || translate(locale, "chat.alert.truncatedDefault"),
       tone: "warning",
     };
   }
 
   if (stopReason === "refusal") {
     return {
-      title: "Response refused",
+      title: translate(locale, "chat.alert.refusedTitle"),
       badge: "refusal",
-      message: trimmedErr || "The model declined to complete this request.",
+      message: trimmedErr || translate(locale, "chat.alert.refusedDefault"),
       tone: "danger",
     };
   }
 
   if (stopReason === "cancel_timeout") {
     return {
-      title: "Agent interrupted",
+      title: translate(locale, "chat.alert.interruptedTitle"),
       badge: "cancel_timeout",
-      message: trimmedErr || "Cancel timed out before the agent stopped cleanly.",
+      message: trimmedErr || translate(locale, "chat.alert.cancelTimeoutDefault"),
       tone: "danger",
     };
   }
 
   if (state === "interrupted") {
     return {
-      title: "Agent interrupted",
+      title: translate(locale, "chat.alert.interruptedTitle"),
       badge: stopReason || undefined,
-      message: trimmedErr || "The agent turn was interrupted before completion.",
+      message: trimmedErr || translate(locale, "chat.alert.interruptedDefault"),
       tone: "danger",
     };
   }
 
   return {
-    title: "Agent interrupted",
+    title: translate(locale, "chat.alert.interruptedTitle"),
     badge: stopReason && stopReason !== "error" ? stopReason : undefined,
-    message:
-      trimmedErr || "The agent stopped unexpectedly due to a network or runtime error.",
+    message: trimmedErr || translate(locale, "chat.alert.unexpectedDefault"),
     tone: "danger",
   };
 }
@@ -103,7 +102,10 @@ export function SessionAlertBanners({
   abortBusy,
   onAbort,
 }: SessionAlertBannersProps) {
-  const outcomeView = showTerminalError ? describeTurnOutcome(lastOutcome, errorMessage) : null;
+  const { t, locale } = useTranslation();
+  const outcomeView = showTerminalError
+    ? describeTurnOutcome(lastOutcome, errorMessage, locale)
+    : null;
   const isWarningTone = outcomeView?.tone === "warning";
   const bannerTime = errorAt && errorAt > 0 ? errorAt : lastOutcome?.occurred_at;
 
@@ -154,7 +156,7 @@ export function SessionAlertBanners({
                         isWarningTone ? "text-warning/75" : "text-danger/75"
                       }`}
                     >
-                      {formatRelativeTime(bannerTime)}
+                      {formatRelativeTime(bannerTime, Date.now(), locale)}
                     </span>
                   )}
                 </div>
@@ -179,7 +181,7 @@ export function SessionAlertBanners({
               }`}
             >
               <RefreshCw className="h-3 w-3" />
-              <span>Continue</span>
+              <span>{t("chat.alert.continue")}</span>
             </button>
             <button
               type="button"
@@ -192,7 +194,7 @@ export function SessionAlertBanners({
                   : "text-danger/80 hover:text-danger"
               }`}
             >
-              {dismissBusy ? "Dismissing..." : "Dismiss"}
+              {dismissBusy ? t("chat.alert.dismissing") : t("common.dismiss")}
             </button>
           </div>
         </div>
@@ -206,7 +208,7 @@ export function SessionAlertBanners({
           className="flex items-center gap-1.5 rounded-lg border border-warning-line bg-warning-subtle px-2.5 py-1.5 text-[11px] text-warning"
         >
           <Info className="h-3.5 w-3.5 shrink-0" />
-          <span>Live preview reached 512 KiB cap; full response will load on completion</span>
+          <span>{t("chat.alert.streamTruncated")}</span>
         </div>
       )}
 
@@ -218,7 +220,7 @@ export function SessionAlertBanners({
           className="flex items-center gap-1.5 rounded-lg border border-info-line bg-info-subtle px-2.5 py-1.5 text-[11px] text-info"
         >
           <Info className="h-3.5 w-3.5 shrink-0" />
-          <span>Live stream re-synced from transcript after reconnect</span>
+          <span>{t("chat.alert.streamDegraded")}</span>
         </div>
       )}
 
@@ -230,7 +232,7 @@ export function SessionAlertBanners({
           className="inline-flex items-center gap-1.5 rounded-full border border-info-line bg-info-subtle px-2.5 py-1 text-[11px] font-medium text-info"
         >
           <span className="h-1.5 w-1.5 rounded-full bg-info-solid animate-pulse shrink-0" />
-          <span>Background task running...</span>
+          <span>{t("chat.alert.backgroundRunning")}</span>
         </div>
       )}
 
@@ -244,7 +246,7 @@ export function SessionAlertBanners({
           <span className="inline-flex items-center gap-2 min-w-0">
             <RefreshCw className="h-3.5 w-3.5 animate-spin text-warning shrink-0" />
             <span className="truncate font-medium">
-              {liveActivity.label || "Network error, retrying..."}
+              {liveActivity.label || t("chat.alert.retryingDefault")}
               {stallState.level !== "none"
                 ? ` (${formatSilenceDuration(stallState.silentSec)})`
                 : ""}
@@ -257,7 +259,7 @@ export function SessionAlertBanners({
             className="shrink-0 min-w-[58px] inline-flex items-center justify-center gap-1 rounded-md border border-warning-line bg-surface hover:bg-hover disabled:opacity-50 px-2 py-1 text-[11px] font-medium text-warning transition"
           >
             <Square className="h-2.5 w-2.5 shrink-0 fill-current" />
-            <span>{abortBusy ? "..." : "Stop"}</span>
+            <span>{abortBusy ? "..." : t("chat.header.stop")}</span>
           </button>
         </div>
       ) : !hasPendingInteractions && stallState.level !== "none" ? (
@@ -277,8 +279,9 @@ export function SessionAlertBanners({
               }`}
             />
             <span className="truncate">
-              No activity for {formatSilenceDuration(stallState.silentSec)} — agent may be stalled
-              or retrying over network
+              {t("chat.alert.stallMessage", {
+                duration: formatSilenceDuration(stallState.silentSec),
+              })}
             </span>
           </span>
           <button
@@ -292,7 +295,7 @@ export function SessionAlertBanners({
             }`}
           >
             <Square className="h-2.5 w-2.5 shrink-0 fill-current" />
-            <span>{abortBusy ? "..." : "Stop"}</span>
+            <span>{abortBusy ? "..." : t("chat.header.stop")}</span>
           </button>
         </div>
       ) : (
@@ -303,7 +306,7 @@ export function SessionAlertBanners({
         !hasPendingInteractions && (
           <div className="flex items-center gap-1.5 px-1 text-[11.5px] text-fg-muted">
             <Loader2 className="h-3 w-3 animate-spin text-info shrink-0" />
-            <span className="truncate">{liveActivity.label || "Working..."}</span>
+            <span className="truncate">{liveActivity.label || t("chat.alert.workingDefault")}</span>
           </div>
         )
       )}

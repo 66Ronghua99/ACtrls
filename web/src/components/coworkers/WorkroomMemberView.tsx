@@ -29,6 +29,7 @@ import {
   formatRelativeTime,
   workroomMemberStatusDotClass,
 } from "./coworkerUtils.js";
+import { useTranslation } from "../../i18n/index.js";
 
 export interface WorkroomMemberViewProps {
   client: HydraClient;
@@ -79,6 +80,7 @@ export function WorkroomMemberView({
   onRequestUnlock,
   initialHistorySessionId = "live",
 }: WorkroomMemberViewProps) {
+  const { t, locale } = useTranslation();
   const [selectedHistorySessionId, setSelectedHistorySessionId] =
     useState<string>(initialHistorySessionId);
   const [memberWakeDraft, setMemberWakeDraft] = useState("");
@@ -120,7 +122,7 @@ export function WorkroomMemberView({
   const handleSendToInspectedMember = useCallback(
     async (text: string): Promise<{ ok: boolean; error?: string; locked?: boolean }> => {
       if (!activeMachineId || !inspectedMember) {
-        return { ok: false, error: "No member selected" };
+        return { ok: false, error: t("memberView.errNoMember") };
       }
       const payload: PostWorkroomMessageRequest = {
         room_id: workroom.id,
@@ -140,7 +142,16 @@ export function WorkroomMemberView({
       }
       return { ok: res.ok, error: res.error, locked: res.locked };
     },
-    [activeMachineId, workroom.id, inspectedMember, client, vault, onRequestUnlock, onMessagePosted]
+    [
+      activeMachineId,
+      workroom.id,
+      inspectedMember,
+      client,
+      vault,
+      onRequestUnlock,
+      onMessagePosted,
+      t,
+    ]
   );
 
   return (
@@ -158,7 +169,7 @@ export function WorkroomMemberView({
               className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary transition"
             >
               <ArrowLeft className="h-3 w-3" />
-              <span>Feed</span>
+              <span>{t("memberView.backToFeed")}</span>
             </button>
 
             <span
@@ -167,7 +178,7 @@ export function WorkroomMemberView({
               )}`}
             />
             <select
-              aria-label="Inspect workroom member"
+              aria-label={t("memberView.inspectMemberAria")}
               value={inspectedMember.coworker_id}
               onChange={(e) => onSelectMemberId(e.target.value)}
               className="rounded-lg border border-line bg-input px-2 py-1 text-xs font-medium text-fg focus:outline-none"
@@ -182,7 +193,7 @@ export function WorkroomMemberView({
             {workroom.lead_coworker_id === inspectedMember.coworker_id && (
               <span className="inline-flex items-center gap-0.5 rounded border border-warning-line bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning">
                 <Star className="h-2.5 w-2.5 fill-current" />
-                Lead
+                {t("rightRail.leadBadge")}
               </span>
             )}
           </div>
@@ -193,16 +204,19 @@ export function WorkroomMemberView({
               <label className="inline-flex items-center gap-1 text-[11px] text-fg-muted">
                 <History className="h-3 w-3 shrink-0" />
                 <select
-                  aria-label="Member session history"
+                  aria-label={t("memberView.historySelectAria")}
                   data-testid="member-session-history-select"
                   value={selectedHistorySessionId}
                   onChange={(e) => setSelectedHistorySessionId(e.target.value)}
                   className="rounded-md border border-line bg-input px-2 py-1 text-[11px] text-fg focus:outline-none"
                 >
-                  <option value="live">Current live session</option>
+                  <option value="live">{t("memberView.currentLiveSession")}</option>
                   {historicalMemberSessions.map(({ session: s, sessionNumber }) => (
                     <option key={s.session_id} value={s.session_id}>
-                      Session #{sessionNumber} · {formatRelativeTime(s.ended_at || s.started_at)}
+                      {t("memberView.sessionOption", {
+                        num: sessionNumber,
+                        time: formatRelativeTime(s.ended_at || s.started_at, Date.now(), locale),
+                      })}
                     </option>
                   ))}
                 </select>
@@ -228,7 +242,7 @@ export function WorkroomMemberView({
                 className="h-7 inline-flex items-center gap-1 rounded-lg border border-danger-line bg-danger-subtle hover:opacity-90 disabled:opacity-40 px-2 text-[11px] font-medium text-danger transition"
               >
                 <Square className="h-3 w-3" />
-                <span>Abort</span>
+                <span>{t("rightRail.abort")}</span>
               </button>
             )}
 
@@ -250,7 +264,7 @@ export function WorkroomMemberView({
                 className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2 text-[11px] font-medium text-fg-secondary transition"
               >
                 <RefreshCw className="h-3 w-3" />
-                <span>Refresh Context</span>
+                <span>{t("rightRail.refreshContext")}</span>
               </button>
             )}
           </div>
@@ -262,10 +276,11 @@ export function WorkroomMemberView({
         <div className="shrink-0 border-b border-info-line bg-info-subtle px-3 py-1.5 text-[11px] text-info flex items-center gap-2">
           <Info className="h-3.5 w-3.5 shrink-0" />
           <span className="truncate">
-            Viewing archived pre-refresh session
             {selectedHistoricalSession.handoff_summary
-              ? ` — Handoff: ${selectedHistoricalSession.handoff_summary}`
-              : ""}
+              ? t("memberView.viewingHistoryWithHandoff", {
+                  summary: selectedHistoricalSession.handoff_summary,
+                })
+              : t("memberView.viewingHistory")}
           </span>
         </div>
       )}
@@ -304,14 +319,16 @@ export function WorkroomMemberView({
             }
             composerPlaceholder={
               selectedHistoricalSession
-                ? "Viewing archived pre-refresh session (read-only)"
+                ? t("memberView.placeholderHistory")
                 : workroom.status === "archived"
-                  ? "Workroom is archived"
+                  ? t("memberView.placeholderArchived")
                   : !isOnline
-                    ? "Machine is offline"
+                    ? t("memberView.placeholderOffline")
                     : isReadOnly
-                      ? "Machine is in read-only mode"
-                      : `Message @${inspectedMember?.coworker_id ?? "member"} in this workroom… (Enter to send · Shift+Enter for newline)`
+                      ? t("memberView.placeholderReadOnly")
+                      : t("memberView.placeholderActive", {
+                          id: inspectedMember?.coworker_id ?? "member",
+                        })
             }
           />
         </div>
@@ -319,11 +336,10 @@ export function WorkroomMemberView({
         <div className="flex-1 flex items-center justify-center p-6">
           <div className="max-w-md w-full rounded-2xl border border-line bg-surface p-5 space-y-3">
             <p className="text-xs font-semibold text-fg">
-              @{inspectedMember?.coworker_id} has not started a session yet
+              {t("memberView.notStartedTitle", { id: inspectedMember?.coworker_id ?? "" })}
             </p>
             <p className="text-[11px] text-fg-muted">
-              Send a message addressed to @{inspectedMember?.coworker_id} to start their persistent
-              workroom session.
+              {t("memberView.notStartedDesc", { id: inspectedMember?.coworker_id ?? "" })}
             </p>
             <form
               onSubmit={(e) => {
@@ -357,7 +373,9 @@ export function WorkroomMemberView({
                   handleImeSafeFormInputKeyDown(e, wakeIme.stateRef.current);
                 }}
                 disabled={workroom.status === "archived" || writesDisabled}
-                placeholder={`Send instructions to @${inspectedMember?.coworker_id}…`}
+                placeholder={t("memberView.wakePlaceholder", {
+                  id: inspectedMember?.coworker_id ?? "",
+                })}
                 className="flex-1 rounded-lg border border-line bg-input px-3 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
               />
               <button
@@ -371,7 +389,7 @@ export function WorkroomMemberView({
                 className="inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-accent-fg transition"
               >
                 <Send className="h-3.5 w-3.5" />
-                <span>Send</span>
+                <span>{t("common.send")}</span>
               </button>
             </form>
           </div>

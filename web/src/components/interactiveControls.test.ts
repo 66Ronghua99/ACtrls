@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { ComposerControlStrip } from "./ComposerControlStrip.js";
 import { InteractionCard } from "./InteractionCard.js";
+import { I18nProvider } from "../i18n/index.js";
 
 describe("ComposerControlStrip", () => {
   it("renders direct permission, model, effort, and mode pills in native mode", () => {
@@ -52,18 +53,23 @@ describe("ComposerControlStrip", () => {
     expect(html).toContain("disabled");
   });
 
-  it("shows native takeover action for local_tmux sessions", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(ComposerControlStrip, {
-        controlMode: "local_tmux",
-        paneId: "%9",
-        config: null,
-        onUpdateConfig: () => {},
-        onTakeoverNative: () => {},
-      })
+  it("shows native takeover action for local_tmux sessions in EN and zh-CN", () => {
+    const el = React.createElement(ComposerControlStrip, {
+      controlMode: "local_tmux",
+      paneId: "%9",
+      config: null,
+      onUpdateConfig: () => {},
+      onTakeoverNative: () => {},
+    });
+    const enHtml = renderToStaticMarkup(el);
+    expect(enHtml).toContain("Local tmux %9");
+    expect(enHtml).toContain("Take over natively");
+
+    const zhHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, { initialLocale: "zh-CN" }, el)
     );
-    expect(html).toContain("本地 tmux %9");
-    expect(html).toContain("切为原生接管");
+    expect(zhHtml).toContain("本地 tmux %9");
+    expect(zhHtml).toContain("切为原生接管");
   });
 });
 
@@ -109,40 +115,47 @@ describe("InteractionCard", () => {
     expect(html).toContain("1 / 2");
   });
 
-  it("renders ask_user_question card with structured options and custom text input", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(InteractionCard, {
-        interactions: [
-          {
-            interaction_id: "int-q1",
-            machine_id: "m-1",
-            agent_type: "codex",
-            session_id: "s-1",
-            kind: "question",
-            title: "Deployment Target",
-            questions: [
-              {
-                id: "q_env",
-                header: "Environment",
-                prompt: "Which target should we deploy to?",
-                allow_custom_text: true,
-                options: [
-                  { id: "Staging", label: "Staging", description: "Isolated test environment" },
-                  { id: "Prod", label: "Prod", description: "Live production" },
-                ],
-              },
-            ],
-            created_at: 1700000000,
-          },
-        ],
-        submittingId: null,
-        onRespond: () => {},
-      })
+  it("renders ask_user_question card with structured options and custom text input in EN and zh-CN", () => {
+    const card = React.createElement(InteractionCard, {
+      interactions: [
+        {
+          interaction_id: "int-q1",
+          machine_id: "m-1",
+          agent_type: "codex",
+          session_id: "s-1",
+          kind: "question",
+          title: "Deployment Target",
+          questions: [
+            {
+              id: "q_env",
+              header: "Environment",
+              prompt: "Which target should we deploy to?",
+              allow_custom_text: true,
+              options: [
+                { id: "Staging", label: "Staging", description: "Isolated test environment" },
+                { id: "Prod", label: "Prod", description: "Live production" },
+              ],
+            },
+          ],
+          created_at: 1700000000,
+        },
+      ],
+      submittingId: null,
+      onRespond: () => {},
+    });
+    const enHtml = renderToStaticMarkup(card);
+    expect(enHtml).toContain("Which target should we deploy to?");
+    expect(enHtml).toContain("Staging");
+    expect(enHtml).toContain("Isolated test environment");
+    expect(enHtml).toContain("Submit Answer");
+    expect(enHtml).toContain("Or type a custom answer...");
+
+    const zhHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, { initialLocale: "zh-CN" }, card)
     );
-    expect(html).toContain("Which target should we deploy to?");
-    expect(html).toContain("Staging");
-    expect(html).toContain("Isolated test environment");
-    expect(html).toContain("提交回答");
-    expect(html).toContain("或输入自定义回答");
+    expect(zhHtml).toContain("Which target should we deploy to?");
+    expect(zhHtml).toContain("Staging");
+    expect(zhHtml).toContain("提交回答");
+    expect(zhHtml).toContain("或输入自定义回答");
   });
 });

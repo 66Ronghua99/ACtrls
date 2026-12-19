@@ -3,6 +3,7 @@ import { Sparkles, Terminal } from "lucide-react";
 import type { SlashCommand } from "@hydra/protocol";
 import { hasModifierKey } from "../utils/composerKeyboard.js";
 import { filterSlashCommands } from "../utils/slashCommand.js";
+import { useTranslation } from "../i18n/index.js";
 
 export interface SlashCommandPopoverHandle {
   handleKeyDown: (e: React.KeyboardEvent) => boolean;
@@ -52,6 +53,7 @@ interface Props {
 
 export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
   function SlashCommandPopover({ commands, trigger, query, onSelect, onClose }, ref) {
+    const { t } = useTranslation();
     const [activeIdx, setActiveIdx] = useState(0);
     const listRef = useRef<HTMLDivElement | null>(null);
 
@@ -107,8 +109,12 @@ export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
 
     const headerLabel =
       trigger === "$"
-        ? `Skills${query ? ` matching "${query}"` : ""}`
-        : `Commands & skills${query ? ` matching "${query}"` : ""}`;
+        ? query
+          ? t("chat.popover.skillsHeaderMatching", { query })
+          : t("chat.popover.skillsHeader")
+        : query
+          ? t("chat.popover.commandsAndSkillsMatching", { query })
+          : t("chat.popover.commandsAndSkillsHeader");
 
     const renderRow = (cmd: SlashCommand, flatIdx: number) => {
       const isActive = flatIdx === activeIdx;
@@ -161,7 +167,11 @@ export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
       <div
         ref={listRef}
         role="listbox"
-        aria-label={trigger === "$" ? "Skill suggestions" : "Slash command suggestions"}
+        aria-label={
+          trigger === "$"
+            ? t("chat.popover.skillSuggestionsAria")
+            : t("chat.popover.slashSuggestionsAria")
+        }
         className="absolute bottom-full left-0 right-0 mb-1.5 z-30 max-h-64 overflow-y-auto rounded-xl border border-line bg-surface shadow-2xl py-1"
       >
         <div className="flex items-center justify-between px-2.5 py-1 text-[10.5px] text-fg-muted border-b border-line-subtle">
@@ -171,14 +181,14 @@ export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
 
         {entries.length === 0 && (
           <div className="px-2.5 py-2 text-[11px] text-fg-muted">
-            No matching {trigger === "$" ? "skills" : "commands"} — press Enter to send as text.
+            {trigger === "$" ? t("chat.popover.noMatchSkills") : t("chat.popover.noMatchCommands")}
           </div>
         )}
 
         {grouped.commands.length > 0 && (
           <div>
             <div className="px-2.5 pt-1.5 pb-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-fg-muted">
-              Commands
+              {t("chat.popover.commands")}
             </div>
             {grouped.commands.map((cmd, idx) => renderRow(cmd, cmdOffset + idx))}
           </div>
@@ -187,7 +197,7 @@ export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
         {grouped.skills.length > 0 && (
           <div>
             <div className="px-2.5 pt-1.5 pb-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-fg-muted">
-              Skills
+              {t("chat.popover.skills")}
             </div>
             {grouped.skills.map((cmd, idx) => renderRow(cmd, skillOffset + idx))}
           </div>

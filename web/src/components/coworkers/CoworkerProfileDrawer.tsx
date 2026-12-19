@@ -41,6 +41,7 @@ import {
   getCoworkerInitials,
   parseSkillsInput,
 } from "./coworkerUtils.js";
+import { useTranslation } from "../../i18n/index.js";
 
 export interface CoworkerEditorFields {
   name: string;
@@ -154,6 +155,7 @@ export function CoworkerProfileDrawer({
   onTrusted,
   onRequestUnlock,
 }: CoworkerProfileDrawerProps) {
+  const { t, locale } = useTranslation();
   const [summary, setSummary] = useState<CoworkerSummary>(
     initialDetail?.summary ?? coworker
   );
@@ -234,12 +236,12 @@ export function CoworkerProfileDrawer({
           return;
         }
         setDetailLoaded(false);
-        setError("Failed to load coworker profile.");
+        setError(t("profile.errLoad"));
       })
       .catch((e) => {
         if (alive) {
           setDetailLoaded(false);
-          setError(e instanceof Error ? e.message : "Failed to load coworker profile");
+          setError(e instanceof Error ? e.message : t("profile.errLoad"));
         }
       })
       .finally(() => {
@@ -249,7 +251,7 @@ export function CoworkerProfileDrawer({
     return () => {
       alive = false;
     };
-  }, [client, machineId, coworkerId, coworkerScopeRoot, reloadSeq]);
+  }, [client, machineId, coworkerId, coworkerScopeRoot, reloadSeq, t]);
 
   const colorToken = getCoworkerColorToken(fields.color || summary.color, summary.id);
   const needsTrust = summary.trust_status !== "trusted" && Boolean(summary.scope_root);
@@ -259,7 +261,7 @@ export function CoworkerProfileDrawer({
   const handleSave = async () => {
     if (!detailLoaded) return;
     if (!fields.name.trim()) {
-      setError("Coworker name is required.");
+      setError(t("profile.errNameRequired"));
       return;
     }
     setSaving(true);
@@ -277,7 +279,7 @@ export function CoworkerProfileDrawer({
     setSaving(false);
     if (res.locked) return;
     if (!res.ok) {
-      setError(res.error ?? "Failed to save coworker");
+      setError(res.error ?? t("profile.errSave"));
       return;
     }
     if (res.payload?.coworker) {
@@ -287,7 +289,7 @@ export function CoworkerProfileDrawer({
       setDetailLoaded(true);
       onUpdated(res.payload.coworker);
     }
-    setNotice("Saved coworker blueprint (SOUL.md & MEMORY.md updated).");
+    setNotice(t("profile.noticeSaved"));
   };
 
   const handleTrust = async () => {
@@ -305,14 +307,14 @@ export function CoworkerProfileDrawer({
     setTrusting(false);
     if (res.locked) return;
     if (!res.ok) {
-      setError(res.error ?? "Failed to trust coworker");
+      setError(res.error ?? t("profile.errTrust"));
       return;
     }
     if (res.payload?.coworker) {
       setSummary(res.payload.coworker);
       onTrusted?.(res.payload.coworker);
     }
-    setNotice("Repo-local coworker trusted.");
+    setNotice(t("profile.noticeTrusted"));
   };
 
   const handleDelete = async () => {
@@ -332,7 +334,7 @@ export function CoworkerProfileDrawer({
     setDeleting(false);
     if (res.locked) return;
     if (!res.ok) {
-      setError(res.error ?? "Failed to delete coworker");
+      setError(res.error ?? t("profile.errDelete"));
       return;
     }
     onDeleted(summary.id, summary.scope_root);
@@ -354,7 +356,7 @@ export function CoworkerProfileDrawer({
     >
       <aside
         role="dialog"
-        aria-label={`Coworker profile: ${summary.name}`}
+        aria-label={t("profile.dialogAria", { name: summary.name })}
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-2xl h-full border-l border-line bg-surface shadow-2xl flex flex-col overflow-hidden"
       >
@@ -375,7 +377,7 @@ export function CoworkerProfileDrawer({
                   @{summary.id}
                 </span>
                 <span className="rounded-md border border-line-subtle bg-surface px-1.5 py-0.5 text-[10px] text-fg-secondary shrink-0">
-                  {formatCoworkerScopeLabel(summary.scope_root)}
+                  {formatCoworkerScopeLabel(summary.scope_root, locale)}
                 </span>
               </div>
               <p className="text-[11px] text-fg-muted truncate">
@@ -387,7 +389,7 @@ export function CoworkerProfileDrawer({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close coworker drawer"
+            aria-label={t("profile.closeAria")}
             className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg shrink-0"
           >
             <X className="h-4 w-4" />
@@ -425,11 +427,11 @@ export function CoworkerProfileDrawer({
                   <div className="min-w-0">
                     <h3 className="text-xs font-semibold text-warning">
                       {summary.trust_status === "modified"
-                        ? "Repo-local Coworker Modified — Re-Trust Required"
-                        : "Untrusted Repo-local Coworker"}
+                        ? t("profile.reTrustHeading")
+                        : t("profile.untrustedHeading")}
                     </h3>
                     <p className="text-[11px] text-fg-secondary mt-0.5">
-                      Review permissions and <code className="font-mono">SOUL.md</code> below before allowing this repository blueprint to run in Workrooms.
+                      {t("profile.trustReviewDesc")}
                     </p>
                   </div>
                 </div>
@@ -453,7 +455,7 @@ export function CoworkerProfileDrawer({
 
               <div className="rounded-lg border border-line bg-canvas p-2.5 max-h-36 overflow-y-auto">
                 <div className="text-[10px] font-medium uppercase tracking-wide text-fg-muted mb-1">
-                  SOUL.md Preview
+                  {t("profile.soulPreviewHeading")}
                 </div>
                 <pre className="whitespace-pre-wrap font-mono text-[11px] text-fg-secondary leading-relaxed">
                   {resolveTrustPreviewSoul(loadedSoulMd, summary.soul_preview)}
@@ -474,8 +476,8 @@ export function CoworkerProfileDrawer({
                   )}
                   <span>
                     {summary.trust_status === "modified"
-                      ? "Re-Trust Coworker"
-                      : "Trust Coworker"}
+                      ? t("profile.reTrustBtn")
+                      : t("profile.trustBtn")}
                   </span>
                 </button>
               </div>
@@ -485,24 +487,21 @@ export function CoworkerProfileDrawer({
           {loading ? (
             <div className="flex items-center justify-center py-10 text-xs text-fg-muted gap-2">
               <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Loading SOUL.md &amp; MEMORY.md...</span>
+              <span>{t("profile.loadingDocs")}</span>
             </div>
           ) : !detailLoaded ? (
             <div
               data-testid="coworker-load-failed"
               className="rounded-xl border border-line bg-canvas p-6 flex flex-col items-center justify-center gap-3 text-center"
             >
-              <p className="text-xs text-fg-secondary">
-                Could not load full <code className="font-mono">SOUL.md</code> and{" "}
-                <code className="font-mono">MEMORY.md</code> content. Editing is disabled to prevent data loss.
-              </p>
+              <p className="text-xs text-fg-secondary">{t("profile.loadFailedDesc")}</p>
               <button
                 type="button"
                 onClick={() => setReloadSeq((s) => s + 1)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover px-3 py-1.5 text-xs font-medium text-fg transition"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
-                <span>Retry Load</span>
+                <span>{t("profile.retryLoad")}</span>
               </button>
             </div>
           ) : (
@@ -510,7 +509,9 @@ export function CoworkerProfileDrawer({
               {/* Metadata Form */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">Name</span>
+                  <span className="text-[11px] font-medium text-fg-secondary">
+                    {t("profile.fieldName")}
+                  </span>
                   <input
                     type="text"
                     value={fields.name}
@@ -522,7 +523,9 @@ export function CoworkerProfileDrawer({
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">Title</span>
+                  <span className="text-[11px] font-medium text-fg-secondary">
+                    {t("profile.fieldTitle")}
+                  </span>
                   <input
                     type="text"
                     value={fields.title}
@@ -535,7 +538,7 @@ export function CoworkerProfileDrawer({
 
                 <label className="flex flex-col gap-1 sm:col-span-2">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    Description
+                    {t("profile.fieldDesc")}
                   </span>
                   <input
                     type="text"
@@ -543,14 +546,14 @@ export function CoworkerProfileDrawer({
                     onChange={(e) =>
                       setFields((prev) => ({ ...prev, description: e.target.value }))
                     }
-                    placeholder="Short summary of this coworker's responsibilities"
+                    placeholder={t("profile.fieldDescPlaceholder")}
                     className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
                   />
                 </label>
 
                 <label className="flex flex-col gap-1">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    Runtime CLI
+                    {t("profile.fieldCli")}
                   </span>
                   <select
                     value={fields.cli}
@@ -569,7 +572,7 @@ export function CoworkerProfileDrawer({
 
                 <label className="flex flex-col gap-1">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    Model (optional)
+                    {t("profile.fieldModel")}
                   </span>
                   <input
                     type="text"
@@ -584,7 +587,7 @@ export function CoworkerProfileDrawer({
 
                 <label className="flex flex-col gap-1">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    Reasoning Effort
+                    {t("profile.fieldEffort")}
                   </span>
                   <select
                     value={fields.effort}
@@ -595,7 +598,7 @@ export function CoworkerProfileDrawer({
                   >
                     {COWORKER_EFFORT_OPTIONS.map((eff) => (
                       <option key={eff || "default"} value={eff}>
-                        {eff || "Default"}
+                        {eff || t("common.default")}
                       </option>
                     ))}
                   </select>
@@ -603,7 +606,7 @@ export function CoworkerProfileDrawer({
 
                 <label className="flex flex-col gap-1">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    CLI Permission
+                    {t("profile.fieldPermission")}
                   </span>
                   <select
                     value={fields.cliPermission}
@@ -622,7 +625,7 @@ export function CoworkerProfileDrawer({
 
                 <label className="flex flex-col gap-1 sm:col-span-2">
                   <span className="text-[11px] font-medium text-fg-secondary">
-                    Skills (comma-separated)
+                    {t("profile.fieldSkills")}
                   </span>
                   <input
                     type="text"
@@ -630,7 +633,7 @@ export function CoworkerProfileDrawer({
                     onChange={(e) =>
                       setFields((prev) => ({ ...prev, skillsText: e.target.value }))
                     }
-                    placeholder="architecture, code-review, testing"
+                    placeholder={t("profile.fieldSkillsPlaceholder")}
                     className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
                   />
                   {parsedSkills.length > 0 && (
@@ -689,7 +692,7 @@ export function CoworkerProfileDrawer({
                       }`}
                     >
                       <FileEdit className="h-3 w-3" />
-                      <span>Edit</span>
+                      <span>{t("profile.docEdit")}</span>
                     </button>
                     <button
                       type="button"
@@ -701,21 +704,25 @@ export function CoworkerProfileDrawer({
                       }`}
                     >
                       <Eye className="h-3 w-3" />
-                      <span>Preview</span>
+                      <span>{t("profile.docPreview")}</span>
                     </button>
                   </div>
                 </div>
 
                 {docMode === "edit" ? (
                   <textarea
-                    aria-label={activeDoc === "soul" ? "SOUL.md editor" : "MEMORY.md editor"}
+                    aria-label={
+                      activeDoc === "soul"
+                        ? t("profile.soulEditorAria")
+                        : t("profile.memoryEditorAria")
+                    }
                     value={currentDocValue}
                     onChange={(e) => setCurrentDocValue(e.target.value)}
                     rows={12}
                     placeholder={
                       activeDoc === "soul"
-                        ? "# Role & Operating Principles..."
-                        : "# Long-term memory & learned conventions..."
+                        ? t("profile.soulPlaceholder")
+                        : t("profile.memoryPlaceholder")
                     }
                     className="w-full bg-canvas p-3 font-mono text-xs text-fg placeholder:text-fg-faint focus:outline-none resize-y leading-relaxed"
                   />
@@ -729,7 +736,7 @@ export function CoworkerProfileDrawer({
                       />
                     ) : (
                       <p className="text-fg-faint italic">
-                        {activeDoc === "soul" ? "SOUL.md is empty." : "MEMORY.md is empty."}
+                        {activeDoc === "soul" ? t("profile.soulEmpty") : t("profile.memoryEmpty")}
                       </p>
                     )}
                   </div>
@@ -745,7 +752,7 @@ export function CoworkerProfileDrawer({
             {confirmDelete ? (
               <div className="flex items-center gap-2">
                 <span className="text-[11px] text-danger font-medium">
-                  Delete @{summary.id}?
+                  {t("profile.deleteConfirmPrompt", { id: summary.id })}
                 </span>
                 <button
                   type="button"
@@ -754,14 +761,14 @@ export function CoworkerProfileDrawer({
                   className="inline-flex items-center gap-1 rounded-lg bg-danger-solid px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-50"
                 >
                   {deleting && <Loader2 className="h-3 w-3 animate-spin" />}
-                  <span>Confirm Delete</span>
+                  <span>{t("profile.confirmDelete")}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setConfirmDelete(false)}
                   className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs text-fg-secondary hover:bg-hover"
                 >
-                  Cancel
+                  {t("common.cancel")}
                 </button>
               </div>
             ) : (
@@ -771,7 +778,7 @@ export function CoworkerProfileDrawer({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-danger-line bg-danger-subtle px-2.5 py-1.5 text-xs font-medium text-danger hover:opacity-90 transition"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                <span>Delete</span>
+                <span>{t("common.delete")}</span>
               </button>
             )}
           </div>
@@ -782,7 +789,7 @@ export function CoworkerProfileDrawer({
               onClick={onClose}
               className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-fg-secondary hover:bg-hover transition"
             >
-              Close
+              {t("common.close")}
             </button>
             <button
               type="button"
@@ -795,7 +802,7 @@ export function CoworkerProfileDrawer({
               ) : (
                 <Save className="h-3.5 w-3.5" />
               )}
-              <span>Save Changes</span>
+              <span>{t("profile.saveChanges")}</span>
             </button>
           </div>
         </div>

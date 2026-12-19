@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { SessionSummary } from "@hydra/protocol";
 import type { PaneId, WorkbenchPaneState, WorkbenchTab } from "../workbench/types.js";
+import { translate, useTranslation, type Locale } from "../i18n/index.js";
 
 export const TAB_DRAG_MIME = "application/x-hydra-tab";
 export const TAB_OVERFLOW_EPSILON = 1;
@@ -243,8 +244,21 @@ export function attachPopoverDismissListeners(
 
 export function resolveTabDisplayTitle(
   tab: WorkbenchTab,
-  sessions: SessionSummary[]
+  sessions: SessionSummary[],
+  locale: Locale = "en"
 ): string {
+  if (tab.kind === "inbox") {
+    return translate(locale, "nav.inbox");
+  }
+  if (tab.kind === "tasks") {
+    return translate(locale, "nav.workflow");
+  }
+  if (tab.kind === "coworkers") {
+    return translate(locale, "nav.coworkers");
+  }
+  if (tab.kind === "diff") {
+    return translate(locale, "workbench.tabDiffPrefix", { name: tab.projectName });
+  }
   if (tab.kind !== "session") {
     return tab.title;
   }
@@ -279,21 +293,22 @@ export function WorkbenchAllTabsMenu({
   onCloseTab,
   menuRef,
 }: WorkbenchAllTabsMenuProps) {
+  const { t, locale } = useTranslation();
   return (
     <div
       ref={menuRef}
       role="menu"
-      aria-label={`All open tabs in ${paneId} pane`}
+      aria-label={t("workbench.allOpenTabsInPaneAria", { pane: paneId })}
       className="absolute right-0 top-full mt-1 z-50 w-64 max-w-[min(16rem,calc(100vw-2rem))] max-h-80 flex flex-col rounded-xl border border-line bg-surface p-1.5 shadow-2xl"
     >
       <div className="px-2 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-fg-muted shrink-0">
-        <span>Open Tabs</span>
+        <span>{t("workbench.openTabsHeading")}</span>
         <span className="tabular-nums">{tabs.length}</span>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto space-y-0.5 py-0.5">
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
-          const displayTitle = resolveTabDisplayTitle(tab, sessions);
+          const displayTitle = resolveTabDisplayTitle(tab, sessions, locale);
           return (
             <div
               key={tab.id}
@@ -319,8 +334,8 @@ export function WorkbenchAllTabsMenu({
               </button>
               <button
                 type="button"
-                aria-label={`Close ${displayTitle}`}
-                title={`Close ${displayTitle}`}
+                aria-label={t("workbench.closeTab", { title: displayTitle })}
+                title={t("workbench.closeTab", { title: displayTitle })}
                 onClick={(ev) => {
                   ev.stopPropagation();
                   onCloseTab(tab.id);
@@ -391,6 +406,7 @@ export function WorkbenchPaneTabBar({
   initialOverflowState,
   initialAllTabsOpen = false,
 }: WorkbenchPaneTabBarProps) {
+  const { t, locale } = useTranslation();
   const tabStripRef = useRef<HTMLDivElement | null>(null);
   const tabElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
@@ -418,9 +434,9 @@ export function WorkbenchPaneTabBar({
   const tabLayoutSignature = useMemo(
     () =>
       pane.tabs
-        .map((t) => `${t.id}:${resolveTabDisplayTitle(t, sessions)}`)
+        .map((t) => `${t.id}:${resolveTabDisplayTitle(t, sessions, locale)}`)
         .join("|"),
-    [pane.tabs, sessions]
+    [pane.tabs, sessions, locale]
   );
 
   useEffect(() => {
@@ -519,7 +535,7 @@ export function WorkbenchPaneTabBar({
   return (
     <div
       role="tablist"
-      aria-label={`${pane.id} workbench tabs`}
+      aria-label={t("workbench.paneTabsAria", { pane: pane.id })}
       onDragOver={(e) => {
         if (!isTabDragEvent(e)) return;
         e.preventDefault();
@@ -556,8 +572,8 @@ export function WorkbenchPaneTabBar({
           type="button"
           onClick={() => handleScrollBy("left")}
           disabled={!overflow.canScrollLeft}
-          title="Scroll tabs left"
-          aria-label="Scroll tabs left"
+          title={t("workbench.scrollTabsLeft")}
+          aria-label={t("workbench.scrollTabsLeft")}
           className={`h-full w-6 shrink-0 inline-flex items-center justify-center border-r border-line-subtle transition ${
             overflow.canScrollLeft
               ? "text-fg-muted hover:bg-hover hover:text-fg"
@@ -589,7 +605,7 @@ export function WorkbenchPaneTabBar({
               tabIdx === pane.tabs.length - 1 &&
               dropIndicator.index === pane.tabs.length;
 
-            const displayTitle = resolveTabDisplayTitle(tab, sessions);
+            const displayTitle = resolveTabDisplayTitle(tab, sessions, locale);
 
             return (
               <div
@@ -643,7 +659,7 @@ export function WorkbenchPaneTabBar({
                   onEndTabDrag();
                 }}
                 onClick={() => onSelectTab(pane.id, tab.id)}
-                title={`${displayTitle} (drag to reorder or move between panes)`}
+                title={t("workbench.dragTabTitle", { title: displayTitle })}
                 className={`group relative h-full min-w-[88px] max-w-[200px] shrink-0 flex items-center gap-1.5 px-2.5 border-r border-line-subtle cursor-grab active:cursor-grabbing transition text-[11.5px] ${
                   isBeingDragged ? "opacity-45" : ""
                 } ${
@@ -677,7 +693,7 @@ export function WorkbenchPaneTabBar({
                 <button
                   type="button"
                   draggable={false}
-                  aria-label={`Close ${displayTitle}`}
+                  aria-label={t("workbench.closeTab", { title: displayTitle })}
                   onMouseDown={(ev) => ev.preventDefault()}
                   onDragStart={(ev) => ev.preventDefault()}
                   onClick={(ev) => {
@@ -717,8 +733,8 @@ export function WorkbenchPaneTabBar({
             type="button"
             onClick={() => handleScrollBy("right")}
             disabled={!overflow.canScrollRight}
-            title="Scroll tabs right"
-            aria-label="Scroll tabs right"
+            title={t("workbench.scrollTabsRight")}
+            aria-label={t("workbench.scrollTabsRight")}
             className={`h-full w-6 shrink-0 inline-flex items-center justify-center border-r border-line-subtle transition ${
               overflow.canScrollRight
                 ? "text-fg-muted hover:bg-hover hover:text-fg"
@@ -735,8 +751,8 @@ export function WorkbenchPaneTabBar({
               onClick={() => setAllTabsOpen((v) => !v)}
               aria-haspopup="menu"
               aria-expanded={allTabsOpen}
-              aria-label="All open tabs"
-              title={`All open tabs (${pane.tabs.length})`}
+              aria-label={t("workbench.allOpenTabs")}
+              title={t("workbench.allOpenTabsCount", { count: pane.tabs.length })}
               className={`h-6 px-1.5 inline-flex items-center gap-0.5 rounded text-[11px] transition ${
                 allTabsOpen
                   ? "bg-active text-fg"
@@ -793,8 +809,8 @@ export function WorkbenchPaneTabBar({
               });
               onEndTabDrag();
             }}
-            title="Split pane right (Cmd/Ctrl+\) · or drop a tab here to split"
-            aria-label="Split pane right"
+            title={t("workbench.splitPaneRightTitle")}
+            aria-label={t("workbench.splitPaneRight")}
             className={`h-6 w-6 inline-flex items-center justify-center rounded transition ${
               dropIndicator?.edge === "split-right"
                 ? "bg-accent-subtle text-accent-text"
@@ -808,8 +824,8 @@ export function WorkbenchPaneTabBar({
           <button
             type="button"
             onClick={() => onMoveTabToOtherPane(pane.id, currentTab.id)}
-            title="Move tab to other pane"
-            aria-label="Move tab to other pane"
+            title={t("workbench.moveTabOtherPane")}
+            aria-label={t("workbench.moveTabOtherPane")}
             className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg transition"
           >
             <ArrowLeftRight className="h-3.5 w-3.5" />
@@ -819,8 +835,8 @@ export function WorkbenchPaneTabBar({
           <button
             type="button"
             onClick={onToggleRightSidebar}
-            title="Toggle File Tree sidebar (Cmd/Ctrl+Shift+E)"
-            aria-label="Toggle File Tree sidebar"
+            title={t("workbench.toggleFileTreeTitle")}
+            aria-label={t("workbench.toggleFileTree")}
             aria-pressed={rightSidebarOpen}
             className={`h-6 px-1.5 inline-flex items-center gap-1 rounded text-[11px] transition ${
               rightSidebarOpen
@@ -833,7 +849,7 @@ export function WorkbenchPaneTabBar({
             ) : (
               <PanelRightOpen className="h-3.5 w-3.5" />
             )}
-            <span className="hidden lg:inline">Files</span>
+            <span className="hidden lg:inline">{t("nav.files")}</span>
           </button>
         )}
       </div>

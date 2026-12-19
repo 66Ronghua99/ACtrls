@@ -119,6 +119,7 @@ import {
   type LiveProjectionState,
 } from "../lib/conversationProjection.js";
 import { QueuedPromptsDock } from "../components/QueuedPromptsDock.js";
+import { useTranslation } from "../i18n/index.js";
 import {
   EMPTY_PROMPT_QUEUE_STATE,
   applyQueueActionResponse,
@@ -284,6 +285,7 @@ export function SessionChatView({
   composerDisabled = false,
   composerPlaceholder,
 }: Props) {
+  const { t, locale } = useTranslation();
   const sessionKey = sessionCompositeKey(session);
   const [messageState, setMessageState] = useState<{ key: string; list: ContentMessage[] }>({
     key: sessionKey,
@@ -486,7 +488,10 @@ export function SessionChatView({
     []
   );
 
-  const turnJumpItems = useMemo(() => extractTurnJumpItems(messages), [messages]);
+  const turnJumpItems = useMemo(
+    () => extractTurnJumpItems(messages, locale),
+    [messages, locale]
+  );
 
   const updateActiveTurnFromScroll = useCallback(() => {
     const container = scrollContainerRef.current;
@@ -637,7 +642,7 @@ export function SessionChatView({
         );
       } catch (e) {
         if (unmountedRef.current || reqId !== reqSeqRef.current) return;
-        setErr(e instanceof Error ? e.message : "Failed to load messages");
+        setErr(e instanceof Error ? e.message : t("chat.view.errLoadMessages"));
         if (!isRetry) {
           retryTimerRef.current = setTimeout(() => {
             retryTimerRef.current = null;
@@ -652,7 +657,7 @@ export function SessionChatView({
         }
       }
     },
-    [clearRetryTimer, client, session.agent_type, session.machine_id, session.session_id, sessionKey]
+    [clearRetryTimer, client, session.agent_type, session.machine_id, session.session_id, sessionKey, t]
   );
 
   const loadLiveState = useCallback(async () => {
@@ -1120,7 +1125,7 @@ export function SessionChatView({
         onSessionChanged();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to toggle watch");
+      setErr(e instanceof Error ? e.message : t("chat.view.errToggleWatch"));
     } finally {
       setWatchBusy(false);
     }
@@ -1161,7 +1166,7 @@ export function SessionChatView({
         onSessionChanged();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to update session configuration");
+      setErr(e instanceof Error ? e.message : t("chat.view.errUpdateConfig"));
     } finally {
       setConfigBusy(false);
     }
@@ -1193,7 +1198,7 @@ export function SessionChatView({
         void loadLiveState();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to switch to native control");
+      setErr(e instanceof Error ? e.message : t("chat.view.errTakeover"));
     } finally {
       setTakeoverBusy(false);
     }
@@ -1229,7 +1234,7 @@ export function SessionChatView({
         onSessionChanged();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to submit response");
+      setErr(e instanceof Error ? e.message : t("chat.view.errRespond"));
     } finally {
       setSubmittingInteractionId(null);
     }
@@ -1257,8 +1262,8 @@ export function SessionChatView({
       if (!supportsImages) {
         setErr(
           isNativeControl
-            ? "This CLI agent does not support image attachments."
-            : "Image attachments require Native runtime; switch to Native Takeover first."
+            ? t("chat.view.errNoImageSupport")
+            : t("chat.view.errImageNeedsNative")
         );
         return;
       }
@@ -1294,14 +1299,14 @@ export function SessionChatView({
           if (currentCount >= MAX_PROMPT_IMAGES) {
             revokeImageDraft(draft);
             if (!limitErr) {
-              limitErr = `At most ${MAX_PROMPT_IMAGES} images can be attached per message.`;
+              limitErr = t("chat.view.errMaxImages", { max: MAX_PROMPT_IMAGES });
             }
             continue;
           }
           if (currentBytes + draft.sizeBytes > MAX_TOTAL_IMAGE_BYTES) {
             revokeImageDraft(draft);
             if (!limitErr) {
-              limitErr = "Total attached images exceed the 6 MB limit.";
+              limitErr = t("chat.view.errImageBytesLimit");
             }
             continue;
           }
@@ -1320,7 +1325,7 @@ export function SessionChatView({
       } catch (e) {
         revokeImageDrafts(processed);
         if (!unmountedRef.current && gen === attachmentGenRef.current) {
-          setErr(e instanceof Error ? e.message : "Failed to attach image");
+          setErr(e instanceof Error ? e.message : t("chat.view.errAttachImage"));
         }
       } finally {
         if (!unmountedRef.current && gen === attachmentGenRef.current) {
@@ -1329,13 +1334,13 @@ export function SessionChatView({
         }
       }
     },
-    [isNativeControl, supportsImages]
+    [isNativeControl, supportsImages, t]
   );
 
   const addProjectFile = useCallback(
     (path: string, startLine?: number, endLine?: number) => {
       if (!supportsFileContext) {
-        setErr("Project file context requires Native runtime; switch to Native Takeover first.");
+        setErr(t("chat.view.errFileNeedsNative"));
         return;
       }
       const cleanPath = path.trim();
@@ -1344,14 +1349,14 @@ export function SessionChatView({
       const current = attachedFilesRef.current;
       if (current.some((item) => item.id === key)) return;
       if (current.length >= MAX_PROMPT_FILES) {
-        setErr(`At most ${MAX_PROMPT_FILES} project files can be attached per message.`);
+        setErr(t("chat.view.errMaxFiles", { max: MAX_PROMPT_FILES }));
         return;
       }
       const next = [...current, { id: key, path: cleanPath, startLine, endLine }];
       attachedFilesRef.current = next;
       setAttachedFiles(next);
     },
-    [supportsFileContext]
+    [supportsFileContext, t]
   );
 
   useEffect(() => {
@@ -1497,9 +1502,9 @@ export function SessionChatView({
   const machineOffline = Boolean(machine && !machine.online);
   const queueActionsDisabled = machineReadOnly || machineOffline;
   const queueDisabledReason = machineOffline
-    ? "Machine is offline"
+    ? t("chat.view.machineOffline")
     : machineReadOnly
-      ? "Machine is in read-only mode"
+      ? t("chat.view.machineReadOnly")
       : undefined;
 
   const attachmentsDisabled = Boolean(composerDisabled) || Boolean(onCustomSendPrompt);
@@ -1522,7 +1527,7 @@ export function SessionChatView({
           return;
         }
         if (!res.ok) {
-          setErr(res.error ?? "Failed to send message");
+          setErr(res.error ?? t("chat.view.errSendMessage"));
           return;
         }
         setInput((prev) => (prev === textToSend ? "" : prev));
@@ -1531,7 +1536,7 @@ export function SessionChatView({
         onSessionChanged();
       } catch (e: unknown) {
         if (!unmountedRef.current) {
-          setErr(e instanceof Error ? e.message : "Failed to send message");
+          setErr(e instanceof Error ? e.message : t("chat.view.errSendMessage"));
         }
       } finally {
         sendingRef.current = false;
@@ -1667,7 +1672,7 @@ export function SessionChatView({
       }
     } catch (e) {
       if (!unmountedRef.current && activeSessionKeyRef.current === sentSessionKey) {
-        setErr(e instanceof Error ? e.message : "Failed to send prompt");
+        setErr(e instanceof Error ? e.message : t("chat.view.errSendPrompt"));
       }
     } finally {
       if (!unmountedRef.current && activeSessionKeyRef.current === sentSessionKey) {
@@ -1749,14 +1754,14 @@ export function SessionChatView({
     runQueuedPromptAction(
       ActionInsertQueuedPrompt,
       queueId,
-      "Failed to insert queued message"
+      t("chat.view.errInsertQueue")
     );
 
   const cancelQueuedPrompt = (queueId: string) =>
     runQueuedPromptAction(
       ActionCancelQueuedPrompt,
       queueId,
-      "Failed to cancel queued message"
+      t("chat.view.errCancelQueue")
     );
 
   const confirmRewind = async (opts: RewindConfirmOptions) => {
@@ -1812,7 +1817,7 @@ export function SessionChatView({
       onSessionChanged();
       void loadMessages();
     } catch (e) {
-      setRewindErr(e instanceof Error ? e.message : "Failed to rewind session");
+      setRewindErr(e instanceof Error ? e.message : t("chat.view.errRewind"));
     } finally {
       setRewindBusy(false);
     }
@@ -1847,7 +1852,7 @@ export function SessionChatView({
       onSessionChanged();
       void loadMessages();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to cancel rewind");
+      setErr(e instanceof Error ? e.message : t("chat.view.errCancelRewind"));
     } finally {
       setRewindBusy(false);
     }
@@ -1878,7 +1883,7 @@ export function SessionChatView({
       }
       setUndoRestoreCheckpointId(null);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to undo workspace restore");
+      setErr(e instanceof Error ? e.message : t("chat.view.errUndoRestore"));
     } finally {
       setRewindBusy(false);
     }
@@ -1919,7 +1924,7 @@ export function SessionChatView({
       }
     } catch (e) {
       if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
-        setErr(e instanceof Error ? e.message : "Failed to fork session");
+        setErr(e instanceof Error ? e.message : t("chat.view.errFork"));
       }
     } finally {
       if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
@@ -1982,7 +1987,7 @@ export function SessionChatView({
         abortReqSeqRef.current === abortReqId
       ) {
         clearAbortState();
-        setErr(e instanceof Error ? e.message : "Failed to abort session");
+        setErr(e instanceof Error ? e.message : t("chat.view.errAbort"));
       }
     }
   };
@@ -2023,6 +2028,7 @@ export function SessionChatView({
     allowDollarSkill,
     supportsFileContext,
     queuePaused: promptQueue.paused,
+    locale,
   });
 
   useEffect(() => {
@@ -2046,7 +2052,7 @@ export function SessionChatView({
       ? liveError?.message ||
         projection.lastOutcome?.error ||
         session.last_error ||
-        "The agent stopped unexpectedly due to a network or runtime error."
+        t("chat.alert.unexpectedDefault")
       : liveError?.message || projection.lastOutcome?.error || "";
   const effectiveErrorAt =
     effectiveStatus === "error"
@@ -2124,7 +2130,7 @@ export function SessionChatView({
         onSessionChangedRef.current();
       }
     } catch (e) {
-      restoreOnFailure(e instanceof Error ? e.message : "Failed to dismiss error");
+      restoreOnFailure(e instanceof Error ? e.message : t("chat.view.errDismissError"));
     } finally {
       if (!unmountedRef.current && activeSessionKeyRef.current === capturedKey) {
         setDismissBusy(false);
@@ -2138,6 +2144,7 @@ export function SessionChatView({
     onDismissError,
     session,
     sessionKey,
+    t,
     updateProjection,
   ]);
 
@@ -2241,7 +2248,7 @@ export function SessionChatView({
           if (dropped.length > 0) {
             void addImageFiles(dropped);
           } else {
-            setErr("Only image files (PNG, JPEG, WebP, GIF) can be dropped here.");
+            setErr(t("chat.view.errOnlyImagesDrop"));
           }
         }}
       >
@@ -2257,7 +2264,7 @@ export function SessionChatView({
                 onClick={() => setErr("")}
                 className="text-[11px] text-danger/80 hover:text-danger shrink-0 transition"
               >
-                Dismiss
+                {t("common.dismiss")}
               </button>
             </div>
           )}
@@ -2266,9 +2273,7 @@ export function SessionChatView({
             <div className="rounded-lg border border-info-line bg-info-subtle px-3 py-1.5 text-[11.5px] text-info flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 truncate">
                 <RotateCcw className="h-3.5 w-3.5 text-info shrink-0" />
-                <span className="truncate">
-                  Rewound to earlier point · Edit and send to continue from here
-                </span>
+                <span className="truncate">{t("chat.view.rewoundBanner")}</span>
               </span>
               <button
                 type="button"
@@ -2276,7 +2281,7 @@ export function SessionChatView({
                 onClick={() => void cancelPendingRewind()}
                 className="shrink-0 rounded-md border border-info-line bg-surface hover:bg-hover disabled:opacity-40 px-2 py-0.5 text-[11px] font-medium text-info transition"
               >
-                Cancel
+                {t("common.cancel")}
               </button>
             </div>
           )}
@@ -2285,7 +2290,7 @@ export function SessionChatView({
             <div className="rounded-lg border border-warning-line bg-warning-subtle px-3 py-1.5 text-[11.5px] text-warning flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 truncate">
                 <History className="h-3.5 w-3.5 text-warning shrink-0" />
-                <span className="truncate">Workspace files restored to checkpoint</span>
+                <span className="truncate">{t("chat.view.workspaceRestoredBanner")}</span>
               </span>
               <div className="flex items-center gap-2 shrink-0">
                 <button
@@ -2294,14 +2299,14 @@ export function SessionChatView({
                   onClick={() => void undoWorkspaceRestore()}
                   className="rounded-md border border-warning-line bg-surface hover:bg-hover disabled:opacity-40 px-2 py-0.5 text-[11px] font-medium text-warning transition"
                 >
-                  Undo restore
+                  {t("chat.view.undoRestore")}
                 </button>
                 <button
                   type="button"
                   onClick={() => setUndoRestoreCheckpointId(null)}
                   className="text-[11px] text-warning/80 hover:text-warning transition"
                 >
-                  Dismiss
+                  {t("common.dismiss")}
                 </button>
               </div>
             </div>
@@ -2414,14 +2419,14 @@ export function SessionChatView({
               onClick={triggerSlashMenu}
               title={
                 !isNativeControl
-                  ? "Switch to Native Takeover to use slash commands & skills"
+                  ? t("chat.view.slashRequiresNative")
                   : availableCommands.length === 0
-                    ? "No slash commands reported by this CLI yet"
+                    ? t("chat.view.noSlashReported")
                     : allowDollarSkill
-                      ? "Slash commands & skills (/ or $)"
-                      : "Slash commands & skills (/)"
+                      ? t("chat.view.slashAndDollarTitle")
+                      : t("chat.view.slashTitle")
               }
-              aria-label="Slash commands and skills"
+              aria-label={t("chat.view.slashAria")}
               className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
             >
               <Slash className="h-4 w-4" />
@@ -2439,12 +2444,15 @@ export function SessionChatView({
               onClick={() => imageInputRef.current?.click()}
               title={
                 !isNativeControl
-                  ? "Switch to Native Takeover to attach images"
+                  ? t("chat.view.imageRequiresNative")
                   : !supportsImages
-                    ? "This CLI does not support image input"
-                    : `Attach image (${attachedImages.length}/${MAX_PROMPT_IMAGES})`
+                    ? t("chat.view.imageUnsupported")
+                    : t("chat.view.attachImageCount", {
+                        count: attachedImages.length,
+                        max: MAX_PROMPT_IMAGES,
+                      })
               }
-              aria-label="Attach image"
+              aria-label={t("chat.view.attachImageAria")}
               className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
             >
               {processingImages ? (
@@ -2465,10 +2473,13 @@ export function SessionChatView({
               onClick={triggerAtMention}
               title={
                 !supportsFileContext
-                  ? "Switch to Native Takeover to attach project files"
-                  : `Mention project file (@) (${attachedFiles.length}/${MAX_PROMPT_FILES})`
+                  ? t("chat.view.fileRequiresNative")
+                  : t("chat.view.mentionFileCount", {
+                      count: attachedFiles.length,
+                      max: MAX_PROMPT_FILES,
+                    })
               }
-              aria-label="Attach project file"
+              aria-label={t("chat.view.attachFileAria")}
               className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
             >
               <AtSign className="h-4 w-4" />
@@ -2539,7 +2550,9 @@ export function SessionChatView({
               }`}
             >
               <ArrowUp className="h-4 w-4 stroke-[2.25] shrink-0" />
-              {composerQueue.willQueue && <span className="hidden sm:inline">Queue</span>}
+              {composerQueue.willQueue && (
+                <span className="hidden sm:inline">{t("chat.composer.queueLabel")}</span>
+              )}
             </button>
           </div>
         </div>

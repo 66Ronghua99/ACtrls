@@ -13,6 +13,7 @@ import {
   formatFileSize,
   type ScopedFileContent,
 } from "../utils/mediaPreview.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   client: HydraClient;
@@ -38,6 +39,7 @@ export function FileViewerModal({
   highlightEnd,
   onClose,
 }: Props) {
+  const { t } = useTranslation();
   const [treeMap, setTreeMap] = useState<Record<string, FileTreeEntry[]>>({});
   const [treeErr, setTreeErr] = useState("");
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
@@ -72,12 +74,12 @@ export function FileViewerModal({
           setTreeMap((m) => ({ ...m, [relDir]: resp.payload!.entries }));
         }
       } catch (err) {
-        setTreeErr(err instanceof Error ? err.message : "Failed to load directory tree");
+        setTreeErr(err instanceof Error ? err.message : t("files.loadDirTreeFailed"));
       } finally {
         setLoadingDirs((prev) => ({ ...prev, [relDir]: false }));
       }
     },
-    [client, machineId, projectPath]
+    [client, machineId, projectPath, t]
   );
 
   const openFile = useCallback(
@@ -108,7 +110,7 @@ export function FileViewerModal({
         setLoadedFile(null);
         setLoadedErr({
           key: reqKey,
-          message: err instanceof Error ? err.message : "Failed to read file",
+          message: err instanceof Error ? err.message : t("files.readFileFailed"),
         });
       } finally {
         if (reqId === fileReqSeqRef.current) {
@@ -116,7 +118,7 @@ export function FileViewerModal({
         }
       }
     },
-    [client, machineId, projectPath]
+    [client, machineId, projectPath, t]
   );
 
   useEffect(() => {
@@ -215,7 +217,7 @@ export function FileViewerModal({
       className="fixed inset-0 z-50 flex flex-col bg-canvas"
       role="dialog"
       aria-modal="true"
-      aria-label="Project File Viewer"
+      aria-label={t("files.projectViewerAria")}
     >
       <header className="h-12 flex items-center justify-between gap-2 border-b border-line-subtle px-3 bg-surface-subtle">
         <div className="flex items-center gap-2 min-w-0">
@@ -224,14 +226,17 @@ export function FileViewerModal({
             onClick={() => setDrawerOpen((d) => !d)}
             className="md:hidden rounded-lg border border-line bg-surface px-2.5 py-1 text-xs text-fg hover:bg-hover shrink-0 transition"
           >
-            Files
+            {t("files.title")}
           </button>
           <span className="truncate font-mono text-xs text-fg" title={selectedPath || projectPath}>
             {selectedPath || projectPath}
           </span>
           {!loadingFile && activeFile && (isBinaryMedia || isUnsupportedBinary) && (
             <span className="hidden sm:inline text-[11px] text-fg-muted tabular-nums shrink-0">
-              {activeFile.mime_type || "application/octet-stream"} · {formatFileSize(activeFile.size)} · Read-only
+              {t("files.binaryMetaReadOnly", {
+                mime: activeFile.mime_type || "application/octet-stream",
+                size: formatFileSize(activeFile.size),
+              })}
             </span>
           )}
         </div>
@@ -242,7 +247,7 @@ export function FileViewerModal({
               onClick={() => setPreviewMode((p) => !p)}
               className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs text-fg-secondary hover:bg-hover hover:text-fg transition"
             >
-              {previewMode ? "Raw" : "Preview"}
+              {previewMode ? t("files.raw") : t("files.preview")}
             </button>
           )}
           <button
@@ -250,7 +255,7 @@ export function FileViewerModal({
             onClick={onClose}
             className="rounded-lg border border-line bg-elevated px-2.5 py-1 text-xs text-fg hover:bg-active transition"
           >
-            Close
+            {t("common.close")}
           </button>
         </div>
       </header>
@@ -274,7 +279,7 @@ export function FileViewerModal({
           <div className="p-2 border-b border-line-subtle">
             <input
               type="text"
-              placeholder="Filter files..."
+              placeholder={t("files.filterPlaceholder")}
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               className="w-full rounded-lg bg-input border border-line px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
@@ -290,7 +295,7 @@ export function FileViewerModal({
           )}
           <div className="flex-1 overflow-y-auto py-1">
             {loadingDirs["."] && !treeMap["."] ? (
-              <p className="px-3 py-2 text-xs text-fg-muted">Loading project tree...</p>
+              <p className="px-3 py-2 text-xs text-fg-muted">{t("files.loadingProjectTree")}</p>
             ) : (
               renderTree(".", 0)
             )}
@@ -312,12 +317,12 @@ export function FileViewerModal({
             </div>
           )}
           {loadingFile && (
-            <p className="text-xs text-fg-muted">Loading {selectedPath}...</p>
+            <p className="text-xs text-fg-muted">
+              {t("files.loadingFile", { path: selectedPath })}
+            </p>
           )}
           {!loadingFile && !activeFile && !activeFileErr && (
-            <p className="text-xs text-fg-muted">
-              Select a file from the project tree to inspect (read-only).
-            </p>
+            <p className="text-xs text-fg-muted">{t("files.selectFilePrompt")}</p>
           )}
           {!loadingFile && activeFile && (
             <>
@@ -327,7 +332,7 @@ export function FileViewerModal({
                     showMediaPreview ? "mx-3 mt-3 shrink-0" : "mb-3"
                   } rounded border border-warning-line bg-warning-subtle px-3 py-1.5 text-xs text-warning`}
                 >
-                  File exceeds 1 MiB limit; showing first 1 MiB.
+                  {t("files.truncatedModal")}
                 </div>
               )}
               {isUnsupportedBinary ? (
@@ -335,8 +340,10 @@ export function FileViewerModal({
                   role="alert"
                   className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning"
                 >
-                  Unsupported binary file ({activeFile.mime_type || "unknown MIME type"},{" "}
-                  {formatFileSize(activeFile.size)}). Preview is disabled for safety.
+                  {t("files.unsupportedBinary", {
+                    mime: activeFile.mime_type || t("files.unknownMime"),
+                    size: formatFileSize(activeFile.size),
+                  })}
                 </div>
               ) : showMediaPreview ? (
                 <div className="flex-1 min-h-0 flex flex-col">

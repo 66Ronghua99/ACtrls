@@ -5,6 +5,7 @@ import {
   type ComposerFileDraft,
   type ComposerImageDraft,
 } from "../utils/imageAttachment.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   images: ComposerImageDraft[];
@@ -21,12 +22,13 @@ export function ComposerAttachmentBar({
   onRemoveImage,
   onRemoveFile,
 }: Props) {
+  const { t } = useTranslation();
   if (images.length === 0 && files.length === 0) return null;
 
   return (
     <div
       className="flex flex-wrap items-center gap-2 px-0.5 pb-1"
-      aria-label="Prompt attachments"
+      aria-label={t("chat.attachments.aria")}
     >
       {images.map((img) => (
         <div
@@ -54,7 +56,7 @@ export function ComposerAttachmentBar({
             type="button"
             disabled={disabled}
             onClick={() => onRemoveImage(img.id)}
-            aria-label={`Remove ${img.name}`}
+            aria-label={t("chat.attachments.removeAria", { name: img.name })}
             className="absolute right-1 top-1 h-4 w-4 inline-flex items-center justify-center rounded-full border border-line bg-surface text-fg-muted hover:bg-active hover:text-fg disabled:opacity-40 transition"
           >
             <X className="h-2.5 w-2.5" />
@@ -84,7 +86,7 @@ export function ComposerAttachmentBar({
               type="button"
               disabled={disabled}
               onClick={() => onRemoveFile(f.id)}
-              aria-label={`Remove ${f.path}`}
+              aria-label={t("chat.attachments.removeAria", { name: f.path })}
               className="ml-0.5 rounded p-0.5 text-accent-text hover:bg-hover hover:text-fg disabled:opacity-40 transition shrink-0"
             >
               <X className="h-3 w-3" />

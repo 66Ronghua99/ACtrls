@@ -1,16 +1,9 @@
 import React, { useMemo } from "react";
-import { Check, Monitor, Moon, Palette, SlidersHorizontal, Sun } from "lucide-react";
+import { Check, Languages, Monitor, Moon, Palette, SlidersHorizontal, Sun } from "lucide-react";
 import { useTheme, type ThemeAppearance, type ThemeDefinition } from "../theme/index.js";
+import { useTranslation } from "../i18n/index.js";
 
 const SWATCH_KEYS = ["canvas", "surface", "elevated", "accent", "text"] as const;
-
-const SWATCH_LABELS: Record<(typeof SWATCH_KEYS)[number], string> = {
-  canvas: "Canvas",
-  surface: "Surface",
-  elevated: "Elevated",
-  accent: "Accent",
-  text: "Text",
-};
 
 function handleRadioGroupKeyDown(
   e: React.KeyboardEvent<HTMLDivElement>,
@@ -51,8 +44,16 @@ function ThemePresetCard({
   tabIndex,
   onSelect,
 }: ThemePresetCardProps) {
+  const { t } = useTranslation();
   const { preview } = theme;
   const isLight = theme.appearance === "light";
+  const swatchLabels: Record<(typeof SWATCH_KEYS)[number], string> = {
+    canvas: t("appearance.swatch.canvas"),
+    surface: t("appearance.swatch.surface"),
+    elevated: t("appearance.swatch.elevated"),
+    accent: t("appearance.swatch.accent"),
+    text: t("appearance.swatch.text"),
+  };
 
   return (
     <button
@@ -130,11 +131,11 @@ function ThemePresetCard({
             <span className="text-xs font-semibold text-fg truncate">{theme.name}</span>
             <span className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-elevated px-1.5 py-0.5 text-[10px] font-medium text-fg-muted">
               {isLight ? <Sun className="h-2.5 w-2.5" /> : <Moon className="h-2.5 w-2.5" />}
-              <span>{isLight ? "Light" : "Dark"}</span>
+              <span>{isLight ? t("common.light") : t("common.dark")}</span>
             </span>
             {isCurrentlyActive && (
               <span className="rounded-md border border-success-line bg-success-subtle px-1.5 py-0.5 text-[10px] font-medium text-success">
-                Active
+                {t("common.active")}
               </span>
             )}
           </div>
@@ -159,7 +160,7 @@ function ThemePresetCard({
           <span
             key={key}
             data-swatch={key}
-            title={`${SWATCH_LABELS[key]}: ${preview[key]}`}
+            title={`${swatchLabels[key]}: ${preview[key]}`}
             className="h-3.5 w-3.5 rounded-full border border-line"
             style={{ backgroundColor: preview[key] }}
           />
@@ -169,11 +170,8 @@ function ThemePresetCard({
   );
 }
 
-function appearanceLabel(appearance: ThemeAppearance): string {
-  return appearance === "light" ? "Light" : "Dark";
-}
-
 export function AppearanceSection() {
+  const { t, locale, locales, setLocale } = useTranslation();
   const {
     preference,
     resolvedTheme,
@@ -184,6 +182,12 @@ export function AppearanceSection() {
     setTheme,
     setSystemPair,
   } = useTheme();
+  const formatAppearance = (a: ThemeAppearance): string =>
+    a === "light" ? t("common.light") : t("common.dark");
+  const activeLocaleIdx = Math.max(
+    0,
+    locales.findIndex((item) => item.id === locale)
+  );
 
   const { lightThemes, darkThemes } = useMemo(() => {
     const light: ThemeDefinition[] = [];
@@ -208,12 +212,15 @@ export function AppearanceSection() {
           <Palette className="h-3.5 w-3.5 text-accent-text shrink-0" />
           <div className="min-w-0">
             <h3 className="text-xs font-semibold tracking-tight text-fg truncate">
-              Appearance &amp; Theme
+              {t("appearance.headerTitle")}
             </h3>
             <p className="text-[11px] text-fg-muted truncate">
               {isSystemMode
-                ? `Following OS (${appearanceLabel(systemAppearance)}) · Active: ${resolvedTheme.name}`
-                : `Fixed Theme · Active: ${resolvedTheme.name}`}
+                ? t("appearance.followingOs", {
+                    appearance: formatAppearance(systemAppearance),
+                    theme: resolvedTheme.name,
+                  })
+                : t("appearance.fixedActive", { theme: resolvedTheme.name })}
             </p>
           </div>
         </div>
@@ -233,24 +240,81 @@ export function AppearanceSection() {
 
       {/* Scrollable Body */}
       <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-5">
+        {/* Language Selector */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-fg">
+                <Languages className="h-3.5 w-3.5 text-accent-text shrink-0" />
+                <span>{t("locale.label")}</span>
+              </div>
+              <p className="text-[11px] text-fg-muted mt-0.5">{t("locale.description")}</p>
+            </div>
+          </div>
+
+          <div
+            data-testid="locale-selector"
+            role="radiogroup"
+            aria-label={t("locale.label")}
+            onKeyDown={(e) =>
+              handleRadioGroupKeyDown(e, locales.length, activeLocaleIdx, (idx) => {
+                const chosen = locales[idx];
+                if (chosen) setLocale(chosen.id);
+              })
+            }
+            className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+          >
+            {locales.map((item, idx) => {
+              const selected = locale === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  tabIndex={idx === activeLocaleIdx ? 0 : -1}
+                  data-testid={`locale-option-${item.id}`}
+                  onClick={() => setLocale(item.id)}
+                  className={`rounded-xl border p-3 text-left transition ${
+                    selected
+                      ? "border-accent-line bg-accent-subtle text-fg"
+                      : "border-line-subtle bg-surface-subtle text-fg-secondary hover:border-line hover:bg-hover"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold">{item.nativeLabel}</span>
+                    {selected && (
+                      <Check
+                        className="h-3.5 w-3.5 text-accent-text shrink-0"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </div>
+                  <p className="text-[11px] text-fg-muted mt-0.5">{item.englishLabel}</p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         {/* Mode Selector */}
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-xs font-semibold text-fg">Theme Mode</div>
+              <div className="text-xs font-semibold text-fg">{t("appearance.themeMode")}</div>
               <p className="text-[11px] text-fg-muted mt-0.5">
-                Follow your operating system appearance automatically or pin a single theme.
+                {t("appearance.themeModeDesc")}
               </p>
             </div>
             <span className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface-subtle px-2 py-0.5 text-[10.5px] text-fg-muted">
               <Monitor className="h-3 w-3 shrink-0" />
-              <span>OS: {appearanceLabel(systemAppearance)}</span>
+              <span>{t("appearance.osLabel", { appearance: formatAppearance(systemAppearance) })}</span>
             </span>
           </div>
 
           <div
             role="radiogroup"
-            aria-label="Theme mode"
+            aria-label={t("appearance.themeModeAria")}
             onKeyDown={(e) =>
               handleRadioGroupKeyDown(e, 2, isSystemMode ? 0 : 1, (idx) =>
                 setMode(idx === 0 ? "system" : "fixed")
@@ -273,14 +337,14 @@ export function AppearanceSection() {
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
                   <Monitor className="h-3.5 w-3.5 text-accent-text shrink-0" />
-                  <span>Follow System</span>
+                  <span>{t("appearance.followSystem")}</span>
                 </span>
                 {isSystemMode && (
                   <Check className="h-3.5 w-3.5 text-accent-text shrink-0" aria-hidden="true" />
                 )}
               </div>
               <p className="text-[11px] text-fg-muted mt-1 leading-snug">
-                Automatically switches between your Daytime (Light) and Nighttime (Dark) themes.
+                {t("appearance.followSystemDesc")}
               </p>
             </button>
 
@@ -299,14 +363,14 @@ export function AppearanceSection() {
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
                   <SlidersHorizontal className="h-3.5 w-3.5 text-accent-text shrink-0" />
-                  <span>Fixed Theme</span>
+                  <span>{t("appearance.fixedTheme")}</span>
                 </span>
                 {!isSystemMode && (
                   <Check className="h-3.5 w-3.5 text-accent-text shrink-0" aria-hidden="true" />
                 )}
               </div>
               <p className="text-[11px] text-fg-muted mt-1 leading-snug">
-                Always use the selected theme preset regardless of your OS appearance.
+                {t("appearance.fixedThemeDesc")}
               </p>
             </button>
           </div>
@@ -325,19 +389,19 @@ export function AppearanceSection() {
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
                       <Sun className="h-3.5 w-3.5 text-warning shrink-0" />
-                      <span>Daytime (Light)</span>
+                      <span>{t("appearance.daytimeLight")}</span>
                       {systemAppearance === "light" && (
                         <span className="rounded-md border border-success-line bg-success-subtle px-1.5 py-0.5 text-[10px] font-medium text-success">
-                          Active now
+                          {t("appearance.activeNow")}
                         </span>
                       )}
                     </div>
-                    <span className="text-[11px] text-fg-muted">Used when OS is Light</span>
+                    <span className="text-[11px] text-fg-muted">{t("appearance.usedWhenOsLight")}</span>
                   </div>
 
                   <div
                     role="radiogroup"
-                    aria-label="Daytime light theme"
+                    aria-label={t("appearance.daytimeLightAria")}
                     onKeyDown={(e) =>
                       handleRadioGroupKeyDown(e, lightThemes.length, activeIdx, (idx) =>
                         setSystemPair("light", lightThemes[idx].id)
@@ -370,19 +434,19 @@ export function AppearanceSection() {
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
                       <Moon className="h-3.5 w-3.5 text-accent-text shrink-0" />
-                      <span>Nighttime (Dark)</span>
+                      <span>{t("appearance.nighttimeDark")}</span>
                       {systemAppearance === "dark" && (
                         <span className="rounded-md border border-success-line bg-success-subtle px-1.5 py-0.5 text-[10px] font-medium text-success">
-                          Active now
+                          {t("appearance.activeNow")}
                         </span>
                       )}
                     </div>
-                    <span className="text-[11px] text-fg-muted">Used when OS is Dark</span>
+                    <span className="text-[11px] text-fg-muted">{t("appearance.usedWhenOsDark")}</span>
                   </div>
 
                   <div
                     role="radiogroup"
-                    aria-label="Nighttime dark theme"
+                    aria-label={t("appearance.nighttimeDarkAria")}
                     onKeyDown={(e) =>
                       handleRadioGroupKeyDown(e, darkThemes.length, activeIdx, (idx) =>
                         setSystemPair("dark", darkThemes[idx].id)
@@ -413,15 +477,17 @@ export function AppearanceSection() {
           return (
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-fg">Theme Presets</div>
+                <div className="text-xs font-semibold text-fg">{t("appearance.themePresets")}</div>
                 <span className="text-[11px] text-fg-muted tabular-nums">
-                  {themes.length} theme{themes.length === 1 ? "" : "s"}
+                  {themes.length === 1
+                    ? t("appearance.themeCountOne", { count: themes.length })
+                    : t("appearance.themeCountMany", { count: themes.length })}
                 </span>
               </div>
 
               <div
                 role="radiogroup"
-                aria-label="Fixed theme presets"
+                aria-label={t("appearance.fixedPresetsAria")}
                 onKeyDown={(e) =>
                   handleRadioGroupKeyDown(e, themes.length, activeIdx, (idx) =>
                     setTheme(themes[idx].id)
@@ -448,7 +514,7 @@ export function AppearanceSection() {
       {/* Section Footer */}
       <div className="shrink-0 flex items-center justify-between gap-2 border-t border-line-subtle bg-surface-subtle px-5 py-3">
         <span className="text-[11px] text-fg-muted">
-          Theme preferences are saved locally in this browser and apply immediately.
+          {t("appearance.footerNote")}
         </span>
       </div>
     </div>

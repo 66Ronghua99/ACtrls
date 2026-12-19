@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import type { HydraClient, GitDiffResponse } from "@hydra/protocol";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   client: HydraClient;
@@ -9,6 +10,7 @@ interface Props {
 }
 
 export function GitDiffModal({ client, machineId, projectPath, onClose }: Props) {
+  const { t } = useTranslation();
   const [data, setData] = useState<GitDiffResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -28,11 +30,11 @@ export function GitDiffModal({ client, machineId, projectPath, onClose }: Props)
       }
     } catch (e) {
       setData(null);
-      setErr(e instanceof Error ? e.message : "Failed to load git diff");
+      setErr(e instanceof Error ? e.message : t("diff.loadFailed"));
     } finally {
       setLoading(false);
     }
-  }, [client, machineId, projectPath]);
+  }, [client, machineId, projectPath, t]);
 
   useEffect(() => {
     void loadDiff();
@@ -53,10 +55,12 @@ export function GitDiffModal({ client, machineId, projectPath, onClose }: Props)
       className="fixed inset-0 z-50 flex flex-col bg-canvas"
       role="dialog"
       aria-modal="true"
-      aria-label="Git Diff"
+      aria-label={t("diff.title")}
     >
       <header className="h-12 flex items-center justify-between gap-2 border-b border-line-subtle px-4 bg-surface-subtle">
-        <span className="text-xs font-mono text-fg truncate">Git Diff — {projectPath}</span>
+        <span className="text-xs font-mono text-fg truncate">
+          {t("diff.modalHeading", { path: projectPath })}
+        </span>
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
@@ -64,14 +68,14 @@ export function GitDiffModal({ client, machineId, projectPath, onClose }: Props)
             onClick={() => void loadDiff()}
             className="rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1 text-xs text-fg-secondary hover:text-fg disabled:opacity-50 transition"
           >
-            {loading ? "Loading..." : "Refresh"}
+            {loading ? t("common.loading") : t("common.refresh")}
           </button>
           <button
             type="button"
             onClick={onClose}
             className="rounded-lg border border-line bg-elevated hover:bg-active px-3 py-1 text-xs text-fg transition"
           >
-            Close
+            {t("common.close")}
           </button>
         </div>
       </header>
@@ -84,13 +88,13 @@ export function GitDiffModal({ client, machineId, projectPath, onClose }: Props)
             {err}
           </div>
         )}
-        {loading && !data && !err && <p className="text-fg-muted">Loading git status and diff...</p>}
+        {loading && !data && !err && <p className="text-fg-muted">{t("diff.loading")}</p>}
         {data && (
           <>
             <section>
               <h3 className="text-fg-muted mb-1.5">git status --short</h3>
               <pre className="rounded-lg border border-line-subtle bg-code p-3 overflow-x-auto text-code-fg">
-                {data.status_short || "(working tree clean)"}
+                {data.status_short || t("diff.workingTreeClean")}
               </pre>
             </section>
             {data.diff_stat && (

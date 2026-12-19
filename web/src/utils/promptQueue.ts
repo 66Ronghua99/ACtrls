@@ -12,6 +12,7 @@ import type {
   VaultKeyManager,
   WireFrame,
 } from "@hydra/protocol";
+import { translate, type Locale, type MessageKey } from "../i18n/index.js";
 
 export interface PromptQueueState {
   items: QueuedPromptView[];
@@ -156,20 +157,23 @@ export function commitMutationQueueSync(
   };
 }
 
-const PAUSE_REASON_LABELS: Record<string, string> = {
-  pending_interaction: "Waiting for confirmation",
-  turn_error: "Previous turn failed",
-  turn_aborted: "Previous turn stopped",
-  dispatch_failed: "Failed to send queued message",
-  runtime_error: "Runtime error",
-  session_error: "Session error",
+const PAUSE_REASON_KEYS: Record<string, MessageKey> = {
+  pending_interaction: "chat.queue.pauseReason.pendingInteraction",
+  turn_error: "chat.queue.pauseReason.turnError",
+  turn_aborted: "chat.queue.pauseReason.turnAborted",
+  dispatch_failed: "chat.queue.pauseReason.dispatchFailed",
+  runtime_error: "chat.queue.pauseReason.runtimeError",
+  session_error: "chat.queue.pauseReason.sessionError",
 };
 
-export function formatQueuePauseReason(reason?: string): string {
+export function formatQueuePauseReason(reason?: string, locale: Locale = "en"): string {
   if (typeof reason !== "string") return "";
   const trimmed = reason.trim();
   if (!trimmed) return "";
-  return PAUSE_REASON_LABELS[trimmed] ?? trimmed;
+  if (Object.hasOwn(PAUSE_REASON_KEYS, trimmed)) {
+    return translate(locale, PAUSE_REASON_KEYS[trimmed]!);
+  }
+  return trimmed;
 }
 
 function normalizeQueueState(
@@ -293,6 +297,7 @@ export interface ComposerQueueHintParams {
   allowDollarSkill?: boolean;
   supportsFileContext?: boolean;
   queuePaused?: boolean;
+  locale?: Locale;
 }
 
 export interface ComposerQueuePresentation {
@@ -305,12 +310,14 @@ export interface ComposerQueuePresentation {
 export function getComposerQueuePresentation(
   params: ComposerQueueHintParams
 ): ComposerQueuePresentation {
+  const locale: Locale = params.locale ?? "en";
+
   if (params.hasPendingInteractions) {
     return {
       willQueue: false,
-      placeholder: "请先在上方卡片中确认或回答问题...",
-      submitLabel: "Send",
-      submitTitle: "Send",
+      placeholder: translate(locale, "chat.composer.pendingInteractionPlaceholder"),
+      submitLabel: translate(locale, "common.send"),
+      submitTitle: translate(locale, "common.send"),
     };
   }
 
@@ -323,28 +330,28 @@ export function getComposerQueuePresentation(
     return {
       willQueue: true,
       placeholder: params.queuePaused
-        ? "Queue a follow-up message... (queue paused · Enter to queue · Shift+Enter for newline)"
-        : "Queue a follow-up message... (Enter to queue · Shift+Enter for newline)",
-      submitLabel: "Queue",
+        ? translate(locale, "chat.composer.queuePausedPlaceholder")
+        : translate(locale, "chat.composer.queuePlaceholder"),
+      submitLabel: translate(locale, "chat.composer.queueLabel"),
       submitTitle: params.queuePaused
-        ? "Add message to paused queue"
-        : "Queue message (auto-sends after current turn)",
+        ? translate(locale, "chat.composer.queuePausedTitle")
+        : translate(locale, "chat.composer.queueTitle"),
     };
   }
 
   const placeholder = params.supportsSlashCommands
     ? params.allowDollarSkill
-      ? "Send instruction... (Enter to send · Shift+Enter for newline · / commands, $ skills, @ files)"
-      : "Send instruction... (Enter to send · Shift+Enter for newline · / commands, @ files)"
+      ? translate(locale, "chat.composer.sendSlashDollarPlaceholder")
+      : translate(locale, "chat.composer.sendSlashPlaceholder")
     : params.supportsFileContext
-      ? "Send instruction... (Enter to send · Shift+Enter for newline · @ files, paste or drop images)"
-      : "Send next instruction... (Enter to send · Shift+Enter for newline)";
+      ? translate(locale, "chat.composer.sendFilesPlaceholder")
+      : translate(locale, "chat.composer.sendNextPlaceholder");
 
   return {
     willQueue: false,
     placeholder,
-    submitLabel: "Send",
-    submitTitle: "Send (Enter)",
+    submitLabel: translate(locale, "common.send"),
+    submitTitle: translate(locale, "chat.composer.sendTitle"),
   };
 }
 

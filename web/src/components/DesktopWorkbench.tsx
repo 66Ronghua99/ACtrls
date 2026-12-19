@@ -6,6 +6,7 @@ import {
   GitCompare,
   Inbox as InboxIcon,
   KeyRound,
+  Languages,
   Lock,
   LogOut,
   PanelLeftClose,
@@ -34,6 +35,7 @@ import { FileViewerContent } from "./FileViewerContent.js";
 import { GitDiffContent } from "./GitDiffContent.js";
 import { AgentIcon, StatusDot } from "./AgentBadge.js";
 import type { SettingsSection } from "./SettingsModal.js";
+import { useTranslation } from "../i18n/index.js";
 import { InboxView } from "../views/InboxView.js";
 import { CoworkersView } from "../views/CoworkersView.js";
 import { ProjectDetailView } from "../views/ProjectDetailView.js";
@@ -159,6 +161,7 @@ export function DesktopWorkbench({
   coworkersNeedsBossCount = 0,
   onCoworkersNeedsBossCountChange,
 }: Props) {
+  const { t, locale, setLocale } = useTranslation();
   const [wb, setWb] = useState<WorkbenchState>(() => {
     const base = createInitialWorkbenchState();
     if (typeof window !== "undefined") {
@@ -723,7 +726,7 @@ export function DesktopWorkbench({
         if (!live) {
           return (
             <div className="h-full flex items-center justify-center text-xs text-fg-muted">
-              Session is no longer available on this machine.
+              {t("workbench.sessionUnavailable")}
             </div>
           );
         }
@@ -831,10 +834,10 @@ export function DesktopWorkbench({
             }
             title={
               wb.leftSidebarOpen
-                ? "Collapse sidebar (Cmd/Ctrl+B)"
-                : "Expand sidebar (Cmd/Ctrl+B)"
+                ? t("nav.collapseSidebarShortcut")
+                : t("nav.expandSidebarShortcut")
             }
-            aria-label={wb.leftSidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+            aria-label={wb.leftSidebarOpen ? t("nav.collapseSidebar") : t("nav.expandSidebar")}
             className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
           >
             {wb.leftSidebarOpen ? (
@@ -876,17 +879,30 @@ export function DesktopWorkbench({
             <button
               type="button"
               onClick={() => onOpenNewSession({ machineId: activeMachine.machine_id })}
-              title="New Agent Session"
+              title={t("nav.newSessionTitle")}
               className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-elevated px-2.5 text-xs font-medium text-fg transition"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>New Session</span>
+              <span>{t("nav.newSession")}</span>
             </button>
           )}
           <button
             type="button"
+            data-testid="header-locale-toggle"
+            onClick={() => setLocale(locale === "en" ? "zh-CN" : "en")}
+            aria-label={t("locale.toggleAria")}
+            title={t("locale.switchTo", {
+              lang: locale === "en" ? "简体中文" : "English",
+            })}
+            className="h-7 inline-flex items-center gap-1 rounded-lg border border-line px-2 text-[11px] font-medium text-fg-muted hover:bg-hover hover:text-fg transition"
+          >
+            <Languages className="h-3.5 w-3.5" />
+            <span>{locale === "en" ? "EN" : "中"}</span>
+          </button>
+          <button
+            type="button"
             onClick={onToggleUnlock}
-            title={unlocked ? "Signing Key Unlocked" : "Unlock Signing Key"}
+            title={unlocked ? t("nav.signingKeyUnlocked") : t("nav.unlockSigningKey")}
             className={`h-7 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
               unlocked
                 ? "border-success-line bg-success-subtle text-success hover:opacity-90"
@@ -894,13 +910,13 @@ export function DesktopWorkbench({
             }`}
           >
             {unlocked ? <KeyRound className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
-            <span>{unlocked ? "Unlocked" : "Unlock Key"}</span>
+            <span>{unlocked ? t("nav.unlocked") : t("nav.unlockKey")}</span>
           </button>
           <button
             type="button"
             onClick={onLogout}
-            title="Logout"
-            aria-label="Logout"
+            title={t("nav.logout")}
+            aria-label={t("nav.logout")}
             className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
           >
             <LogOut className="h-3.5 w-3.5" />
@@ -950,7 +966,7 @@ export function DesktopWorkbench({
                 onClick={onDismissBannerErr}
                 className="text-[11px] text-danger hover:text-fg shrink-0 transition"
               >
-                Dismiss
+                {t("common.dismiss")}
               </button>
             </div>
           </div>
@@ -982,8 +998,8 @@ export function DesktopWorkbench({
                   <div
                     role="separator"
                     aria-orientation="vertical"
-                    aria-label="Resize split panes"
-                    title="Drag to resize · Double-click to reset 50/50"
+                    aria-label={t("workbench.resizeSplitPanesAria")}
+                    title={t("workbench.resizeSplitPanesTitle")}
                     onPointerDown={handleSashPointerDown}
                     onPointerMove={handleSashPointerMove}
                     onPointerUp={endSashDrag}
@@ -1095,7 +1111,7 @@ export function DesktopWorkbench({
                         aria-hidden="true"
                         className="pointer-events-none absolute inset-y-2 right-2 w-[38%] rounded-xl border border-accent-line bg-accent-subtle backdrop-blur-[1px] flex items-center justify-center text-xs font-medium text-accent-text"
                       >
-                        Drop to Split Right
+                        {t("workbench.paneDropSplit")}
                       </div>
                     )}
                   </div>

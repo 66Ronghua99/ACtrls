@@ -36,6 +36,7 @@ import {
   shortenPathLabel,
   slugifyCoworkerId,
 } from "./coworkerUtils.js";
+import { useTranslation } from "../../i18n/index.js";
 
 export interface WorkspaceMountDraft {
   id: string;
@@ -256,6 +257,7 @@ export function NewWorkroomModal({
   onCreated,
   onRequestUnlock,
 }: NewWorkroomModalProps) {
+  const { t } = useTranslation();
   const [title, setTitle] = useState("");
   const [goal, setGoal] = useState("");
   const [selectedMembers, setSelectedMembers] = useState<SelectedMemberDraft[]>(() => {
@@ -387,11 +389,11 @@ export function NewWorkroomModal({
 
   const handleCreate = async () => {
     if (!title.trim()) {
-      setError("Workroom title is required.");
+      setError(t("newWorkroom.errTitleRequired"));
       return;
     }
     if (selectedMembers.length === 0) {
-      setError("Select at least one trusted coworker.");
+      setError(t("newWorkroom.errSelectMember"));
       return;
     }
     setSubmitting(true);
@@ -414,7 +416,7 @@ export function NewWorkroomModal({
     setSubmitting(false);
     if (res.locked) return;
     if (!res.ok) {
-      setError(res.error ?? "Failed to create workroom");
+      setError(res.error ?? t("newWorkroom.errCreate"));
       return;
     }
     if (res.payload) {
@@ -430,7 +432,7 @@ export function NewWorkroomModal({
     >
       <div
         role="dialog"
-        aria-label="New Workroom"
+        aria-label={t("newWorkroom.title")}
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-2xl max-h-[90vh] rounded-2xl border border-line bg-surface shadow-2xl flex flex-col overflow-hidden"
       >
@@ -438,12 +440,12 @@ export function NewWorkroomModal({
         <div className="px-4 py-3 border-b border-line-subtle bg-surface-subtle flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Users className="h-4 w-4 text-accent-text" />
-            <h2 className="text-sm font-semibold text-fg">New Workroom</h2>
+            <h2 className="text-sm font-semibold text-fg">{t("newWorkroom.title")}</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close new workroom modal"
+            aria-label={t("newWorkroom.closeAria")}
             className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
           >
             <X className="h-4 w-4" />
@@ -466,26 +468,26 @@ export function NewWorkroomModal({
           <div className="flex flex-col gap-3">
             <label className="flex flex-col gap-1">
               <span className="text-[11px] font-medium text-fg-secondary">
-                Workroom Title
+                {t("newWorkroom.fieldTitle")}
               </span>
               <input
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="e.g. Q2 Release Readiness & Security Audit"
+                placeholder={t("newWorkroom.fieldTitlePlaceholder")}
                 className="rounded-lg border border-line bg-input px-3 py-2 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
               />
             </label>
 
             <label className="flex flex-col gap-1">
               <span className="text-[11px] font-medium text-fg-secondary">
-                Goal (shared with coworkers in room bootstrap context)
+                {t("newWorkroom.fieldGoal")}
               </span>
               <textarea
                 value={goal}
                 onChange={(e) => setGoal(e.target.value)}
                 rows={3}
-                placeholder="Describe what the team should deliver, constraints, and when to report back..."
+                placeholder={t("newWorkroom.fieldGoalPlaceholder")}
                 className="rounded-lg border border-line bg-input px-3 py-2 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line resize-y"
               />
             </label>
@@ -495,19 +497,19 @@ export function NewWorkroomModal({
           <section className="flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-fg">
-                Select Coworkers ({selectedMembers.length})
+                {t("newWorkroom.selectCoworkers", { count: selectedMembers.length })}
               </span>
               {selectedMembers.length > 1 && effectiveLeadId && (
                 <span className="inline-flex items-center gap-1 rounded-full border border-accent-line bg-accent-subtle px-2 py-0.5 text-[10.5px] font-medium text-accent-text">
                   <Star className="h-3 w-3 fill-current" />
-                  <span>Lead: @{effectiveLeadId}</span>
+                  <span>{t("workrooms.leadPrefix", { name: `@${effectiveLeadId}` })}</span>
                 </span>
               )}
             </div>
 
             {coworkers.length === 0 ? (
               <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-4 text-center text-xs text-fg-muted">
-                No coworkers available yet. Recruit a coworker first.
+                {t("newWorkroom.noCoworkers")}
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -559,7 +561,7 @@ export function NewWorkroomModal({
                       {untrusted ? (
                         <span className="inline-flex items-center gap-1 rounded border border-warning-line bg-warning-subtle px-1.5 py-0.5 text-[10px] text-warning shrink-0">
                           <ShieldAlert className="h-2.5 w-2.5" />
-                          Needs Trust
+                          {t("roster.needsTrust")}
                         </span>
                       ) : (
                         selected && (
@@ -567,7 +569,7 @@ export function NewWorkroomModal({
                             <button
                               type="button"
                               onClick={() => toggleMemberAccess(c.id)}
-                              title="Toggle workspace access (RW/RO)"
+                              title={t("newWorkroom.toggleAccessTitle")}
                               className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium transition ${
                                 selected.workspace_access === "rw"
                                   ? "border-info-line bg-info-subtle text-info"
@@ -580,7 +582,11 @@ export function NewWorkroomModal({
                               <button
                                 type="button"
                                 onClick={() => setLeadCoworkerId(c.id)}
-                                title={isLead ? "Room Lead" : "Assign as Room Lead"}
+                                title={
+                                  isLead
+                                    ? t("newWorkroom.roomLeadTitle")
+                                    : t("newWorkroom.assignLeadTitle")
+                                }
                                 className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-medium transition ${
                                   isLead
                                     ? "border-accent-line bg-accent-subtle text-accent-text"
@@ -590,7 +596,9 @@ export function NewWorkroomModal({
                                 <Star
                                   className={`h-2.5 w-2.5 ${isLead ? "fill-current" : ""}`}
                                 />
-                                <span>{isLead ? "Lead" : "Set Lead"}</span>
+                                <span>
+                                  {isLead ? t("rightRail.leadBadge") : t("newWorkroom.setLead")}
+                                </span>
                               </button>
                             )}
                           </div>
@@ -608,11 +616,9 @@ export function NewWorkroomModal({
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h3 className="text-xs font-semibold text-fg">
-                  Workspaces (Optional · {workspaces.length} mounted)
+                  {t("newWorkroom.workspacesHeading", { count: workspaces.length })}
                 </h3>
-                <p className="text-[11px] text-fg-muted">
-                  Mount 0 directories for pure discussion, or 1–N local directories for collaborative work.
-                </p>
+                <p className="text-[11px] text-fg-muted">{t("newWorkroom.workspacesDesc")}</p>
               </div>
               <button
                 type="button"
@@ -620,14 +626,14 @@ export function NewWorkroomModal({
                 className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0"
               >
                 <FolderPlus className="h-3.5 w-3.5" />
-                <span>Mount Directory</span>
+                <span>{t("newWorkroom.mountDir")}</span>
               </button>
             </div>
 
             {probingPath && (
               <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
                 <Loader2 className="h-3 w-3 animate-spin" />
-                <span>Checking directory metadata...</span>
+                <span>{t("newWorkroom.checkingDir")}</span>
               </div>
             )}
 
@@ -648,12 +654,7 @@ export function NewWorkroomModal({
                 className="rounded-lg border border-info-line bg-info-subtle px-3 py-2 text-[11px] text-info flex items-start gap-2"
               >
                 <Info className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-                <span>
-                  Single-<code className="font-mono">cwd</code> CLI selected (
-                  <code className="font-mono">kimi-code</code> /{" "}
-                  <code className="font-mono">omp</code>): the agent launches in the{" "}
-                  <strong>Primary</strong> workspace and references additional mounted directories via absolute paths.
-                </span>
+                <span>{t("newWorkroom.singleCwdHint")}</span>
               </div>
             )}
 
@@ -679,7 +680,7 @@ export function NewWorkroomModal({
                             </span>
                             {ws.is_primary && (
                               <span className="rounded border border-accent-line bg-accent-subtle px-1.5 py-0.5 text-[10px] font-medium text-accent-text">
-                                Primary
+                                {t("rightRail.primaryBadge")}
                               </span>
                             )}
                           </div>
@@ -699,7 +700,7 @@ export function NewWorkroomModal({
                             onClick={() => setPrimaryWorkspace(ws.id)}
                             className="rounded border border-line bg-surface hover:bg-hover px-1.5 py-0.5 text-[10px] text-fg-secondary"
                           >
-                            Set Primary
+                            {t("newWorkroom.setPrimary")}
                           </button>
                         )}
                         <button
@@ -716,7 +717,7 @@ export function NewWorkroomModal({
                         <button
                           type="button"
                           onClick={() => removeWorkspace(ws.id)}
-                          aria-label={`Remove workspace ${ws.label}`}
+                          aria-label={t("newWorkroom.removeWorkspaceAria", { label: ws.label })}
                           className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:text-danger hover:bg-danger-subtle transition"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -735,7 +736,7 @@ export function NewWorkroomModal({
                             className="rounded border-line accent-accent"
                           />
                           <GitBranch className="h-3 w-3 text-fg-muted" />
-                          <span>Isolate in Git Worktree</span>
+                          <span>{t("newWorkroom.isolateWorktree")}</span>
                         </label>
 
                         {ws.gitWorktreeEnabled && (
@@ -751,7 +752,7 @@ export function NewWorkroomModal({
                                 )
                               )
                             }
-                            placeholder="Base ref (optional, e.g. dev)"
+                            placeholder={t("newWorkroom.baseRefPlaceholder")}
                             className="rounded-md border border-line bg-input px-2 py-1 font-mono text-[11px] text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line w-44"
                           />
                         )}
@@ -771,7 +772,7 @@ export function NewWorkroomModal({
             onClick={onClose}
             className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-fg-secondary hover:bg-hover transition"
           >
-            Cancel
+            {t("common.cancel")}
           </button>
           <button
             type="button"
@@ -784,7 +785,7 @@ export function NewWorkroomModal({
             ) : (
               <Plus className="h-3.5 w-3.5" />
             )}
-            <span>Create Workroom</span>
+            <span>{t("newWorkroom.create")}</span>
           </button>
         </div>
       </div>
