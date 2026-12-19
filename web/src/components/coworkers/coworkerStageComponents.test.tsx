@@ -219,8 +219,38 @@ describe("WorkroomStageHeader", () => {
 
     expect(html).not.toContain('title="Archive workroom"');
     expect(html).not.toContain('title="Pause autonomous turns"');
+    expect(html).toContain('data-testid="header-unarchive-btn"');
+    expect(html).toContain('title="Unarchive workroom"');
+    expect(html).toMatch(/<button\b[^>]*data-testid="header-unarchive-btn"[^>]*disabled=""/);
     expect(html).toMatch(/<button\b[^>]*data-testid="perspective-tab-member"[^>]*disabled=""/);
     expect(html).toMatch(/<button\b[^>]*type="submit"[^>]*disabled=""/);
+  });
+
+  it("enables header-unarchive-btn for archived rooms when writes are allowed", () => {
+    const room = makeRoom({ status: "archived" });
+    const html = renderToStaticMarkup(
+      <WorkroomStageHeader
+        client={createMockClient()}
+        vault={createMockVault()}
+        machineId="m1"
+        workroom={room}
+        perspective="feed"
+        inspectedMember={null}
+        writesDisabled={false}
+        roomActionBusy={null}
+        roomActionErr=""
+        onSelectFeed={vi.fn()}
+        onSelectMemberView={vi.fn()}
+        onOpenMobileRightRail={vi.fn()}
+        onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
+        onWorkroomUpdated={vi.fn()}
+        onRoomActionErr={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+
+    expect(html).toContain('data-testid="header-unarchive-btn"');
+    expect(html).not.toMatch(/<button\b[^>]*data-testid="header-unarchive-btn"[^>]*disabled=""/);
   });
 });
 

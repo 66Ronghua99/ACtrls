@@ -1,24 +1,30 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
+  ArrowDown,
   ArrowRight,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   CornerUpRight,
   Loader2,
   PauseCircle,
   Play,
   RefreshCw,
+  RotateCcw,
   Send,
   Star,
   X,
 } from "lucide-react";
 import {
+  ActionAcknowledgeWorkroom,
   ActionArchiveWorkroom,
   ActionPostWorkroomMessage,
   ActionResumeWorkroom,
+  ActionUnarchiveWorkroom,
   type HydraClient,
   type ParsedFileLink,
   type PostWorkroomMessageRequest,
@@ -36,6 +42,26 @@ import {
   getCoworkerColorToken,
   getCoworkerInitials,
 } from "./coworkerUtils.js";
+import {
+  FEED_BOTTOM_SMOOTH_LOCK_MS,
+  FEED_BOTTOM_STICKY_PX,
+  OWNER_JUMP_HIGHLIGHT_MS,
+  OWNER_JUMP_PROGRAMMATIC_LOCK_MS,
+  computeOwnerViewportState,
+  computePrependScrollTop,
+  computeScrollTopForTarget,
+  doMessagesMatchWorkroom,
+  getOwnerAddressedMessageIds,
+  isMessageAddressedToOwner,
+  isNearFeedBottom,
+  isOwnerRecipientToken,
+  resolveNextOwnerJumpId,
+  scrollContainerTo,
+  shouldShowFeedJumpBottom,
+} from "./roomFeedNavigation.js";
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export function shouldShowWorkroomActionBanner(room: WorkroomSummary): boolean {
   if (room.status === "archived") return false;
@@ -242,13 +268,14 @@ export function formatRecipientBadge(
   recipient: string,
   room: WorkroomSummary
 ): { label: string; isLead: boolean } {
-  if (recipient === "all" || recipient === "@all") {
+  const cleanLower = recipient.trim().toLowerCase();
+  if (cleanLower === "all" || cleanLower === "@all") {
     return { label: "@all", isLead: false };
   }
-  if (recipient === "owner" || recipient === "@owner") {
+  if (isOwnerRecipientToken(recipient)) {
     return { label: "@owner", isLead: false };
   }
-  const cleanId = recipient.replace(/^@/, "");
+  const cleanId = recipient.trim().replace(/^@/, "");
   const isLead = Boolean(room.lead_coworker_id && room.lead_coworker_id === cleanId);
   return {
     label: `@${cleanId}`,
@@ -304,6 +331,7 @@ export interface RoomFeedPanelProps {
   messages: ReadonlyArray<WorkroomMessage>;
   hasMore?: boolean;
   loadingMore?: boolean;
+  writesDisabled?: boolean;
   onLoadMore?: () => void;
   onMessagePosted?: (resp: PostWorkroomMessageResponse) => void;
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
@@ -319,6 +347,7 @@ export function RoomFeedPanel({
   messages,
   hasMore = false,
   loadingMore = false,
+  writesDisabled = false,
   onLoadMore,
   onMessagePosted,
   onWorkroomUpdated,
@@ -334,17 +363,373 @@ export function RoomFeedPanel({
   const [draftBody, setDraftBody] = useState("");
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
-  const [bannerBusy, setBannerBusy] = useState<"resume" | "archive" | null>(null);
+  const [bannerBusy, setBannerBusy] = useState<
+    "acknowledge" | "resume" | "archive" | "unarchive" | null
+  >(null);
+  const [bannerError, setBannerError] = useState("");
   const [error, setError] = useState("");
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [activeOwnerMsgId, setActiveOwnerMsgId] = useState<number | null>(null);
+  const [highlightedOwnerMsgId, setHighlightedOwnerMsgId] = useState<number | null>(null);
+
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const msgNodeRefs = useRef<Map<number, HTMLElement>>(new Map());
+  const activeRoomIdRef = useRef<string>(workroom.id);
+  activeRoomIdRef.current = workroom.id;
+  const unmountedRef = useRef<boolean>(false);
+  const isNearBottomRef = useRef<boolean>(true);
+  const needsInitialScrollRef = useRef<boolean>(true);
+  const pendingOwnSendScrollRef = useRef<boolean>(false);
+  const programmaticJumpUntilRef = useRef<number>(0);
+  const programmaticBottomScrollUntilRef = useRef<number>(0);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prependAnchorRef = useRef<{
+    roomId: string;
+    prevScrollHeight: number;
+    prevScrollTop: number;
+    prevFirstId: number | null;
+  } | null>(null);
+  const lastKnownMetricsRef = useRef<{
+    roomId: string;
+    scrollHeight: number;
+    scrollTop: number;
+  } | null>(null);
+  const prevScrollMetaRef = useRef<{
+    roomId: string;
+    count: number;
+    firstId: number | null;
+    lastId: number | null;
+  }>({
+    roomId: "",
+    count: 0,
+    firstId: null,
+    lastId: null,
+  });
+
+  const clearHighlightTimer = useCallback(() => {
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      programmaticJumpUntilRef.current = 0;
+      programmaticBottomScrollUntilRef.current = 0;
+      clearHighlightTimer();
+    };
+  }, [clearHighlightTimer]);
+
+  const ownerMessageIds = useMemo(
+    () => getOwnerAddressedMessageIds(messages),
+    [messages]
+  );
+
+  const activeOwnerIndex = useMemo(
+    () => (activeOwnerMsgId !== null ? ownerMessageIds.indexOf(activeOwnerMsgId) : -1),
+    [activeOwnerMsgId, ownerMessageIds]
+  );
+
+  const syncViewportIndicators = useCallback(
+    (allowActiveUpdate: boolean) => {
+      const el = timelineRef.current;
+      if (!el) return;
+      const nearBottom = isNearFeedBottom(el, FEED_BOTTOM_STICKY_PX);
+      const bottomScrollLocked = Date.now() < programmaticBottomScrollUntilRef.current;
+      if (nearBottom) {
+        programmaticBottomScrollUntilRef.current = 0;
+        isNearBottomRef.current = true;
+        setShowJumpBottom(false);
+      } else if (!bottomScrollLocked) {
+        isNearBottomRef.current = false;
+        setShowJumpBottom(shouldShowFeedJumpBottom(el, FEED_BOTTOM_STICKY_PX));
+      }
+      lastKnownMetricsRef.current = {
+        roomId: activeRoomIdRef.current,
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+      };
+
+      if (!allowActiveUpdate) return;
+      if (ownerMessageIds.length === 0) {
+        setActiveOwnerMsgId(null);
+        return;
+      }
+      const viewport = computeOwnerViewportState(
+        el.getBoundingClientRect(),
+        ownerMessageIds,
+        (id) => msgNodeRefs.current.get(id)?.getBoundingClientRect()
+      );
+      if (!viewport) return;
+      if (viewport.visibleIds.length === 0) {
+        setActiveOwnerMsgId((prev) => (prev === null ? prev : null));
+        return;
+      }
+      setActiveOwnerMsgId((prev) => {
+        if (prev !== null && viewport.visibleIds.includes(prev)) {
+          return prev;
+        }
+        return viewport.visibleIds[viewport.visibleIds.length - 1] ?? null;
+      });
+    },
+    [ownerMessageIds]
+  );
+
+  const scrollToBottom = useCallback(
+    (behavior: ScrollBehavior = "instant", userTriggered = false) => {
+      const el = timelineRef.current;
+      if (!el) return;
+      if (userTriggered) {
+        programmaticJumpUntilRef.current = 0;
+        setActiveOwnerMsgId(null);
+      }
+      programmaticBottomScrollUntilRef.current =
+        behavior === "smooth" ? Date.now() + FEED_BOTTOM_SMOOTH_LOCK_MS : 0;
+      isNearBottomRef.current = true;
+      setShowJumpBottom(false);
+      scrollContainerTo(el, el.scrollHeight, behavior);
+      lastKnownMetricsRef.current = {
+        roomId: activeRoomIdRef.current,
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+      };
+    },
+    []
+  );
+
+  const handleTimelineScroll = useCallback(() => {
+    const allowActiveUpdate = Date.now() >= programmaticJumpUntilRef.current;
+    syncViewportIndicators(allowActiveUpdate);
+  }, [syncViewportIndicators]);
+
+  const handleUserScrollInterrupt = useCallback(
+    (e?: React.WheelEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
+      if (e && "deltaX" in e && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        return;
+      }
+      programmaticJumpUntilRef.current = 0;
+      programmaticBottomScrollUntilRef.current = 0;
+      const el = timelineRef.current;
+      if (!el) return;
+      if (!isNearFeedBottom(el, FEED_BOTTOM_STICKY_PX)) {
+        isNearBottomRef.current = false;
+        setShowJumpBottom(shouldShowFeedJumpBottom(el, FEED_BOTTOM_STICKY_PX));
+      }
+    },
+    []
+  );
+
+  const handleLoadMoreClick = useCallback(() => {
+    if (!onLoadMore || loadingMore) return;
+    const el = timelineRef.current;
+    if (el) {
+      prependAnchorRef.current = {
+        roomId: activeRoomIdRef.current,
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+        prevFirstId: messages[0]?.id ?? null,
+      };
+    }
+    onLoadMore();
+  }, [onLoadMore, loadingMore, messages]);
+
+  const jumpToOwnerMessage = useCallback(
+    (direction: "prev" | "next") => {
+      if (ownerMessageIds.length === 0) return;
+      const container = timelineRef.current;
+      const viewport = container
+        ? computeOwnerViewportState(
+            container.getBoundingClientRect(),
+            ownerMessageIds,
+            (id) => msgNodeRefs.current.get(id)?.getBoundingClientRect()
+          )
+        : null;
+      const activeLocked = Date.now() < programmaticJumpUntilRef.current;
+      const resolved = resolveNextOwnerJumpId({
+        ownerMessageIds,
+        direction,
+        activeId: activeOwnerMsgId,
+        viewport,
+        activeLocked,
+      });
+      if (!resolved) return;
+
+      const targetId = resolved.targetId;
+      const targetRoomId = activeRoomIdRef.current;
+      programmaticBottomScrollUntilRef.current = 0;
+      programmaticJumpUntilRef.current = Date.now() + OWNER_JUMP_PROGRAMMATIC_LOCK_MS;
+      setActiveOwnerMsgId(targetId);
+
+      clearHighlightTimer();
+      setHighlightedOwnerMsgId(targetId);
+      highlightTimerRef.current = setTimeout(() => {
+        highlightTimerRef.current = null;
+        if (unmountedRef.current || activeRoomIdRef.current !== targetRoomId) return;
+        setHighlightedOwnerMsgId((prev) => (prev === targetId ? null : prev));
+      }, OWNER_JUMP_HIGHLIGHT_MS);
+
+      const targetEl = msgNodeRefs.current.get(targetId);
+      if (container && targetEl) {
+        const containerRect = container.getBoundingClientRect();
+        const targetRect = targetEl.getBoundingClientRect();
+        const targetTop = computeScrollTopForTarget(
+          container.scrollTop,
+          containerRect.top,
+          targetRect.top
+        );
+        scrollContainerTo(container, targetTop, "smooth");
+        isNearBottomRef.current = isNearFeedBottom(
+          {
+            scrollHeight: container.scrollHeight,
+            scrollTop: targetTop,
+            clientHeight: container.clientHeight,
+          },
+          FEED_BOTTOM_STICKY_PX
+        );
+        setShowJumpBottom(
+          shouldShowFeedJumpBottom(
+            {
+              scrollHeight: container.scrollHeight,
+              scrollTop: targetTop,
+              clientHeight: container.clientHeight,
+            },
+            FEED_BOTTOM_STICKY_PX
+          )
+        );
+      }
+    },
+    [ownerMessageIds, activeOwnerMsgId, clearHighlightTimer]
+  );
 
   useEffect(() => {
     setRecipients(getDefaultComposerRecipients(workroom));
     setRecipientsManuallySet(false);
     setQuotedMsg(null);
     setDraftBody("");
+    sendingRef.current = false;
+    setSending(false);
+    setBannerBusy(null);
+    setBannerError("");
     setError("");
     setExpandedRefreshes({});
   }, [workroom.id]);
+
+  useEffect(() => {
+    if (!loadingMore && prependAnchorRef.current?.roomId === workroom.id) {
+      // Clear stale anchor if load-more completed without prepending messages.
+      if (messages[0]?.id === prependAnchorRef.current.prevFirstId) {
+        prependAnchorRef.current = null;
+      }
+    }
+  }, [loadingMore, messages, workroom.id]);
+
+  useEffect(() => {
+    if (activeOwnerMsgId !== null && !ownerMessageIds.includes(activeOwnerMsgId)) {
+      setActiveOwnerMsgId(null);
+    }
+  }, [activeOwnerMsgId, ownerMessageIds]);
+
+  useIsomorphicLayoutEffect(() => {
+    const prev = prevScrollMetaRef.current;
+    const firstId = messages[0]?.id ?? null;
+    const lastId = messages[messages.length - 1]?.id ?? null;
+    const el = timelineRef.current;
+    const roomChanged = prev.roomId !== workroom.id;
+    const messagesMatchRoom = doMessagesMatchWorkroom(messages, workroom.id);
+
+    if (roomChanged) {
+      clearHighlightTimer();
+      setHighlightedOwnerMsgId(null);
+      setActiveOwnerMsgId(null);
+      setShowJumpBottom(false);
+      needsInitialScrollRef.current = true;
+      isNearBottomRef.current = true;
+      pendingOwnSendScrollRef.current = false;
+      programmaticJumpUntilRef.current = 0;
+      programmaticBottomScrollUntilRef.current = 0;
+      prependAnchorRef.current = null;
+      lastKnownMetricsRef.current = null;
+    }
+
+    if (!messagesMatchRoom) {
+      // Transition frame while switching workrooms: messages still belong to the
+      // previous room. Preserve needsInitialScrollRef and do not pollute prevScrollMetaRef.
+      return;
+    }
+
+    if (el) {
+      if (messages.length === 0) {
+        setShowJumpBottom(false);
+      } else if (needsInitialScrollRef.current) {
+        scrollToBottom("instant");
+        needsInitialScrollRef.current = false;
+        syncViewportIndicators(true);
+      } else {
+        const isPrepend =
+          !roomChanged &&
+          prev.firstId !== null &&
+          firstId !== null &&
+          firstId !== prev.firstId &&
+          lastId === prev.lastId &&
+          messages.length > prev.count;
+        const isAppend = !roomChanged && lastId !== null && lastId !== prev.lastId;
+
+        if (isPrepend) {
+          const anchor =
+            prependAnchorRef.current && prependAnchorRef.current.roomId === workroom.id
+              ? prependAnchorRef.current
+              : lastKnownMetricsRef.current &&
+                  lastKnownMetricsRef.current.roomId === workroom.id
+                ? {
+                    prevScrollHeight: lastKnownMetricsRef.current.scrollHeight,
+                    prevScrollTop: lastKnownMetricsRef.current.scrollTop,
+                  }
+                : null;
+          if (anchor) {
+            const nextTop = computePrependScrollTop(
+              anchor.prevScrollTop,
+              anchor.prevScrollHeight,
+              el.scrollHeight
+            );
+            scrollContainerTo(el, nextTop, "instant");
+          }
+          prependAnchorRef.current = null;
+          syncViewportIndicators(false);
+        } else if (isAppend) {
+          const lastMsg = messages[messages.length - 1];
+          const shouldScroll =
+            pendingOwnSendScrollRef.current ||
+            lastMsg?.sender_type === "owner" ||
+            isNearBottomRef.current;
+          pendingOwnSendScrollRef.current = false;
+          if (shouldScroll) {
+            scrollToBottom("smooth");
+          } else {
+            setShowJumpBottom(
+              shouldShowFeedJumpBottom(el, FEED_BOTTOM_STICKY_PX) ||
+                el.scrollHeight > el.clientHeight + FEED_BOTTOM_STICKY_PX
+            );
+          }
+        }
+      }
+
+      lastKnownMetricsRef.current = {
+        roomId: workroom.id,
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+      };
+    }
+
+    prevScrollMetaRef.current = {
+      roomId: workroom.id,
+      count: messages.length,
+      firstId,
+      lastId,
+    };
+  }, [workroom.id, messages, clearHighlightTimer, scrollToBottom, syncViewportIndicators]);
 
   useEffect(() => {
     setRecipients((prev) => {
@@ -419,13 +804,14 @@ export function RoomFeedPanel({
 
   const handleSend = async () => {
     const body = draftBody.trim();
-    if (!body || isArchived || sendingRef.current) return;
+    if (!body || isArchived || writesDisabled || sendingRef.current) return;
+    const targetRoomId = workroom.id;
     sendingRef.current = true;
     setSending(true);
     setError("");
     try {
       const payload: PostWorkroomMessageRequest = {
-        room_id: workroom.id,
+        room_id: targetRoomId,
         recipients: effectiveRecipients,
         body_md: body,
         ref_msg_id: quotedMsg?.id,
@@ -438,11 +824,16 @@ export function RoomFeedPanel({
         payload,
         onRequestUnlock,
       });
+      if (unmountedRef.current || activeRoomIdRef.current !== targetRoomId) {
+        return;
+      }
       if (res.locked) return;
       if (!res.ok) {
         setError(res.error ?? "Failed to send message");
         return;
       }
+      pendingOwnSendScrollRef.current = true;
+      isNearBottomRef.current = true;
       setDraftBody("");
       setQuotedMsg(null);
       setRecipientsManuallySet(false);
@@ -455,38 +846,57 @@ export function RoomFeedPanel({
         }
       }
     } finally {
-      sendingRef.current = false;
-      setSending(false);
+      if (!unmountedRef.current && activeRoomIdRef.current === targetRoomId) {
+        sendingRef.current = false;
+        setSending(false);
+      }
     }
   };
 
   const composerKeyboard = useChatComposerKeyboard({
-    canSubmit: !isArchived && !sending && draftBody.trim().length > 0,
+    canSubmit: !isArchived && !writesDisabled && !sending && draftBody.trim().length > 0,
     onSubmit: () => void handleSend(),
   });
 
-  const handleBannerAction = async (kind: "resume" | "archive") => {
+  const handleBannerAction = async (
+    kind: "acknowledge" | "resume" | "archive" | "unarchive"
+  ) => {
+    if (writesDisabled) return;
+    const targetRoomId = workroom.id;
     setBannerBusy(kind);
-    setError("");
-    const action = kind === "resume" ? ActionResumeWorkroom : ActionArchiveWorkroom;
+    setBannerError("");
+    const action =
+      kind === "acknowledge"
+        ? ActionAcknowledgeWorkroom
+        : kind === "resume"
+          ? ActionResumeWorkroom
+          : kind === "unarchive"
+            ? ActionUnarchiveWorkroom
+            : ActionArchiveWorkroom;
     const res = await dispatchSignedCoworkerAction<WorkroomActionResponse>({
       client,
       vault,
       machineId,
       action,
-      payload: { room_id: workroom.id },
+      payload: { room_id: targetRoomId },
       onRequestUnlock,
     });
+    if (unmountedRef.current || activeRoomIdRef.current !== targetRoomId) {
+      return;
+    }
     setBannerBusy(null);
     if (res.locked) return;
     if (!res.ok) {
-      setError(res.error ?? `Failed to ${kind} workroom`);
+      setBannerError(res.error ?? `Failed to ${kind} workroom`);
       return;
     }
     if (res.payload?.workroom) {
       onWorkroomUpdated?.(res.payload.workroom);
     }
   };
+
+  const showContinueAction =
+    workroom.status === "paused" || workroom.status === "completed";
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-canvas rounded-2xl border border-line overflow-hidden">
@@ -542,22 +952,43 @@ export function RoomFeedPanel({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              {workroom.needs_owner_attention && (
+                <button
+                  type="button"
+                  data-testid="workroom-acknowledge-btn"
+                  disabled={bannerBusy !== null || writesDisabled}
+                  onClick={() => void handleBannerAction("acknowledge")}
+                  title="Mark attention as received without resetting turn fuse or waking members"
+                  className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition"
+                >
+                  {bannerBusy === "acknowledge" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Check className="h-3 w-3" />
+                  )}
+                  <span>Acknowledge</span>
+                </button>
+              )}
+              {showContinueAction && (
+                <button
+                  type="button"
+                  data-testid="workroom-continue-btn"
+                  disabled={bannerBusy !== null || writesDisabled}
+                  onClick={() => void handleBannerAction("resume")}
+                  className="inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover px-2.5 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50 transition"
+                >
+                  {bannerBusy === "resume" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Play className="h-3 w-3" />
+                  )}
+                  <span>Continue</span>
+                </button>
+              )}
               <button
                 type="button"
-                disabled={bannerBusy !== null}
-                onClick={() => void handleBannerAction("resume")}
-                className="inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover px-2.5 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50 transition"
-              >
-                {bannerBusy === "resume" ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Play className="h-3 w-3" />
-                )}
-                <span>Continue</span>
-              </button>
-              <button
-                type="button"
-                disabled={bannerBusy !== null}
+                data-testid="workroom-archive-btn"
+                disabled={bannerBusy !== null || writesDisabled}
                 onClick={() => void handleBannerAction("archive")}
                 className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg-secondary disabled:opacity-50 transition"
               >
@@ -573,204 +1004,378 @@ export function RoomFeedPanel({
         </div>
       )}
 
-      {/* Message Timeline */}
-      <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-3 min-h-0">
-        {hasMore && onLoadMore && (
-          <div className="flex justify-center">
-            <button
-              type="button"
-              disabled={loadingMore}
-              onClick={onLoadMore}
-              className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface hover:bg-hover px-3 py-1 text-[11px] text-fg-secondary disabled:opacity-50 transition"
-            >
-              {loadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
-              <span>Load older messages</span>
-            </button>
+      {/* Archived Banner with Unarchive Action */}
+      {isArchived && (
+        <div
+          data-testid="workroom-archived-banner"
+          className="px-4 py-3 border-b border-line bg-surface-subtle flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="flex items-start gap-2 min-w-0 flex-1">
+            <Archive className="h-4 w-4 text-fg-muted shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-fg">Workroom Archived</div>
+              <p className="text-[11px] text-fg-muted mt-0.5">
+                This workroom is read-only. Unarchive restores it in paused state without waking members.
+              </p>
+            </div>
           </div>
-        )}
+          <button
+            type="button"
+            data-testid="workroom-unarchive-btn"
+            disabled={bannerBusy !== null || writesDisabled}
+            onClick={() => void handleBannerAction("unarchive")}
+            title="Restore workroom in paused state"
+            className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition shrink-0"
+          >
+            {bannerBusy === "unarchive" ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <RotateCcw className="h-3 w-3" />
+            )}
+            <span>Unarchive</span>
+          </button>
+        </div>
+      )}
 
-        {messages.length === 0 ? (
-          <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-1.5">
-            <p className="text-xs font-medium text-fg-secondary">No messages yet</p>
-            <p className="text-[11px] text-fg-muted max-w-sm">
-              Send a message below to kick off collaboration with{" "}
-              {workroom.lead_coworker_id ? `@${workroom.lead_coworker_id}` : "the team"}.
-            </p>
-          </div>
-        ) : (
-          messages.map((msg) => {
-            if (msg.kind === "context_refresh") {
-              const expanded = Boolean(expandedRefreshes[msg.id]);
-              const sender = resolveSenderLabel(msg, workroom);
-              return (
-                <div
-                  key={msg.id}
-                  data-testid={`context-refresh-marker-${msg.id}`}
-                  className="rounded-xl border border-line-subtle bg-surface-subtle px-3 py-2 flex flex-col gap-1.5"
-                >
-                  <button
-                    type="button"
-                    onClick={() => toggleRefreshMarker(msg.id)}
-                    aria-expanded={expanded}
-                    className="flex items-center justify-between gap-2 text-left w-full"
+      {/* In-place Top Banner Action Error */}
+      {bannerError && (
+        <div
+          role="alert"
+          data-testid="workroom-banner-error"
+          className="px-4 py-2 border-b border-danger-line bg-danger-subtle flex items-center justify-between gap-2 text-xs text-danger"
+        >
+          <span className="min-w-0 break-words">{bannerError}</span>
+          <button
+            type="button"
+            onClick={() => setBannerError("")}
+            aria-label="Dismiss banner error"
+            className="h-5 w-5 inline-flex items-center justify-center rounded hover:bg-hover shrink-0"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Message Timeline + Floating Jump Controls */}
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={timelineRef}
+          data-testid="room-feed-timeline"
+          onScroll={handleTimelineScroll}
+          onWheel={handleUserScrollInterrupt}
+          onTouchStart={handleUserScrollInterrupt}
+          onTouchMove={handleUserScrollInterrupt}
+          className="flex-1 overflow-y-auto p-4 pb-14 flex flex-col gap-3 min-h-0"
+        >
+          {hasMore && onLoadMore && (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={handleLoadMoreClick}
+                className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface hover:bg-hover px-3 py-1 text-[11px] text-fg-secondary disabled:opacity-50 transition"
+              >
+                {loadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
+                <span>Load older messages</span>
+              </button>
+            </div>
+          )}
+
+          {messages.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-1.5">
+              <p className="text-xs font-medium text-fg-secondary">No messages yet</p>
+              <p className="text-[11px] text-fg-muted max-w-sm">
+                Send a message below to kick off collaboration with{" "}
+                {workroom.lead_coworker_id ? `@${workroom.lead_coworker_id}` : "the team"}.
+              </p>
+            </div>
+          ) : (
+            messages.map((msg) => {
+              if (msg.kind === "context_refresh") {
+                const expanded = Boolean(expandedRefreshes[msg.id]);
+                const sender = resolveSenderLabel(msg, workroom);
+                return (
+                  <div
+                    key={msg.id}
+                    data-testid={`context-refresh-marker-${msg.id}`}
+                    className="rounded-xl border border-line-subtle bg-surface-subtle px-3 py-2 flex flex-col gap-1.5"
                   >
-                    <div className="flex items-center gap-1.5 min-w-0 text-[11px] font-medium text-fg-secondary">
-                      <RefreshCw className="h-3 w-3 text-info shrink-0" />
-                      <span>Context Refreshed</span>
-                      <span className="text-fg-muted font-normal truncate">
-                        · {sender.label}
+                    <button
+                      type="button"
+                      onClick={() => toggleRefreshMarker(msg.id)}
+                      aria-expanded={expanded}
+                      className="flex items-center justify-between gap-2 text-left w-full"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0 text-[11px] font-medium text-fg-secondary">
+                        <RefreshCw className="h-3 w-3 text-info shrink-0" />
+                        <span>Context Refreshed</span>
+                        <span className="text-fg-muted font-normal truncate">
+                          · {sender.label}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[10.5px] text-fg-muted shrink-0">
+                        <span>{formatRelativeTime(msg.created_at)}</span>
+                        {expanded ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        )}
+                      </div>
+                    </button>
+                    {expanded && (
+                      <div className="pt-1.5 border-t border-line-subtle text-xs text-fg-secondary">
+                        <MarkdownContent
+                          markdown={msg.body_md || "_No handoff summary recorded._"}
+                          projectPath={primaryPath}
+                          onOpenFileLink={onOpenFileLink ?? (() => {})}
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              const sender = resolveSenderLabel(msg, workroom);
+              const senderToken = getCoworkerColorToken(sender.color, msg.sender_id);
+              const kindBadge = kindBadgeLabel(msg.kind);
+              const deliveryStatus = getMessageDeliveryStatus(msg, workroom);
+              const referencedMsg = msg.ref_msg_id
+                ? messagesById.get(msg.ref_msg_id)
+                : undefined;
+              const isOwner = msg.sender_type === "owner";
+              const isToOwner = isMessageAddressedToOwner(msg);
+              const isJumpHighlighted = highlightedOwnerMsgId === msg.id;
+
+              const cardToneClass = isOwner
+                ? "border-accent-line bg-accent-subtle/30"
+                : isToOwner
+                  ? msg.kind === "escalation"
+                    ? "border-warning-line border-l-[3px] border-l-warning-solid bg-warning-subtle/35"
+                    : msg.kind === "completion"
+                      ? "border-success-line border-l-[3px] border-l-success-solid bg-success-subtle/35"
+                      : "border-info-line border-l-[3px] border-l-info-solid bg-info-subtle/30"
+                  : "border-line bg-surface";
+
+              const jumpHighlightClass = isJumpHighlighted
+                ? msg.kind === "escalation"
+                  ? "ring-2 ring-warning-solid/80 ring-offset-1 ring-offset-canvas"
+                  : msg.kind === "completion"
+                    ? "ring-2 ring-success-solid/80 ring-offset-1 ring-offset-canvas"
+                    : "ring-2 ring-info-solid/80 ring-offset-1 ring-offset-canvas"
+                : "";
+
+              const leadToYouToneClass =
+                msg.kind === "escalation"
+                  ? "border-warning-line bg-warning-subtle text-warning"
+                  : msg.kind === "completion"
+                    ? "border-success-line bg-success-subtle text-success"
+                    : "border-info-line bg-info-subtle text-info";
+
+              return (
+                <article
+                  key={msg.id}
+                  ref={(node) => {
+                    if (node) {
+                      msgNodeRefs.current.set(msg.id, node);
+                    } else {
+                      msgNodeRefs.current.delete(msg.id);
+                    }
+                  }}
+                  data-testid={`workroom-message-${msg.id}`}
+                  data-workroom-msg-id={msg.id}
+                  data-addressed-to-owner={isToOwner ? "true" : undefined}
+                  className={`rounded-xl border p-3.5 flex flex-col gap-2 transition-shadow ${cardToneClass} ${jumpHighlightClass}`}
+                >
+                  {/* From -> To Header */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-semibold ${senderToken.badge}`}
+                      >
+                        {sender.isLead && <Star className="h-2.5 w-2.5 fill-current" />}
+                        <span>
+                          {sender.avatar || getCoworkerInitials(sender.label, msg.sender_id)}
+                        </span>
+                        <span>{sender.label}</span>
                       </span>
-                    </div>
-                    <div className="flex items-center gap-1.5 text-[10.5px] text-fg-muted shrink-0">
-                      <span>{formatRelativeTime(msg.created_at)}</span>
-                      {expanded ? (
-                        <ChevronDown className="h-3.5 w-3.5" />
-                      ) : (
-                        <ChevronRight className="h-3.5 w-3.5" />
+
+                      <ArrowRight className="h-3 w-3 text-fg-faint shrink-0" />
+
+                      <div className="flex flex-wrap items-center gap-1">
+                        {((msg.recipients && msg.recipients.length > 0)
+                          ? msg.recipients
+                          : ["all"]
+                        ).map((r, idx) => {
+                          const formatted = formatRecipientBadge(r, workroom);
+                          const isOwnerRecipient = isOwnerRecipientToken(r);
+                          const ownerPillClass =
+                            msg.kind === "escalation"
+                              ? "border-warning-line bg-warning-subtle text-warning font-semibold"
+                              : msg.kind === "completion"
+                                ? "border-success-line bg-success-subtle text-success font-semibold"
+                                : "border-info-line bg-info-subtle text-info font-semibold";
+                          return (
+                            <span
+                              key={`${r}-${idx}`}
+                              data-recipient={isOwnerRecipient ? "owner" : undefined}
+                              className={`inline-flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] ${
+                                isOwnerRecipient
+                                  ? ownerPillClass
+                                  : "border-line-subtle bg-surface-subtle text-fg-secondary"
+                              }`}
+                            >
+                              {formatted.isLead && (
+                                <Star className="h-2.5 w-2.5 text-accent-text fill-current" />
+                              )}
+                              <span>{formatted.label}</span>
+                            </span>
+                          );
+                        })}
+                      </div>
+
+                      {isToOwner && sender.isLead && (
+                        <span
+                          data-testid={`lead-to-owner-badge-${msg.id}`}
+                          className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${leadToYouToneClass}`}
+                        >
+                          <Star className="h-2.5 w-2.5 fill-current" />
+                          <span>Lead → You</span>
+                        </span>
+                      )}
+
+                      {kindBadge && (
+                        <span
+                          className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${kindBadge.className}`}
+                        >
+                          {kindBadge.label}
+                        </span>
+                      )}
+
+                      {deliveryStatus && (
+                        <span
+                          data-testid={`msg-delivery-status-${msg.id}`}
+                          className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
+                            deliveryStatus.state === "delivered"
+                              ? "border-success-line/60 bg-success-subtle/60 text-success"
+                              : deliveryStatus.state === "queued"
+                                ? "border-warning-line bg-warning-subtle text-warning"
+                                : "border-line bg-elevated text-fg-muted"
+                          }`}
+                        >
+                          {deliveryStatus.label}
+                        </span>
                       )}
                     </div>
-                  </button>
-                  {expanded && (
-                    <div className="pt-1.5 border-t border-line-subtle text-xs text-fg-secondary">
-                      <MarkdownContent
-                        markdown={msg.body_md || "_No handoff summary recorded._"}
-                        projectPath={primaryPath}
-                        onOpenFileLink={onOpenFileLink ?? (() => {})}
-                      />
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-[10px] text-fg-faint">#{msg.id}</span>
+                      <span className="text-[10.5px] text-fg-muted">
+                        {formatRelativeTime(msg.created_at)}
+                      </span>
+                      {!isArchived && (
+                        <button
+                          type="button"
+                          onClick={() => handleQuoteForward(msg)}
+                          title="Quote or forward this message"
+                          className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-canvas hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg transition"
+                        >
+                          <CornerUpRight className="h-3 w-3" />
+                          <span>Quote / Forward</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Quoted ref_msg_id block */}
+                  {msg.ref_msg_id !== undefined && msg.ref_msg_id > 0 && (
+                    <div
+                      data-testid={`quoted-ref-${msg.id}`}
+                      className="rounded-lg border-l-2 border-accent-line bg-surface-subtle px-2.5 py-1.5 text-[11px] text-fg-muted"
+                    >
+                      <div className="font-mono text-[10px] text-fg-secondary">
+                        Re: #{msg.ref_msg_id}
+                        {referencedMsg
+                          ? ` · ${resolveSenderLabel(referencedMsg, workroom).label}`
+                          : ""}
+                      </div>
+                      {referencedMsg && (
+                        <p className="line-clamp-2 text-fg-muted mt-0.5">
+                          {referencedMsg.body_md}
+                        </p>
+                      )}
                     </div>
                   )}
-                </div>
+
+                  {/* Markdown Body */}
+                  <div className="text-xs text-fg leading-relaxed">
+                    <MarkdownContent
+                      markdown={msg.body_md}
+                      projectPath={primaryPath}
+                      onOpenFileLink={onOpenFileLink ?? (() => {})}
+                    />
+                  </div>
+                </article>
               );
-            }
+            })
+          )}
+        </div>
 
-            const sender = resolveSenderLabel(msg, workroom);
-            const senderToken = getCoworkerColorToken(sender.color, msg.sender_id);
-            const kindBadge = kindBadgeLabel(msg.kind);
-            const deliveryStatus = getMessageDeliveryStatus(msg, workroom);
-            const referencedMsg = msg.ref_msg_id
-              ? messagesById.get(msg.ref_msg_id)
-              : undefined;
-            const isOwner = msg.sender_type === "owner";
-
-            return (
-              <article
-                key={msg.id}
-                data-testid={`workroom-message-${msg.id}`}
-                className={`rounded-xl border p-3.5 flex flex-col gap-2 ${
-                  isOwner
-                    ? "border-accent-line bg-accent-subtle/30"
-                    : msg.kind === "escalation"
-                      ? "border-warning-line bg-surface"
-                      : "border-line bg-surface"
-                }`}
+        {/* Floating @owner Jump Navigation & Jump-to-Latest Pill Bar */}
+        {(ownerMessageIds.length > 0 || showJumpBottom) && (
+          <div className="pointer-events-none absolute inset-x-3 bottom-3 z-10 flex items-center justify-end gap-2">
+            {ownerMessageIds.length > 0 && (
+              <div
+                data-testid="owner-jump-nav"
+                role="group"
+                aria-label="Jump between messages addressed to @owner"
+                className="pointer-events-auto inline-flex items-center gap-0.5 rounded-full border border-info-line bg-elevated/95 backdrop-blur px-2 py-1 text-[11px] font-medium text-fg shadow-lg"
               >
-                {/* From -> To Header */}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                    <span
-                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-semibold ${senderToken.badge}`}
-                    >
-                      {sender.isLead && <Star className="h-2.5 w-2.5 fill-current" />}
-                      <span>{sender.avatar || getCoworkerInitials(sender.label, msg.sender_id)}</span>
-                      <span>{sender.label}</span>
-                    </span>
+                <span className="font-mono text-[10.5px] text-info pl-1 pr-1">@owner</span>
+                <span
+                  data-testid="owner-jump-counter"
+                  className="tabular-nums text-[11px] text-fg-secondary px-1 min-w-[2.5rem] text-center"
+                >
+                  {activeOwnerIndex >= 0
+                    ? `${activeOwnerIndex + 1} / ${ownerMessageIds.length}`
+                    : `– / ${ownerMessageIds.length}`}
+                </span>
+                <button
+                  type="button"
+                  data-testid="owner-jump-prev"
+                  onClick={() => jumpToOwnerMessage("prev")}
+                  aria-label="Previous @owner message"
+                  title="Previous @owner message"
+                  className="h-6 w-6 inline-flex items-center justify-center rounded-full hover:bg-hover text-fg-secondary hover:text-fg transition"
+                >
+                  <ChevronUp className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="owner-jump-next"
+                  onClick={() => jumpToOwnerMessage("next")}
+                  aria-label="Next @owner message"
+                  title="Next @owner message"
+                  className="h-6 w-6 inline-flex items-center justify-center rounded-full hover:bg-hover text-fg-secondary hover:text-fg transition"
+                >
+                  <ChevronDown className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
 
-                    <ArrowRight className="h-3 w-3 text-fg-faint shrink-0" />
-
-                    <div className="flex flex-wrap items-center gap-1">
-                      {((msg.recipients && msg.recipients.length > 0)
-                        ? msg.recipients
-                        : ["all"]
-                      ).map((r, idx) => {
-                        const formatted = formatRecipientBadge(r, workroom);
-                        return (
-                          <span
-                            key={`${r}-${idx}`}
-                            className="inline-flex items-center gap-0.5 rounded-md border border-line-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-[10.5px] text-fg-secondary"
-                          >
-                            {formatted.isLead && (
-                              <Star className="h-2.5 w-2.5 text-accent-text fill-current" />
-                            )}
-                            <span>{formatted.label}</span>
-                          </span>
-                        );
-                      })}
-                    </div>
-
-                    {kindBadge && (
-                      <span
-                        className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${kindBadge.className}`}
-                      >
-                        {kindBadge.label}
-                      </span>
-                    )}
-
-                    {deliveryStatus && (
-                      <span
-                        data-testid={`msg-delivery-status-${msg.id}`}
-                        className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
-                          deliveryStatus.state === "delivered"
-                            ? "border-success-line/60 bg-success-subtle/60 text-success"
-                            : deliveryStatus.state === "queued"
-                              ? "border-warning-line bg-warning-subtle text-warning"
-                              : "border-line bg-elevated text-fg-muted"
-                        }`}
-                      >
-                        {deliveryStatus.label}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="font-mono text-[10px] text-fg-faint">#{msg.id}</span>
-                    <span className="text-[10.5px] text-fg-muted">
-                      {formatRelativeTime(msg.created_at)}
-                    </span>
-                    {!isArchived && (
-                      <button
-                        type="button"
-                        onClick={() => handleQuoteForward(msg)}
-                        title="Quote or forward this message"
-                        className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-canvas hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg transition"
-                      >
-                        <CornerUpRight className="h-3 w-3" />
-                        <span>Quote / Forward</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Quoted ref_msg_id block */}
-                {msg.ref_msg_id !== undefined && msg.ref_msg_id > 0 && (
-                  <div
-                    data-testid={`quoted-ref-${msg.id}`}
-                    className="rounded-lg border-l-2 border-accent-line bg-surface-subtle px-2.5 py-1.5 text-[11px] text-fg-muted"
-                  >
-                    <div className="font-mono text-[10px] text-fg-secondary">
-                      Re: #{msg.ref_msg_id}
-                      {referencedMsg
-                        ? ` · ${resolveSenderLabel(referencedMsg, workroom).label}`
-                        : ""}
-                    </div>
-                    {referencedMsg && (
-                      <p className="line-clamp-2 text-fg-muted mt-0.5">
-                        {referencedMsg.body_md}
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                {/* Markdown Body */}
-                <div className="text-xs text-fg leading-relaxed">
-                  <MarkdownContent
-                    markdown={msg.body_md}
-                    projectPath={primaryPath}
-                    onOpenFileLink={onOpenFileLink ?? (() => {})}
-                  />
-                </div>
-              </article>
-            );
-          })
+            {showJumpBottom && (
+              <button
+                type="button"
+                data-testid="feed-jump-bottom-btn"
+                onClick={() => scrollToBottom("smooth", true)}
+                aria-label="Jump to latest message"
+                title="Jump to latest message"
+                className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-line bg-elevated/95 backdrop-blur px-3 py-1.5 text-[11px] font-medium text-fg shadow-lg hover:bg-active transition"
+              >
+                <ArrowDown className="h-3.5 w-3.5" />
+                <span>Latest</span>
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -867,7 +1472,7 @@ export function RoomFeedPanel({
         <div className="flex items-end gap-2">
           <textarea
             aria-label="Workroom message input"
-            disabled={isArchived || sending}
+            disabled={isArchived || writesDisabled || sending}
             value={draftBody}
             onChange={(e) => setDraftBody(e.target.value)}
             onCompositionStart={composerKeyboard.onCompositionStart}
@@ -884,7 +1489,7 @@ export function RoomFeedPanel({
           />
           <button
             type="button"
-            disabled={isArchived || sending || !draftBody.trim()}
+            disabled={isArchived || writesDisabled || sending || !draftBody.trim()}
             onClick={() => void handleSend()}
             title="Send (Enter)"
             className="inline-flex items-center gap-1.5 rounded-xl bg-accent hover:bg-accent-hover px-3.5 py-2 text-xs font-medium text-accent-fg disabled:opacity-50 transition shrink-0"

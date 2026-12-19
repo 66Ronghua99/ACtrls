@@ -113,6 +113,62 @@ func IsGitRepo(ctx context.Context, dir string, policy *fspolicy.Policy) (bool, 
 	return strings.TrimSpace(out) == "true", nil
 }
 
+// IsManagedWorkroomWorktree reports whether wtPath is an existing, non-symlink
+// Git working tree strictly contained under `<globalDir>/workroom-worktrees/`.
+func IsManagedWorkroomWorktree(ctx context.Context, globalDir, wtPath string, policy *fspolicy.Policy) (bool, error) {
+	trimmed := strings.TrimSpace(wtPath)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return false, fmt.Errorf("%w: worktree_path must be absolute", ErrInvalidInput)
+	}
+	wtRoot, err := WorkroomWorktreesRoot(globalDir)
+	if err != nil {
+		return false, err
+	}
+	if err := ensureContainedPath(wtRoot, trimmed); err != nil {
+		return false, err
+	}
+	linfo, err := os.Lstat(trimmed)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: worktree path %q must not be a symlink", ErrInvalidInput, trimmed)
+	}
+	if !linfo.IsDir() {
+		return false, nil
+	}
+	info, err := os.Stat(trimmed)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, nil
+	}
+
+	var cmd *exec.Cmd
+	if policy != nil {
+		cmd, err = policy.SafeGitCommandWithinManagedRoot(ctx, trimmed, wtRoot, nil, "rev-parse", "--is-inside-work-tree")
+	} else {
+		cmd, err = fspolicy.SafeGitCommand(ctx, trimmed, wtRoot, nil, "rev-parse", "--is-inside-work-tree")
+	}
+	if err != nil {
+		return false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return false, nil
+	}
+	return strings.TrimSpace(stdout.String()) == "true", nil
+}
+
 // CreateWorkroomWorktree creates a Git worktree for a Workroom mount under
 // `<GlobalDir>/workroom-worktrees/<room-id>/<mount-id>`.
 func CreateWorkroomWorktree(ctx context.Context, opts CreateWorktreeOptions) (WorktreeResult, error) {

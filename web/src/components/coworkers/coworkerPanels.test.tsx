@@ -692,6 +692,186 @@ describe("RoomFeedPanel", () => {
       "Write an instruction or reply... (Enter to send · Shift+Enter for newline)"
     );
     expect(html).not.toContain("Cmd/Ctrl+Enter to send");
+    // Paused + needs_owner_attention shows Acknowledge, Continue, and Archive
+    expect(html).toContain('data-testid="workroom-acknowledge-btn"');
+    expect(html).toContain('data-testid="workroom-continue-btn"');
+    expect(html).toContain('data-testid="workroom-archive-btn"');
+    // Timeline test anchor & pb-14 anti-occlusion padding
+    expect(html).toContain('data-testid="room-feed-timeline"');
+    expect(html).toContain("pb-14");
+    expect(html).toContain('data-workroom-msg-id="1"');
+    expect(html).toContain('data-workroom-msg-id="2"');
+    // No @owner-addressed messages in this fixture -> owner-jump-nav is hidden
+    expect(html).not.toContain('data-testid="owner-jump-nav"');
+    expect(html).not.toContain('data-addressed-to-owner="true"');
+  });
+
+  it("highlights @owner, escalation, and completion messages with Lead -> You badge and renders owner jump navigation", () => {
+    const room = makeWorkroom();
+    const messages: WorkroomMessage[] = [
+      {
+        id: 1,
+        room_id: "rm-1",
+        sender_type: "owner",
+        sender_id: "owner",
+        recipients: ["staff-eng"],
+        kind: "message",
+        body_md: "Owner outgoing prompt",
+        created_at: 1700000100,
+      },
+      {
+        id: 2,
+        room_id: "rm-1",
+        sender_type: "coworker",
+        sender_id: "staff-eng",
+        recipients: ["sec-rev"],
+        kind: "handoff",
+        body_md: "Internal handoff",
+        created_at: 1700000120,
+      },
+      {
+        id: 3,
+        room_id: "rm-1",
+        sender_type: "coworker",
+        sender_id: "staff-eng",
+        recipients: ["@Owner"],
+        kind: "message",
+        body_md: "Lead status report for Boss",
+        created_at: 1700000140,
+      },
+      {
+        id: 4,
+        room_id: "rm-1",
+        sender_type: "coworker",
+        sender_id: "sec-rev",
+        recipients: ["all"],
+        kind: "message",
+        body_md: "Broadcast to all",
+        created_at: 1700000160,
+      },
+      {
+        id: 5,
+        room_id: "rm-1",
+        sender_type: "coworker",
+        sender_id: "sec-rev",
+        recipients: ["owner"],
+        kind: "escalation",
+        body_md: "Need Boss approval",
+        created_at: 1700000180,
+      },
+      {
+        id: 6,
+        room_id: "rm-1",
+        sender_type: "coworker",
+        sender_id: "staff-eng",
+        recipients: ["all"],
+        kind: "completion",
+        body_md: "Workroom task complete",
+        created_at: 1700000200,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={room}
+        messages={messages}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+
+    // Exactly 3 messages addressed to owner (#3, #5, #6)
+    expect((html.match(/data-addressed-to-owner="true"/g) ?? []).length).toBe(3);
+    expect(html).toContain('data-recipient="owner"');
+    expect(html).toContain('data-testid="lead-to-owner-badge-3"');
+    expect(html).toContain("Lead → You");
+    // #5 is from non-lead sec-rev -> no Lead -> You badge
+    expect(html).not.toContain('data-testid="lead-to-owner-badge-5"');
+    // #6 is Lead completion -> Lead -> You badge present
+    expect(html).toContain('data-testid="lead-to-owner-badge-6"');
+    // Jump nav capsule present with total count 3
+    expect(html).toContain('data-testid="owner-jump-nav"');
+    expect(html).toContain('data-testid="owner-jump-counter"');
+    expect(html).toContain("– / 3");
+    expect(html).toContain('data-testid="owner-jump-prev"');
+    expect(html).toContain('data-testid="owner-jump-next"');
+    // Uses semantic tokens only (no raw Tailwind palette classes)
+    expect(html).not.toMatch(/\b(?:bg|text|border)-(?:slate|gray|zinc|neutral|stone|amber|blue|emerald)-\d{2,3}\b/);
+  });
+
+  it("renders Acknowledge without Continue on active attention banner, and Archived banner with Unarchive on archived rooms", () => {
+    const activeAttentionRoom = makeWorkroom({
+      status: "active",
+      needs_owner_attention: true,
+    });
+    const activeHtml = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={activeAttentionRoom}
+        messages={[]}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(activeHtml).toContain('data-testid="workroom-action-banner"');
+    expect(activeHtml).toContain('data-testid="workroom-acknowledge-btn"');
+    expect(activeHtml).toContain('data-testid="workroom-archive-btn"');
+    expect(activeHtml).not.toContain('data-testid="workroom-continue-btn"');
+    expect(activeHtml).not.toContain('data-testid="workroom-archived-banner"');
+
+    const pausedNoAttnRoom = makeWorkroom({
+      status: "paused",
+      pause_reason: "owner_paused",
+      needs_owner_attention: false,
+    });
+    const pausedHtml = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={pausedNoAttnRoom}
+        messages={[]}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(pausedHtml).not.toContain('data-testid="workroom-acknowledge-btn"');
+    expect(pausedHtml).toContain('data-testid="workroom-continue-btn"');
+    expect(pausedHtml).toContain('data-testid="workroom-archive-btn"');
+
+    const archivedRoom = makeWorkroom({ status: "archived", archived_at: 1700000900 });
+    const archivedHtml = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={archivedRoom}
+        messages={[]}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(archivedHtml).not.toContain('data-testid="workroom-action-banner"');
+    expect(archivedHtml).toContain('data-testid="workroom-archived-banner"');
+    expect(archivedHtml).toContain('data-testid="workroom-unarchive-btn"');
+    expect(archivedHtml).toContain("Unarchive");
+
+    // writesDisabled disables Unarchive button on archived rooms
+    const archivedReadOnlyHtml = renderToStaticMarkup(
+      <RoomFeedPanel
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={archivedRoom}
+        messages={[]}
+        writesDisabled={true}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(archivedReadOnlyHtml).toMatch(
+      /<button\b[^>]*data-testid="workroom-unarchive-btn"[^>]*disabled=""/
+    );
   });
 
   it("reconciles composer recipients on member removal, guards quote-forward for removed members, and tolerates missing/duplicate recipients", () => {

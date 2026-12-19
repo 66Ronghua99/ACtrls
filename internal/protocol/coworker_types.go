@@ -410,6 +410,29 @@ type ArchiveWorkroomResponse struct {
 	Workroom WorkroomSummary `json:"workroom"`
 }
 
+// AcknowledgeWorkroomRequest dismisses a Workroom's Owner-attention flag without
+// altering its status, turn-fuse counters, or scheduling member deliveries.
+type AcknowledgeWorkroomRequest struct {
+	RoomID string `json:"room_id"`
+}
+
+// AcknowledgeWorkroomResponse returns the updated Workroom summary after acknowledging attention.
+type AcknowledgeWorkroomResponse struct {
+	OK       bool            `json:"ok"`
+	Workroom WorkroomSummary `json:"workroom"`
+}
+
+// UnarchiveWorkroomRequest restores an archived Workroom back into paused state.
+type UnarchiveWorkroomRequest struct {
+	RoomID string `json:"room_id"`
+}
+
+// UnarchiveWorkroomResponse returns the restored Workroom summary in paused state.
+type UnarchiveWorkroomResponse struct {
+	OK       bool            `json:"ok"`
+	Workroom WorkroomSummary `json:"workroom"`
+}
+
 // InviteWorkroomMemberRequest adds a Coworker to an existing Workroom.
 type InviteWorkroomMemberRequest struct {
 	RoomID          string            `json:"room_id"`

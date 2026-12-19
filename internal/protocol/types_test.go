@@ -1452,15 +1452,17 @@ func TestCoworkerProtocolActionsAndSerialization(t *testing.T) {
 		ActionPostWorkroomMessage,
 		ActionPauseWorkroom,
 		ActionResumeWorkroom,
+		ActionAcknowledgeWorkroom,
 		ActionArchiveWorkroom,
+		ActionUnarchiveWorkroom,
 		ActionInviteWorkroomMember,
 		ActionRemoveWorkroomMember,
 		ActionSetWorkroomLead,
 		ActionRefreshWorkroomMember,
 		ActionAbortWorkroomMember,
 	}
-	if len(writeActions) != 16 {
-		t.Fatalf("expected 16 coworker write actions, got %d", len(writeActions))
+	if len(writeActions) != 18 {
+		t.Fatalf("expected 18 coworker write actions, got %d", len(writeActions))
 	}
 	for _, a := range writeActions {
 		if !IsControlWriteAction(a) {
