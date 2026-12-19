@@ -219,6 +219,12 @@ type RevertableDriver interface {
 	RevertSession(ctx context.Context, sessionID, projectPath, beforeTurnID string, userTurnIndex int, policy config.CLIPolicy) error
 }
 
+// ImageCapabilityReporter is optionally implemented by Drivers that expose cached
+// multimodal image support without spawning any subprocesses.
+type ImageCapabilityReporter interface {
+	CachedImageSupport() (supported bool, known bool)
+}
+
 // ForkableDriver is optionally implemented by Drivers that support native session forking
 // (Codex `thread/fork` with optional historical `lastTurnId`, ACP `session/fork` at tail).
 type ForkableDriver interface {

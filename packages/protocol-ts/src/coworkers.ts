@@ -1,5 +1,7 @@
 // ---- Coworkers & Persistent Multi-Agent Workrooms ----
 
+import type { PromptAttachment } from "./types.js";
+
 // Read RPC actions
 export const ActionListCoworkers = "list_coworkers" as const;
 export const ActionGetCoworker = "get_coworker" as const;
@@ -184,7 +186,7 @@ export interface WorkroomMessage {
   kind: WorkroomMessageKind;
   ref_msg_id?: number;
   body_md: string;
-  attachments?: string[];
+  attachments?: PromptAttachment[];
   created_at: number;
 }
 
@@ -385,9 +387,10 @@ export interface UpdateWorkroomResponse {
 export interface PostWorkroomMessageRequest {
   room_id: string;
   recipients: string[];
+  kind?: WorkroomMessageKind;
   body_md: string;
   ref_msg_id?: number;
-  attachments?: string[];
+  attachments?: PromptAttachment[];
 }
 
 export interface PostWorkroomMessageResponse {

@@ -1960,6 +1960,42 @@ func (m *Manager) HasNativeDriver(agentType string) bool {
 	return ok && d.Available(policy)
 }
 
+// CachedImageSupport inspects in-memory driver/catalog capabilities for agentType
+// without spawning any subprocesses. Returns (supported, known).
+func (m *Manager) CachedImageSupport(agentType string) (bool, bool) {
+	if m == nil {
+		return false, false
+	}
+	agentType = strings.TrimSpace(agentType)
+	if agentType == "" {
+		return false, false
+	}
+	m.mu.Lock()
+	d := m.drivers[agentType]
+	var cachedCap *protocol.PromptCapabilities
+	for k, entry := range m.catalogCache {
+		if k.agentType == agentType && entry.catalog != nil && entry.catalog.PromptCapabilities != nil {
+			cp := *entry.catalog.PromptCapabilities
+			cachedCap = &cp
+			break
+		}
+	}
+	m.mu.Unlock()
+
+	if rep, ok := d.(ImageCapabilityReporter); ok {
+		if supported, known := rep.CachedImageSupport(); known {
+			return supported, true
+		}
+	}
+	if cachedCap != nil {
+		return cachedCap.Image, true
+	}
+	if strings.EqualFold(agentType, "codex") {
+		return true, true
+	}
+	return false, false
+}
+
 func (m *Manager) policyFor(agentType string) config.CLIPolicy {
 	return m.cfg.CLIPolicies[agentType]
 }

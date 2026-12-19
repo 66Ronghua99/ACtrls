@@ -1597,3 +1597,115 @@ func TestCoworkerProtocolActionsAndSerialization(t *testing.T) {
 		t.Fatalf("canonical mismatch:\ngot:  %s\nwant: %s", string(canon), wantCanon)
 	}
 }
+
+func TestPostWorkroomMessageAttachmentsCanonicalAndWireMetadata(t *testing.T) {
+	mixedReq := PostWorkroomMessageRequest{
+		RoomID:     "rm-001",
+		Recipients: []string{"staff-eng"},
+		BodyMD:     "Check this screenshot",
+		Attachments: []PromptAttachment{
+			{
+				Type:       "image",
+				MIMEType:   "image/png",
+				DataBase64: "iVBORw0KGgo=",
+				Name:       "shot.png",
+			},
+			{
+				Type:      "project_file",
+				Path:      "src/app.ts",
+				StartLine: 10,
+				EndLine:   25,
+			},
+		},
+	}
+	rawMixed, err := json.Marshal(mixedReq)
+	if err != nil {
+		t.Fatalf("marshal mixed PostWorkroomMessageRequest: %v", err)
+	}
+	canonMixed, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-wrm-att-1",
+		MachineID: "m-01",
+		Action:    ActionPostWorkroomMessage,
+		IssuedAt:  1796220600,
+		Nonce:     "nonce-wrm-att-1",
+		Payload:   rawMixed,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(mixed post_workroom_message): %v", err)
+	}
+	wantMixed := `{"action":"post_workroom_message","issued_at":1796220600,"machine_id":"m-01","nonce":"nonce-wrm-att-1","payload":{"attachments":[{"data_base64":"iVBORw0KGgo=","mime_type":"image/png","name":"shot.png","type":"image"},{"end_line":25,"path":"src/app.ts","start_line":10,"type":"project_file"}],"body_md":"Check this screenshot","recipients":["staff-eng"],"room_id":"rm-001"},"req_id":"req-wrm-att-1"}`
+	if string(canonMixed) != wantMixed {
+		t.Fatalf("canonical mixed post_workroom_message mismatch:\ngot:  %s\nwant: %s", string(canonMixed), wantMixed)
+	}
+
+	pureAttReq := PostWorkroomMessageRequest{
+		RoomID:     "rm-001",
+		Recipients: []string{"staff-eng"},
+		BodyMD:     "",
+		Attachments: []PromptAttachment{
+			{
+				Type:       "image",
+				MIMEType:   "image/png",
+				DataBase64: "iVBORw0KGgo=",
+				Name:       "only.png",
+			},
+		},
+	}
+	rawPure, err := json.Marshal(pureAttReq)
+	if err != nil {
+		t.Fatalf("marshal pure-attachment PostWorkroomMessageRequest: %v", err)
+	}
+	canonPure, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-wrm-att-2",
+		MachineID: "m-01",
+		Action:    ActionPostWorkroomMessage,
+		IssuedAt:  1796220601,
+		Nonce:     "nonce-wrm-att-2",
+		Payload:   rawPure,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(pure-attachment post_workroom_message): %v", err)
+	}
+	wantPure := `{"action":"post_workroom_message","issued_at":1796220601,"machine_id":"m-01","nonce":"nonce-wrm-att-2","payload":{"attachments":[{"data_base64":"iVBORw0KGgo=","mime_type":"image/png","name":"only.png","type":"image"}],"body_md":"","recipients":["staff-eng"],"room_id":"rm-001"},"req_id":"req-wrm-att-2"}`
+	if string(canonPure) != wantPure {
+		t.Fatalf("canonical pure-attachment post_workroom_message mismatch:\ngot:  %s\nwant: %s", string(canonPure), wantPure)
+	}
+
+	// Stored/broadcast WorkroomMessage must omit data_base64 and carry size_bytes.
+	msg := WorkroomMessage{
+		ID:         7,
+		RoomID:     "rm-001",
+		SenderType: "owner",
+		SenderID:   "owner",
+		Recipients: []string{"staff-eng"},
+		Kind:       "message",
+		BodyMD:     "",
+		Attachments: []PromptAttachment{
+			{
+				Type:      "image",
+				MIMEType:  "image/png",
+				Name:      "only.png",
+				SizeBytes: 68,
+			},
+			{
+				Type: "project_file",
+				Path: "src/app.ts",
+			},
+		},
+		CreatedAt: 1796220601,
+	}
+	msgRaw, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal WorkroomMessage: %v", err)
+	}
+	if strings.Contains(string(msgRaw), "data_base64") {
+		t.Fatalf("WorkroomMessage wire JSON must omit data_base64: %s", msgRaw)
+	}
+	var decoded WorkroomMessage
+	if err := json.Unmarshal(msgRaw, &decoded); err != nil {
+		t.Fatalf("unmarshal WorkroomMessage: %v", err)
+	}
+	if len(decoded.Attachments) != 2 || decoded.Attachments[0].SizeBytes != 68 || decoded.Attachments[0].DataBase64 != "" || decoded.Attachments[1].Path != "src/app.ts" {
+		t.Fatalf("WorkroomMessage attachments round-trip mismatch: %+v", decoded.Attachments)
+	}
+}

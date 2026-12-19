@@ -434,10 +434,13 @@ func (m *Manager) maybeTriggerIdleWatchdog(roomID string) {
 }
 
 func (m *Manager) notifyMemberFailure(room protocol.WorkroomSummary, member protocol.WorkroomMember, err error) {
+	lowerErr := strings.ToLower(err.Error())
 	escalateToOwner := room.LeadCoworkerID == "" ||
 		room.LeadCoworkerID == member.CoworkerID ||
 		len(room.Members) <= 1 ||
-		member.ConsecutiveFailures >= 2
+		member.ConsecutiveFailures >= 2 ||
+		strings.Contains(lowerErr, "does not support image") ||
+		strings.Contains(lowerErr, "image attachments are not supported")
 
 	if escalateToOwner {
 		needsOwner := true

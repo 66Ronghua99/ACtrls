@@ -3013,4 +3013,83 @@ describe("Pending prompt queue contracts", () => {
     ]);
     fetchSpy.mockRestore();
   });
+
+  it("matches Go canonical bytes for post_workroom_message with mixed & pure attachments and deserializes lightweight WorkroomMessage metadata", () => {
+    const mixedPayload: PostWorkroomMessageRequest = {
+      room_id: "rm-001",
+      recipients: ["staff-eng"],
+      body_md: "Check this screenshot",
+      attachments: [
+        {
+          type: "image",
+          mime_type: "image/png",
+          data_base64: "iVBORw0KGgo=",
+          name: "shot.png",
+        },
+        {
+          type: "project_file",
+          path: "src/app.ts",
+          start_line: 10,
+          end_line: 25,
+        },
+      ],
+    };
+    const mixedCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-wrm-att-1",
+        machine_id: "m-01",
+        action: ActionPostWorkroomMessage,
+        issued_at: 1796220600,
+        nonce: "nonce-wrm-att-1",
+        payload: mixedPayload,
+      })
+    );
+    expect(mixedCanon).toBe(
+      '{"action":"post_workroom_message","issued_at":1796220600,"machine_id":"m-01","nonce":"nonce-wrm-att-1","payload":{"attachments":[{"data_base64":"iVBORw0KGgo=","mime_type":"image/png","name":"shot.png","type":"image"},{"end_line":25,"path":"src/app.ts","start_line":10,"type":"project_file"}],"body_md":"Check this screenshot","recipients":["staff-eng"],"room_id":"rm-001"},"req_id":"req-wrm-att-1"}'
+    );
+
+    const purePayload: PostWorkroomMessageRequest = {
+      room_id: "rm-001",
+      recipients: ["staff-eng"],
+      body_md: "",
+      attachments: [
+        {
+          type: "image",
+          mime_type: "image/png",
+          data_base64: "iVBORw0KGgo=",
+          name: "only.png",
+        },
+      ],
+    };
+    const pureCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-wrm-att-2",
+        machine_id: "m-01",
+        action: ActionPostWorkroomMessage,
+        issued_at: 1796220601,
+        nonce: "nonce-wrm-att-2",
+        payload: purePayload,
+      })
+    );
+    expect(pureCanon).toBe(
+      '{"action":"post_workroom_message","issued_at":1796220601,"machine_id":"m-01","nonce":"nonce-wrm-att-2","payload":{"attachments":[{"data_base64":"iVBORw0KGgo=","mime_type":"image/png","name":"only.png","type":"image"}],"body_md":"","recipients":["staff-eng"],"room_id":"rm-001"},"req_id":"req-wrm-att-2"}'
+    );
+
+    // Lightweight persisted/broadcast WorkroomMessage carries size_bytes without data_base64
+    const parsedMsg = JSON.parse(
+      '{"id":7,"room_id":"rm-001","sender_type":"owner","sender_id":"owner","recipients":["staff-eng"],"kind":"message","body_md":"","attachments":[{"type":"image","mime_type":"image/png","name":"only.png","size_bytes":68},{"type":"project_file","path":"src/app.ts"}],"created_at":1796220601}'
+    ) as WorkroomMessage;
+    expect(parsedMsg.attachments).toHaveLength(2);
+    const imgAtt = parsedMsg.attachments![0];
+    expect(imgAtt.type).toBe("image");
+    if (imgAtt.type === "image") {
+      expect(imgAtt.size_bytes).toBe(68);
+      expect(imgAtt.data_base64).toBeUndefined();
+    }
+    const fileAtt = parsedMsg.attachments![1];
+    expect(fileAtt.type).toBe("project_file");
+    if (fileAtt.type === "project_file") {
+      expect(fileAtt.path).toBe("src/app.ts");
+    }
+  });
 });

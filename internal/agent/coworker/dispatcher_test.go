@@ -22,7 +22,13 @@ type recordedPromptCall struct {
 	SessionID   string
 	ProjectPath string
 	Prompt      string
+	Input       runtime.PromptInput
 	Patch       runtime.ConfigPatch
+}
+
+type mockImageCap struct {
+	supported bool
+	known     bool
 }
 
 type mockRuntimeBridge struct {
@@ -30,11 +36,12 @@ type mockRuntimeBridge struct {
 	nextSeq              int
 	calls                []recordedPromptCall
 	closed               []runtime.SessionKey
-	liveSessions          map[runtime.SessionKey]bool
-	liveStatus            map[runtime.SessionKey]string
-	busySessions          map[runtime.SessionKey]bool
-	hangOnCancel          map[runtime.SessionKey]bool
-	overlays              map[runtime.SessionKey]runtime.SessionOverlay
+	liveSessions         map[runtime.SessionKey]bool
+	liveStatus           map[runtime.SessionKey]string
+	busySessions         map[runtime.SessionKey]bool
+	hangOnCancel         map[runtime.SessionKey]bool
+	imageSupport         map[string]mockImageCap
+	overlays             map[runtime.SessionKey]runtime.SessionOverlay
 	pendingInteractions   map[runtime.SessionKey][]protocol.PendingInteraction
 	assistantText        map[runtime.SessionKey]string
 	failNextCreate       *protocol.RPCError
@@ -57,6 +64,7 @@ func newMockRuntimeBridge() *mockRuntimeBridge {
 		liveStatus:          make(map[runtime.SessionKey]string),
 		busySessions:        make(map[runtime.SessionKey]bool),
 		hangOnCancel:        make(map[runtime.SessionKey]bool),
+		imageSupport:        make(map[string]mockImageCap),
 		overlays:            make(map[runtime.SessionKey]runtime.SessionOverlay),
 		pendingInteractions: make(map[runtime.SessionKey][]protocol.PendingInteraction),
 		assistantText:       make(map[runtime.SessionKey]string),
@@ -89,6 +97,7 @@ func (m *mockRuntimeBridge) CreateSession(ctx context.Context, agentType, projec
 		SessionID:   sessID,
 		ProjectPath: projectPath,
 		Prompt:      input.Text,
+		Input:       input,
 		Patch:       patch,
 	}
 	m.calls = append(m.calls, call)
@@ -134,6 +143,7 @@ func (m *mockRuntimeBridge) SendPrompt(ctx context.Context, agentType, sessionID
 		SessionID:   sessionID,
 		ProjectPath: projectPath,
 		Prompt:      input.Text,
+		Input:       input,
 		Patch:       patch,
 	}
 	sendKey := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
@@ -240,6 +250,15 @@ func (m *mockRuntimeBridge) LastCompletedMarkdown(agentType, sessionID string) s
 		return md
 	}
 	return m.assistantText[key]
+}
+
+func (m *mockRuntimeBridge) CachedImageSupport(agentType string) (bool, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if capInfo, ok := m.imageSupport[strings.TrimSpace(agentType)]; ok {
+		return capInfo.supported, capInfo.known
+	}
+	return true, true
 }
 
 func (m *mockRuntimeBridge) AddTurnFinishedListener(fn func(key runtime.SessionKey, err error)) {

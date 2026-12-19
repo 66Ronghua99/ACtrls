@@ -839,6 +839,17 @@ func (d *ACPDriver) promptCapabilitiesCopy() *protocol.PromptCapabilities {
 	return &cp
 }
 
+// CachedImageSupport reports whether the ACP driver's cached initialize handshake
+// declared image support. It never spawns a subprocess; unknown capabilities return (false, false).
+func (d *ACPDriver) CachedImageSupport() (bool, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.promptCaps == nil {
+		return false, false
+	}
+	return d.promptCaps.Image, true
+}
+
 func (d *ACPDriver) countSessionsForConnLocked(target *jsonrpcConn) int {
 	if target == nil {
 		return 0

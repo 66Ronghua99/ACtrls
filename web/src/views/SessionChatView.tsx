@@ -21,6 +21,7 @@ import {
   type InteractionResolvedEvent,
   type MachineInfo,
   type ParsedFileLink,
+  type PromptAttachment,
   type RewindSessionResponse,
   type SendPromptResponse,
   type SessionConfigState,
@@ -177,8 +178,10 @@ interface Props {
   pendingExternalFile?: ExternalFileAttachmentRequest | null;
   onConsumeExternalFile?: () => void;
   onCustomSendPrompt?: (
-    text: string
+    text: string,
+    attachments?: PromptAttachment[]
   ) => Promise<{ ok: boolean; error?: string; locked?: boolean }>;
+  customSendSupportsAttachments?: boolean;
   composerDisabled?: boolean;
   composerPlaceholder?: string;
 }
@@ -282,6 +285,7 @@ export function SessionChatView({
   pendingExternalFile,
   onConsumeExternalFile,
   onCustomSendPrompt,
+  customSendSupportsAttachments = false,
   composerDisabled = false,
   composerPlaceholder,
 }: Props) {
@@ -1246,7 +1250,7 @@ export function SessionChatView({
   const supportsImages =
     isNativeControl &&
     (liveConfig.prompt_capabilities ? liveConfig.prompt_capabilities.image : true);
-  const supportsFileContext = isNativeControl;
+  const supportsFileContext = isNativeControl && Boolean(session.project_path);
   const supportsSlashCommands = isNativeControl && availableCommands.length > 0;
   const allowDollarSkill = session.agent_type === "codex";
 
@@ -1507,21 +1511,34 @@ export function SessionChatView({
       ? t("chat.view.machineReadOnly")
       : undefined;
 
-  const attachmentsDisabled = Boolean(composerDisabled) || Boolean(onCustomSendPrompt);
-  const hasSendableContent = onCustomSendPrompt
-    ? input.trim().length > 0
-    : input.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
+  const customSendAllowsAttachments = Boolean(onCustomSendPrompt && customSendSupportsAttachments);
+  const attachmentsDisabled =
+    Boolean(composerDisabled) || (Boolean(onCustomSendPrompt) && !customSendAllowsAttachments);
+  const hasSendableContent =
+    Boolean(onCustomSendPrompt) && !customSendAllowsAttachments
+      ? input.trim().length > 0
+      : input.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
 
   const sendPrompt = async (textToSend: string) => {
     if (composerDisabled || sendingRef.current) return;
     const trimmed = textToSend.trim();
     if (onCustomSendPrompt) {
-      if (!trimmed) return;
+      const sentImages = customSendAllowsAttachments ? attachedImagesRef.current : [];
+      const sentFiles = customSendAllowsAttachments ? attachedFilesRef.current : [];
+      const attachments = customSendAllowsAttachments
+        ? toProtocolAttachments(sentImages, sentFiles)
+        : [];
+      if (!trimmed && attachments.length === 0) return;
+      const sentImageIds = new Set(sentImages.map((img) => img.id));
+      const sentFileIds = new Set(sentFiles.map((f) => f.id));
       sendingRef.current = true;
       setSending(true);
       setErr("");
       try {
-        const res = await onCustomSendPrompt(trimmed);
+        const res = await onCustomSendPrompt(
+          trimmed,
+          attachments.length > 0 ? attachments : undefined
+        );
         if (unmountedRef.current) return;
         if (res.locked) {
           return;
@@ -1531,8 +1548,26 @@ export function SessionChatView({
           return;
         }
         setInput((prev) => (prev === textToSend ? "" : prev));
+        if (sentImageIds.size > 0) {
+          const remainingImages: ComposerImageDraft[] = [];
+          for (const img of attachedImagesRef.current) {
+            if (sentImageIds.has(img.id)) {
+              revokeImageDraft(img);
+            } else {
+              remainingImages.push(img);
+            }
+          }
+          attachedImagesRef.current = remainingImages;
+          setAttachedImages(remainingImages);
+        }
+        if (sentFileIds.size > 0) {
+          const remainingFiles = attachedFilesRef.current.filter((f) => !sentFileIds.has(f.id));
+          attachedFilesRef.current = remainingFiles;
+          setAttachedFiles(remainingFiles);
+        }
         setActiveMention(null);
         setActiveSlash(null);
+        scrollToBottom("smooth", true);
         onSessionChanged();
       } catch (e: unknown) {
         if (!unmountedRef.current) {
@@ -2227,7 +2262,13 @@ export function SessionChatView({
           dragActive ? "ring-2 ring-inset ring-accent bg-accent-subtle" : ""
         }`}
         onDragOver={(e) => {
-          if (sending || !supportsImages || !Array.from(e.dataTransfer.types).includes("Files")) return;
+          if (
+            sending ||
+            attachmentsDisabled ||
+            !supportsImages ||
+            !Array.from(e.dataTransfer.types).includes("Files")
+          )
+            return;
           e.preventDefault();
           e.dataTransfer.dropEffect = "copy";
           if (!dragActive) setDragActive(true);
@@ -2239,7 +2280,13 @@ export function SessionChatView({
           }
         }}
         onDrop={(e) => {
-          if (sending || !supportsImages || !Array.from(e.dataTransfer.types).includes("Files")) return;
+          if (
+            sending ||
+            attachmentsDisabled ||
+            !supportsImages ||
+            !Array.from(e.dataTransfer.types).includes("Files")
+          )
+            return;
           e.preventDefault();
           setDragActive(false);
           const dropped = Array.from(e.dataTransfer.files).filter((f) =>

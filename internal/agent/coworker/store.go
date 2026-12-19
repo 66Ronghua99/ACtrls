@@ -1084,9 +1084,11 @@ func (s *Store) AppendMessage(msg protocol.WorkroomMessage) (protocol.WorkroomMe
 		return protocol.WorkroomMessage{}, fmt.Errorf("marshal recipients: %w", err)
 	}
 
-	attachments := msg.Attachments
-	if attachments == nil {
-		attachments = []protocol.PromptAttachment{}
+	// Defense in depth: never persist raw base64 image payloads into SQLite.
+	attachments := make([]protocol.PromptAttachment, len(msg.Attachments))
+	for i, att := range msg.Attachments {
+		att.DataBase64 = ""
+		attachments[i] = att
 	}
 	attJSON, err := json.Marshal(attachments)
 	if err != nil {
@@ -1130,8 +1132,10 @@ func (s *Store) AppendMessage(msg protocol.WorkroomMessage) (protocol.WorkroomMe
 	msg.ID = id
 	msg.Kind = kind
 	msg.Recipients = recipients
-	if len(msg.Attachments) == 0 {
+	if len(attachments) == 0 {
 		msg.Attachments = nil
+	} else {
+		msg.Attachments = attachments
 	}
 	msg.CreatedAt = now
 	return msg, nil

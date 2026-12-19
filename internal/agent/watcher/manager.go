@@ -15,8 +15,8 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
-	"github.com/66Ronghua99/Hydra/internal/agent/files"
 	"github.com/66Ronghua99/Hydra/internal/agent/presence"
+	"github.com/66Ronghua99/Hydra/internal/agent/promptinput"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/store"
 	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
@@ -30,9 +30,7 @@ const (
 )
 
 // ContextFileResolver validates and prepares project files for prompt context injection.
-type ContextFileResolver interface {
-	ResolveContextFile(projectPath, relPath string, startLine, endLine int, maxEmbedBytes int) (*files.ContextFile, *protocol.RPCError)
-}
+type ContextFileResolver = promptinput.ContextFileResolver
 
 var (
 	_ client.SessionProvider = (*Manager)(nil)
