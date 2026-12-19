@@ -43,6 +43,7 @@ export interface WorkroomStageHeaderProps {
   onWorkroomUpdated: (updated: WorkroomSummary) => void;
   onRoomActionErr: (err: string) => void;
   onRequestUnlock: () => void;
+  hideBarOnMobile?: boolean;
   initialSettingsOpen?: boolean;
 }
 
@@ -63,6 +64,7 @@ export function WorkroomStageHeader({
   onWorkroomUpdated,
   onRoomActionErr,
   onRequestUnlock,
+  hideBarOnMobile = false,
   initialSettingsOpen = false,
 }: WorkroomStageHeaderProps) {
   const { t } = useTranslation();
@@ -80,6 +82,12 @@ export function WorkroomStageHeader({
   useEffect(() => {
     setSettingsOpen(false);
   }, [workroom.id]);
+
+  useEffect(() => {
+    if (hideBarOnMobile) {
+      setSettingsOpen(false);
+    }
+  }, [hideBarOnMobile]);
 
   const openRoomSettings = () => {
     setSettingsTitle(workroom.title);
@@ -124,13 +132,18 @@ export function WorkroomStageHeader({
   return (
     <>
       {/* Center Stage Header: Perspective Switcher + Room Controls */}
-      <div className="shrink-0 border-b border-line-subtle bg-surface px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
+      <div
+        data-testid="workroom-stage-header"
+        className={`shrink-0 border-b border-line-subtle bg-surface px-2.5 sm:px-3 py-1.5 flex-nowrap items-center justify-between gap-1.5 ${
+          hideBarOnMobile ? "hidden lg:flex" : "flex"
+        }`}
+      >
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
           {/* Dual Perspective Switcher */}
           <div
             role="tablist"
             aria-label={t("workroom.perspectiveAria")}
-            className="inline-flex items-center rounded-lg border border-line-subtle bg-surface-subtle p-0.5"
+            className="inline-flex items-center rounded-lg border border-line-subtle bg-surface-subtle p-0.5 min-w-0"
           >
             <button
               type="button"
@@ -138,13 +151,14 @@ export function WorkroomStageHeader({
               aria-selected={perspective === "feed"}
               data-testid="perspective-tab-feed"
               onClick={onSelectFeed}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+              className={`whitespace-nowrap rounded-md px-2 sm:px-2.5 py-1 text-xs font-medium transition ${
                 perspective === "feed"
                   ? "bg-surface text-fg shadow-xs"
                   : "text-fg-muted hover:text-fg-secondary"
               }`}
             >
-              {t("workroom.perspective.feed")}
+              <span className="hidden sm:inline">{t("workroom.perspective.feed")}</span>
+              <span className="sm:hidden">{t("workroom.perspective.feedShort")}</span>
             </button>
             <button
               type="button"
@@ -153,16 +167,21 @@ export function WorkroomStageHeader({
               data-testid="perspective-tab-member"
               disabled={workroom.members.length === 0}
               onClick={onSelectMemberView}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium disabled:opacity-40 transition ${
+              className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 sm:px-2.5 py-1 text-xs font-medium disabled:opacity-40 transition min-w-0 ${
                 perspective === "member"
                   ? "bg-surface text-fg shadow-xs"
                   : "text-fg-muted hover:text-fg-secondary"
               }`}
             >
-              <span>
+              <span className="hidden sm:inline">
                 {inspectedMember
                   ? t("workroom.perspective.memberLive", { id: inspectedMember.coworker_id })
                   : t("workroom.perspective.member")}
+              </span>
+              <span className="sm:hidden max-w-[92px] truncate">
+                {inspectedMember
+                  ? `@${inspectedMember.coworker_id}`
+                  : t("workroom.perspective.memberShort")}
               </span>
             </button>
           </div>
@@ -173,7 +192,7 @@ export function WorkroomStageHeader({
         </div>
 
         {/* Quick Room Lifecycle & Mobile Info Drawer Controls */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           {workroom.status === "active" && (
             <button
               type="button"
@@ -184,9 +203,10 @@ export function WorkroomStageHeader({
                 })
               }
               title={t("workroom.action.pauseTitle")}
-              className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2 text-[11px] font-medium text-fg-secondary transition"
+              aria-label={t("workroom.action.pauseTitle")}
+              className="h-7 w-7 sm:w-auto justify-center px-0 sm:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-secondary transition"
             >
-              <Pause className="h-3 w-3" />
+              <Pause className="h-3 w-3 shrink-0" />
               <span className="hidden sm:inline">{t("workroom.action.pause")}</span>
             </button>
           )}
@@ -200,9 +220,10 @@ export function WorkroomStageHeader({
                 })
               }
               title={t("workroom.action.resumeTitle")}
-              className="h-7 inline-flex items-center gap-1 rounded-lg border border-success-line bg-success-subtle hover:opacity-90 disabled:opacity-40 px-2 text-[11px] font-medium text-success transition"
+              aria-label={t("workroom.action.resumeTitle")}
+              className="h-7 w-7 sm:w-auto justify-center px-0 sm:px-2 inline-flex items-center gap-1 rounded-lg border border-success-line bg-success-subtle hover:opacity-90 disabled:opacity-40 text-[11px] font-medium text-success transition"
             >
-              <Play className="h-3 w-3" />
+              <Play className="h-3 w-3 shrink-0" />
               <span className="hidden sm:inline">{t("workroom.action.resume")}</span>
             </button>
           )}
@@ -216,9 +237,10 @@ export function WorkroomStageHeader({
                 })
               }
               title={t("workroom.action.archiveTitle")}
-              className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2 text-[11px] font-medium text-fg-muted transition"
+              aria-label={t("workroom.action.archiveTitle")}
+              className="h-7 w-7 sm:w-auto justify-center px-0 sm:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-muted transition"
             >
-              <Archive className="h-3 w-3" />
+              <Archive className="h-3 w-3 shrink-0" />
               <span className="hidden sm:inline">{t("workroom.action.archive")}</span>
             </button>
           ) : (
@@ -232,12 +254,13 @@ export function WorkroomStageHeader({
                 })
               }
               title={t("workroom.action.unarchiveTitle")}
-              className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2 text-[11px] font-medium text-fg-secondary transition"
+              aria-label={t("workroom.action.unarchiveTitle")}
+              className="h-7 w-7 sm:w-auto justify-center px-0 sm:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-secondary transition"
             >
               {roomActionBusy === "unarchive" ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
               ) : (
-                <RotateCcw className="h-3 w-3" />
+                <RotateCcw className="h-3 w-3 shrink-0" />
               )}
               <span className="hidden sm:inline">{t("workroom.action.unarchive")}</span>
             </button>
@@ -248,7 +271,7 @@ export function WorkroomStageHeader({
             onClick={openRoomSettings}
             title={t("workroom.settings.aria")}
             aria-label={t("workroom.settings.aria")}
-            className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-fg-muted hover:text-fg transition"
+            className="h-7 w-7 justify-center px-0 inline-flex items-center rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-fg-muted hover:text-fg transition"
           >
             <Settings2 className="h-3.5 w-3.5" />
           </button>
@@ -257,7 +280,7 @@ export function WorkroomStageHeader({
             onClick={onOpenMobileRightRail}
             aria-label={t("workroom.openRightRailAria")}
             data-testid="mobile-right-rail-btn"
-            className="lg:hidden h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line bg-surface hover:bg-hover text-fg-secondary transition"
+            className="lg:hidden h-7 w-7 justify-center px-0 inline-flex items-center rounded-lg border border-line bg-surface hover:bg-hover text-fg-secondary transition"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
           </button>

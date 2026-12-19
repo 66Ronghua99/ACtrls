@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Loader2,
@@ -100,7 +100,7 @@ export interface CoworkersViewProps {
     link: ParsedFileLink;
   }) => void;
   syncGeneration?: number;
-  mobileBottomPad?: boolean;
+  onMobileImmersiveChange?: (immersive: boolean) => void;
   // Optional initial state props for deterministic SSR / unit tests
   initialSubView?: CoworkersSubView;
   initialWorkrooms?: WorkroomSummary[];
@@ -122,7 +122,7 @@ export function CoworkersView({
   onOpenWorkspaceDiff,
   onOpenFileLink,
   syncGeneration = 0,
-  mobileBottomPad = false,
+  onMobileImmersiveChange,
   initialSubView = "workrooms",
   initialWorkrooms,
   initialCoworkers,
@@ -324,6 +324,32 @@ export function CoworkersView({
     return selectedWorkroom.members[0] ?? null;
   }, [selectedWorkroom, inspectedMemberId]);
 
+  const isMemberImmersive =
+    machines.length > 0 &&
+    subView === "workrooms" &&
+    perspective === "member" &&
+    Boolean(selectedWorkroom) &&
+    Boolean(inspectedMember);
+
+  const onMobileImmersiveChangeRef = useRef(onMobileImmersiveChange);
+  onMobileImmersiveChangeRef.current = onMobileImmersiveChange;
+
+  useEffect(() => {
+    if (perspective === "member" && selectedWorkroom && selectedWorkroom.members.length === 0) {
+      setPerspective("feed");
+    }
+  }, [perspective, selectedWorkroom]);
+
+  useEffect(() => {
+    onMobileImmersiveChange?.(isMemberImmersive);
+  }, [isMemberImmersive, onMobileImmersiveChange]);
+
+  useEffect(() => {
+    return () => {
+      onMobileImmersiveChangeRef.current?.(false);
+    };
+  }, []);
+
   const selectedRosterCoworker = useMemo(() => {
     if (!selectedRosterKey) return null;
     return coworkers.find((c) => coworkerCompositeKey(c) === selectedRosterKey) ?? null;
@@ -436,7 +462,7 @@ export function CoworkersView({
     return (
       <div
         data-testid="coworkers-no-machines"
-        className={`h-full flex items-center justify-center p-6 ${mobileBottomPad ? "pb-24" : ""}`}
+        className="h-full min-h-0 flex items-center justify-center p-6"
       >
         <div className="max-w-md w-full rounded-2xl border border-line bg-surface p-6 text-center space-y-3">
           <div className="mx-auto h-10 w-10 rounded-xl border border-line bg-elevated flex items-center justify-center">
@@ -454,34 +480,37 @@ export function CoworkersView({
   return (
     <div
       data-testid="coworkers-view"
-      className={`h-full flex flex-col bg-canvas text-fg overflow-hidden ${
-        mobileBottomPad ? "pb-14" : ""
-      }`}
+      className="h-full min-h-0 flex flex-col bg-canvas text-fg overflow-hidden"
     >
       {/* Top Bar */}
-      <header className="shrink-0 border-b border-line-subtle bg-surface-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <header
+        data-testid="coworkers-top-bar"
+        className={`shrink-0 border-b border-line-subtle bg-surface-subtle px-2.5 sm:px-3 py-1.5 flex-nowrap items-center justify-between gap-1.5 ${
+          isMemberImmersive ? "hidden lg:flex" : "flex"
+        }`}
+      >
+        <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
           {subView === "workrooms" && (
             <button
               type="button"
               onClick={() => setMobileLeftOpen(true)}
               aria-label={t("coworkers.openWorkroomsDrawerAria")}
               data-testid="mobile-workrooms-drawer-btn"
-              className="md:hidden h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line bg-surface text-fg-secondary hover:bg-hover transition"
+              className="md:hidden h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg border border-line bg-surface text-fg-secondary hover:bg-hover transition"
             >
               <Menu className="h-4 w-4" />
             </button>
           )}
-          <div className="flex items-center gap-2 min-w-0">
-            <Users className="h-4 w-4 text-accent-text shrink-0" />
-            <h1 className="text-sm font-semibold text-fg truncate">{t("coworkers.title")}</h1>
-          </div>
+          <Users className="hidden md:block h-4 w-4 text-accent-text shrink-0" />
+          <h1 className="sr-only md:not-sr-only text-sm font-semibold text-fg truncate">
+            {t("coworkers.title")}
+          </h1>
 
           {/* Segmented Sub-View Switcher */}
           <div
             role="tablist"
             aria-label={t("coworkers.sectionsAria")}
-            className="inline-flex items-center rounded-lg border border-line-subtle bg-canvas p-0.5"
+            className="inline-flex items-center rounded-lg border border-line-subtle bg-canvas p-0.5 min-w-0"
           >
             <button
               type="button"
@@ -489,7 +518,7 @@ export function CoworkersView({
               aria-selected={subView === "workrooms"}
               data-testid="coworkers-tab-workrooms"
               onClick={() => setSubView("workrooms")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 sm:px-2.5 py-1 text-xs font-medium transition ${
                 subView === "workrooms"
                   ? "bg-surface text-fg shadow-xs"
                   : "text-fg-muted hover:text-fg-secondary"
@@ -511,13 +540,14 @@ export function CoworkersView({
               aria-selected={subView === "roster"}
               data-testid="coworkers-tab-roster"
               onClick={() => setSubView("roster")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 sm:px-2.5 py-1 text-xs font-medium transition ${
                 subView === "roster"
                   ? "bg-surface text-fg shadow-xs"
                   : "text-fg-muted hover:text-fg-secondary"
               }`}
             >
-              <span>{t("coworkers.tab.roster")}</span>
+              <span className="hidden sm:inline">{t("coworkers.tab.roster")}</span>
+              <span className="sm:hidden">{t("coworkers.tab.rosterShort")}</span>
               {runningDraftCount > 0 && (
                 <span className="inline-flex items-center gap-0.5 tabular-nums rounded-full bg-accent-subtle px-1.5 py-0.25 text-[10px] font-semibold text-accent-text">
                   <Loader2 className="h-2.5 w-2.5 animate-spin" />
@@ -697,7 +727,9 @@ export function CoworkersView({
           <aside
             aria-label={t("coworkers.workroomsRailAria")}
             data-testid="workrooms-left-rail"
-            className="hidden md:flex flex-col w-68 shrink-0 border-r border-line-subtle bg-surface-subtle overflow-hidden"
+            className={`hidden ${
+              isMemberImmersive ? "lg:flex" : "md:flex"
+            } flex-col w-68 shrink-0 border-r border-line-subtle bg-surface-subtle overflow-hidden`}
           >
             <WorkroomsListRail
               workrooms={workrooms}
@@ -749,7 +781,7 @@ export function CoworkersView({
           )}
 
           {/* Center Stage */}
-          <main className="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-canvas">
+          <main className="flex-1 min-w-0 min-h-0 flex flex-col h-full overflow-hidden bg-canvas">
             {!selectedWorkroom ? (
               <div className="flex-1 flex items-center justify-center p-6">
                 <div className="max-w-sm text-center space-y-2.5">
@@ -793,6 +825,7 @@ export function CoworkersView({
                   onWorkroomUpdated={handleWorkroomUpdated}
                   onRoomActionErr={setRoomActionErr}
                   onRequestUnlock={onRequestUnlock}
+                  hideBarOnMobile={isMemberImmersive}
                 />
 
                 {/* Center Body: Room Feed OR Live Member View */}
@@ -850,6 +883,7 @@ export function CoworkersView({
                     onBrowseWorkspaceMount={handleBrowseWorkspaceMount}
                     onOpenWorkspaceMountDiff={handleOpenWorkspaceMountDiff}
                     onRequestUnlock={onRequestUnlock}
+                    onOpenMobileRightRail={() => setMobileRightOpen(true)}
                   />
                 )}
               </>

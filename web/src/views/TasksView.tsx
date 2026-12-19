@@ -824,7 +824,7 @@ export function TasksView({
           className={
             isWorkflowActive
               ? "flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden p-4 gap-3"
-              : "flex-1 min-w-0 overflow-y-auto p-2.5 pb-20 sm:p-4 sm:pb-20 md:pb-4 space-y-3 sm:space-y-4"
+              : "flex-1 min-w-0 overflow-y-auto p-2.5 sm:p-4 space-y-3 sm:space-y-4"
           }
         >
           <NeedsYouBanner

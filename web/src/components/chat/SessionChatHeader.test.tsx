@@ -2,7 +2,11 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionSummary } from "@hydra/protocol";
-import { SessionChatHeader, type SessionChatHeaderProps } from "./SessionChatHeader.js";
+import {
+  SessionChatHeader,
+  computeMobileMenuPosition,
+  type SessionChatHeaderProps,
+} from "./SessionChatHeader.js";
 
 const hookHarness = vi.hoisted(() => ({
   slots: [] as unknown[],
@@ -27,14 +31,24 @@ vi.mock("react", async (importOriginal) => {
     };
     return [hookHarness.slots[idx], setState];
   }) as unknown as typeof actual.useState;
+  const useRef = ((init: unknown) => {
+    const idx = hookHarness.cursor++;
+    if (idx >= hookHarness.slots.length) {
+      hookHarness.slots.push({ current: init });
+    }
+    return hookHarness.slots[idx];
+  }) as unknown as typeof actual.useRef;
+  const useCallback = ((fn: unknown) => fn) as unknown as typeof actual.useCallback;
   const useEffect = ((fn: () => void | (() => void), deps?: unknown[]) => {
     hookHarness.effects.push({ deps, fn });
   }) as unknown as typeof actual.useEffect;
   return {
     ...actual,
-    default: { ...actual, useState, useEffect },
+    default: { ...actual, useState, useEffect, useRef, useCallback },
     useState,
     useEffect,
+    useRef,
+    useCallback,
   };
 });
 
@@ -233,5 +247,100 @@ describe("SessionChatHeader", () => {
     renderWithHooks({ ...props, sessionKey: "m-1:agy:sess-2" });
     tree = renderWithHooks({ ...props, sessionKey: "m-1:agy:sess-2" });
     expect(findElements(tree, (el) => el.props.role === "menu")).toHaveLength(0);
+  });
+
+  it("supports hideAbortButton, hidePinButton, compact embedded height, and tools menu testids", () => {
+    const hiddenHtml = renderToStaticMarkup(
+      <SessionChatHeader
+        {...makeProps({
+          embeddedInTab: true,
+          isActiveTurn: true,
+          hideAbortButton: true,
+          hidePinButton: true,
+        })}
+      />
+    );
+    expect(hiddenHtml).not.toContain('data-testid="session-stop-button"');
+    expect(hiddenHtml).not.toContain('aria-label="Pin session"');
+    expect(hiddenHtml).not.toContain('aria-label="Unpin session"');
+    expect(hiddenHtml).toContain('data-testid="session-tools-menu-btn"');
+    expect(hiddenHtml).toContain("relative z-20 h-9 shrink-0");
+    expect(hiddenHtml).not.toContain("h-11 md:h-9");
+
+    resetHarness();
+    const visibleHtml = renderToStaticMarkup(
+      <SessionChatHeader
+        {...makeProps({
+          embeddedInTab: false,
+          isActiveTurn: true,
+          hideAbortButton: false,
+          hidePinButton: false,
+        })}
+      />
+    );
+    expect(visibleHtml).toContain('data-testid="session-stop-button"');
+    expect(visibleHtml).toContain('aria-label="Pin session"');
+    expect(visibleHtml).toContain("h-11 md:h-9");
+  });
+});
+
+describe("computeMobileMenuPosition", () => {
+  it("anchors directly below trigger for standalone and embedded headers", () => {
+    expect(
+      computeMobileMenuPosition(
+        { top: 6, bottom: 38, left: 348, right: 380 },
+        { width: 390, height: 844 }
+      )
+    ).toEqual({ top: 44, right: 10 });
+
+    // Embedded under 44px member control bar
+    expect(
+      computeMobileMenuPosition(
+        { top: 46, bottom: 78, left: 348, right: 380 },
+        { width: 390, height: 844 }
+      )
+    ).toEqual({ top: 84, right: 10 });
+  });
+
+  it("flips above trigger near bottom edge and clamps horizontally near left edge", () => {
+    expect(
+      computeMobileMenuPosition(
+        { top: 760, bottom: 792, left: 348, right: 380 },
+        { width: 390, height: 844 },
+        { menuWidth: 208, menuHeight: 220 }
+      )
+    ).toEqual({ top: 534, right: 10 });
+
+    // Very short viewport where neither below nor above fits -> clamps inside viewport
+    expect(
+      computeMobileMenuPosition(
+        { top: 120, bottom: 152, left: 348, right: 380 },
+        { width: 390, height: 250 },
+        { menuWidth: 208, menuHeight: 220 }
+      )
+    ).toEqual({ top: 20, right: 10 });
+
+    // Trigger near left edge -> right clamped so left edge stays >= 10px
+    const nearLeft = computeMobileMenuPosition(
+      { top: 46, bottom: 78, left: 4, right: 36 },
+      { width: 390, height: 844 },
+      { menuWidth: 208, menuHeight: 220 }
+    );
+    expect(nearLeft).toEqual({ top: 84, right: 172 });
+    expect(390 - nearLeft.right - 208).toBeGreaterThanOrEqual(10);
+  });
+
+  it("falls back safely on SSR / null rect / invalid viewport", () => {
+    expect(computeMobileMenuPosition(null, null)).toEqual({ top: 52, right: 10 });
+    expect(computeMobileMenuPosition(undefined, { width: 390, height: 844 })).toEqual({
+      top: 52,
+      right: 10,
+    });
+    expect(
+      computeMobileMenuPosition(
+        { top: 10, bottom: 42, left: 348, right: 380 },
+        { width: 0, height: 0 }
+      )
+    ).toEqual({ top: 52, right: 10 });
   });
 });

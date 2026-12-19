@@ -1561,7 +1561,7 @@ describe("TasksView [Blocks | Workflow] switcher & localStorage persistence", ()
     );
     expect(blocksHtml).toContain('data-testid="tasks-view-mode-switcher"');
     expect(blocksHtml).toContain('data-view-mode="blocks"');
-    expect(blocksHtml).toContain("overflow-y-auto p-2.5 pb-20 sm:p-4 sm:pb-20 md:pb-4 space-y-3 sm:space-y-4");
+    expect(blocksHtml).toContain("overflow-y-auto p-2.5 sm:p-4 space-y-3 sm:space-y-4");
     expect(blocksHtml).toContain("Tasks Across Projects (0)");
     expect(blocksHtml).toContain('data-testid="global-bots-section"');
     expect(blocksHtml.indexOf("Tasks Across Projects (0)")).toBeLessThan(
@@ -1610,7 +1610,7 @@ describe("TasksView [Blocks | Workflow] switcher & localStorage persistence", ()
     expect(projectBlocksHtml).toContain('data-testid="tasks-view-mode-switcher"');
     expect(projectBlocksHtml).toContain("View: Causal Tree");
     expect(projectBlocksHtml).toContain('data-view-mode="blocks"');
-    expect(projectBlocksHtml).toContain("overflow-y-auto p-2.5 pb-20 sm:p-4 sm:pb-20 md:pb-4 space-y-3 sm:space-y-4");
+    expect(projectBlocksHtml).toContain("overflow-y-auto p-2.5 sm:p-4 space-y-3 sm:space-y-4");
     expect(projectBlocksHtml).not.toContain('data-testid="workflow-graph-panel"');
 
     const workflowStore = makeMemoryStorage({ [TASKS_VIEW_MODE_STORAGE_KEY]: "workflow" });
@@ -1650,7 +1650,7 @@ describe("TasksView [Blocks | Workflow] switcher & localStorage persistence", ()
       />
     );
     expect(groupsSubTabHtml).toContain('data-view-mode="blocks"');
-    expect(groupsSubTabHtml).toContain("overflow-y-auto p-2.5 pb-20 sm:p-4 sm:pb-20 md:pb-4 space-y-3 sm:space-y-4");
+    expect(groupsSubTabHtml).toContain("overflow-y-auto p-2.5 sm:p-4 space-y-3 sm:space-y-4");
     expect(groupsSubTabHtml).not.toContain('data-testid="workflow-graph-panel"');
 
     const worktreesSubTabHtml = renderToStaticMarkup(
