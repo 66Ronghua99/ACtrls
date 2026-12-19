@@ -472,6 +472,10 @@ func runServe(args []string) {
 	}
 	g.SetAfterModeChange(cwMgr.OnModeChange)
 	fileSvc.SetWorkroomRootResolver(cwMgr.ResolveAllowedWorkroomRoot)
+	mgr.SetBotSessionLookup(func(agentType, sessionID string) bool {
+		return thMgr.IsBotSession(agentType, sessionID) || cwMgr.IsCoworkerSession(agentType, sessionID)
+	})
+	mgr.SetInternalPathLookup(cwMgr.IsInternalPath)
 	tc.SetCoworker(cwMgr)
 	cwUdsSrv := coworker.NewUDSServer(cwSockPath, cwMgr)
 

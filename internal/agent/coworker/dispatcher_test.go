@@ -959,6 +959,33 @@ func TestDispatcherRestartRehydrationAndAIDraft(t *testing.T) {
 	if _, err := roster.Get("", "qa-engineer"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("AIDraftCoworker must NOT persist draft to disk; got err=%v", err)
 	}
+	// Draft session must remain recognized as an internal coworker session in memory and SQLite,
+	// and internal workroom/draft paths must be recognized by IsInternalPath.
+	draftCall := rt.WaitForCall(t, 2*time.Second)
+	if !mgr.IsCoworkerSession("codex", draftCall.SessionID) {
+		t.Fatalf("expected IsCoworkerSession(codex, %q) == true after draft finishes", draftCall.SessionID)
+	}
+	if known, err := mgr.Store().IsKnownSession("codex", draftCall.SessionID); err != nil || !known {
+		t.Fatalf("expected store.IsKnownSession(codex, %q) == true, got (%v, %v)", draftCall.SessionID, known, err)
+	}
+	if !mgr.IsCoworkerSession("codex", "alive-sess") {
+		t.Fatalf("expected active workroom session to be recognized by IsCoworkerSession")
+	}
+	if mgr.IsCoworkerSession("codex", "unrelated-human-sess") {
+		t.Fatalf("expected unrelated human session to return false from IsCoworkerSession")
+	}
+	if !mgr.IsInternalPath(filepath.Join(tmp, "workrooms", "_drafts")) {
+		t.Fatalf("expected _drafts dir to match IsInternalPath")
+	}
+	if !mgr.IsInternalPath(filepath.Join(tmp, "workrooms", "rm-abc", "scratch")) {
+		t.Fatalf("expected workroom scratch dir to match IsInternalPath")
+	}
+	if !mgr.IsInternalPath(filepath.Join(tmp, "workroom-worktrees", "rm-abc", "m1")) {
+		t.Fatalf("expected workroom worktree dir to match IsInternalPath")
+	}
+	if mgr.IsInternalPath(tmp) {
+		t.Fatalf("expected globalDir parent itself not to match IsInternalPath")
+	}
 }
 
 func TestMailboxPaginationAndWatchdogWithPrecedingUnaddressedMessages(t *testing.T) {

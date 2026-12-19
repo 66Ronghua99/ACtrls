@@ -235,6 +235,13 @@ CREATE TABLE IF NOT EXISTS workroom_messages (
 
 CREATE INDEX IF NOT EXISTS idx_workroom_messages_room_id
 	ON workroom_messages(room_id, id);
+
+CREATE TABLE IF NOT EXISTS coworker_draft_sessions (
+	agent_type TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (agent_type, session_id)
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("init coworker schema: %w", err)
@@ -1774,6 +1781,51 @@ func isForeignKeyError(err error) bool {
 		return false
 	}
 	return strings.Contains(strings.ToLower(err.Error()), "foreign key constraint failed")
+}
+
+func (s *Store) RecordDraftSession(agentType, sessionID string) error {
+	agentType = strings.TrimSpace(agentType)
+	sessionID = strings.TrimSpace(sessionID)
+	if agentType == "" || sessionID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`INSERT OR IGNORE INTO coworker_draft_sessions (agent_type, session_id, created_at) VALUES (?, ?, ?)`,
+		agentType, sessionID, time.Now().Unix(),
+	)
+	if err != nil {
+		return fmt.Errorf("record coworker draft session: %w", err)
+	}
+	return nil
+}
+
+// IsKnownSession reports whether (agentType, sessionID) belongs to any Coworker
+// Workroom member (active or historical) or AI Coworker draft session.
+func (s *Store) IsKnownSession(agentType, sessionID string) (bool, error) {
+	agentType = strings.TrimSpace(agentType)
+	sessionID = strings.TrimSpace(sessionID)
+	if agentType == "" || sessionID == "" {
+		return false, nil
+	}
+	var found int
+	err := s.db.QueryRow(`
+		SELECT 1 FROM coworker_draft_sessions WHERE agent_type = ? AND session_id = ?
+		UNION ALL
+		SELECT 1 FROM workroom_members WHERE session_agent_type = ? AND session_id = ?
+		UNION ALL
+		SELECT 1 FROM workroom_member_sessions WHERE session_agent_type = ? AND session_id = ?
+		LIMIT 1`,
+		agentType, sessionID,
+		agentType, sessionID,
+		agentType, sessionID,
+	).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lookup coworker session: %w", err)
+	}
+	return found == 1, nil
 }
 
 func validateWorkspaces(workspaces []protocol.WorkroomWorkspaceMount) error {

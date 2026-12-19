@@ -1782,3 +1782,29 @@ func TestAgyAskQuestionMalformedArgsDegradeGracefully(t *testing.T) {
 		t.Fatalf("expected valid sibling question to render, got %q want %q", rec.Messages[2].Markdown, want2)
 	}
 }
+
+func TestSelectWorkspacePathPrefersMostSpecificAllowedChild(t *testing.T) {
+	home := t.TempDir()
+	draftDir := filepath.Join(home, ".hydra", "workrooms", "_drafts")
+	projA := filepath.Join(home, "codes", "ACtrls")
+	projB := filepath.Join(home, "codes", "Other")
+	for _, d := range []string{draftDir, projA, projB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	allowed := []string{home}
+
+	// When $HOME is listed before a nested workspace (e.g. ~/.hydra/workrooms/_drafts),
+	// selectWorkspacePath must pick the nested workspace rather than $HOME.
+	if got := selectWorkspacePath(context.Background(), []string{home, draftDir}, allowed); got != draftDir {
+		t.Fatalf("expected nested draftDir %q over home %q, got %q", draftDir, home, got)
+	}
+	if got := selectWorkspacePath(context.Background(), []string{home, projA}, allowed); got != projA {
+		t.Fatalf("expected nested projA %q over home %q, got %q", projA, home, got)
+	}
+	// Sibling workspaces preserve original order (first allowed wins).
+	if got := selectWorkspacePath(context.Background(), []string{projA, projB}, allowed); got != projA {
+		t.Fatalf("expected first sibling %q to win, got %q", projA, got)
+	}
+}

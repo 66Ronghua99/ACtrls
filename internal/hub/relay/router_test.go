@@ -2553,6 +2553,21 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 	}
 }
 
+func TestRPCTimeoutForAction(t *testing.T) {
+	if got := rpcTimeoutForAction(protocol.ActionAIDraftCoworker); got != aiDraftCoworkerRPCTimeout || got < 120*time.Second {
+		t.Fatalf("expected ActionAIDraftCoworker timeout >= 120s, got %v", got)
+	}
+	if got := rpcTimeoutForAction(protocol.ActionRefreshCLIAccount); got != refreshAccountRPCTimeout || got < 60*time.Second {
+		t.Fatalf("expected ActionRefreshCLIAccount timeout >= 60s, got %v", got)
+	}
+	if got := rpcTimeoutForAction(protocol.ActionSelfUpdate); got != selfUpdateRPCTimeout || got < 6*time.Minute {
+		t.Fatalf("expected ActionSelfUpdate timeout >= 6m, got %v", got)
+	}
+	if got := rpcTimeoutForAction(protocol.ActionListCoworkers); got != rpcTimeout {
+		t.Fatalf("expected default rpcTimeout %v, got %v", rpcTimeout, got)
+	}
+}
+
 func TestWorkroomNeedsAttentionOfflinePushAndSilentWhenOnline(t *testing.T) {
 	env := newTestHubEnv(t)
 	cookies := env.loginOwner(t)
