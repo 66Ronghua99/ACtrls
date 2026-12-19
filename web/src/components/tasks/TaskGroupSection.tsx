@@ -20,9 +20,11 @@ import {
 } from "@hydra/protocol";
 import {
   formatTaskGroupContext,
+  formatTaskGroupStatus,
   hasNonTerminalGroupTasks,
   taskGroupStatusBadgeClass,
 } from "./tasksUtils.js";
+import { useTranslation } from "../../i18n/index.js";
 
 export interface TaskGroupCardProps {
   group: TaskGroupSummary;
@@ -49,6 +51,7 @@ export function TaskGroupCard({
   onAddTask,
   renderTasks,
 }: TaskGroupCardProps) {
+  const { t, locale } = useTranslation();
   const { branchLabel, otherChips } = formatTaskGroupContext(group.context);
   const completed = group.counts.completed ?? 0;
   const total = group.counts.total ?? tasks.length;
@@ -84,7 +87,7 @@ export function TaskGroupCard({
                 group.status
               )}`}
             >
-              {group.status}
+              {formatTaskGroupStatus(group.status, locale)}
             </span>
           </button>
 
@@ -96,7 +99,7 @@ export function TaskGroupCard({
                 className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[10.5px] text-fg-secondary"
               >
                 <Plus className="h-3 w-3" />
-                <span>Task</span>
+                <span>{t("tasks.group.addTask")}</span>
               </button>
             )}
             {group.status === "active" && (
@@ -112,7 +115,7 @@ export function TaskGroupCard({
                 className="h-6 inline-flex items-center gap-1 rounded-md border border-warning-line bg-warning-subtle hover:opacity-90 px-2 text-[10.5px] font-medium text-warning disabled:opacity-50"
               >
                 <Pause className="h-3 w-3" />
-                <span>Pause</span>
+                <span>{t("tasks.group.pause")}</span>
               </button>
             )}
             {group.status === "paused" && (
@@ -128,7 +131,7 @@ export function TaskGroupCard({
                 className="h-6 inline-flex items-center gap-1 rounded-md border border-success-line bg-success-subtle hover:opacity-90 px-2 text-[10.5px] font-medium text-success disabled:opacity-50"
               >
                 <Play className="h-3 w-3" />
-                <span>Resume</span>
+                <span>{t("tasks.group.resume")}</span>
               </button>
             )}
             {(group.status === "draft" || group.status === "pending_approval") && (
@@ -143,14 +146,14 @@ export function TaskGroupCard({
                 }
                 className="h-6 inline-flex items-center gap-1 rounded-md bg-success-solid hover:opacity-90 px-2 text-[10.5px] font-medium text-accent-fg disabled:opacity-50"
               >
-                <span>Approve</span>
+                <span>{t("tasks.group.approve")}</span>
               </button>
             )}
             {group.status !== "archived" && (
               <>
                 {confirmingCancel ? (
                   <div className="inline-flex items-center gap-1 rounded-md border border-danger-line bg-danger-subtle px-1.5 py-0.5 text-[10.5px] text-danger">
-                    <span>Cancel all tasks?</span>
+                    <span>{t("tasks.group.cancelAllPrompt")}</span>
                     <button
                       type="button"
                       disabled={busyAction}
@@ -163,14 +166,14 @@ export function TaskGroupCard({
                       }}
                       className="rounded bg-danger-solid hover:opacity-90 px-1.5 py-0.5 text-[10px] font-medium text-accent-fg disabled:opacity-50"
                     >
-                      Confirm Cancel
+                      {t("tasks.group.confirmCancel")}
                     </button>
                     <button
                       type="button"
                       onClick={() => onConfirmCancelChange?.(false)}
                       className="text-fg-muted hover:text-fg px-1"
                     >
-                      Keep
+                      {t("tasks.group.keep")}
                     </button>
                   </div>
                 ) : (
@@ -190,7 +193,7 @@ export function TaskGroupCard({
                     className="h-6 inline-flex items-center gap-1 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[10.5px] text-danger disabled:opacity-50"
                   >
                     <XCircle className="h-3 w-3" />
-                    <span>Cancel</span>
+                    <span>{t("common.cancel")}</span>
                   </button>
                 )}
                 <button
@@ -198,8 +201,8 @@ export function TaskGroupCard({
                   disabled={busyAction || archiveBlocked}
                   title={
                     archiveBlocked
-                      ? "Finish or cancel active/queued tasks before archiving this group"
-                      : "Archive this task group"
+                      ? t("tasks.group.archiveBlockedTitle")
+                      : t("tasks.group.archiveTitle")
                   }
                   onClick={() =>
                     void onSignedAction(ActionArchiveTaskGroup, {
@@ -209,7 +212,7 @@ export function TaskGroupCard({
                   className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[10.5px] text-fg-secondary disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <Archive className="h-3 w-3" />
-                  <span>Archive</span>
+                  <span>{t("tasks.group.archive")}</span>
                 </button>
               </>
             )}
@@ -246,24 +249,24 @@ export function TaskGroupCard({
 
           <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
             <span
-              title={`${completed} of ${total} completed`}
+              title={t("tasks.group.completedOfTotal", { completed, total })}
               className="font-mono text-fg-secondary tabular-nums"
             >
               {completed}/{total}
             </span>
             {running > 0 && (
               <span className="rounded bg-info-subtle border border-info-line px-1.5 py-0.5 text-info tabular-nums">
-                {running} run
+                {t("tasks.group.runShort", { count: running })}
               </span>
             )}
             {needsYou > 0 && (
               <span className="rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-warning tabular-nums">
-                {needsYou} ask
+                {t("tasks.group.askShort", { count: needsYou })}
               </span>
             )}
             {failed > 0 && (
               <span className="rounded bg-danger-subtle border border-danger-line px-1.5 py-0.5 text-danger tabular-nums">
-                {failed} fail
+                {t("tasks.group.failShort", { count: failed })}
               </span>
             )}
           </div>
@@ -283,7 +286,7 @@ export function TaskGroupCard({
         <div className="p-2 border-t border-line-subtle">
           {tasks.length === 0 ? (
             <div className="text-xs text-fg-muted text-center py-2.5">
-              No matching tasks in this group.
+              {t("tasks.group.noMatchingTasks")}
             </div>
           ) : (
             renderTasks(tasks)
@@ -321,6 +324,7 @@ export function TaskGroupsAndStandaloneSection({
   onAddTaskToGroup,
   renderTasks,
 }: TaskGroupsAndStandaloneSectionProps) {
+  const { t } = useTranslation();
   const tasksByGroup = new Map<string, TaskSummary[]>();
   const standaloneTasks: TaskSummary[] = [];
   for (const t of tasks) {
@@ -352,7 +356,7 @@ export function TaskGroupsAndStandaloneSection({
         id: gid,
         project_root: items[0]?.project_root ?? "",
         project_name: items[0]?.project_name,
-        title: `Task Group ${gid}`,
+        title: t("tasks.group.fallbackTitle", { id: gid }),
         status: "archived",
         counts: {
           total: items.length,
@@ -402,7 +406,7 @@ export function TaskGroupsAndStandaloneSection({
         <div data-testid="standalone-tasks-section" className="space-y-2">
           <div className="flex items-center justify-between">
             <h3 className="text-[11px] font-semibold uppercase tracking-wider text-fg-muted">
-              Standalone Tasks ({standaloneTasks.length})
+              {t("tasks.group.standaloneHeading", { count: standaloneTasks.length })}
             </h3>
           </div>
           {renderTasks(standaloneTasks)}

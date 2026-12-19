@@ -38,12 +38,13 @@ import {
   storageBackendLabel,
 } from "./AccountQuotaBadges.js";
 import { HeadlessLoginModal } from "./HeadlessLoginModal.js";
+import { DEFAULT_LOCALE, useTranslation, type Locale } from "../../i18n/index.js";
 
-function formatRelativeOrDate(unixSec?: number): string {
+function formatRelativeOrDate(unixSec?: number, locale: Locale = DEFAULT_LOCALE): string {
   if (!unixSec || unixSec <= 0) return "";
   const date = new Date(unixSec * 1000);
   if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleString();
+  return date.toLocaleString(locale);
 }
 
 export function cliDisplayName(cli: CLIAccountCLI): string {
@@ -118,6 +119,7 @@ export function AccountsSettingsSection({
   onRequestUnlock,
   initialData = null,
 }: AccountsSettingsSectionProps) {
+  const { t, locale } = useTranslation();
   const [data, setData] = useState<ListCLIAccountsResponse | null>(() =>
     normalizeListAccountsResponse(initialData)
   );
@@ -200,13 +202,13 @@ export function AccountsSettingsSection({
       }
     } catch (e) {
       if (seq !== reqSeqRef.current || !isCurrentMachine(targetMachineId)) return;
-      setErr(e instanceof Error ? e.message : "Failed to load CLI accounts");
+      setErr(e instanceof Error ? e.message : t("accounts.section.errLoad"));
     } finally {
       if (seq === reqSeqRef.current && isCurrentMachine(targetMachineId)) {
         setLoading(false);
       }
     }
-  }, [client, isCurrentMachine, machineId, machineOnline]);
+  }, [client, isCurrentMachine, machineId, machineOnline, t]);
 
   useEffect(() => {
     reqSeqRef.current += 1;
@@ -280,7 +282,7 @@ export function AccountsSettingsSection({
   const ensureWriteReady = (): boolean => {
     if (!machine || !machine.online) return false;
     if (isRO) {
-      setErr("Machine is in read-only mode. Switch to Control mode to manage accounts.");
+      setErr(t("accounts.section.errReadOnly"));
       return false;
     }
     if (!vault.isUnlocked()) {
@@ -331,20 +333,20 @@ export function AccountsSettingsSection({
             : prev
         );
         if (resp.payload.deferred_until_idle) {
-          setNotice(
-            resp.payload.notice ||
-              "Account saved; active turn unaffected, takes effect once idle."
-          );
+          setNotice(resp.payload.notice || t("accounts.section.noticeDeferred"));
         } else {
           setNotice(
             resp.payload.notice ||
-              `Switched ${cliDisplayName(cli)} active account to ${switched.label || switched.email || switched.account_id}.`
+              t("accounts.section.noticeSwitched", {
+                cli: cliDisplayName(cli),
+                account: switched.label || switched.email || switched.account_id,
+              })
           );
         }
       }
     } catch (e) {
       if (!isCurrentMachine(targetMachineId)) return;
-      setErr(e instanceof Error ? e.message : "Failed to switch account");
+      setErr(e instanceof Error ? e.message : t("accounts.section.errSwitch"));
     } finally {
       if (isCurrentMachine(targetMachineId)) {
         setBusyKey(null);
@@ -387,13 +389,16 @@ export function AccountsSettingsSection({
         );
         setNotice(
           accountId
-            ? "Account status and quota refreshed."
-            : `Refreshed ${updatedAccounts.length} ${cliDisplayName(cli)} account(s).`
+            ? t("accounts.section.noticeRefreshedOne")
+            : t("accounts.section.noticeRefreshedMany", {
+                count: updatedAccounts.length,
+                cli: cliDisplayName(cli),
+              })
         );
       }
     } catch (e) {
       if (!isCurrentMachine(targetMachineId)) return;
-      setErr(e instanceof Error ? e.message : "Failed to refresh account");
+      setErr(e instanceof Error ? e.message : t("accounts.section.errRefresh"));
     } finally {
       if (isCurrentMachine(targetMachineId)) {
         setBusyKey(null);
@@ -443,7 +448,7 @@ export function AccountsSettingsSection({
       }
     } catch (e) {
       if (!isCurrentMachine(targetMachineId)) return;
-      setErr(e instanceof Error ? e.message : "Failed to update keep-alive setting");
+      setErr(e instanceof Error ? e.message : t("accounts.section.errKeepalive"));
     } finally {
       if (isCurrentMachine(targetMachineId)) {
         setBusyKey(null);
@@ -454,7 +459,7 @@ export function AccountsSettingsSection({
   const handleSaveRename = async (cli: CLIAccountCLI, accountId: string) => {
     const trimmed = renameValue.trim();
     if (!trimmed) {
-      setErr("Account label cannot be empty.");
+      setErr(t("accounts.section.errEmptyLabel"));
       return;
     }
     if (!ensureWriteReady() || !machineId) return;
@@ -496,11 +501,11 @@ export function AccountsSettingsSection({
         );
         setRenamingId(null);
         setRenameValue("");
-        setNotice("Account label updated.");
+        setNotice(t("accounts.section.noticeRenamed"));
       }
     } catch (e) {
       if (!isCurrentMachine(targetMachineId)) return;
-      setErr(e instanceof Error ? e.message : "Failed to rename account");
+      setErr(e instanceof Error ? e.message : t("accounts.section.errRename"));
     } finally {
       if (isCurrentMachine(targetMachineId)) {
         setBusyKey(null);
@@ -547,10 +552,14 @@ export function AccountsSettingsSection({
             }
           : prev
       );
-      setNotice(`Deleted account ${acc.label || acc.email || acc.account_id}.`);
+      setNotice(
+        t("accounts.section.noticeDeleted", {
+          account: acc.label || acc.email || acc.account_id,
+        })
+      );
     } catch (e) {
       if (!isCurrentMachine(targetMachineId)) return;
-      setErr(e instanceof Error ? e.message : "Failed to delete account");
+      setErr(e instanceof Error ? e.message : t("accounts.section.errDelete"));
     } finally {
       if (isCurrentMachine(targetMachineId)) {
         setBusyKey(null);
@@ -564,9 +573,9 @@ export function AccountsSettingsSection({
         <div className="flex-1 min-h-0 overflow-y-auto px-5 py-8 flex items-center justify-center">
           <div className="max-w-sm text-center space-y-2 rounded-xl border border-dashed border-line bg-surface-subtle p-6">
             <Server className="h-6 w-6 text-fg-muted mx-auto" />
-            <div className="text-xs font-semibold text-fg">No Machine Selected</div>
+            <div className="text-xs font-semibold text-fg">{t("accounts.section.noMachineTitle")}</div>
             <p className="text-[11.5px] text-fg-muted leading-relaxed">
-              Select a machine from the top bar to manage its Codex and Antigravity OAuth accounts.
+              {t("accounts.section.noMachineDesc")}
             </p>
           </div>
         </div>
@@ -587,10 +596,10 @@ export function AccountsSettingsSection({
           <KeyRound className="h-3.5 w-3.5 text-accent-text shrink-0" />
           <div className="min-w-0">
             <h3 className="text-xs font-semibold tracking-tight text-fg truncate">
-              CLI Accounts — {machine.name}
+              {t("accounts.section.heading", { name: machine.name })}
             </h3>
             <p className="text-[11px] text-fg-muted truncate">
-              Stored locally on {machine.name} · Pure Relay Hub never persists tokens
+              {t("accounts.section.subtitle", { name: machine.name })}
             </p>
           </div>
         </div>
@@ -602,8 +611,10 @@ export function AccountsSettingsSection({
               disabled={isRO || busyKey !== null || loading}
               title={
                 isRO
-                  ? "Switch machine to Control mode to refresh accounts"
-                  : `Refresh all ${cliDisplayName(activeCLIStatus.cli)} accounts and quotas`
+                  ? t("accounts.section.roRefreshTitle")
+                  : t("accounts.section.refreshAllTitle", {
+                      cli: cliDisplayName(activeCLIStatus.cli),
+                    })
               }
               onClick={() => void handleRefresh(activeCLIStatus.cli)}
               className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface text-[11px] font-medium text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition"
@@ -613,7 +624,7 @@ export function AccountsSettingsSection({
                   busyKey === `refresh-all:${activeCLIStatus.cli}` ? "animate-spin" : ""
                 }`}
               />
-              <span>Refresh All</span>
+              <span>{t("accounts.section.refreshAll")}</span>
             </button>
 
             {data.allow_remote_login && (
@@ -622,8 +633,10 @@ export function AccountsSettingsSection({
                 disabled={isRO || busyKey !== null}
                 title={
                   isRO
-                    ? "Switch machine to Control mode to add an account"
-                    : `Sign in to a new ${cliDisplayName(activeCLIStatus.cli)} account`
+                    ? t("accounts.section.roAddTitle")
+                    : t("accounts.section.addAccountTitle", {
+                        cli: cliDisplayName(activeCLIStatus.cli),
+                      })
                 }
                 onClick={() =>
                   setLoginTarget({
@@ -634,7 +647,7 @@ export function AccountsSettingsSection({
                 className="h-7 px-2.5 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 text-[11px] font-semibold text-accent-fg transition"
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span>Add Account</span>
+                <span>{t("accounts.section.addAccount")}</span>
               </button>
             )}
           </div>
@@ -646,10 +659,7 @@ export function AccountsSettingsSection({
         {isRO && machine.online && (
           <div className="rounded-xl border border-warning-line bg-warning-subtle px-3.5 py-2.5 text-xs text-warning flex items-center gap-2">
             <Shield className="h-3.5 w-3.5 shrink-0" />
-            <span>
-              Machine is in read-only mode. Account switching, login, refresh, and deletion are
-              disabled.
-            </span>
+            <span>{t("accounts.section.roBanner")}</span>
           </div>
         )}
 
@@ -674,30 +684,41 @@ export function AccountsSettingsSection({
 
         {!machine.online ? (
           <div className="rounded-xl border border-dashed border-line p-6 text-center text-xs text-fg-muted">
-            Bring <strong>{machine.name}</strong> online to inspect or manage CLI accounts.
+            {t("accounts.section.offlinePromptPrefix")}
+            <strong>{machine.name}</strong>
+            {t("accounts.section.offlinePromptSuffix")}
           </div>
         ) : unsupported ? (
           <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center space-y-1.5">
             <div className="text-xs font-semibold text-fg">
-              CLI Account Management Not Supported
+              {t("accounts.section.unsupportedTitle")}
             </div>
             <p className="text-[11.5px] text-fg-muted max-w-md mx-auto">
-              This machine is running an older <code className="font-mono">agent-server</code> that
-              does not support <code className="font-mono">list_cli_accounts</code> yet. Update{" "}
-              <strong>{machine.name}</strong> in System Updates to enable multi-account management.
+              {t("accounts.section.unsupportedPrefix")}
+              <code className="font-mono">agent-server</code>
+              {t("accounts.section.unsupportedMid1")}
+              <code className="font-mono">list_cli_accounts</code>
+              {t("accounts.section.unsupportedMid2")}
+              <strong>{machine.name}</strong>
+              {t("accounts.section.unsupportedSuffix")}
             </p>
           </div>
         ) : !data ? (
           <div className="rounded-xl border border-line-subtle bg-surface-subtle p-6 text-center text-xs text-fg-muted flex items-center justify-center gap-2">
             {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            <span>{loading ? "Loading CLI accounts..." : "No account data available."}</span>
+            <span>{loading ? t("accounts.section.loading") : t("accounts.section.noData")}</span>
           </div>
         ) : !data.enabled ? (
           <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center space-y-1.5">
-            <div className="text-xs font-semibold text-fg">Account Manager Disabled</div>
+            <div className="text-xs font-semibold text-fg">
+              {t("accounts.section.disabledTitle")}
+            </div>
             <p className="text-[11.5px] text-fg-muted max-w-md mx-auto">
-              CLI account management is disabled in <code className="font-mono">~/.hydra/config.yaml</code> on{" "}
-              <strong>{machine.name}</strong>.
+              {t("accounts.section.disabledPrefix")}
+              <code className="font-mono">~/.hydra/config.yaml</code>
+              {t("accounts.section.disabledMid")}
+              <strong>{machine.name}</strong>
+              {t("accounts.section.disabledSuffix")}
             </p>
           </div>
         ) : (
@@ -706,7 +727,7 @@ export function AccountsSettingsSection({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div
                 role="tablist"
-                aria-label="CLI account providers"
+                aria-label={t("accounts.section.providersAria")}
                 className="inline-flex items-center gap-1 rounded-lg border border-line-subtle bg-surface-subtle p-1"
               >
                 {data.clis.map((cliEntry) => {
@@ -742,12 +763,16 @@ export function AccountsSettingsSection({
               {activeCLIStatus && (
                 <div className="flex items-center gap-2 text-[11px] text-fg-muted">
                   <span className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle px-2 py-0.5 font-medium text-fg-secondary">
-                    Storage: {storageBackendLabel(activeCLIStatus.storage_backend)}
+                    {t("accounts.section.storageLabel", {
+                      backend: storageBackendLabel(activeCLIStatus.storage_backend, locale),
+                    })}
                   </span>
                   {data.keepalive_interval_sec > 0 && (
                     <span className="hidden sm:inline-flex items-center gap-1 text-[10.5px] text-fg-muted">
                       <Clock className="h-3 w-3" />
-                      Keep-alive every {Math.round(data.keepalive_interval_sec / 60)}m
+                      {t("accounts.section.keepaliveEvery", {
+                        minutes: Math.round(data.keepalive_interval_sec / 60),
+                      })}
                     </span>
                   )}
                 </div>
@@ -768,17 +793,19 @@ export function AccountsSettingsSection({
             {/* Account List */}
             {activeCLIStatus && !activeCLIStatus.supported ? (
               <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center text-xs text-fg-muted">
-                {cliDisplayName(activeCLIStatus.cli)} account management is not supported on this
-                machine.
+                {t("accounts.section.cliUnsupported", {
+                  cli: cliDisplayName(activeCLIStatus.cli),
+                })}
               </div>
             ) : activeCLIStatus && activeCLIStatus.accounts.length === 0 ? (
               <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center space-y-2.5">
                 <div className="text-xs font-semibold text-fg">
-                  No {cliDisplayName(activeCLIStatus.cli)} Accounts Saved
+                  {t("accounts.section.noAccountsSaved", {
+                    cli: cliDisplayName(activeCLIStatus.cli),
+                  })}
                 </div>
                 <p className="text-[11.5px] text-fg-muted max-w-sm mx-auto">
-                  Sign in remotely using the official headless OAuth flow to save and switch
-                  accounts on {machine.name}.
+                  {t("accounts.section.noAccountsDesc", { name: machine.name })}
                 </p>
                 {data.allow_remote_login && (
                   <button
@@ -793,7 +820,11 @@ export function AccountsSettingsSection({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-semibold text-accent-fg transition"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    <span>Add {cliDisplayName(activeCLIStatus.cli)} Account</span>
+                    <span>
+                      {t("accounts.section.addCliAccount", {
+                        cli: cliDisplayName(activeCLIStatus.cli),
+                      })}
+                    </span>
                   </button>
                 )}
               </div>
@@ -825,7 +856,7 @@ export function AccountsSettingsSection({
                               <div className="flex items-center gap-1.5">
                                 <input
                                   type="text"
-                                  aria-label="Account label"
+                                  aria-label={t("accounts.section.labelAria")}
                                   value={renameValue}
                                   onChange={(e) => setRenameValue(e.target.value)}
                                   onKeyDown={(e) => {
@@ -847,7 +878,7 @@ export function AccountsSettingsSection({
                                   onClick={() =>
                                     void handleSaveRename(activeCLIStatus!.cli, acc.account_id)
                                   }
-                                  aria-label="Save label"
+                                  aria-label={t("accounts.section.saveLabelAria")}
                                   className="h-6 px-2 inline-flex items-center rounded-md bg-accent text-accent-fg text-[11px] font-medium disabled:opacity-40"
                                 >
                                   <Check className="h-3 w-3" />
@@ -858,7 +889,7 @@ export function AccountsSettingsSection({
                                     setRenamingId(null);
                                     setRenameValue("");
                                   }}
-                                  aria-label="Cancel rename"
+                                  aria-label={t("accounts.section.cancelRenameAria")}
                                   className="h-6 px-1.5 inline-flex items-center rounded-md border border-line text-fg-muted hover:text-fg text-[11px]"
                                 >
                                   <X className="h-3 w-3" />
@@ -873,7 +904,7 @@ export function AccountsSettingsSection({
                             {isActive && (
                               <span className="inline-flex items-center gap-1 rounded-md border border-success-line bg-success-subtle px-1.5 py-0.5 text-[10px] font-semibold text-success">
                                 <CheckCircle2 className="h-2.5 w-2.5" />
-                                <span>Active</span>
+                                <span>{t("common.active")}</span>
                               </span>
                             )}
                             <AccountTierChip tier={acc.tier} />
@@ -890,11 +921,15 @@ export function AccountsSettingsSection({
                             )}
                             {acc.last_refreshed_at ? (
                               <span className="text-[10.5px] text-fg-faint">
-                                Refreshed {formatRelativeOrDate(acc.last_refreshed_at)}
+                                {t("accounts.section.refreshedAt", {
+                                  time: formatRelativeOrDate(acc.last_refreshed_at, locale),
+                                })}
                               </span>
                             ) : acc.last_checked_at ? (
                               <span className="text-[10.5px] text-fg-faint">
-                                Checked {formatRelativeOrDate(acc.last_checked_at)}
+                                {t("accounts.section.checkedAt", {
+                                  time: formatRelativeOrDate(acc.last_checked_at, locale),
+                                })}
                               </span>
                             ) : null}
                           </div>
@@ -913,7 +948,9 @@ export function AccountsSettingsSection({
                               type="button"
                               disabled={isRO || rowBusy}
                               title={
-                                isRO ? "Machine is in read-only mode" : "Switch to this account"
+                                isRO
+                                  ? t("accounts.section.roTitle")
+                                  : t("accounts.section.switchTitle")
                               }
                               onClick={() => void handleSwitch(activeCLIStatus!.cli, acc.account_id)}
                               className="h-7 px-2.5 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 text-[11px] font-semibold text-accent-fg transition"
@@ -921,7 +958,7 @@ export function AccountsSettingsSection({
                               {busyKey === `switch:${acc.account_id}` && (
                                 <Loader2 className="h-3 w-3 animate-spin" />
                               )}
-                              <span>Use</span>
+                              <span>{t("accounts.section.use")}</span>
                             </button>
                           )}
 
@@ -930,8 +967,8 @@ export function AccountsSettingsSection({
                             disabled={isRO || rowBusy}
                             title={
                               isRO
-                                ? "Machine is in read-only mode"
-                                : "Refresh token status and quota"
+                                ? t("accounts.section.roTitle")
+                                : t("accounts.section.refreshTitle")
                             }
                             onClick={() => void handleRefresh(activeCLIStatus!.cli, acc.account_id)}
                             className="h-7 px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] text-fg-secondary hover:text-fg transition"
@@ -941,7 +978,7 @@ export function AccountsSettingsSection({
                                 busyKey === `refresh:${acc.account_id}` ? "animate-spin" : ""
                               }`}
                             />
-                            <span>Refresh</span>
+                            <span>{t("common.refresh")}</span>
                           </button>
 
                           {data.allow_remote_login && (
@@ -950,8 +987,8 @@ export function AccountsSettingsSection({
                               disabled={isRO || rowBusy}
                               title={
                                 isRO
-                                  ? "Machine is in read-only mode"
-                                  : "Re-authenticate this account"
+                                  ? t("accounts.section.roTitle")
+                                  : t("accounts.section.reauthTitle")
                               }
                               onClick={() =>
                                 setLoginTarget({
@@ -968,7 +1005,7 @@ export function AccountsSettingsSection({
                               }`}
                             >
                               <KeyRound className="h-3 w-3" />
-                              <span>Re-login</span>
+                              <span>{t("accounts.section.relogin")}</span>
                             </button>
                           )}
 
@@ -976,8 +1013,14 @@ export function AccountsSettingsSection({
                             <button
                               type="button"
                               disabled={isRO || rowBusy}
-                              title={isRO ? "Machine is in read-only mode" : "Rename account label"}
-                              aria-label={`Rename ${acc.label || acc.account_id}`}
+                              title={
+                                isRO
+                                  ? t("accounts.section.roTitle")
+                                  : t("accounts.section.renameTitle")
+                              }
+                              aria-label={t("accounts.section.renameAria", {
+                                name: acc.label || acc.account_id,
+                              })}
                               onClick={() => {
                                 setRenamingId(acc.account_id);
                                 setRenameValue(acc.label || "");
@@ -992,8 +1035,14 @@ export function AccountsSettingsSection({
                             <button
                               type="button"
                               disabled={isRO || rowBusy}
-                              title={isRO ? "Machine is in read-only mode" : "Delete account"}
-                              aria-label={`Delete ${acc.label || acc.account_id}`}
+                              title={
+                                isRO
+                                  ? t("accounts.section.roTitle")
+                                  : t("accounts.section.deleteTitle")
+                              }
+                              aria-label={t("accounts.section.deleteAria", {
+                                name: acc.label || acc.account_id,
+                              })}
                               onClick={() => setConfirmDeleteId(acc.account_id)}
                               className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-danger-line bg-danger-subtle hover:opacity-90 disabled:opacity-40 text-danger transition"
                             >
@@ -1020,7 +1069,7 @@ export function AccountsSettingsSection({
                             onChange={() => void handleToggleKeepalive(activeCLIStatus!.cli, acc)}
                             className="h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent disabled:opacity-40"
                           />
-                          <span>Background Keep-Alive</span>
+                          <span>{t("accounts.section.backgroundKeepalive")}</span>
                         </label>
                         <span className="text-[10.5px] font-mono text-fg-faint">
                           {acc.storage_format}
@@ -1032,8 +1081,8 @@ export function AccountsSettingsSection({
                         <div className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-danger">
                           <span>
                             {isActive
-                              ? "This is the active account. Delete its stored credentials from this machine?"
-                              : "Delete this account's stored credentials from this machine?"}
+                              ? t("accounts.section.deleteActiveConfirm")
+                              : t("accounts.section.deleteConfirm")}
                           </span>
                           <div className="flex items-center gap-1.5">
                             <button
@@ -1042,7 +1091,7 @@ export function AccountsSettingsSection({
                               onClick={() => setConfirmDeleteId(null)}
                               className="rounded-md border border-line bg-surface px-2.5 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg"
                             >
-                              Cancel
+                              {t("common.cancel")}
                             </button>
                             <button
                               type="button"
@@ -1053,7 +1102,7 @@ export function AccountsSettingsSection({
                               {busyKey === `delete:${acc.account_id}` && (
                                 <Loader2 className="h-3 w-3 animate-spin" />
                               )}
-                              <span>Confirm Delete</span>
+                              <span>{t("accounts.section.confirmDelete")}</span>
                             </button>
                           </div>
                         </div>
@@ -1070,9 +1119,7 @@ export function AccountsSettingsSection({
       {/* Footer */}
       <div className="shrink-0 flex items-center justify-between gap-2 border-t border-line-subtle bg-surface-subtle px-5 py-2.5 text-[11px] text-fg-muted">
         <span>
-          {isRO
-            ? "Switch machine to Control mode to modify CLI accounts."
-            : "All account changes are Ed25519-signed and verified locally by agent-server."}
+          {isRO ? t("accounts.section.footerRO") : t("accounts.section.footerControl")}
         </span>
         {machine.online && (
           <button
@@ -1082,7 +1129,7 @@ export function AccountsSettingsSection({
             className="inline-flex items-center gap-1 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40"
           >
             <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-            <span>Reload</span>
+            <span>{t("accounts.section.reload")}</span>
           </button>
         )}
       </div>

@@ -5,14 +5,38 @@ import type {
   CLIAccountStatus,
   CLIAccountStorageBackend,
 } from "@hydra/protocol";
+import {
+  DEFAULT_LOCALE,
+  translate,
+  useTranslation,
+  type Locale,
+  type MessageKey,
+} from "../../i18n/index.js";
 
-export function formatWindowLabel(window: string): string {
+const STORAGE_BACKEND_KEYS: Record<string, MessageKey> = {
+  linux_file: "accounts.storage.linux_file",
+  macos_keychain: "accounts.storage.macos_keychain",
+  file: "accounts.storage.file",
+  unsupported: "accounts.storage.unsupported",
+};
+
+const ACCOUNT_STATUS_KEYS: Record<string, MessageKey> = {
+  valid: "accounts.status.valid",
+  expiring: "accounts.status.expiring",
+  expired: "accounts.status.expired",
+  error: "accounts.status.error",
+};
+
+export function formatWindowLabel(
+  window: string,
+  locale: Locale = DEFAULT_LOCALE
+): string {
   switch (window.toLowerCase()) {
     case "5h":
-      return "5h";
+      return translate(locale, "accounts.window.5h");
     case "weekly":
     case "7d":
-      return "7d";
+      return translate(locale, "accounts.window.7d");
     default:
       return window;
   }
@@ -42,18 +66,24 @@ export function quotaBarFillClass(pct: number): string {
 export function formatResetTooltip(
   groupName: string,
   bucket: CLIAccountQuotaBucket,
-  pct: number
+  pct: number,
+  locale: Locale = DEFAULT_LOCALE
 ): string {
   const parts: string[] = [];
   if (groupName) parts.push(groupName);
   if (bucket.name && bucket.name !== groupName) parts.push(bucket.name);
-  parts.push(`${formatWindowLabel(bucket.window)}: ${pct}% remaining`);
+  parts.push(
+    translate(locale, "accounts.quota.remaining", {
+      window: formatWindowLabel(bucket.window, locale),
+      pct,
+    })
+  );
   if (bucket.reset_time) {
     const parsed = new Date(bucket.reset_time);
     const resetLabel = Number.isNaN(parsed.getTime())
       ? bucket.reset_time
-      : parsed.toLocaleString();
-    parts.push(`Resets ${resetLabel}`);
+      : parsed.toLocaleString(locale);
+    parts.push(translate(locale, "accounts.quota.resets", { time: resetLabel }));
   }
   if (bucket.description) {
     parts.push(bucket.description);
@@ -61,54 +91,55 @@ export function formatResetTooltip(
   return parts.join(" · ");
 }
 
-export function storageBackendLabel(backend: CLIAccountStorageBackend): string {
-  switch (backend) {
-    case "linux_file":
-      return "Linux File";
-    case "macos_keychain":
-      return "macOS Keychain";
-    case "file":
-      return "File";
-    case "unsupported":
-      return "Unsupported";
-    default:
-      return backend;
+export function storageBackendLabel(
+  backend: CLIAccountStorageBackend,
+  locale: Locale = DEFAULT_LOCALE
+): string {
+  if (Object.hasOwn(STORAGE_BACKEND_KEYS, backend)) {
+    return translate(locale, STORAGE_BACKEND_KEYS[backend]!);
   }
+  return backend;
 }
 
-export function accountStatusMeta(status: CLIAccountStatus): {
+export function accountStatusMeta(
+  status: CLIAccountStatus,
+  locale: Locale = DEFAULT_LOCALE
+): {
   label: string;
   dotClass: string;
   pillClass: string;
 } {
+  const label = Object.hasOwn(ACCOUNT_STATUS_KEYS, status)
+    ? translate(locale, ACCOUNT_STATUS_KEYS[status]!)
+    : translate(locale, "accounts.status.unknown");
   switch (status) {
     case "valid":
       return {
-        label: "Valid",
+        label,
         dotClass: "bg-success-solid",
         pillClass: "border-success-line bg-success-subtle text-success",
       };
     case "expiring":
       return {
-        label: "Expiring",
+        label,
         dotClass: "bg-warning-solid",
         pillClass: "border-warning-line bg-warning-subtle text-warning",
       };
     case "expired":
       return {
-        label: "Expired",
+        label,
         dotClass: "bg-danger-solid",
         pillClass: "border-danger-line bg-danger-subtle text-danger",
       };
     case "error":
       return {
-        label: "Error",
+        label,
         dotClass: "bg-danger-solid",
         pillClass: "border-danger-line bg-danger-subtle text-danger",
       };
     default:
       return {
-        label: "Unknown",
+        label,
         dotClass: "bg-fg-faint",
         pillClass: "border-line bg-hover text-fg-muted",
       };
@@ -140,7 +171,8 @@ export function AccountStatusDot({
   message?: string;
   className?: string;
 }) {
-  const meta = accountStatusMeta(status);
+  const { locale } = useTranslation();
+  const meta = accountStatusMeta(status, locale);
   const title = message ? `${meta.label}: ${message}` : meta.label;
   return (
     <span
@@ -158,7 +190,8 @@ export function AccountStatusBadge({
   status: CLIAccountStatus;
   message?: string;
 }) {
-  const meta = accountStatusMeta(status);
+  const { locale } = useTranslation();
+  const meta = accountStatusMeta(status, locale);
   return (
     <span
       title={message || meta.label}
@@ -191,6 +224,7 @@ export function AccountQuotaBadges({
   compact = false,
   maxBuckets = compact ? 3 : 12,
 }: AccountQuotaBadgesProps) {
+  const { locale } = useTranslation();
   if (!quota || !Array.isArray(quota.groups) || quota.groups.length === 0) {
     return null;
   }
@@ -215,8 +249,8 @@ export function AccountQuotaBadges({
       <div className="inline-flex flex-wrap items-center gap-1">
         {visible.map(({ groupName, bucket }) => {
           const pct = quotaPercentage(bucket.remaining_fraction);
-          const win = formatWindowLabel(bucket.window);
-          const tooltip = formatResetTooltip(groupName, bucket, pct);
+          const win = formatWindowLabel(bucket.window, locale);
+          const tooltip = formatResetTooltip(groupName, bucket, pct, locale);
           return (
             <span
               key={`${groupName}:${bucket.id}:${bucket.window}`}
@@ -255,8 +289,8 @@ export function AccountQuotaBadges({
           <div className="flex flex-wrap items-center gap-1.5">
             {group.buckets.slice(0, maxBuckets).map((bucket) => {
               const pct = quotaPercentage(bucket.remaining_fraction);
-              const win = formatWindowLabel(bucket.window);
-              const tooltip = formatResetTooltip(group.name, bucket, pct);
+              const win = formatWindowLabel(bucket.window, locale);
+              const tooltip = formatResetTooltip(group.name, bucket, pct, locale);
               return (
                 <div
                   key={`${group.name}:${bucket.id}:${bucket.window}`}

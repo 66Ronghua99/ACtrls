@@ -8,6 +8,7 @@ import {
   triggerBlobDownload,
   type MediaPreviewKind,
 } from "../utils/mediaPreview.js";
+import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../i18n/index.js";
 
 export type ImageZoomMode = "fit" | "actual";
 
@@ -55,7 +56,8 @@ export function bindMediaPreviewObjectUrl(
     onUrl: (url: string) => void;
     onError: (message: string) => void;
   },
-  urlApi: Pick<typeof URL, "createObjectURL" | "revokeObjectURL"> = URL
+  urlApi: Pick<typeof URL, "createObjectURL" | "revokeObjectURL"> = URL,
+  locale: Locale = DEFAULT_LOCALE
 ): () => void {
   let createdUrl: string | null = null;
   try {
@@ -68,7 +70,7 @@ export function bindMediaPreviewObjectUrl(
       createdUrl = null;
     }
     callbacks.onError(
-      err instanceof Error ? err.message : "Failed to decode media file for preview"
+      err instanceof Error ? err.message : translate(locale, "media.decodeFailed")
     );
     return () => {};
   }
@@ -96,6 +98,7 @@ export function MediaFilePreviewView({
   onDownload,
   onOpenNewTab,
 }: MediaFilePreviewViewProps) {
+  const { t } = useTranslation();
   const basename = getFileBasename(filePath);
   const formattedSize = formatFileSize(file.size);
 
@@ -106,7 +109,7 @@ export function MediaFilePreviewView({
           role="alert"
           className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning"
         >
-          Unable to preview {basename}: {decodeErr}
+          {t("media.unableToPreview", { name: basename, error: decodeErr })}
         </div>
       </div>
     );
@@ -118,30 +121,28 @@ export function MediaFilePreviewView({
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle px-3 py-1.5 text-[11px]">
           <div className="flex items-center gap-2 min-w-0 text-fg-muted">
             <span className="tabular-nums shrink-0">{formattedSize}</span>
-            <span className="truncate">
-              If inline preview is unavailable on your browser, open in a new tab or download.
-            </span>
+            <span className="truncate">{t("media.pdfFallbackHint")}</span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               disabled={!blobUrl}
               onClick={onOpenNewTab}
-              title="Open PDF in a new browser tab"
+              title={t("media.openPdfNewTabTitle")}
               className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
             >
               <ExternalLink className="h-3 w-3" />
-              <span>Open in New Tab</span>
+              <span>{t("media.openInNewTab")}</span>
             </button>
             <button
               type="button"
               disabled={!blobUrl}
               onClick={onDownload}
-              title={`Download ${basename}`}
+              title={t("media.downloadTitle", { name: basename })}
               className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
             >
               <Download className="h-3 w-3" />
-              <span>Download</span>
+              <span>{t("media.download")}</span>
             </button>
           </div>
         </div>
@@ -153,7 +154,7 @@ export function MediaFilePreviewView({
               className="w-full h-full flex-1 min-h-[60vh] border-0 bg-surface"
             />
           ) : (
-            <p className="p-5 text-xs text-fg-muted">Preparing PDF preview...</p>
+            <p className="p-5 text-xs text-fg-muted">{t("media.preparingPdf")}</p>
           )}
         </div>
       </div>
@@ -175,14 +176,14 @@ export function MediaFilePreviewView({
         <div className="flex items-center gap-1.5">
           <div
             role="group"
-            aria-label="Image zoom mode"
+            aria-label={t("media.imageZoomModeAria")}
             className="inline-flex items-center rounded-md border border-line bg-surface p-0.5"
           >
             <button
               type="button"
               aria-pressed={zoomMode === "fit"}
               onClick={() => onZoomChange("fit")}
-              title="Fit image to viewport"
+              title={t("media.fitTitle")}
               className={`h-5 inline-flex items-center gap-1 rounded px-2 text-[11px] transition ${
                 zoomMode === "fit"
                   ? "bg-accent-subtle text-accent-text font-medium"
@@ -190,13 +191,13 @@ export function MediaFilePreviewView({
               }`}
             >
               <Minimize2 className="h-3 w-3" />
-              <span>Fit</span>
+              <span>{t("media.fit")}</span>
             </button>
             <button
               type="button"
               aria-pressed={zoomMode === "actual"}
               onClick={() => onZoomChange("actual")}
-              title="View image at 100% actual size"
+              title={t("media.actualTitle")}
               className={`h-5 inline-flex items-center gap-1 rounded px-2 text-[11px] transition ${
                 zoomMode === "actual"
                   ? "bg-accent-subtle text-accent-text font-medium"
@@ -211,11 +212,11 @@ export function MediaFilePreviewView({
             type="button"
             disabled={!blobUrl}
             onClick={onDownload}
-            title={`Download ${basename}`}
+            title={t("media.downloadTitle", { name: basename })}
             className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
           >
             <Download className="h-3 w-3" />
-            <span>Download</span>
+            <span>{t("media.download")}</span>
           </button>
         </div>
       </div>
@@ -231,7 +232,7 @@ export function MediaFilePreviewView({
             role="alert"
             className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning"
           >
-            Failed to render image preview for {basename}. You can still download the file to inspect it locally.
+            {t("media.imageRenderFailed", { name: basename })}
           </div>
         ) : blobUrl ? (
           <img
@@ -251,7 +252,7 @@ export function MediaFilePreviewView({
             }
           />
         ) : (
-          <p className="text-xs text-fg-muted">Preparing image preview...</p>
+          <p className="text-xs text-fg-muted">{t("media.preparingImage")}</p>
         )}
       </div>
     </div>
@@ -259,6 +260,7 @@ export function MediaFilePreviewView({
 }
 
 export function MediaFilePreview({ file, filePath, kind }: MediaFilePreviewProps) {
+  const { locale } = useTranslation();
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [decodeErr, setDecodeErr] = useState("");
   const [imgLoadErr, setImgLoadErr] = useState(false);
@@ -272,11 +274,17 @@ export function MediaFilePreview({ file, filePath, kind }: MediaFilePreviewProps
     setNaturalSize(null);
     setZoomMode("fit");
 
-    return bindMediaPreviewObjectUrl(file, kind, {
-      onUrl: setBlobUrl,
-      onError: setDecodeErr,
-    });
-  }, [file, kind]);
+    return bindMediaPreviewObjectUrl(
+      file,
+      kind,
+      {
+        onUrl: setBlobUrl,
+        onError: setDecodeErr,
+      },
+      URL,
+      locale
+    );
+  }, [file, kind, locale]);
 
   const handleDownload = () => {
     if (!blobUrl) return;

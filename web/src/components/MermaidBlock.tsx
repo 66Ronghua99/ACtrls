@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Maximize2, Minus, Plus, RotateCcw, X } from "lucide-react";
 import type { Mermaid, MermaidConfig } from "mermaid";
 import { useTheme, type ThemeAppearance } from "../theme/index.js";
+import { useTranslation } from "../i18n/index.js";
 
 const MERMAID_LANGUAGE_RE = /^language-mermaid(?:\s|$)/;
 const MIN_ZOOM = 0.25;
@@ -101,6 +102,7 @@ interface Props {
 
 export function MermaidBlock({ text, isStreaming = false }: Props) {
   const { appearance } = useTheme();
+  const { t } = useTranslation();
   const [requestedView, setRequestedView] = useState<MermaidViewMode>("diagram");
   const [renderState, setRenderState] = useState<MermaidRenderState>({
     svg: "",
@@ -183,7 +185,7 @@ export function MermaidBlock({ text, isStreaming = false }: Props) {
           <span className="font-mono">mermaid</span>
           {showParseError && (
             <span className="text-warning truncate" data-testid="mermaid-parse-error">
-              Diagram unavailable
+              {t("mermaid.unavailable")}
             </span>
           )}
         </div>
@@ -199,7 +201,7 @@ export function MermaidBlock({ text, isStreaming = false }: Props) {
                   : "hover:text-fg"
               }`}
             >
-              Diagram
+              {t("mermaid.diagram")}
             </button>
             <button
               type="button"
@@ -211,11 +213,11 @@ export function MermaidBlock({ text, isStreaming = false }: Props) {
                   : "hover:text-fg"
               }`}
             >
-              Source
+              {t("mermaid.source")}
             </button>
           </div>
           <button type="button" onClick={() => void copy()} className="hover:text-fg transition">
-            {copied ? "Copied" : "Copy"}
+            {copied ? t("mermaid.copied") : t("common.copy")}
           </button>
           <button
             type="button"
@@ -227,7 +229,7 @@ export function MermaidBlock({ text, isStreaming = false }: Props) {
             className="inline-flex items-center gap-1 hover:text-fg disabled:opacity-40 disabled:cursor-not-allowed transition"
           >
             <Maximize2 className="h-3 w-3" />
-            Expand
+            {t("mermaid.expand")}
           </button>
         </div>
       </div>
@@ -247,14 +249,14 @@ export function MermaidBlock({ text, isStreaming = false }: Props) {
           className="fixed inset-0 z-50 flex flex-col bg-overlay"
           role="dialog"
           aria-modal="true"
-          aria-label="Mermaid diagram viewer"
+          aria-label={t("mermaid.modalAria")}
         >
           <header className="h-12 flex items-center justify-between gap-2 border-b border-line-subtle px-4 bg-surface-subtle">
-            <span className="text-xs font-mono text-fg truncate">Mermaid Diagram</span>
+            <span className="text-xs font-mono text-fg truncate">{t("mermaid.modalHeading")}</span>
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                aria-label="Zoom out"
+                aria-label={t("mermaid.zoomOutAria")}
                 onClick={() => setZoom((z) => clampMermaidZoom(z - 0.25))}
                 className="rounded border border-line bg-surface p-1 text-fg-secondary hover:bg-hover hover:text-fg transition"
               >
@@ -265,7 +267,7 @@ export function MermaidBlock({ text, isStreaming = false }: Props) {
               </span>
               <button
                 type="button"
-                aria-label="Zoom in"
+                aria-label={t("mermaid.zoomInAria")}
                 onClick={() => setZoom((z) => clampMermaidZoom(z + 0.25))}
                 className="rounded border border-line bg-surface p-1 text-fg-secondary hover:bg-hover hover:text-fg transition"
               >
@@ -277,7 +279,7 @@ export function MermaidBlock({ text, isStreaming = false }: Props) {
                 className="inline-flex items-center gap-1 rounded border border-line bg-surface px-2 py-1 text-xs text-fg-secondary hover:bg-hover hover:text-fg transition"
               >
                 <RotateCcw className="h-3 w-3" />
-                Reset
+                {t("mermaid.reset")}
               </button>
               <button
                 type="button"
@@ -285,7 +287,7 @@ export function MermaidBlock({ text, isStreaming = false }: Props) {
                 className="inline-flex items-center gap-1 rounded border border-line bg-elevated px-2.5 py-1 text-xs text-fg hover:bg-active transition"
               >
                 <X className="h-3.5 w-3.5" />
-                Close
+                {t("common.close")}
               </button>
             </div>
           </header>

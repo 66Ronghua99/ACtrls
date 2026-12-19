@@ -22,6 +22,7 @@ import {
   type VaultKeyManager,
   type WireFrame,
 } from "@hydra/protocol";
+import { useTranslation } from "../../i18n/index.js";
 
 const POLL_INTERVAL_MS = 3000;
 
@@ -99,6 +100,7 @@ export function HeadlessLoginModal({
   onCompleted,
   onClose,
 }: HeadlessLoginModalProps) {
+  const { t } = useTranslation();
   const [label, setLabel] = useState(initialLabel);
   const [flow, setFlow] = useState<CLILoginFlowView | null>(initialFlow);
   const [authCode, setAuthCode] = useState("");
@@ -195,14 +197,14 @@ export function HeadlessLoginModal({
       }, 1800);
     } catch {
       if (mountedRef.current) {
-        setErr("Clipboard copy failed. Please copy the value manually.");
+        setErr(t("accounts.login.errCopy"));
       }
     }
   };
 
   const handleStart = async () => {
     if (readonly) {
-      setErr("Machine is in read-only mode. Switch to Control mode to sign in.");
+      setErr(t("accounts.login.roBanner"));
       return;
     }
     if (!vault.isUnlocked()) {
@@ -233,11 +235,11 @@ export function HeadlessLoginModal({
       if (resp.payload?.flow) {
         applyFlowUpdate(resp.payload.flow);
       } else {
-        setErr("Empty response from agent-server while starting login.");
+        setErr(t("accounts.login.errEmptyResponse"));
       }
     } catch (e) {
       if (mountedRef.current) {
-        setErr(e instanceof Error ? e.message : "Failed to start login flow");
+        setErr(e instanceof Error ? e.message : t("accounts.login.errStart"));
       }
     } finally {
       if (mountedRef.current) {
@@ -251,7 +253,7 @@ export function HeadlessLoginModal({
     const trimmedCode = authCode.trim();
     if (!currentFlow || !trimmedCode) return;
     if (readonly) {
-      setErr("Machine is in read-only mode.");
+      setErr(t("accounts.login.errReadOnlyShort"));
       return;
     }
     if (!vault.isUnlocked()) {
@@ -277,7 +279,7 @@ export function HeadlessLoginModal({
       }
     } catch (e) {
       if (mountedRef.current) {
-        setErr(e instanceof Error ? e.message : "Failed to submit authorization code");
+        setErr(e instanceof Error ? e.message : t("accounts.login.errSubmitCode"));
       }
     } finally {
       if (mountedRef.current) {
@@ -345,7 +347,11 @@ export function HeadlessLoginModal({
       className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label={`${isRelogin ? "Re-login" : "Sign in to"} ${cliTitle}`}
+      aria-label={
+        isRelogin
+          ? t("accounts.login.reloginAria", { cli: cliTitle })
+          : t("accounts.login.signinAria", { cli: cliTitle })
+      }
       data-testid="headless-login-modal"
       onClick={(e) => {
         if (e.target === e.currentTarget && !starting && !submitting && !cancelling) {
@@ -360,10 +366,12 @@ export function HeadlessLoginModal({
             <KeyRound className="h-4 w-4 text-accent-text shrink-0" />
             <div className="min-w-0">
               <h3 className="text-sm font-semibold tracking-tight text-fg truncate">
-                {isRelogin ? `Re-login ${cliTitle} Account` : `Sign in to ${cliTitle}`}
+                {isRelogin
+                  ? t("accounts.login.reloginHeading", { cli: cliTitle })
+                  : t("accounts.login.signinHeading", { cli: cliTitle })}
               </h3>
               <p className="text-[11px] text-fg-muted truncate">
-                Remote headless OAuth flow · Ed25519 signed
+                {t("accounts.login.subtitle")}
               </p>
             </div>
           </div>
@@ -371,7 +379,7 @@ export function HeadlessLoginModal({
             type="button"
             disabled={starting || submitting || cancelling}
             onClick={() => void handleCancelAndClose()}
-            aria-label="Close login wizard"
+            aria-label={t("accounts.login.closeAria")}
             className="rounded-lg p-1.5 text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition"
           >
             <X className="h-4 w-4" />
@@ -390,7 +398,7 @@ export function HeadlessLoginModal({
         {readonly && (
           <div className="rounded-lg border border-warning-line bg-warning-subtle px-3 py-2 text-xs text-warning flex items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span>Machine is in read-only mode. Switch to Control mode to sign in.</span>
+            <span>{t("accounts.login.roBanner")}</span>
           </div>
         )}
 
@@ -402,7 +410,7 @@ export function HeadlessLoginModal({
                 htmlFor="hydra-account-label-input"
                 className="block text-[11px] font-medium text-fg-muted"
               >
-                Account Label (optional)
+                {t("accounts.login.labelOptional")}
               </label>
               <input
                 id="hydra-account-label-input"
@@ -416,15 +424,19 @@ export function HeadlessLoginModal({
                     void handleStart();
                   }
                 }}
-                placeholder={cli === "codex" ? "e.g. Work Plus, Personal" : "e.g. Ultra Main, Backup"}
+                placeholder={
+                  cli === "codex"
+                    ? t("accounts.login.placeholderCodex")
+                    : t("accounts.login.placeholderAgy")
+                }
                 className="w-full rounded-lg bg-input border border-line px-3 py-2 text-xs text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none disabled:opacity-50"
               />
             </div>
 
             <p className="text-[11.5px] text-fg-muted leading-relaxed">
               {cli === "codex"
-                ? "Starts an official Codex device authorization flow on the remote machine. You will receive a one-time code to enter in your browser."
-                : "Starts an official Antigravity Google OAuth flow on the remote machine. Open the generated URL in your browser and paste the returned authorization code."}
+                ? t("accounts.login.descCodex")
+                : t("accounts.login.descAgy")}
             </p>
 
             <div className="flex justify-end gap-2 pt-1">
@@ -434,7 +446,7 @@ export function HeadlessLoginModal({
                 onClick={() => void handleCancelAndClose()}
                 className="rounded-lg px-3 py-1.5 text-xs text-fg-muted hover:text-fg transition"
               >
-                Cancel
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -443,7 +455,13 @@ export function HeadlessLoginModal({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3.5 py-1.5 text-xs font-semibold text-accent-fg transition"
               >
                 {starting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                <span>{starting ? "Starting..." : isRelogin ? "Start Re-login" : "Start Login"}</span>
+                <span>
+                  {starting
+                    ? t("accounts.login.starting")
+                    : isRelogin
+                    ? t("accounts.login.startRelogin")
+                    : t("accounts.login.startLogin")}
+                </span>
               </button>
             </div>
           </div>
@@ -457,10 +475,10 @@ export function HeadlessLoginModal({
               <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
               <span className="truncate">
                 {flow.state === "verifying"
-                  ? "Verifying authorization..."
+                  ? t("accounts.login.verifying")
                   : flow.state === "starting"
-                  ? "Initializing login flow..."
-                  : flow.message || "Waiting for browser authorization..."}
+                  ? t("accounts.login.initializing")
+                  : flow.message || t("accounts.login.waitingBrowser")}
               </span>
             </div>
 
@@ -468,7 +486,7 @@ export function HeadlessLoginModal({
             {safeAuthUrl && (
               <div className="space-y-1.5">
                 <div className="text-[11px] font-medium text-fg-muted">
-                  1. Open Verification URL
+                  {t("accounts.login.stepOpenUrl")}
                 </div>
                 <div className="flex items-center gap-1.5">
                   <a
@@ -483,8 +501,8 @@ export function HeadlessLoginModal({
                   <button
                     type="button"
                     onClick={() => void handleCopy(safeAuthUrl, "url")}
-                    title="Copy URL"
-                    aria-label="Copy verification URL"
+                    title={t("accounts.login.copyUrlTitle")}
+                    aria-label={t("accounts.login.copyUrlAria")}
                     className="h-9 px-2.5 inline-flex items-center gap-1 rounded-lg border border-line bg-surface-subtle hover:bg-hover text-xs text-fg-secondary hover:text-fg transition shrink-0"
                   >
                     {copiedKey === "url" ? (
@@ -501,7 +519,7 @@ export function HeadlessLoginModal({
             {flow.user_code && (
               <div className="space-y-1.5">
                 <div className="text-[11px] font-medium text-fg-muted">
-                  2. Enter One-Time Code
+                  {t("accounts.login.stepEnterCode")}
                 </div>
                 <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface-subtle px-3.5 py-2.5">
                   <span
@@ -518,12 +536,12 @@ export function HeadlessLoginModal({
                     {copiedKey === "code" ? (
                       <>
                         <Check className="h-3.5 w-3.5 text-success" />
-                        <span>Copied</span>
+                        <span>{t("accounts.login.copied")}</span>
                       </>
                     ) : (
                       <>
                         <Copy className="h-3.5 w-3.5" />
-                        <span>Copy Code</span>
+                        <span>{t("accounts.login.copyCode")}</span>
                       </>
                     )}
                   </button>
@@ -538,7 +556,7 @@ export function HeadlessLoginModal({
                   htmlFor="hydra-oauth-code-input"
                   className="block text-[11px] font-medium text-fg-muted"
                 >
-                  2. Paste Authorization Code
+                  {t("accounts.login.stepPasteCode")}
                 </label>
                 <div className="flex items-center gap-2">
                   <input
@@ -555,7 +573,7 @@ export function HeadlessLoginModal({
                         void handleSubmitCode();
                       }
                     }}
-                    placeholder="Paste authorization code from Google..."
+                    placeholder={t("accounts.login.pasteCodePlaceholder")}
                     className="flex-1 min-w-0 rounded-lg bg-input border border-line px-3 py-2 text-xs font-mono text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none disabled:opacity-50"
                   />
                   <button
@@ -570,7 +588,11 @@ export function HeadlessLoginModal({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-2 text-xs font-semibold text-accent-fg transition shrink-0"
                   >
                     {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    <span>{submitting ? "Verifying..." : "Submit Code"}</span>
+                    <span>
+                      {submitting
+                        ? t("accounts.login.verifyingBtn")
+                        : t("accounts.login.submitCode")}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -583,7 +605,7 @@ export function HeadlessLoginModal({
                 onClick={() => void handleCancelAndClose()}
                 className="rounded-lg border border-line bg-surface-subtle hover:bg-hover disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-fg-secondary hover:text-fg transition"
               >
-                {cancelling ? "Cancelling..." : "Cancel"}
+                {cancelling ? t("accounts.login.cancelling") : t("common.cancel")}
               </button>
             </div>
           </div>
@@ -596,9 +618,9 @@ export function HeadlessLoginModal({
               <div className="rounded-xl border border-success-line bg-success-subtle px-3.5 py-3 text-xs text-success flex items-start gap-2.5">
                 <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
                 <div className="space-y-0.5">
-                  <div className="font-semibold">Account Connected</div>
+                  <div className="font-semibold">{t("accounts.login.connectedTitle")}</div>
                   <div className="opacity-90">
-                    {flow.message || `${cliTitle} account is ready to use.`}
+                    {flow.message || t("accounts.login.connectedDefault", { cli: cliTitle })}
                   </div>
                 </div>
               </div>
@@ -608,10 +630,10 @@ export function HeadlessLoginModal({
                 <div className="space-y-0.5">
                   <div className="font-semibold">
                     {flow.state === "expired"
-                      ? "Login Expired"
+                      ? t("accounts.login.expiredTitle")
                       : flow.state === "cancelled"
-                      ? "Login Cancelled"
-                      : "Login Failed"}
+                      ? t("accounts.login.cancelledTitle")
+                      : t("accounts.login.failedTitle")}
                   </div>
                   {flow.message && <div className="opacity-90 break-words">{flow.message}</div>}
                 </div>
@@ -629,7 +651,7 @@ export function HeadlessLoginModal({
                   }}
                   className="rounded-lg border border-line bg-surface-subtle hover:bg-hover px-3 py-1.5 text-xs font-medium text-fg-secondary hover:text-fg transition"
                 >
-                  Try Again
+                  {t("accounts.login.tryAgain")}
                 </button>
               )}
               <button
@@ -637,7 +659,7 @@ export function HeadlessLoginModal({
                 onClick={onClose}
                 className="rounded-lg bg-accent hover:bg-accent-hover px-3.5 py-1.5 text-xs font-semibold text-accent-fg transition"
               >
-                Done
+                {t("accounts.login.done")}
               </button>
             </div>
           </div>

@@ -47,10 +47,12 @@ import {
   dispatchSignedTaskAction,
   filterVisibleTaskScopes,
   formatDuration,
+  formatTaskStatus,
+  getTaskStatusFilterOptions,
   shouldRefreshTasksOnEvent,
   statusBadgeClass,
-  TASK_STATUS_FILTER_OPTIONS,
 } from "../components/tasks/tasksUtils.js";
+import { useTranslation } from "../i18n/index.js";
 
 export type TasksViewMode = "blocks" | "workflow";
 export const TASKS_VIEW_MODE_STORAGE_KEY = "actrls.tasks.viewMode";
@@ -98,10 +100,11 @@ export function TasksViewModeSwitcher({
   value: TasksViewMode;
   onChange: (mode: TasksViewMode) => void;
 }) {
+  const { t } = useTranslation();
   return (
     <div
       role="group"
-      aria-label="Workflow view mode"
+      aria-label={t("tasks.viewMode.groupAria")}
       data-testid="tasks-view-mode-switcher"
       className="inline-flex items-center rounded-lg border border-line bg-surface p-0.5 shrink-0"
     >
@@ -117,7 +120,7 @@ export function TasksViewModeSwitcher({
         }`}
       >
         <LayoutList className="h-3.5 w-3.5 shrink-0" />
-        <span>Blocks</span>
+        <span>{t("tasks.viewMode.blocks")}</span>
       </button>
       <button
         type="button"
@@ -131,7 +134,7 @@ export function TasksViewModeSwitcher({
         }`}
       >
         <GitFork className="h-3.5 w-3.5 shrink-0" />
-        <span>Graph</span>
+        <span>{t("tasks.viewMode.graph")}</span>
       </button>
     </div>
   );
@@ -177,6 +180,8 @@ export function TasksView({
   defaultScope = "",
   defaultProjectSubTab = "tasks",
 }: Props) {
+  const { t, locale } = useTranslation();
+  const statusFilterOptions = useMemo(() => getTaskStatusFilterOptions(locale), [locale]);
   const activeMachine = useMemo(() => {
     if (machines.length === 0) return null;
     if (selectedMachineId) {
@@ -301,13 +306,13 @@ export function TasksView({
       if (wResp.payload) setWorktrees(wResp.payload.worktrees ?? []);
     } catch (e) {
       if (seq !== reqSeqRef.current) return;
-      setErr(e instanceof Error ? e.message : "Failed to load workflows");
+      setErr(e instanceof Error ? e.message : t("tasks.loadFailed"));
     } finally {
       if (seq === reqSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [client, machineId, activeMachine?.online, selectedScope, onNeedsYouCountChange]);
+  }, [client, machineId, activeMachine?.online, selectedScope, onNeedsYouCountChange, t]);
 
   useEffect(() => {
     void refreshAll();
@@ -391,7 +396,11 @@ export function TasksView({
         setErr(
           failures.length === 1
             ? failures[0]
-            : `${failures.length} of ${actions.length} actions failed: ${failures[0]}`
+            : t("tasks.batchFailed", {
+                failed: failures.length,
+                total: actions.length,
+                first: failures[0],
+              })
         );
       }
       if (succeeded > 0 || failures.length === 0) {
@@ -515,15 +524,15 @@ export function TasksView({
       string,
       { name: string; root: string; tasks: TaskSummary[]; groups: TaskGroupSummary[] }
     >();
-    for (const t of scopedTasks) {
-      const key = t.project_root || "";
+    for (const tItem of scopedTasks) {
+      const key = tItem.project_root || "";
       const cur = map.get(key) ?? {
-        name: t.project_root ? t.project_name || t.project_root : "Global",
+        name: tItem.project_root ? tItem.project_name || tItem.project_root : t("common.global"),
         root: key,
         tasks: [],
         groups: [],
       };
-      cur.tasks.push(t);
+      cur.tasks.push(tItem);
       map.set(key, cur);
     }
     for (const g of taskGroups) {
@@ -533,7 +542,7 @@ export function TasksView({
         existing.groups.push(g);
       } else if (statusFilter === "all") {
         map.set(key, {
-          name: g.project_root ? g.project_name || g.project_root : "Global",
+          name: g.project_root ? g.project_name || g.project_root : t("common.global"),
           root: key,
           tasks: [],
           groups: [g],
@@ -541,7 +550,7 @@ export function TasksView({
       }
     }
     return Array.from(map.values());
-  }, [scopedTasks, taskGroups, statusFilter]);
+  }, [scopedTasks, taskGroups, statusFilter, t]);
 
   const copyInitPrompt = () => {
     const text =
@@ -562,7 +571,7 @@ export function TasksView({
   if (!activeMachine) {
     return (
       <div className="h-full flex items-center justify-center p-6 text-xs text-fg-muted">
-        No machines enrolled yet. Enroll an agent-server to use Workflows.
+        {t("tasks.noMachines")}
       </div>
     );
   }
@@ -571,8 +580,8 @@ export function TasksView({
     return (
       <div className="h-full flex items-center justify-center p-6 text-xs text-fg-muted text-center">
         <span>
-          <strong className="text-fg-secondary">{activeMachine.name}</strong> is currently offline.
-          Switch to an online machine in the header to manage workflows and bots.
+          <strong className="text-fg-secondary">{activeMachine.name}</strong>
+          {t("tasks.machineOfflineTail")}
         </span>
       </div>
     );
@@ -598,9 +607,9 @@ export function TasksView({
       >
         <div className="flex items-center gap-2 min-w-0">
           <Workflow className="h-4 w-4 text-accent-text shrink-0" />
-          <h1 className="text-sm font-semibold text-fg truncate">Workflow</h1>
+          <h1 className="text-sm font-semibold text-fg truncate">{t("tasks.title")}</h1>
           <span className="hidden md:inline text-[11px] text-fg-muted truncate">
-            Task-driven bot pipelines
+            {t("tasks.subtitle")}
           </span>
         </div>
 
@@ -613,8 +622,10 @@ export function TasksView({
             <button
               type="button"
               onClick={onOpenMachineSettings}
-              aria-label={skillsNeedsUpdate ? "Install or update skills" : "Skills"}
-              title="Install or update Hydra Platform Skills on this machine"
+              aria-label={
+                skillsNeedsUpdate ? t("tasks.skills.installOrUpdateAria") : t("tasks.skills.label")
+              }
+              title={t("tasks.skills.title")}
               className={`h-7 inline-flex items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition ${
                 skillsNeedsUpdate
                   ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
@@ -623,15 +634,15 @@ export function TasksView({
             >
               <Sparkles className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">
-                {skillsNeedsUpdate ? "Install / Update Skills" : "Skills"}
+                {skillsNeedsUpdate ? t("tasks.skills.installOrUpdate") : t("tasks.skills.label")}
               </span>
             </button>
           )}
           {confirmArchive ? (
             <div className="inline-flex items-center gap-1 rounded-md border border-warning-line bg-warning-subtle px-2 py-0.5 text-[11px] text-warning">
-              <span className="sm:hidden">Archive?</span>
+              <span className="sm:hidden">{t("tasks.archive.shortPrompt")}</span>
               <span className="hidden sm:inline">
-                {isGlobalView ? "Archive done groups (all projects)?" : "Archive done groups?"}
+                {isGlobalView ? t("tasks.archive.globalPrompt") : t("tasks.archive.projectPrompt")}
               </span>
               <button
                 type="button"
@@ -645,14 +656,14 @@ export function TasksView({
                 }}
                 className="rounded bg-warning-solid hover:opacity-90 px-1.5 py-0.5 text-[10.5px] font-medium text-accent-fg"
               >
-                Confirm
+                {t("tasks.archive.confirm")}
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmArchive(false)}
                 className="text-fg-muted hover:text-fg px-1"
               >
-                Cancel
+                {t("common.cancel")}
               </button>
             </div>
           ) : (
@@ -660,18 +671,18 @@ export function TasksView({
               type="button"
               disabled={busyAction}
               onClick={() => setConfirmArchive(true)}
-              aria-label="Archive done tasks"
-              title="Archive finished task groups and standalone done tasks"
+              aria-label={t("tasks.archive.aria")}
+              title={t("tasks.archive.title")}
               className="h-7 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-xs text-fg-secondary"
             >
               <Archive className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Archive Done</span>
+              <span className="hidden sm:inline">{t("tasks.archive.button")}</span>
             </button>
           )}
           <button
             type="button"
             onClick={() => void refreshAll()}
-            aria-label="Refresh Workflow"
+            aria-label={t("tasks.refreshAria")}
             className="h-7 w-7 inline-flex items-center justify-center rounded-md border border-line bg-surface hover:bg-hover text-fg-secondary"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -682,8 +693,8 @@ export function TasksView({
             className="h-7 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2.5 sm:px-3 text-xs font-medium text-accent-fg"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span className="sm:hidden">Task</span>
-            <span className="hidden sm:inline">New Task</span>
+            <span className="sm:hidden">{t("tasks.newTaskShort")}</span>
+            <span className="hidden sm:inline">{t("tasks.newTask")}</span>
           </button>
         </div>
       </div>
@@ -692,35 +703,38 @@ export function TasksView({
       {metrics && (
         <div
           role="region"
-          aria-label="Task insights"
+          aria-label={t("tasks.insights.regionAria")}
           tabIndex={0}
           className="px-3 sm:px-4 py-1.5 border-b border-line-subtle bg-surface flex flex-nowrap sm:flex-wrap items-center gap-3 sm:gap-4 overflow-x-auto text-[11px] text-fg-muted shrink-0"
         >
           <span className="inline-flex items-center gap-1 text-fg-secondary font-medium shrink-0 whitespace-nowrap">
             <BarChart3 className="h-3.5 w-3.5 text-accent-text" />
-            Insights:
+            {t("tasks.insights.label")}
           </span>
           <span className="shrink-0 whitespace-nowrap">
-            Running <strong className="text-info tabular-nums">{metrics.running_tasks}</strong>
+            {t("tasks.insights.running")}{" "}
+            <strong className="text-info tabular-nums">{metrics.running_tasks}</strong>
           </span>
           <span className="shrink-0 whitespace-nowrap">
-            Queued <strong className="text-fg tabular-nums">{metrics.queued_tasks}</strong>
+            {t("tasks.insights.queued")}{" "}
+            <strong className="text-fg tabular-nums">{metrics.queued_tasks}</strong>
           </span>
           <span className="shrink-0 whitespace-nowrap">
-            Needs You{" "}
+            {t("tasks.insights.needsYou")}{" "}
             <strong className="text-warning tabular-nums">{metrics.needs_you_tasks}</strong>
           </span>
           <span className="shrink-0 whitespace-nowrap">
-            Success{" "}
+            {t("tasks.insights.success")}{" "}
             <strong className="text-success tabular-nums">
               {metrics.success_rate_pct.toFixed(0)}%
             </strong>
           </span>
           <span className="shrink-0 whitespace-nowrap">
-            Avg Run <strong className="text-fg">{formatDuration(metrics.avg_duration_sec)}</strong>
+            {t("tasks.insights.avgRun")}{" "}
+            <strong className="text-fg">{formatDuration(metrics.avg_duration_sec, locale)}</strong>
           </span>
           <span className="shrink-0 whitespace-nowrap">
-            Gate Block{" "}
+            {t("tasks.insights.gateBlock")}{" "}
             <strong className="text-danger tabular-nums">
               {metrics.gate_block_pct.toFixed(0)}%
             </strong>
@@ -738,7 +752,7 @@ export function TasksView({
       <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
         {/* Left/Top Scope Navigation Rail (Global + Active Projects/Git Repos) */}
         <aside
-          aria-label="Task scopes"
+          aria-label={t("tasks.scopes.aria")}
           className="md:w-56 shrink-0 border-b md:border-b-0 md:border-r border-line-subtle bg-surface-subtle p-2 flex md:flex-col gap-1 overflow-x-auto md:overflow-y-auto"
         >
           {visibleScopes.map((sc) => {
@@ -754,7 +768,18 @@ export function TasksView({
               <button
                 key={sc.scope_root || "__global"}
                 type="button"
-                title={`${scopeTaskCount} task${scopeTaskCount === 1 ? "" : "s"} · ${sc.bot_count} bot${sc.bot_count === 1 ? "" : "s"}`}
+                title={t("tasks.scopes.tooltip", {
+                  tasks: scopeTaskCount,
+                  taskUnit:
+                    scopeTaskCount === 1
+                      ? t("tasks.scopes.taskSingular")
+                      : t("tasks.scopes.taskPlural"),
+                  bots: sc.bot_count,
+                  botUnit:
+                    sc.bot_count === 1
+                      ? t("tasks.scopes.botSingular")
+                      : t("tasks.scopes.botPlural"),
+                })}
                 onClick={() => {
                   setSelectedScope(sc.scope_root);
                   setGroupFilter("all");
@@ -771,12 +796,12 @@ export function TasksView({
                   ) : (
                     <FolderGit2 className="h-3.5 w-3.5 text-success shrink-0" />
                   )}
-                  <span className="truncate">{isGlob ? "Global" : sc.name}</span>
+                  <span className="truncate">{isGlob ? t("common.global") : sc.name}</span>
                 </span>
                 <span className="flex items-center gap-1 shrink-0">
                   {sc.running_tasks > 0 && (
                     <span
-                      title={`${sc.running_tasks} running`}
+                      title={t("tasks.scopes.runningTitle", { count: sc.running_tasks })}
                       className="h-1.5 w-1.5 rounded-full bg-info-solid animate-pulse"
                     />
                   )}
@@ -823,19 +848,25 @@ export function TasksView({
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle pb-2 shrink-0">
                 <div className="flex items-center gap-2 text-xs font-semibold text-fg">
                   <Globe className="h-3.5 w-3.5 text-accent-text shrink-0" />
-                  <span>Global</span>
+                  <span>{t("common.global")}</span>
                   <span className="text-fg-muted font-normal">
-                    ({scopedTasks.length} {scopedTasks.length === 1 ? "task" : "tasks"})
+                    {t("tasks.global.taskCount", {
+                      count: scopedTasks.length,
+                      unit:
+                        scopedTasks.length === 1
+                          ? t("tasks.scopes.taskSingular")
+                          : t("tasks.scopes.taskPlural"),
+                    })}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <select
-                    aria-label="Filter tasks by status"
+                    aria-label={t("tasks.filter.byStatusAria")}
                     value={statusFilter}
                     onChange={(e) => setStatusFilter(e.target.value)}
                     className="rounded-md border border-line bg-input px-2 py-1 text-xs text-fg"
                   >
-                    {TASK_STATUS_FILTER_OPTIONS.map((opt) => (
+                    {statusFilterOptions.map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}
                       </option>
@@ -867,7 +898,7 @@ export function TasksView({
                   <section className="space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h2 className="text-xs font-semibold uppercase tracking-wider text-fg-muted">
-                        Tasks Across Projects ({scopedTasks.length})
+                        {t("tasks.global.tasksAcrossProjects", { count: scopedTasks.length })}
                       </h2>
                     </div>
 
@@ -952,22 +983,28 @@ export function TasksView({
                 <div className="flex items-center gap-1">
                   {(
                     [
-                      { id: "tasks", label: `Tasks (${scopedTasks.length})` },
-                      { id: "groups", label: `Bot Pipelines (${scopedGroups.length})` },
-                      { id: "worktrees", label: `Worktrees (${activeWorktrees.length})` },
+                      { id: "tasks", label: t("tasks.subtab.tasks", { count: scopedTasks.length }) },
+                      {
+                        id: "groups",
+                        label: t("tasks.subtab.botPipelines", { count: scopedGroups.length }),
+                      },
+                      {
+                        id: "worktrees",
+                        label: t("tasks.subtab.worktrees", { count: activeWorktrees.length }),
+                      },
                     ] as const
-                  ).map((t) => (
+                  ).map((tab) => (
                     <button
-                      key={t.id}
+                      key={tab.id}
                       type="button"
-                      onClick={() => setProjectSubTab(t.id)}
+                      onClick={() => setProjectSubTab(tab.id)}
                       className={`h-7 rounded-lg px-3 text-xs font-medium transition ${
-                        projectSubTab === t.id
+                        projectSubTab === tab.id
                           ? "bg-active text-fg"
                           : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
                       }`}
                     >
-                      {t.label}
+                      {tab.label}
                     </button>
                   ))}
                 </div>
@@ -980,7 +1017,7 @@ export function TasksView({
                         onChange={(e) => setGroupFilter(e.target.value)}
                         className="rounded-md border border-line bg-input px-2 py-1 text-xs text-fg"
                       >
-                        <option value="all">All Bot Pipelines</option>
+                        <option value="all">{t("tasks.filter.allBotPipelines")}</option>
                         {scopedGroups.map((g) => (
                           <option key={g.id} value={g.id}>
                             {g.name}
@@ -993,7 +1030,7 @@ export function TasksView({
                       onChange={(e) => setStatusFilter(e.target.value)}
                       className="rounded-md border border-line bg-input px-2 py-1 text-xs text-fg"
                     >
-                      {TASK_STATUS_FILTER_OPTIONS.map((opt) => (
+                      {statusFilterOptions.map((opt) => (
                         <option key={opt.value} value={opt.value}>
                           {opt.label}
                         </option>
@@ -1005,7 +1042,7 @@ export function TasksView({
                         onClick={() => setCausalMode((v) => !v)}
                         className="h-7 rounded-md border border-line bg-input px-2.5 text-xs text-fg-secondary hover:bg-hover"
                       >
-                        {causalMode ? "View: Causal Tree" : "View: Flat List"}
+                        {causalMode ? t("tasks.viewCausal") : t("tasks.viewFlat")}
                       </button>
                     )}
                     <TasksViewModeSwitcher value={viewMode} onChange={handleViewModeChange} />
@@ -1091,7 +1128,7 @@ export function TasksView({
                 <div className="space-y-2">
                   {activeWorktrees.length === 0 ? (
                     <div className="rounded-xl border border-dashed border-line p-8 text-center text-xs text-fg-muted">
-                      No managed worktrees recorded for this project.
+                      {t("tasks.worktrees.empty")}
                     </div>
                   ) : (
                     activeWorktrees.map((wt) => (
@@ -1109,7 +1146,7 @@ export function TasksView({
                                   wt.task_status
                                 )}`}
                               >
-                                {wt.task_status}
+                                {formatTaskStatus(wt.task_status, locale)}
                               </span>
                             )}
                           </div>
@@ -1129,7 +1166,7 @@ export function TasksView({
                           className="h-7 inline-flex items-center gap-1 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2.5 text-xs text-danger disabled:opacity-50"
                         >
                           <Trash2 className="h-3 w-3" />
-                          <span>Cleanup</span>
+                          <span>{t("tasks.worktrees.cleanup")}</span>
                         </button>
                       </div>
                     ))

@@ -248,7 +248,7 @@ export function SessionAlertBanners({
             <span className="truncate font-medium">
               {liveActivity.label || t("chat.alert.retryingDefault")}
               {stallState.level !== "none"
-                ? ` (${formatSilenceDuration(stallState.silentSec)})`
+                ? ` (${formatSilenceDuration(stallState.silentSec, locale)})`
                 : ""}
             </span>
           </span>
@@ -280,7 +280,7 @@ export function SessionAlertBanners({
             />
             <span className="truncate">
               {t("chat.alert.stallMessage", {
-                duration: formatSilenceDuration(stallState.silentSec),
+                duration: formatSilenceDuration(stallState.silentSec, locale),
               })}
             </span>
           </span>

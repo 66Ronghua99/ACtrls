@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { BookOpen, Save, X } from "lucide-react";
 import type { HydraClient, BotMemoryResponse, VaultKeyManager } from "@hydra/protocol";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   client: HydraClient;
@@ -21,6 +22,7 @@ export function BotMemoryModal({
   onClose,
   onRequestUnlock,
 }: Props) {
+  const { t } = useTranslation();
   const [content, setContent] = useState("");
   const [path, setPath] = useState("");
   const [loading, setLoading] = useState(true);
@@ -46,7 +48,7 @@ export function BotMemoryModal({
         }
       })
       .catch((e) => {
-        if (alive) setErr(e instanceof Error ? e.message : "Failed to load MEMORY.md");
+        if (alive) setErr(e instanceof Error ? e.message : t("botMemory.loadFailed"));
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -54,7 +56,7 @@ export function BotMemoryModal({
     return () => {
       alive = false;
     };
-  }, [client, machineId, scopeRoot, botId]);
+  }, [client, machineId, scopeRoot, botId, t]);
 
   const handleSave = async () => {
     if (!vault.isUnlocked()) {
@@ -75,9 +77,9 @@ export function BotMemoryModal({
         setErr(resp.error.message);
         return;
       }
-      setSavedMsg("Saved MEMORY.md");
+      setSavedMsg(t("botMemory.savedNotice"));
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Save failed");
+      setErr(e instanceof Error ? e.message : t("botMemory.saveFailed"));
     } finally {
       setSaving(false);
     }
@@ -90,7 +92,7 @@ export function BotMemoryModal({
     >
       <div
         role="dialog"
-        aria-label={`Memory for ${botId}`}
+        aria-label={t("botMemory.dialogAria", { botId })}
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-2xl rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
       >
@@ -105,6 +107,7 @@ export function BotMemoryModal({
           <button
             type="button"
             onClick={onClose}
+            aria-label={t("common.close")}
             className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
           >
             <X className="h-4 w-4" />
@@ -123,7 +126,7 @@ export function BotMemoryModal({
             </div>
           )}
           {loading ? (
-            <div className="text-xs text-fg-muted py-8 text-center">Loading MEMORY.md...</div>
+            <div className="text-xs text-fg-muted py-8 text-center">{t("botMemory.loading")}</div>
           ) : (
             <textarea
               value={content}
@@ -140,7 +143,7 @@ export function BotMemoryModal({
             onClick={onClose}
             className="h-8 rounded-lg border border-line px-3 text-xs text-fg-secondary hover:bg-hover"
           >
-            Close
+            {t("common.close")}
           </button>
           <button
             type="button"
@@ -149,7 +152,7 @@ export function BotMemoryModal({
             className="h-8 inline-flex items-center gap-1.5 rounded-lg bg-success-solid hover:opacity-90 px-3.5 text-xs font-medium text-accent-fg disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" />
-            <span>{saving ? "Saving..." : "Save Memory"}</span>
+            <span>{saving ? t("botMemory.saving") : t("botMemory.saveButton")}</span>
           </button>
         </div>
       </div>

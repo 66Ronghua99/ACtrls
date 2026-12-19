@@ -1,4 +1,5 @@
 import type { SessionSummary } from "@hydra/protocol";
+import { DEFAULT_LOCALE, translate, type Locale } from "../i18n/index.js";
 
 export const STALL_WARNING_SEC = 60;
 export const STALL_CRITICAL_SEC = 180;
@@ -38,17 +39,24 @@ export function computeStallState(params: {
   return { level: "none", silentSec };
 }
 
-export function formatSilenceDuration(totalSec: number): string {
+export function formatSilenceDuration(
+  totalSec: number,
+  locale: Locale = DEFAULT_LOCALE
+): string {
   const sec = Math.max(0, Math.floor(totalSec));
   if (sec < 60) {
-    return `${sec}s`;
+    return translate(locale, "stall.seconds", { sec });
   }
   const mins = Math.floor(sec / 60);
   const remSec = sec % 60;
   if (mins < 60) {
-    return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
+    return remSec > 0
+      ? translate(locale, "stall.minutesSeconds", { min: mins, sec: remSec })
+      : translate(locale, "stall.minutes", { min: mins });
   }
   const hrs = Math.floor(mins / 60);
   const remMins = mins % 60;
-  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+  return remMins > 0
+    ? translate(locale, "stall.hoursMinutes", { hr: hrs, min: remMins })
+    : translate(locale, "stall.hours", { hr: hrs });
 }

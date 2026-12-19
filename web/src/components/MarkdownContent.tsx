@@ -3,6 +3,7 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { parseProjectFileLink, type ParsedFileLink } from "@hydra/protocol";
 import { MermaidBlock, isMermaidLanguage } from "./MermaidBlock.js";
+import { useTranslation } from "../i18n/index.js";
 
 const SAFE_EXTERNAL_HREF_RE = /^(https?:|mailto:)/i;
 const SAFE_IMAGE_SRC_RE = /^https?:/i;
@@ -40,6 +41,7 @@ interface Props {
 }
 
 function CodeBlock({ children, className }: { children: React.ReactNode; className?: string }) {
+  const { t } = useTranslation();
   const text = String(children ?? "").replace(/\n$/, "");
   const lines = text.split("\n").length;
   const [collapsed, setCollapsed] = useState(lines > 25);
@@ -59,7 +61,8 @@ function CodeBlock({ children, className }: { children: React.ReactNode; classNa
     <div className="my-2.5 rounded-lg border border-line bg-code overflow-hidden">
       <div className="flex items-center justify-between px-3 py-1.5 bg-code-header border-b border-line-subtle text-[11px] text-fg-muted">
         <span className="font-mono">
-          {className?.replace("language-", "") || "code"} ({lines} lines)
+          {className?.replace("language-", "") || t("markdown.codeDefaultLang")} (
+          {t("markdown.linesCount", { count: lines })})
         </span>
         <div className="flex gap-2.5">
           {lines > 25 && (
@@ -68,11 +71,11 @@ function CodeBlock({ children, className }: { children: React.ReactNode; classNa
               onClick={() => setCollapsed((c) => !c)}
               className="hover:text-fg transition"
             >
-              {collapsed ? "Expand" : "Collapse"}
+              {collapsed ? t("markdown.expand") : t("markdown.collapse")}
             </button>
           )}
           <button type="button" onClick={() => void copy()} className="hover:text-fg transition">
-            {copied ? "Copied" : "Copy"}
+            {copied ? t("markdown.copied") : t("common.copy")}
           </button>
         </div>
       </div>

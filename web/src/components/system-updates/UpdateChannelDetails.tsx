@@ -18,6 +18,7 @@ import {
   shortCommit,
   type UpdateTab,
 } from "../../utils/systemUpdates.js";
+import { useTranslation } from "../../i18n/index.js";
 
 export interface UpdateChannelDetailsProps {
   activeTab: UpdateTab;
@@ -116,6 +117,7 @@ export function UpdateChannelDetails({
   devUpdateAvailable,
   onCheckDevUpdates,
 }: UpdateChannelDetailsProps) {
+  const { t } = useTranslation();
   const groupedDevCommits = useMemo(
     () => groupReleaseCommits(devData?.commits_since_current),
     [devData?.commits_since_current]
@@ -130,7 +132,7 @@ export function UpdateChannelDetails({
       return (
         <div className="rounded-xl border border-line-subtle bg-surface-subtle p-6 text-center text-xs text-fg-muted flex items-center justify-center gap-2">
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          <span>Checking latest official Release...</span>
+          <span>{t("updates.details.checkingRelease")}</span>
         </div>
       );
     }
@@ -138,7 +140,7 @@ export function UpdateChannelDetails({
     if (!releaseData) {
       return (
         <div className="rounded-xl border border-line-subtle bg-surface-subtle p-6 text-center text-xs text-fg-muted">
-          Release metadata unavailable. Click Refresh to retry.
+          {t("updates.details.releaseUnavailable")}
         </div>
       );
     }
@@ -147,12 +149,9 @@ export function UpdateChannelDetails({
       return (
         <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center space-y-1.5">
           <div className="text-xs font-semibold text-fg">
-            No Official Release Published Yet
+            {t("updates.details.noReleaseTitle")}
           </div>
-          <p className="text-[11.5px] text-fg-muted">
-            No formal GitHub Release manifest was found for this repository. You can switch to the
-            Dev tab to check rolling development builds.
-          </p>
+          <p className="text-[11.5px] text-fg-muted">{t("updates.details.noReleaseDesc")}</p>
         </div>
       );
     }
@@ -173,7 +172,9 @@ export function UpdateChannelDetails({
                     : "border-success-line bg-success-subtle text-success"
                 }`}
               >
-                {releaseUpdateAvailable ? "Update available" : "Up to date"}
+                {releaseUpdateAvailable
+                  ? t("updates.targets.updateAvailable")
+                  : t("updates.targets.upToDate")}
               </span>
             </div>
             <div className="text-[11px] text-fg-muted font-mono">
@@ -194,7 +195,7 @@ export function UpdateChannelDetails({
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1 text-[11px] text-fg-secondary hover:text-fg transition"
             >
-              <span>Release Page</span>
+              <span>{t("updates.details.releasePage")}</span>
               <ExternalLink className="h-3 w-3" />
             </a>
           )}
@@ -214,7 +215,7 @@ export function UpdateChannelDetails({
             </ReactMarkdown>
           </div>
         ) : (
-          <p className="text-xs text-fg-muted">No release notes provided for this version.</p>
+          <p className="text-xs text-fg-muted">{t("updates.details.noReleaseNotes")}</p>
         )}
       </div>
     );
@@ -228,13 +229,11 @@ export function UpdateChannelDetails({
           <Wrench className="h-4 w-4" />
         </div>
         <div className="space-y-1">
-          <h3 className="text-xs font-semibold text-fg">
-            Rolling Development Builds (`dev-latest`)
-          </h3>
+          <h3 className="text-xs font-semibold text-fg">{t("updates.details.devTitle")}</h3>
           <p className="text-[11.5px] text-fg-muted max-w-md mx-auto leading-relaxed">
-            Dev pre-releases are never polled in the background. Query on demand to inspect the
-            latest commits on <code className="font-mono text-fg-secondary">dev</code> and optionally
-            update your fleet.
+            {t("updates.details.devDescPrefix")}
+            <code className="font-mono text-fg-secondary">dev</code>
+            {t("updates.details.devDescSuffix")}
           </p>
         </div>
         <button
@@ -243,7 +242,7 @@ export function UpdateChannelDetails({
           className="h-8 inline-flex items-center gap-1.5 rounded-lg bg-info-subtle border border-info-line hover:opacity-90 px-3.5 text-xs font-semibold text-info transition"
         >
           <GitCommitHorizontal className="h-3.5 w-3.5" />
-          <span>Check Latest Dev Updates</span>
+          <span>{t("updates.details.checkDev")}</span>
         </button>
       </div>
     );
@@ -253,7 +252,7 @@ export function UpdateChannelDetails({
     return (
       <div className="rounded-xl border border-line-subtle bg-surface-subtle p-6 text-center text-xs text-fg-muted flex items-center justify-center gap-2">
         <Loader2 className="h-3.5 w-3.5 animate-spin" />
-        <span>Fetching latest dev build metadata...</span>
+        <span>{t("updates.details.fetchingDev")}</span>
       </div>
     );
   }
@@ -261,9 +260,11 @@ export function UpdateChannelDetails({
   if (!devData?.available || !devData.manifest) {
     return (
       <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center space-y-3">
-        <div className="text-xs font-semibold text-fg">No Dev Pre-Release Published Yet</div>
+        <div className="text-xs font-semibold text-fg">{t("updates.details.noDevTitle")}</div>
         <p className="text-[11.5px] text-fg-muted">
-          No <code className="font-mono">dev-latest</code> manifest was found yet.
+          {t("updates.details.noDevDescPrefix")}
+          <code className="font-mono">dev-latest</code>
+          {t("updates.details.noDevDescSuffix")}
         </p>
         <button
           type="button"
@@ -272,7 +273,7 @@ export function UpdateChannelDetails({
           className="h-7 inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover px-3 text-xs text-fg-secondary hover:text-fg transition"
         >
           <RefreshCw className={`h-3 w-3 ${devLoading ? "animate-spin" : ""}`} />
-          <span>Check Latest Dev Updates</span>
+          <span>{t("updates.details.checkDev")}</span>
         </button>
       </div>
     );
@@ -294,7 +295,9 @@ export function UpdateChannelDetails({
                   : "border-success-line bg-success-subtle text-success"
               }`}
             >
-              {devUpdateAvailable ? "Update available" : "Up to date"}
+              {devUpdateAvailable
+                ? t("updates.targets.updateAvailable")
+                : t("updates.targets.upToDate")}
             </span>
           </div>
           <div className="text-[11px] text-fg-muted font-mono">
@@ -302,7 +305,9 @@ export function UpdateChannelDetails({
             {devData.manifest.commit
               ? ` · ${shortCommit(devData.manifest.commit, devData.manifest.short_commit)}`
               : ""}
-            {devData.manifest.base_tag ? ` · base ${devData.manifest.base_tag}` : ""}
+            {devData.manifest.base_tag
+              ? t("updates.details.baseTag", { tag: devData.manifest.base_tag })
+              : ""}
           </div>
         </div>
 
@@ -314,7 +319,7 @@ export function UpdateChannelDetails({
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1 text-[11px] text-fg-secondary hover:text-fg transition"
             >
-              <span>Pre-Release</span>
+              <span>{t("updates.details.preRelease")}</span>
               <ExternalLink className="h-3 w-3" />
             </a>
           )}
@@ -325,7 +330,7 @@ export function UpdateChannelDetails({
             className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
           >
             <RefreshCw className={`h-3 w-3 ${devLoading ? "animate-spin" : ""}`} />
-            <span>Check Again</span>
+            <span>{t("updates.details.checkAgain")}</span>
           </button>
         </div>
       </div>
@@ -333,17 +338,17 @@ export function UpdateChannelDetails({
       {devCommitCount > 0 ? (
         <div data-testid="dev-commits" className="space-y-3 max-h-64 overflow-y-auto pr-0.5">
           <CommitGroupBlock
-            title="Features (feat)"
+            title={t("updates.details.commitsFeat")}
             badgeClass="border-success-line bg-success-subtle text-success"
             commits={groupedDevCommits.feat}
           />
           <CommitGroupBlock
-            title="Fixes (fix)"
+            title={t("updates.details.commitsFix")}
             badgeClass="border-warning-line bg-warning-subtle text-warning"
             commits={groupedDevCommits.fix}
           />
           <CommitGroupBlock
-            title="Other"
+            title={t("updates.details.commitsOther")}
             badgeClass="border-line bg-elevated text-fg-secondary"
             commits={groupedDevCommits.other}
           />
@@ -353,8 +358,8 @@ export function UpdateChannelDetails({
           <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />
           <span>
             {devUpdateAvailable
-              ? "Hub already matches this dev commit; one or more connected machines can still be updated below."
-              : "Up to date — no new commits since your currently running build."}
+              ? t("updates.details.devHubUpToDate")
+              : t("updates.details.devAllUpToDate")}
           </span>
         </div>
       )}

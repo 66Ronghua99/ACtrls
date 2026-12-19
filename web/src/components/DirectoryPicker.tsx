@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import type { HydraClient, DirEntry, DirListResponse } from "@hydra/protocol";
 import { shortenPath } from "../views/sorting.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   client: HydraClient;
@@ -71,6 +72,7 @@ function baseName(p: string): string {
 }
 
 export function UnrestrictedRootWarningBanner({ onDismiss }: { onDismiss: () => void }) {
+  const { t } = useTranslation();
   return (
     <div
       role="alert"
@@ -80,23 +82,24 @@ export function UnrestrictedRootWarningBanner({ onDismiss }: { onDismiss: () => 
       <div className="flex items-start gap-1.5 min-w-0">
         <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
         <p className="leading-snug">
-          Filesystem root{" "}
-          <code className="font-mono bg-code-inline text-code-fg px-1 rounded">/</code> is in{" "}
-          <code className="font-mono bg-code-inline text-code-fg px-1 rounded">allowed_roots</code>.
-          For better security, narrow{" "}
-          <code className="font-mono bg-code-inline text-code-fg px-1 rounded">allowed_roots</code>{" "}
-          to explicit project directories in{" "}
+          {t("dirPicker.unrestrictedPrefix")}
+          <code className="font-mono bg-code-inline text-code-fg px-1 rounded">/</code>
+          {t("dirPicker.unrestrictedMid1")}
+          <code className="font-mono bg-code-inline text-code-fg px-1 rounded">allowed_roots</code>
+          {t("dirPicker.unrestrictedMid2")}
+          <code className="font-mono bg-code-inline text-code-fg px-1 rounded">allowed_roots</code>
+          {t("dirPicker.unrestrictedMid3")}
           <code className="font-mono bg-code-inline text-code-fg px-1 rounded">
             ~/.hydra/config.yaml
           </code>
-          .
+          {t("dirPicker.unrestrictedSuffix")}
         </p>
       </div>
       <button
         type="button"
         onClick={onDismiss}
-        aria-label="Dismiss unrestricted root warning"
-        title="Dismiss warning"
+        aria-label={t("dirPicker.dismissWarningAria")}
+        title={t("dirPicker.dismissWarningTitle")}
         className="h-5 w-5 shrink-0 inline-flex items-center justify-center rounded hover:bg-hover text-warning"
       >
         <X className="h-3.5 w-3.5" />
@@ -113,6 +116,7 @@ export function DirectoryPicker({
   onSelectPath,
   onClose,
 }: Props) {
+  const { t } = useTranslation();
   const [currentPath, setCurrentPath] = useState("");
   const [parentPath, setParentPath] = useState("");
   const [homePath, setHomePath] = useState("");
@@ -169,7 +173,7 @@ export function DirectoryPicker({
         }
         const d = resp.payload;
         if (!d) {
-          setErr("Empty response from agent-server");
+          setErr(t("dirPicker.emptyResponse"));
           return;
         }
         setCurrentPath(d.current_path);
@@ -182,14 +186,14 @@ export function DirectoryPicker({
         setFilter("");
       } catch (e) {
         if (reqSeqRef.current !== reqID) return;
-        setErr(e instanceof Error ? e.message : "Failed to browse directories");
+        setErr(e instanceof Error ? e.message : t("dirPicker.browseFailed"));
       } finally {
         if (reqSeqRef.current === reqID) {
           setLoading(false);
         }
       }
     },
-    [client, machineId]
+    [client, machineId, t]
   );
 
   useEffect(() => {
@@ -249,7 +253,7 @@ export function DirectoryPicker({
             }`}
           >
             <Home className="h-3 w-3" />
-            <span>Home</span>
+            <span>{t("dirPicker.home")}</span>
           </button>
         )}
         {allowedRoots.map((root) => {
@@ -276,7 +280,7 @@ export function DirectoryPicker({
           <button
             key={p}
             type="button"
-            title={`Recent: ${p}`}
+            title={t("dirPicker.recentTooltip", { path: p })}
             onClick={() => handlePick(p)}
             className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover px-2 py-1 text-[11px] text-fg-secondary hover:text-fg transition max-w-[140px]"
           >
@@ -292,15 +296,15 @@ export function DirectoryPicker({
           type="button"
           disabled={!parentPath || loading}
           onClick={() => parentPath && void loadDir(parentPath, showHidden)}
-          title={parentPath ? `Up to ${parentPath}` : "At top level"}
-          aria-label="Parent directory"
+          title={parentPath ? t("dirPicker.upTo", { path: parentPath }) : t("dirPicker.atTopLevel")}
+          aria-label={t("dirPicker.parentDirAria")}
           className="h-6 w-6 shrink-0 inline-flex items-center justify-center rounded-md border border-line-subtle text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-30 transition"
         >
           <ArrowUp className="h-3.5 w-3.5" />
         </button>
         <div className="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto no-scrollbar text-[11px] font-mono">
           {breadcrumbs.length === 0 ? (
-            <span className="text-fg-muted px-1">Loading...</span>
+            <span className="text-fg-muted px-1">{t("common.loading")}</span>
           ) : (
             breadcrumbs.map((c, i) => {
               const isLast = i === breadcrumbs.length - 1;
@@ -338,8 +342,8 @@ export function DirectoryPicker({
             type="text"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder="Filter folders..."
-            aria-label="Filter folders"
+            placeholder={t("dirPicker.filterPlaceholder")}
+            aria-label={t("dirPicker.filterAria")}
             className="w-full rounded-md bg-input border border-line pl-6 pr-2 py-1 text-[11.5px] text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
           />
         </div>
@@ -348,7 +352,7 @@ export function DirectoryPicker({
           disabled={loading}
           onClick={handleToggleHidden}
           aria-pressed={showHidden}
-          title={showHidden ? "Hide dot-folders" : "Show hidden dot-folders"}
+          title={showHidden ? t("dirPicker.hideDotFolders") : t("dirPicker.showDotFolders")}
           className={`h-7 px-2 shrink-0 inline-flex items-center gap-1 rounded-md border text-[11px] disabled:opacity-40 transition ${
             showHidden
               ? "border-line-strong bg-active text-fg"
@@ -356,7 +360,7 @@ export function DirectoryPicker({
           }`}
         >
           {showHidden ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
-          <span>Hidden</span>
+          <span>{t("dirPicker.hidden")}</span>
         </button>
       </div>
 
@@ -365,7 +369,7 @@ export function DirectoryPicker({
         {loading ? (
           <div className="py-6 flex items-center justify-center gap-2 text-xs text-fg-muted">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            <span>Reading directories...</span>
+            <span>{t("dirPicker.readingDirs")}</span>
           </div>
         ) : err ? (
           <div className="p-3 space-y-2">
@@ -375,12 +379,14 @@ export function DirectoryPicker({
               onClick={() => void loadDir(homePath || "", showHidden, true)}
               className="rounded-md border border-line bg-surface hover:bg-hover px-2.5 py-1 text-[11px] text-fg transition"
             >
-              Return to {homePath ? "Home" : "default folder"}
+              {homePath ? t("dirPicker.returnHome") : t("dirPicker.returnDefault")}
             </button>
           </div>
         ) : filteredEntries.length === 0 ? (
           <div className="py-6 text-center text-xs text-fg-muted">
-            {filter.trim() ? `No folders matching "${filter.trim()}"` : "No subfolders here"}
+            {filter.trim()
+              ? t("dirPicker.noMatching", { query: filter.trim() })
+              : t("dirPicker.noSubfolders")}
           </div>
         ) : (
           filteredEntries.map((entry) => {
@@ -405,7 +411,7 @@ export function DirectoryPicker({
                   <span className="text-xs text-fg truncate">{entry.name}</span>
                   {entry.is_git_repo && (
                     <span className="rounded border border-success-line bg-success-subtle px-1 py-0.2 text-[9.5px] font-mono text-success shrink-0">
-                      git
+                      {t("dirPicker.gitRepoBadge")}
                     </span>
                   )}
                 </button>
@@ -414,7 +420,7 @@ export function DirectoryPicker({
                   onClick={() => handlePick(entry.path)}
                   className="shrink-0 rounded-md border border-line bg-surface hover:bg-accent hover:text-accent-fg hover:border-transparent px-2 py-0.5 text-[10.5px] font-medium text-fg-secondary transition"
                 >
-                  Select
+                  {t("dirPicker.select")}
                 </button>
               </div>
             );
@@ -430,9 +436,7 @@ export function DirectoryPicker({
               {shortenPath(currentPath)}
             </p>
             {truncated && (
-              <p className="text-[10px] text-warning">
-                Showing first 500 folders; type a path to jump deeper.
-              </p>
+              <p className="text-[10px] text-warning">{t("dirPicker.truncatedHint")}</p>
             )}
           </div>
           <button
@@ -441,7 +445,7 @@ export function DirectoryPicker({
             className="shrink-0 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2.5 py-1 text-[11px] font-medium text-accent-fg transition"
           >
             <Check className="h-3 w-3" />
-            <span>Use This Folder</span>
+            <span>{t("dirPicker.useThisFolder")}</span>
           </button>
         </div>
       )}

@@ -6,9 +6,16 @@ import {
   type TaskGroupSummary,
   type TaskSummary,
 } from "@hydra/protocol";
-import { formatContextChips, statusBadgeClass } from "./tasksUtils.js";
+import {
+  formatContextChips,
+  formatTaskAskKind,
+  formatTaskGroupStatus,
+  formatTaskStatus,
+  statusBadgeClass,
+} from "./tasksUtils.js";
 import { InteractionCard } from "../InteractionCard.js";
 import { buildRuntimeInteractionResolvePayload } from "../TaskDetailDrawer.js";
+import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../../i18n/index.js";
 
 export interface NeedsYouBannerProps {
   asks: TaskAskItem[];
@@ -22,13 +29,25 @@ export interface NeedsYouBannerProps {
   defaultExpanded?: boolean;
 }
 
-export function formatNeedsYouBreakdown(pendingGroupCount: number, askCount: number): string {
+export function formatNeedsYouBreakdown(
+  pendingGroupCount: number,
+  askCount: number,
+  locale: Locale = DEFAULT_LOCALE
+): string {
   const parts: string[] = [];
   if (pendingGroupCount > 0) {
-    parts.push(`${pendingGroupCount} ${pendingGroupCount === 1 ? "group" : "groups"}`);
+    parts.push(
+      pendingGroupCount === 1
+        ? translate(locale, "tasks.needsYou.groupOne")
+        : translate(locale, "tasks.needsYou.groupMany", { count: pendingGroupCount })
+    );
   }
   if (askCount > 0) {
-    parts.push(`${askCount} ${askCount === 1 ? "ask" : "asks"}`);
+    parts.push(
+      askCount === 1
+        ? translate(locale, "tasks.needsYou.askOne")
+        : translate(locale, "tasks.needsYou.askMany", { count: askCount })
+    );
   }
   return parts.join(" · ");
 }
@@ -41,7 +60,10 @@ function renderNeedsYouBody({
   busyAction,
   onSelectTask,
   onSignedAction,
-}: Omit<NeedsYouBannerProps, "compactCollapsible" | "defaultExpanded">) {
+  locale,
+}: Omit<NeedsYouBannerProps, "compactCollapsible" | "defaultExpanded"> & { locale: Locale }) {
+  const t = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) =>
+    translate(locale, key, params);
   return (
     <>
       {pendingGroups.length > 0 && (
@@ -49,7 +71,7 @@ function renderNeedsYouBody({
           {pendingGroups.map((group) => {
             const chips = formatContextChips(group.context);
             const memberTasks = allTasks
-              .filter((t) => t.task_group_id === group.id)
+              .filter((tItem) => tItem.task_group_id === group.id)
               .slice()
               .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
             const botLimitsEntries = group.bot_limits
@@ -66,7 +88,7 @@ function renderNeedsYouBody({
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                       <span className="inline-flex items-center gap-1 rounded bg-warning-subtle border border-warning-line px-1.5 py-0.5 font-mono text-[10px] text-warning">
                         <Layers className="h-3 w-3" />
-                        pending_approval
+                        {formatTaskGroupStatus("pending_approval", locale)}
                       </span>
                       {group.project_name && (
                         <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
@@ -94,7 +116,7 @@ function renderNeedsYouBody({
                             key={botId}
                             className="rounded border border-accent-line bg-accent-subtle px-1.5 py-0.5 font-mono text-[10.5px] text-accent-text"
                           >
-                            limit {botId}={limit}
+                            {t("tasks.needsYou.limitChip", { botId, limit })}
                           </span>
                         ))}
                       </div>
@@ -113,7 +135,7 @@ function renderNeedsYouBody({
                       }
                       className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
                     >
-                      Approve Group
+                      {t("tasks.needsYou.approveGroup")}
                     </button>
                     <button
                       type="button"
@@ -126,7 +148,7 @@ function renderNeedsYouBody({
                       }
                       className="h-7 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2.5 text-xs text-danger disabled:opacity-50"
                     >
-                      Cancel
+                      {t("common.cancel")}
                     </button>
                   </div>
                 </div>
@@ -134,11 +156,15 @@ function renderNeedsYouBody({
                 {/* Full preview of staged member tasks & dependencies */}
                 <div className="rounded-lg border border-line-subtle bg-surface-subtle p-2 space-y-1">
                   <div className="text-[10px] font-medium uppercase tracking-wider text-fg-muted">
-                    Staged Tasks ({memberTasks.length || group.counts.total})
+                    {t("tasks.needsYou.stagedTasksHeading", {
+                      count: memberTasks.length || group.counts.total,
+                    })}
                   </div>
                   {memberTasks.length === 0 ? (
                     <div className="text-[11px] text-fg-muted">
-                      {group.counts.total} task{group.counts.total === 1 ? "" : "s"} in this group.
+                      {group.counts.total === 1
+                        ? t("tasks.needsYou.stagedCountOne")
+                        : t("tasks.needsYou.stagedCountMany", { count: group.counts.total })}
                     </div>
                   ) : (
                     <div className="space-y-1">
@@ -159,14 +185,14 @@ function renderNeedsYouBody({
                             </div>
                             {mt.depends_on && mt.depends_on.length > 0 && (
                               <div className="text-[10.5px] text-accent-text font-mono">
-                                depends on:{" "}
+                                {t("tasks.needsYou.dependsOn")}
                                 {mt.depends_on
                                   .map((depId) => {
                                     const dep = taskById.get(depId);
                                     return dep ? `${depId} (${dep.title})` : depId;
                                   })
                                   .join(", ")}
-                                {mt.depends_mode === "chain" ? " [chain]" : ""}
+                                {mt.depends_mode === "chain" ? t("tasks.needsYou.chainTag") : ""}
                               </div>
                             )}
                           </div>
@@ -175,7 +201,7 @@ function renderNeedsYouBody({
                               mt.status
                             )}`}
                           >
-                            {mt.status}
+                            {formatTaskStatus(mt.status, locale)}
                           </span>
                         </button>
                       ))}
@@ -191,7 +217,7 @@ function renderNeedsYouBody({
       {asks.length > 0 && (
         <div className="space-y-1.5">
           {asks.map((ask) => {
-            const t = taskById.get(ask.task_id);
+            const task = taskById.get(ask.task_id);
             if (ask.kind === "runtime_interaction" && ask.interaction) {
               const interaction = ask.interaction;
               return (
@@ -206,14 +232,14 @@ function renderNeedsYouBody({
                     className="w-full min-w-0 text-left"
                   >
                     <div className="flex items-center gap-1.5 text-[11px] text-warning">
-                      <span className="font-mono">{ask.kind}</span>
-                      {t?.project_name && (
+                      <span className="font-mono">{formatTaskAskKind(ask.kind, locale)}</span>
+                      {task?.project_name && (
                         <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
-                          {t.project_name}
+                          {task.project_name}
                         </span>
                       )}
                       <span className="text-fg font-medium truncate">
-                        {t?.title || ask.task_id}
+                        {task?.title || ask.task_id}
                       </span>
                     </div>
                   </button>
@@ -243,14 +269,14 @@ function renderNeedsYouBody({
                   className="w-full sm:w-auto min-w-0 sm:flex-1 text-left"
                 >
                   <div className="flex items-center gap-1.5 text-[11px] text-warning">
-                    <span className="font-mono">{ask.kind}</span>
-                    {t?.project_name && (
+                    <span className="font-mono">{formatTaskAskKind(ask.kind, locale)}</span>
+                    {task?.project_name && (
                       <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
-                        {t.project_name}
+                        {task.project_name}
                       </span>
                     )}
                     <span className="text-fg font-medium truncate">
-                      {t?.title || ask.task_id}
+                      {task?.title || ask.task_id}
                     </span>
                   </div>
                   <p className="text-xs text-fg-secondary truncate mt-0.5">{ask.prompt}</p>
@@ -269,7 +295,7 @@ function renderNeedsYouBody({
                         }
                         className="h-6 rounded-md bg-success-solid hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-fg disabled:opacity-50"
                       >
-                        Retry Remote
+                        {t("tasks.detail.retryRemote")}
                       </button>
                       <button
                         type="button"
@@ -282,7 +308,7 @@ function renderNeedsYouBody({
                         }
                         className="h-6 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-text disabled:opacity-50"
                       >
-                        Use Local Branch
+                        {t("tasks.detail.useLocalBranch")}
                       </button>
                       <button
                         type="button"
@@ -295,7 +321,7 @@ function renderNeedsYouBody({
                         }
                         className="h-6 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[11px] text-danger disabled:opacity-50"
                       >
-                        Cancel
+                        {t("common.cancel")}
                       </button>
                     </>
                   ) : (
@@ -312,7 +338,7 @@ function renderNeedsYouBody({
                           }
                           className="h-6 rounded-md bg-success-solid hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-fg disabled:opacity-50"
                         >
-                          Retry
+                          {t("common.retry")}
                         </button>
                       ) : (
                         <button
@@ -326,7 +352,9 @@ function renderNeedsYouBody({
                           }
                           className="h-6 rounded-md bg-success-solid hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-fg disabled:opacity-50"
                         >
-                          {ask.kind === "human_finish" ? "Acknowledge" : "Approve"}
+                          {ask.kind === "human_finish"
+                            ? t("tasks.detail.acknowledge")
+                            : t("tasks.detail.approve")}
                         </button>
                       )}
                       {(ask.kind === "approval_complete" || ask.kind === "bot_question") && (
@@ -341,7 +369,7 @@ function renderNeedsYouBody({
                           }
                           className="h-6 rounded-md border border-warning-line bg-warning-subtle hover:opacity-90 px-2 text-[11px] text-warning disabled:opacity-50"
                         >
-                          Reject
+                          {t("tasks.detail.reject")}
                         </button>
                       )}
                       <button
@@ -355,7 +383,7 @@ function renderNeedsYouBody({
                         }
                         className="h-6 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[11px] text-danger disabled:opacity-50"
                       >
-                        Cancel
+                        {t("common.cancel")}
                       </button>
                     </>
                   )}
@@ -386,10 +414,11 @@ export function CompactNeedsYouBannerView({
   expanded,
   onToggleExpanded,
 }: CompactNeedsYouBannerViewProps) {
+  const { t, locale } = useTranslation();
   const totalCount = asks.length + pendingGroups.length;
   if (totalCount === 0) return null;
 
-  const breakdown = formatNeedsYouBreakdown(pendingGroups.length, asks.length);
+  const breakdown = formatNeedsYouBreakdown(pendingGroups.length, asks.length, locale);
 
   if (!expanded) {
     return (
@@ -402,7 +431,7 @@ export function CompactNeedsYouBannerView({
         <div className="flex items-center gap-2 min-w-0">
           <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
           <span className="text-xs font-semibold text-warning shrink-0">
-            Needs You ({totalCount})
+            {t("tasks.needsYou.heading", { count: totalCount })}
           </span>
           {breakdown && (
             <span className="text-[11px] text-warning/80 truncate">{breakdown}</span>
@@ -415,7 +444,7 @@ export function CompactNeedsYouBannerView({
           onClick={onToggleExpanded}
           className="h-6 inline-flex items-center gap-1 rounded-md border border-warning-line bg-surface hover:bg-hover px-2.5 text-[11px] font-medium text-warning shrink-0 transition"
         >
-          <span>Expand</span>
+          <span>{t("tasks.needsYou.expand")}</span>
           <ChevronDown className="h-3.5 w-3.5" />
         </button>
       </div>
@@ -432,14 +461,14 @@ export function CompactNeedsYouBannerView({
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0 text-xs font-semibold text-warning">
           <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
-          <span className="shrink-0">Needs You ({totalCount})</span>
+          <span className="shrink-0">{t("tasks.needsYou.heading", { count: totalCount })}</span>
           {breakdown && (
             <span className="text-[11px] font-normal text-warning/80 truncate">{breakdown}</span>
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <span className="hidden sm:inline text-[11px] text-warning/80">
-            Ed25519 Owner decision required
+            {t("tasks.needsYou.ed25519Required")}
           </span>
           <button
             type="button"
@@ -448,7 +477,7 @@ export function CompactNeedsYouBannerView({
             onClick={onToggleExpanded}
             className="h-6 inline-flex items-center gap-1 rounded-md border border-warning-line bg-surface hover:bg-hover px-2.5 text-[11px] font-medium text-warning transition"
           >
-            <span>Collapse</span>
+            <span>{t("tasks.needsYou.collapse")}</span>
             <ChevronUp className="h-3.5 w-3.5" />
           </button>
         </div>
@@ -462,6 +491,7 @@ export function CompactNeedsYouBannerView({
         busyAction,
         onSelectTask,
         onSignedAction,
+        locale,
       })}
     </div>
   );
@@ -492,6 +522,7 @@ export function NeedsYouBanner({
   compactCollapsible = false,
   defaultExpanded = false,
 }: NeedsYouBannerProps) {
+  const { t, locale } = useTranslation();
   const totalCount = asks.length + pendingGroups.length;
   if (totalCount === 0) return null;
 
@@ -518,10 +549,10 @@ export function NeedsYouBanner({
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-semibold text-warning shrink-0">
           <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
-          <span>Needs You ({totalCount})</span>
+          <span>{t("tasks.needsYou.heading", { count: totalCount })}</span>
         </div>
         <span className="hidden sm:inline text-[11px] text-warning/80">
-          Ed25519 Owner decision required
+          {t("tasks.needsYou.ed25519Required")}
         </span>
       </div>
 
@@ -533,6 +564,7 @@ export function NeedsYouBanner({
         busyAction,
         onSelectTask,
         onSignedAction,
+        locale,
       })}
     </div>
   );

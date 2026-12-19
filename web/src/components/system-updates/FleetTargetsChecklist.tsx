@@ -6,6 +6,17 @@ import {
   shortCommit,
   type FleetSelection,
 } from "../../utils/systemUpdates.js";
+import { useTranslation, type MessageKey } from "../../i18n/index.js";
+
+const CHANNEL_KEYS: Record<string, MessageKey> = {
+  release: "updates.channel.release",
+  dev: "updates.channel.dev",
+};
+
+const MODE_KEYS: Record<string, MessageKey> = {
+  control: "updates.mode.control",
+  readonly: "updates.mode.readonly",
+};
 
 export interface FleetTargetsChecklistProps {
   manifestVersion: string;
@@ -39,6 +50,7 @@ function NodeEligibilityBadge({
   updateAvailable: boolean;
   ineligibleReason: string;
 }) {
+  const { t } = useTranslation();
   return (
     <div className="shrink-0 text-right">
       {!selectable ? (
@@ -47,11 +59,11 @@ function NodeEligibilityBadge({
         </span>
       ) : updateAvailable ? (
         <span className="inline-block rounded-md border border-warning-line bg-warning-subtle px-2 py-0.5 text-[10.5px] font-medium text-warning">
-          Update available
+          {t("updates.targets.updateAvailable")}
         </span>
       ) : (
         <span className="inline-block rounded-md border border-success-line bg-success-subtle px-2 py-0.5 text-[10.5px] font-medium text-success">
-          Up to date
+          {t("updates.targets.upToDate")}
         </span>
       )}
     </div>
@@ -70,20 +82,23 @@ export function FleetTargetsChecklist({
   onToggleMachine,
   onContinueOnAgentErrorChange,
 }: FleetTargetsChecklistProps) {
+  const { t } = useTranslation();
+  const formatChannel = (ch: string) => (Object.hasOwn(CHANNEL_KEYS, ch) ? t(CHANNEL_KEYS[ch]!) : ch);
+  const formatMode = (mode: string) => (Object.hasOwn(MODE_KEYS, mode) ? t(MODE_KEYS[mode]!) : mode);
+
   const hubSelectable = isNodeSelectable(hub);
   const hubChecked = hubSelectable && selection.selectHub;
   const hubReason = !hubSelectable
-    ? hub.ineligible_reason || "No matching Hub artifact"
+    ? hub.ineligible_reason || t("updates.targets.noHubArtifact")
     : "";
 
   return (
     <div className="space-y-2.5">
       <div className="flex items-center justify-between gap-2">
-        <div className="text-xs font-semibold text-fg">
-          Fleet Targets (Agents First → Hub Last)
-        </div>
+        <div className="text-xs font-semibold text-fg">{t("updates.targets.heading")}</div>
         <span className="text-[11px] text-fg-muted">
-          Target: <code className="font-mono text-fg-secondary">{manifestVersion}</code>
+          {t("updates.targets.targetLabel")}
+          <code className="font-mono text-fg-secondary">{manifestVersion}</code>
         </span>
       </div>
 
@@ -94,8 +109,9 @@ export function FleetTargetsChecklist({
         >
           <AlertTriangle className="h-4 w-4 text-warning shrink-0 mt-0.5" />
           <span>
-            {activeSessionCount} active session{activeSessionCount === 1 ? "" : "s"} currently
-            running or waiting for input. Updating will briefly restart selected nodes.
+            {activeSessionCount === 1
+              ? t("updates.targets.activeSessionsOne")
+              : t("updates.targets.activeSessionsMany", { count: activeSessionCount })}
           </span>
         </div>
       )}
@@ -109,17 +125,17 @@ export function FleetTargetsChecklist({
               checked={hubChecked}
               disabled={!hubSelectable || rolloutRunning}
               onChange={onToggleHub}
-              aria-label="Select Hub for update"
+              aria-label={t("updates.targets.selectHubAria")}
               className="mt-0.5 h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent shrink-0"
             />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="h-2 w-2 rounded-full bg-success-solid shrink-0" />
                 <span className="text-xs font-semibold text-fg">
-                  {hub.name || "Hub"}
+                  {hub.name || t("updates.target.hub")}
                 </span>
                 <span className="rounded bg-accent-subtle border border-accent-line px-1.5 py-0.5 text-[10px] font-medium text-accent-text">
-                  hub
+                  {t("updates.role.hub")}
                 </span>
                 {hub.os && hub.arch && (
                   <span className="text-[10.5px] font-mono text-fg-muted">
@@ -129,7 +145,7 @@ export function FleetTargetsChecklist({
               </div>
               <div className="text-[11px] font-mono text-fg-muted mt-0.5">
                 {hub.version || "dev-local"}
-                {hub.channel ? ` · ${hub.channel}` : ""}
+                {hub.channel ? ` · ${formatChannel(hub.channel)}` : ""}
                 {hub.commit ? ` · ${shortCommit(hub.commit)}` : ""}
               </div>
             </div>
@@ -149,7 +165,7 @@ export function FleetTargetsChecklist({
             selectable &&
             Boolean(m.machine_id && selection.selectedMachineIds.includes(m.machine_id));
           const reason = !selectable
-            ? m.ineligible_reason || "No matching agent artifact"
+            ? m.ineligible_reason || t("updates.targets.noAgentArtifact")
             : "";
           return (
             <label key={m.machine_id || m.name} className={targetRowClass(selectable, checked)}>
@@ -159,7 +175,7 @@ export function FleetTargetsChecklist({
                   checked={checked}
                   disabled={!selectable || rolloutRunning}
                   onChange={() => m.machine_id && onToggleMachine(m.machine_id)}
-                  aria-label={`Select ${m.name} for update`}
+                  aria-label={t("updates.targets.selectMachineAria", { name: m.name })}
                   className="mt-0.5 h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent shrink-0"
                 />
                 <div className="min-w-0">
@@ -172,7 +188,7 @@ export function FleetTargetsChecklist({
                     <span className="text-xs font-semibold text-fg">{m.name}</span>
                     {!m.online && (
                       <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-muted">
-                        offline
+                        {t("common.offline")}
                       </span>
                     )}
                     {m.online && m.mode && (
@@ -183,7 +199,7 @@ export function FleetTargetsChecklist({
                             : "bg-elevated text-fg-secondary"
                         }`}
                       >
-                        {m.mode}
+                        {formatMode(m.mode)}
                       </span>
                     )}
                     {m.os && (
@@ -196,12 +212,12 @@ export function FleetTargetsChecklist({
                   <div className="text-[11px] font-mono text-fg-muted mt-0.5">
                     {m.online ? (
                       <>
-                        {m.version || "unknown"}
-                        {m.channel ? ` · ${m.channel}` : ""}
+                        {m.version || t("updates.targets.unknownVersion")}
+                        {m.channel ? ` · ${formatChannel(m.channel)}` : ""}
                         {m.commit ? ` · ${shortCommit(m.commit)}` : ""}
                       </>
                     ) : (
-                      "Offline — reconnect agent to inspect version"
+                      t("updates.targets.offlineInspect")
                     )}
                   </div>
                 </div>
@@ -227,7 +243,7 @@ export function FleetTargetsChecklist({
           className="h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent shrink-0"
         />
         <span className="text-xs text-fg-secondary">
-          Continue updating remaining nodes &amp; Hub if an agent fails
+          {t("updates.targets.continueOnAgentError")}
         </span>
       </label>
     </div>

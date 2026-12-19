@@ -18,6 +18,18 @@ import {
   isUnsupportedAccountsError,
 } from "./AccountQuotaBadges.js";
 import { HeadlessLoginModal } from "./HeadlessLoginModal.js";
+import {
+  DEFAULT_LOCALE,
+  translate,
+  useTranslation,
+  type Locale,
+  type MessageKey,
+} from "../../i18n/index.js";
+
+const OPTION_STATUS_KEYS: Record<string, MessageKey> = {
+  expired: "accounts.optionStatus.expired",
+  error: "accounts.optionStatus.error",
+};
 
 export function isAccountManagedCLI(agent: string): agent is "codex" | "agy" {
   return agent === "codex" || agent === "agy";
@@ -48,7 +60,10 @@ export function extractAccountUpdatedEvent(
   return payload;
 }
 
-export function formatAccountOptionLabel(account: CLIAccountSummary): string {
+export function formatAccountOptionLabel(
+  account: CLIAccountSummary,
+  locale: Locale = DEFAULT_LOCALE
+): string {
   const base = account.label?.trim() || account.email?.trim() || account.account_id;
   const details: string[] = [];
   if (account.email && account.email !== base) {
@@ -57,8 +72,8 @@ export function formatAccountOptionLabel(account: CLIAccountSummary): string {
   if (account.tier) {
     details.push(account.tier);
   }
-  if (account.status === "expired" || account.status === "error") {
-    details.push(account.status);
+  if (Object.hasOwn(OPTION_STATUS_KEYS, account.status)) {
+    details.push(translate(locale, OPTION_STATUS_KEYS[account.status]!));
   }
   return details.length > 0 ? `${base} (${details.join(" · ")})` : base;
 }
@@ -86,6 +101,7 @@ export function NewSessionAccountBar({
   initialEnabled = true,
   initialAllowRemoteLogin = true,
 }: NewSessionAccountBarProps) {
+  const { t, locale } = useTranslation();
   const supportedCLI = isAccountManagedCLI(agent);
   const machineId = machine.machine_id;
   const machineOnline = machine.online;
@@ -159,13 +175,13 @@ export function NewSessionAccountBar({
       setCLIStatus(found);
     } catch (e) {
       if (seq !== reqSeqRef.current || !isCurrentContext(targetMachineId, targetAgent)) return;
-      setErr(e instanceof Error ? e.message : "Failed to load accounts");
+      setErr(e instanceof Error ? e.message : t("accounts.bar.errLoad"));
     } finally {
       if (seq === reqSeqRef.current && isCurrentContext(targetMachineId, targetAgent)) {
         setLoading(false);
       }
     }
-  }, [agent, client, isCurrentContext, machineId, machineOnline, supportedCLI]);
+  }, [agent, client, isCurrentContext, machineId, machineOnline, supportedCLI, t]);
 
   useEffect(() => {
     reqSeqRef.current += 1;
@@ -242,7 +258,7 @@ export function NewSessionAccountBar({
   const handleSwitch = async (nextAccountId: string) => {
     if (!nextAccountId || nextAccountId === activeAccount?.account_id) return;
     if (isRO) {
-      setErr("Machine is in read-only mode. Switch to Control mode to change accounts.");
+      setErr(t("accounts.bar.errReadOnly"));
       return;
     }
     if (!vault.isUnlocked()) {
@@ -282,10 +298,7 @@ export function NewSessionAccountBar({
             : prev
         );
         if (resp.payload.deferred_until_idle) {
-          setNotice(
-            resp.payload.notice ||
-              "Account saved; active turn unaffected, takes effect once idle."
-          );
+          setNotice(resp.payload.notice || t("accounts.section.noticeDeferred"));
         } else if (resp.payload.notice) {
           setNotice(resp.payload.notice);
         }
@@ -295,7 +308,7 @@ export function NewSessionAccountBar({
       }
     } catch (e) {
       if (!isCurrentContext(targetMachineId, targetAgent)) return;
-      setErr(e instanceof Error ? e.message : "Failed to switch account");
+      setErr(e instanceof Error ? e.message : t("accounts.section.errSwitch"));
     } finally {
       if (isCurrentContext(targetMachineId, targetAgent)) {
         setSwitching(false);
@@ -315,7 +328,7 @@ export function NewSessionAccountBar({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
           <KeyRound className="h-3.5 w-3.5 text-accent-text shrink-0" />
-          <span className="text-[11px] font-medium text-fg-muted">Account</span>
+          <span className="text-[11px] font-medium text-fg-muted">{t("accounts.bar.label")}</span>
           {activeAccount && (
             <>
               <AccountStatusDot
@@ -333,26 +346,24 @@ export function NewSessionAccountBar({
         <div className="flex items-center gap-1.5 min-w-0">
           {accounts.length > 0 ? (
             <select
-              aria-label="CLI Account"
+              aria-label={t("accounts.bar.selectAria")}
               value={activeAccount?.account_id ?? ""}
               disabled={switching || isRO}
               title={
-                isRO
-                  ? "Machine is in read-only mode"
-                  : "Switch active CLI account"
+                isRO ? t("accounts.section.roTitle") : t("accounts.bar.switchTitle")
               }
               onChange={(e) => void handleSwitch(e.target.value)}
               className="max-w-[200px] sm:max-w-[230px] rounded-lg bg-input border border-line px-2 py-1 text-xs text-fg disabled:opacity-50 focus:border-line-strong focus:outline-none truncate"
             >
               {accounts.map((acc) => (
                 <option key={acc.account_id} value={acc.account_id}>
-                  {formatAccountOptionLabel(acc)}
+                  {formatAccountOptionLabel(acc, locale)}
                 </option>
               ))}
             </select>
           ) : (
             !loading && (
-              <span className="text-[11px] text-fg-muted">No saved accounts</span>
+              <span className="text-[11px] text-fg-muted">{t("accounts.bar.noSaved")}</span>
             )
           )}
 
@@ -362,10 +373,10 @@ export function NewSessionAccountBar({
               disabled={isRO || switching}
               title={
                 isRO
-                  ? "Switch machine to Control mode to sign in"
+                  ? t("accounts.bar.roSignInTitle")
                   : needsRelogin
-                  ? "Re-authenticate this account"
-                  : "Sign in to another account"
+                  ? t("accounts.section.reauthTitle")
+                  : t("accounts.bar.signInAnotherTitle")
               }
               onClick={() => {
                 setReloginAccount(needsRelogin ? activeAccount : null);
@@ -380,12 +391,12 @@ export function NewSessionAccountBar({
               {needsRelogin ? (
                 <>
                   <RefreshCw className="h-3 w-3" />
-                  <span>Re-login</span>
+                  <span>{t("accounts.section.relogin")}</span>
                 </>
               ) : (
                 <>
                   <Plus className="h-3 w-3" />
-                  <span>Login</span>
+                  <span>{t("accounts.bar.login")}</span>
                 </>
               )}
             </button>

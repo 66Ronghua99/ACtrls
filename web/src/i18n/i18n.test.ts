@@ -1,7 +1,20 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { HydraClient, VaultKeyManager, WorkroomMessage, WorkroomSummary } from "@hydra/protocol";
+import type {
+  BotSummary,
+  FleetUpdateSnapshot,
+  HydraClient,
+  ListCLIAccountsResponse,
+  MachineInfo,
+  SystemUpdatesResponse,
+  TaskAskItem,
+  TaskGroupSummary,
+  TaskSummary,
+  VaultKeyManager,
+  WorkroomMessage,
+  WorkroomSummary,
+} from "@hydra/protocol";
 import {
   DEFAULT_LOCALE,
   EN_MESSAGES,
@@ -40,6 +53,36 @@ import { EN_AUTH } from "./locales/en/auth.js";
 import { EN_WORKSPACE } from "./locales/en/workspace.js";
 import { EN_CHAT } from "./locales/en/chat.js";
 import { EN_COWORKERS } from "./locales/en/coworkers.js";
+import { EN_TASKS } from "./locales/en/tasks.js";
+import { EN_SETTINGS } from "./locales/en/settings.js";
+import { TasksView } from "../views/TasksView.js";
+import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
+import { TaskRow } from "../components/tasks/TaskList.js";
+import { BotCardView } from "../components/tasks/BotRegistryPanels.js";
+import { WorkflowNodeCard } from "../components/tasks/workflow/WorkflowNodeCard.js";
+import {
+  formatBotIndicatorStatus,
+  formatBotTrustStatus,
+  formatDuration,
+  formatPermissionVerdict,
+  formatTaskAskKind,
+  formatTaskEventKind,
+  formatTaskGroupStatus,
+  formatTaskStatus,
+} from "../components/tasks/tasksUtils.js";
+import { formatWaitingReason } from "../components/TaskDetailDrawer.js";
+import { AccountsSettingsSection } from "../components/accounts/AccountsSettingsSection.js";
+import {
+  accountStatusMeta,
+  storageBackendLabel,
+} from "../components/accounts/AccountQuotaBadges.js";
+import { formatAccountOptionLabel } from "../components/accounts/NewSessionAccountBar.js";
+import { SystemUpdatesSection } from "../components/SystemUpdatesSection.js";
+import { FleetRolloutProgressCard } from "../components/system-updates/FleetRolloutProgressCard.js";
+import { MachineSkillsSection } from "../components/MachineSkillsSection.js";
+import { NewSessionModal } from "../components/NewSessionModal.js";
+import { formatTargetSummary, validateNetworkAccelForm } from "../utils/systemUpdates.js";
+import { formatSilenceDuration } from "../utils/stallDetection.js";
 
 describe("i18n catalog integrity (key-parity, placeholder-parity, non-empty)", () => {
   it("has exact key parity between en and zh-CN with zero empty values", () => {
@@ -58,7 +101,15 @@ describe("i18n catalog integrity (key-parity, placeholder-parity, non-empty)", (
   });
 
   it("has zero duplicate keys across domain catalog modules", () => {
-    const domains = [EN_COMMON, EN_AUTH, EN_WORKSPACE, EN_CHAT, EN_COWORKERS];
+    const domains = [
+      EN_COMMON,
+      EN_AUTH,
+      EN_WORKSPACE,
+      EN_CHAT,
+      EN_COWORKERS,
+      EN_TASKS,
+      EN_SETTINGS,
+    ];
     const seen = new Set<string>();
     const duplicates: string[] = [];
     for (const domain of domains) {
@@ -491,5 +542,488 @@ describe("i18n component switchers & zh-CN rendering boundary", () => {
     expect(feedHtml).toContain("负责人 → 你");
     expect(feedHtml).toContain("User-authored escalation body stays English verbatim.");
     expect(feedHtml).toContain("XQC-Lead-Custom");
+  });
+
+  it("localizes Tasks / Workflow / Bots status enums safely and preserves user data verbatim", () => {
+    // Prototype-safe enum lookup + exact EN baseline preservation
+    expect(formatTaskStatus("running", "en")).toBe("running");
+    expect(formatTaskStatus("needs_you", "en")).toBe("needs_you");
+    expect(formatTaskStatus("running", "zh-CN")).toBe("运行中");
+    expect(formatTaskStatus("needs_you", "zh-CN")).toBe("待你处理");
+    expect(formatTaskStatus("completed", "zh-CN")).toBe("已完成");
+    expect(formatTaskStatus("toString", "zh-CN")).toBe("toString");
+
+    expect(formatTaskGroupStatus("pending_approval", "en")).toBe("pending_approval");
+    expect(formatTaskGroupStatus("pending_approval", "zh-CN")).toBe("待审批");
+    expect(formatTaskGroupStatus("constructor", "zh-CN")).toBe("constructor");
+
+    expect(formatBotTrustStatus("modified", "en")).toBe("modified");
+    expect(formatBotTrustStatus("modified", "zh-CN")).toBe("已变更");
+    expect(formatBotIndicatorStatus("enabled", "zh-CN")).toBe("已启用");
+    expect(formatTaskAskKind("bot_question", "zh-CN")).toBe("Bot 提问");
+    expect(formatTaskEventKind("permission.decision", "zh-CN")).toBe("权限决策");
+    expect(formatPermissionVerdict("approved", "zh-CN")).toBe("已批准");
+    expect(formatDuration(45, "zh-CN")).toBe("45秒");
+    expect(formatSilenceDuration(125, "zh-CN")).toBe("2分 5秒");
+    expect(formatWaitingReason("waiting_lock:repo-main", "zh-CN")?.label).toBe(
+      "等待锁：repo-main"
+    );
+
+    const machine: MachineInfo = {
+      machine_id: "m-tasks",
+      name: "BuildBox-Prod",
+      online: true,
+      mode: "control",
+      os: "linux",
+      arch: "amd64",
+      last_seen_at: 1700000000,
+    };
+
+    const task: TaskSummary = {
+      id: "tsk-42",
+      root_id: "tsk-42",
+      hop_count: 0,
+      type: "dev.implement",
+      title: "Custom-Auth-Refactor-Title",
+      status: "running",
+      project_root: "/srv/hydra",
+      project_name: "HydraRepo",
+      assigned_bot_id: "dev-bot-01",
+      assigned_cli: "codex",
+      branch_name: "feat/custom-auth",
+      open_ask_count: 1,
+      created_by: "owner",
+      created_at: 1700000000,
+      updated_at: 1700000000,
+    };
+
+    const tasksViewHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { initialLocale: "zh-CN" },
+        React.createElement(TasksView, {
+          client: fakeClient,
+          vault: fakeVault,
+          machines: [machine],
+          selectedMachineId: "m-tasks",
+          onOpenBotSession: () => {},
+          onRequestUnlock: () => {},
+        })
+      )
+    );
+    expect(tasksViewHtml).toContain("任务流");
+    expect(tasksViewHtml).toContain("新建任务");
+    expect(tasksViewHtml).toContain("归档已完成");
+    expect(tasksViewHtml).toContain("全局");
+
+    const taskRowHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { initialLocale: "zh-CN" },
+        React.createElement(TaskRow, { task, onSelectTask: () => {} })
+      )
+    );
+    expect(taskRowHtml).toContain("运行中");
+    expect(taskRowHtml).toContain("待你处理");
+    expect(taskRowHtml).not.toContain(">running<");
+    expect(taskRowHtml).toContain("Custom-Auth-Refactor-Title");
+    expect(taskRowHtml).toContain("feat/custom-auth");
+    expect(taskRowHtml).toContain("@dev-bot-01");
+
+    const pendingGroup: TaskGroupSummary = {
+      id: "tg-9",
+      project_root: "/srv/hydra",
+      project_name: "HydraRepo",
+      title: "Custom-Release-Group",
+      status: "pending_approval",
+      counts: { total: 1, staged: 1 },
+      created_by: "owner",
+      created_at: 1700000000,
+      updated_at: 1700000000,
+    };
+    const ask: TaskAskItem = {
+      id: "ask-1",
+      task_id: "tsk-42",
+      kind: "bot_question",
+      status: "open",
+      prompt: "Keep custom English prompt text verbatim?",
+      created_at: 1700000000,
+    };
+    const needsYouHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { initialLocale: "zh-CN" },
+        React.createElement(NeedsYouBanner, {
+          asks: [ask],
+          pendingGroups: [pendingGroup],
+          allTasks: [task],
+          taskById: new Map([[task.id, task]]),
+          busyAction: false,
+          onSelectTask: () => {},
+          onSignedAction: () => {},
+        })
+      )
+    );
+    expect(needsYouHtml).toContain("待你处理（2）");
+    expect(needsYouHtml).toContain("待审批");
+    expect(needsYouHtml).toContain("批准任务组");
+    expect(needsYouHtml).toContain("Bot 提问");
+    expect(needsYouHtml).toContain("Custom-Release-Group");
+    expect(needsYouHtml).toContain("Keep custom English prompt text verbatim?");
+    expect(needsYouHtml).not.toContain("pending_approval");
+
+    const bot: BotSummary = {
+      id: "review-bot-9",
+      group_id: "grp-1",
+      name: "Review-Bot-Custom",
+      scope_root: "/srv/hydra",
+      project_name: "HydraRepo",
+      enabled: true,
+      trust_status: "modified",
+      config_hash: "abc123",
+      runtime: { cli: "agy", model: "gemini-4-neon", effort: "high" },
+      workspace: { mode: "worktree" },
+      permissions: {
+        cli_permission: "default",
+        emit_tasks: true,
+        notify_owner: true,
+        approval_on_start: false,
+        approval_on_complete: false,
+      },
+      accepts: ["pr.review"],
+      emits: ["pr.approved"],
+      max_concurrency: 2,
+      max_retries: 2,
+      max_hops: 5,
+      active_runs: 0,
+    };
+    const botHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { initialLocale: "zh-CN" },
+        React.createElement(BotCardView, {
+          bot,
+          showScopeBadge: true,
+          busyAction: false,
+          expanded: true,
+          trustPreviewOpen: true,
+          onToggleExpand: () => {},
+          onOpenMemory: () => {},
+          onSignedAction: () => {},
+        })
+      )
+    );
+    expect(botHtml).toContain("重新信任");
+    expect(botHtml).toContain("确认重新信任");
+    expect(botHtml).toContain("已变更");
+    expect(botHtml).toContain("Review-Bot-Custom");
+
+    const nodeHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { initialLocale: "zh-CN" },
+        React.createElement(WorkflowNodeCard, {
+          node: {
+            id: task.id,
+            task,
+            groupId: "standalone",
+            layer: 0,
+            x: 0,
+            y: 0,
+            width: 240,
+            height: 110,
+            hasInEdges: false,
+            hasOutEdges: false,
+            hasActiveIn: false,
+            hasActiveOut: false,
+            hiddenDeps: [],
+          },
+          machineId: "m-tasks",
+          onSelectTask: () => {},
+          onOpenBotSession: () => {},
+        })
+      )
+    );
+    expect(nodeHtml).toContain("运行中");
+    expect(nodeHtml).toContain("待你处理 · 需要操作");
+    expect(nodeHtml).toContain("Custom-Auth-Refactor-Title");
+  });
+
+  it("localizes CLI Accounts, Machine Skills, System Updates, and NewSessionModal in zh-CN", () => {
+    expect(accountStatusMeta("valid", "zh-CN").label).toBe("有效");
+    expect(accountStatusMeta("expired", "zh-CN").label).toBe("已过期");
+    expect(storageBackendLabel("macos_keychain", "zh-CN")).toBe("macOS 钥匙串");
+    expect(
+      formatAccountOptionLabel(
+        {
+          account_id: "acc-1",
+          cli: "codex",
+          label: "Work-Plus",
+          email: "alice@example.com",
+          status: "expired",
+          active: false,
+          keepalive_enabled: true,
+          storage_format: "json",
+        },
+        "zh-CN"
+      )
+    ).toBe("Work-Plus (alice@example.com · 已过期)");
+    expect(formatTargetSummary(true, 2, "zh-CN")).toBe("2 台主机 + Hub");
+    expect(
+      validateNetworkAccelForm(
+        { mode: "mirror", proxyUrl: "", mirrorUrl: "http://insecure.example.com" },
+        "zh-CN"
+      )
+    ).toBe("镜像地址必须使用 https://");
+
+    const machine: MachineInfo = {
+      machine_id: "m-mac-1",
+      name: "Studio-Mac-M4",
+      online: true,
+      mode: "control",
+      os: "darwin",
+      arch: "arm64",
+      version: "v1.2.3",
+      last_seen_at: 1700000000,
+    };
+
+    const accountsData: ListCLIAccountsResponse = {
+      machine_id: "m-mac-1",
+      enabled: true,
+      allow_remote_login: true,
+      keepalive_interval_sec: 1800,
+      clis: [
+        {
+          cli: "codex",
+          supported: true,
+          storage_backend: "macos_keychain",
+          active_account_id: "acc-1",
+          accounts: [
+            {
+              account_id: "acc-1",
+              cli: "codex",
+              label: "Work-Plus",
+              email: "alice@example.com",
+              status: "valid",
+              active: true,
+              keepalive_enabled: true,
+              storage_format: "json",
+            },
+          ],
+        },
+      ],
+    };
+    const accountsHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { initialLocale: "zh-CN" },
+        React.createElement(AccountsSettingsSection, {
+          client: fakeClient,
+          vault: fakeVault,
+          machine,
+          onRequestUnlock: () => {},
+          initialData: accountsData,
+        })
+      )
+    );
+    expect(accountsHtml).toContain("CLI 账号 — Studio-Mac-M4");
+    expect(accountsHtml).toContain("存储方式：macOS 钥匙串");
+    expect(accountsHtml).toContain("后台自动保活");
+    expect(accountsHtml).toContain("有效");
+    expect(accountsHtml).toContain("Work-Plus");
+    expect(accountsHtml).toContain("alice@example.com");
+    expect(accountsHtml).toContain("Codex");
+
+    const releaseResp: SystemUpdatesResponse = {
+      channel: "release",
+      available: true,
+      checked_at: 1700000000,
+      manifest: {
+        schema_version: 1,
+        channel: "release",
+        tag: "v1.3.0",
+        version: "v1.3.0",
+        commit: "abcdef123456",
+        built_at: "2026-12-19T00:00:00Z",
+        artifacts: {},
+      },
+      hub: {
+        name: "Hub",
+        role: "hub",
+        online: true,
+        eligible: true,
+        update_available: true,
+        version: "v1.2.3",
+        channel: "release",
+        os: "linux",
+        arch: "amd64",
+        artifact: {
+          filename: "hydra-hub-linux-amd64",
+          url: "https://example.com/hub",
+          sha256: "abc",
+          size: 1024,
+        },
+      },
+      machines: [
+        {
+          machine_id: "m-mac-1",
+          name: "Studio-Mac-M4",
+          role: "agent",
+          online: true,
+          mode: "control",
+          eligible: true,
+          update_available: true,
+          version: "v1.2.3",
+          channel: "release",
+          os: "darwin",
+          arch: "arm64",
+          artifact: {
+            filename: "hydra-agent-darwin-arm64",
+            url: "https://example.com/agent",
+            sha256: "def",
+            size: 1024,
+          },
+        },
+      ],
+    };
+    const updatesHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { initialLocale: "zh-CN" },
+        React.createElement(SystemUpdatesSection, {
+          client: fakeClient,
+          vault: fakeVault,
+          machines: [machine],
+          sessions: [],
+          onRequestUnlock: () => {},
+          initialReleaseData: releaseResp,
+        })
+      )
+    );
+    expect(updatesHtml).toContain("正式版");
+    expect(updatesHtml).toContain("开发版");
+    expect(updatesHtml).toContain("更新目标（先更新各主机 → 最后更新 Hub）");
+    expect(updatesHtml).toContain("有可用更新");
+    expect(updatesHtml).toContain("更新所选节点（1 台主机 + Hub）");
+    expect(updatesHtml).toContain("控制模式");
+    expect(updatesHtml).toContain("Studio-Mac-M4");
+
+    const rolloutSnap: FleetUpdateSnapshot = {
+      rollout_id: "ro-1",
+      channel: "release",
+      version: "v1.3.0",
+      status: "running",
+      continue_on_agent_error: true,
+      started_at: 1700000000,
+      updated_at: 1700000010,
+      machines: [
+        {
+          machine_id: "m-mac-1",
+          name: "Studio-Mac-M4",
+          role: "agent",
+          status: "downloading",
+          previous_version: "v1.2.3",
+          target_version: "v1.3.0",
+          updated_at: 1700000010,
+        },
+      ],
+      hub: {
+        name: "Hub",
+        role: "hub",
+        status: "pending",
+        previous_version: "v1.2.3",
+        target_version: "v1.3.0",
+        updated_at: 1700000010,
+      },
+    };
+    const rolloutHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { initialLocale: "zh-CN" },
+        React.createElement(FleetRolloutProgressCard, {
+          rollout: rolloutSnap,
+          reconnectState: { phase: "idle" },
+          rolloutRunning: true,
+          onDismiss: () => {},
+          onRetryReconnect: () => {},
+        })
+      )
+    );
+    expect(rolloutHtml).toContain("集群滚动更新 · ");
+    expect(rolloutHtml).toContain("下载中");
+    expect(rolloutHtml).toContain("等待中");
+    expect(rolloutHtml).toContain("进行中");
+    expect(rolloutHtml).toContain("主机代理");
+
+    const skillsHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { initialLocale: "zh-CN" },
+        React.createElement(MachineSkillsSection, {
+          client: fakeClient,
+          vault: fakeVault,
+          machine,
+          onToggleMode: () => {},
+          onRequestUnlock: () => {},
+          initialStatus: {
+            managed_dir: "/Users/cory/.hydra/skills",
+            bundle_hash: "1234567890",
+            needs_update: true,
+            actrl_cli_available: true,
+            actrl_cli_path: "/usr/local/bin/hydra",
+            skills: [
+              {
+                name: "hydra-dispatch",
+                description: "Dispatch tasks",
+                sha256: "abcdef0123",
+                managed_status: "installed",
+              },
+            ],
+            targets: [
+              {
+                agent: "codex",
+                label: "Codex",
+                enabled: true,
+                skills_dir: "/Users/cory/.codex/skills",
+                resolved_dir: "/Users/cory/.codex/skills",
+                dir_exists: true,
+                is_symlink_dir: false,
+                status: "outdated",
+                skills: [],
+              },
+            ],
+          },
+        })
+      )
+    );
+    expect(skillsHtml).toContain("控制模式已启用");
+    expect(skillsHtml).toContain("已是最新");
+    expect(skillsHtml).toContain("有可用更新");
+    expect(skillsHtml).toContain("安装 / 更新 Skills");
+    expect(skillsHtml).toContain("Studio-Mac-M4");
+
+    const newSessionHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { initialLocale: "zh-CN" },
+        React.createElement(NewSessionModal, {
+          client: fakeClient,
+          vault: fakeVault,
+          machines: [machine],
+          sessions: [],
+          defaultMachineId: "m-mac-1",
+          defaultProjectPath: "/srv/hydra",
+          onClose: () => {},
+          onRequestUnlock: () => {},
+          onCreated: () => {},
+        })
+      )
+    );
+    expect(newSessionHtml).toContain("新建 Agent 会话");
+    expect(newSessionHtml).toContain("项目目录");
+    expect(newSessionHtml).toContain("初始提示词");
+    expect(newSessionHtml).toContain("创建会话");
+    expect(newSessionHtml).toContain("Studio-Mac-M4");
+    expect(newSessionHtml).toContain(">codex<");
   });
 });

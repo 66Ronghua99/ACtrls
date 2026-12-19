@@ -26,12 +26,17 @@ import type {
   VaultKeyManager,
 } from "@hydra/protocol";
 import {
+  formatPermissionVerdict,
+  formatTaskAskKind,
+  formatTaskEventKind,
+  formatTaskStatus,
   statusBadgeClass,
   taskGroupStatusBadgeClass,
   waitingReasonBadgeClass,
   type WaitingReasonKind,
 } from "./tasks/tasksUtils.js";
 import { InteractionCard, type InteractionAnswerPayload } from "./InteractionCard.js";
+import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../i18n/index.js";
 
 export { statusBadgeClass, taskGroupStatusBadgeClass, waitingReasonBadgeClass };
 
@@ -110,32 +115,39 @@ export interface WaitingReasonMeta {
   kind: WaitingReasonKind;
 }
 
-export function formatWaitingReason(reason?: string): WaitingReasonMeta | null {
+export function formatWaitingReason(
+  reason?: string,
+  locale: Locale = DEFAULT_LOCALE
+): WaitingReasonMeta | null {
   const raw = (reason ?? "").trim();
   if (!raw) return null;
   if (raw.startsWith("waiting_lock:")) {
     return {
-      label: `Waiting on lock: ${raw.slice("waiting_lock:".length)}`,
+      label: translate(locale, "tasks.waiting.lock", {
+        lock: raw.slice("waiting_lock:".length),
+      }),
       kind: "lock",
     };
   }
   if (raw.startsWith("lock:")) {
     return {
-      label: `Waiting on lock: ${raw.slice("lock:".length)}`,
+      label: translate(locale, "tasks.waiting.lock", {
+        lock: raw.slice("lock:".length),
+      }),
       kind: "lock",
     };
   }
   if (raw === "waiting_dependencies") {
-    return { label: "Waiting on deps", kind: "deps" };
+    return { label: translate(locale, "tasks.waiting.deps"), kind: "deps" };
   }
   if (raw === "waiting_group_paused") {
-    return { label: "Group paused", kind: "group" };
+    return { label: translate(locale, "tasks.waiting.groupPaused"), kind: "group" };
   }
   if (raw === "waiting_group_limit") {
-    return { label: "Group limit", kind: "group" };
+    return { label: translate(locale, "tasks.waiting.groupLimit"), kind: "group" };
   }
   if (raw === "waiting_group_approval") {
-    return { label: "Awaiting group approval", kind: "group" };
+    return { label: translate(locale, "tasks.waiting.groupApproval"), kind: "group" };
   }
   return { label: raw, kind: "other" };
 }
@@ -145,8 +157,9 @@ export function TaskDetailWaitingCallout({
 }: {
   task: TaskDetailResponse["task"];
 }) {
+  const { t, locale } = useTranslation();
   if (task.status !== "ready") return null;
-  const waiting = formatWaitingReason(task.waiting_reason);
+  const waiting = formatWaitingReason(task.waiting_reason, locale);
   if (!waiting) return null;
   return (
     <div
@@ -163,12 +176,15 @@ export function TaskDetailWaitingCallout({
       <div className="min-w-0 flex-1 space-y-0.5">
         <div className="font-semibold">{waiting.label}</div>
         <div className="text-[11px] opacity-85">
-          Queued in <span className="font-mono">ready</span> state and will dispatch automatically
-          once unblocked.
+          {t("tasks.waiting.calloutPrefix")}
+          <span className="font-mono">{formatTaskStatus("ready", locale)}</span>
+          {t("tasks.waiting.calloutSuffix")}
           {waiting.kind === "deps" && task.depends_on && task.depends_on.length > 0 && (
             <span className="ml-1 font-mono">
-              (deps: {task.depends_on.join(", ")}
-              {task.depends_mode === "chain" ? " · chain" : ""})
+              {t("tasks.waiting.depsInline", {
+                deps: task.depends_on.join(", "),
+                chain: task.depends_mode === "chain" ? t("tasks.waiting.depsChainSuffix") : "",
+              })}
             </span>
           )}
         </div>
@@ -301,10 +317,10 @@ function eventIcon(ev: TaskEventItem) {
   }
 }
 
-function formatTime(unixSec?: number): string {
+function formatTime(unixSec?: number, locale: Locale = DEFAULT_LOCALE): string {
   if (!unixSec) return "";
   try {
-    return new Date(unixSec * 1000).toLocaleTimeString([], {
+    return new Date(unixSec * 1000).toLocaleTimeString(locale, {
       hour: "2-digit",
       minute: "2-digit",
       second: "2-digit",
@@ -325,6 +341,7 @@ export function TaskDetailDrawer({
   onRequestUnlock,
   onMutated,
 }: Props) {
+  const { t, locale } = useTranslation();
   const [detail, setDetail] = useState<TaskDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -349,7 +366,7 @@ export function TaskDetailDrawer({
       }
     } catch (e) {
       if (seq !== reqSeqRef.current) return;
-      setErr(e instanceof Error ? e.message : "Failed to load task detail");
+      setErr(e instanceof Error ? e.message : t("tasks.detail.loadFailed"));
     } finally {
       if (seq === reqSeqRef.current) {
         setLoading(false);
@@ -379,7 +396,7 @@ export function TaskDetailDrawer({
       await loadDetail();
       onMutated();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Action failed");
+      setErr(e instanceof Error ? e.message : t("tasks.detail.actionFailed"));
     } finally {
       setBusy(false);
     }
@@ -400,7 +417,7 @@ export function TaskDetailDrawer({
     >
       <div
         role="dialog"
-        aria-label="Task detail"
+        aria-label={t("tasks.detail.dialogAria")}
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-2xl h-full bg-surface border-l border-line flex flex-col overflow-hidden shadow-2xl"
       >
@@ -415,7 +432,7 @@ export function TaskDetailDrawer({
                     detail.task.status
                   )}`}
                 >
-                  {detail.task.status}
+                  {formatTaskStatus(detail.task.status, locale)}
                 </span>
               )}
               {detail && (
@@ -426,7 +443,7 @@ export function TaskDetailDrawer({
               {detail && <TaskGroupBadge taskGroupId={detail.task.task_group_id} />}
             </div>
             <h2 className="text-sm font-semibold text-fg truncate mt-0.5">
-              {detail?.task.title ?? "Loading task..."}
+              {detail?.task.title ?? t("tasks.detail.loadingTitle")}
             </h2>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -440,23 +457,23 @@ export function TaskDetailDrawer({
                     sessionId: latestSessionRun.session_id!,
                     projectPath:
                       latestSessionRun.worktree_path || detail?.task.project_root || "",
-                    title: `${detail?.task.assigned_bot_id || "Bot"} · ${detail?.task.title || taskId}`,
+                    title: `${detail?.task.assigned_bot_id || t("tasks.detail.botFallbackName")} · ${detail?.task.title || taskId}`,
                     status: deriveBotSessionStatus(latestSessionRun.status, detail?.task.status),
                   })
                 }
-                aria-label="Open Bot Session"
-                title="Open Bot Session"
+                aria-label={t("tasks.detail.openBotSession")}
+                title={t("tasks.detail.openBotSession")}
                 className="h-7 inline-flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-2 sm:px-2.5 text-xs font-medium text-accent-text transition"
               >
                 <ExternalLink className="h-3 w-3 shrink-0" />
-                <span className="sm:hidden">Session</span>
-                <span className="hidden sm:inline">Open Bot Session</span>
+                <span className="sm:hidden">{t("tasks.detail.sessionShort")}</span>
+                <span className="hidden sm:inline">{t("tasks.detail.openBotSession")}</span>
               </button>
             )}
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close task detail"
+              aria-label={t("tasks.detail.closeAria")}
               className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
             >
               <X className="h-4 w-4" />
@@ -473,7 +490,9 @@ export function TaskDetailDrawer({
           )}
 
           {loading && !detail && (
-            <div className="text-xs text-fg-muted py-8 text-center">Loading task details...</div>
+            <div className="text-xs text-fg-muted py-8 text-center">
+              {t("tasks.detail.loadingBody")}
+            </div>
           )}
 
           {detail && (
@@ -492,7 +511,11 @@ export function TaskDetailDrawer({
                         >
                           <div className="flex items-center gap-2 text-xs font-semibold text-warning">
                             <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
-                            <span>Needs You ({ask.kind})</span>
+                            <span>
+                              {t("tasks.detail.needsYouKind", {
+                                kind: formatTaskAskKind(ask.kind, locale),
+                              })}
+                            </span>
                           </div>
                           <InteractionCard
                             interactions={[interaction]}
@@ -520,12 +543,16 @@ export function TaskDetailDrawer({
                     >
                       <div className="flex items-center gap-2 text-xs font-semibold text-warning">
                         <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
-                        <span>Needs You ({ask.kind})</span>
+                        <span>
+                          {t("tasks.detail.needsYouKind", {
+                            kind: formatTaskAskKind(ask.kind, locale),
+                          })}
+                        </span>
                       </div>
                       <p className="text-xs text-fg whitespace-pre-wrap">{ask.prompt}</p>
                       <input
                         type="text"
-                        placeholder="Optional feedback note..."
+                        placeholder={t("tasks.detail.feedbackPlaceholder")}
                         value={noteByAsk[ask.id] ?? ""}
                         onChange={(e) =>
                           setNoteByAsk((prev) => ({ ...prev, [ask.id]: e.target.value }))
@@ -547,7 +574,7 @@ export function TaskDetailDrawer({
                               }
                               className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
                             >
-                              Retry Remote
+                              {t("tasks.detail.retryRemote")}
                             </button>
                             <button
                               type="button"
@@ -561,7 +588,7 @@ export function TaskDetailDrawer({
                               }
                               className="h-7 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-3 text-xs font-medium text-accent-text disabled:opacity-50"
                             >
-                              Use Local Branch
+                              {t("tasks.detail.useLocalBranch")}
                             </button>
                             <button
                               type="button"
@@ -575,7 +602,7 @@ export function TaskDetailDrawer({
                               }
                               className="h-7 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-3 text-xs font-medium text-danger disabled:opacity-50"
                             >
-                              Cancel
+                              {t("common.cancel")}
                             </button>
                           </>
                         ) : (
@@ -593,7 +620,7 @@ export function TaskDetailDrawer({
                                 }
                                 className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
                               >
-                                Retry Task
+                                {t("tasks.detail.retryTask")}
                               </button>
                             ) : (
                               <button
@@ -608,7 +635,9 @@ export function TaskDetailDrawer({
                                 }
                                 className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
                               >
-                                {ask.kind === "human_finish" ? "Acknowledge" : "Approve"}
+                                {ask.kind === "human_finish"
+                                  ? t("tasks.detail.acknowledge")
+                                  : t("tasks.detail.approve")}
                               </button>
                             )}
                             {(ask.kind === "approval_complete" || ask.kind === "bot_question") && (
@@ -624,7 +653,9 @@ export function TaskDetailDrawer({
                                 }
                                 className="h-7 rounded-md border border-warning-line bg-surface hover:bg-hover px-3 text-xs font-medium text-warning disabled:opacity-50"
                               >
-                                {ask.kind === "approval_complete" ? "Reject & Retry" : "Reject"}
+                                {ask.kind === "approval_complete"
+                                  ? t("tasks.detail.rejectRetry")
+                                  : t("tasks.detail.reject")}
                               </button>
                             )}
                             <button
@@ -639,7 +670,7 @@ export function TaskDetailDrawer({
                               }
                               className="h-7 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-3 text-xs font-medium text-danger disabled:opacity-50"
                             >
-                              Cancel Task
+                              {t("tasks.detail.cancelTask")}
                             </button>
                           </>
                         )}
@@ -659,7 +690,11 @@ export function TaskDetailDrawer({
                   <div className="flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
                     <span className="inline-flex items-center gap-1">
                       <Bot className="h-3.5 w-3.5 text-fg-muted" />
-                      <strong>{detail.task.assigned_bot_id || detail.task.target_bot_id || "Unassigned"}</strong>
+                      <strong>
+                        {detail.task.assigned_bot_id ||
+                          detail.task.target_bot_id ||
+                          t("tasks.detail.unassigned")}
+                      </strong>
                     </span>
                     {detail.task.assigned_cli && (
                       <span className="font-mono text-[11px] text-fg-muted">
@@ -677,27 +712,27 @@ export function TaskDetailDrawer({
                     {detail.task.status === "ready" && detail.task.type !== "finish" && (
                       <span
                         title={
-                          formatWaitingReason(detail.task.waiting_reason)?.label ??
-                          "Queued and waiting for an available bot concurrency slot"
+                          formatWaitingReason(detail.task.waiting_reason, locale)?.label ??
+                          t("tasks.detail.queuedTitle")
                         }
                         className="h-6 inline-flex items-center gap-1 rounded border border-accent-line bg-accent-subtle px-2 text-[11px] font-medium text-accent-text"
                       >
                         <Clock className="h-3 w-3" />
-                        Queued
+                        {t("tasks.detail.queued")}
                       </span>
                     )}
                     {canResumeTask(detail.task.status, detail.task.type, detail.runs) && (
                       <button
                         type="button"
                         disabled={busy}
-                        title="Queue in-place resume in the same session and worktree"
+                        title={t("tasks.detail.resumeTitle")}
                         onClick={() =>
                           void sendSigned("resume_task", { task_id: detail.task.id })
                         }
                         className="h-6 inline-flex items-center gap-1 rounded border border-success-line bg-success-subtle hover:opacity-90 px-2 text-[11px] font-medium text-success disabled:opacity-50"
                       >
                         <Play className="h-3 w-3" />
-                        Resume
+                        {t("tasks.detail.resume")}
                       </button>
                     )}
                     {detail.task.status !== "running" &&
@@ -706,14 +741,14 @@ export function TaskDetailDrawer({
                         <button
                           type="button"
                           disabled={busy}
-                          title="Start a clean retry with a fresh session and worktree"
+                          title={t("tasks.detail.retryTitle")}
                           onClick={() =>
                             void sendSigned("retry_task", { task_id: detail.task.id })
                           }
                           className="h-6 inline-flex items-center gap-1 rounded border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary disabled:opacity-50"
                         >
                           <RotateCcw className="h-3 w-3" />
-                          Retry
+                          {t("common.retry")}
                         </button>
                       )}
                     {detail.task.status !== "completed" &&
@@ -730,7 +765,7 @@ export function TaskDetailDrawer({
                           className="h-6 inline-flex items-center gap-1 rounded border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[11px] text-danger"
                         >
                           <XCircle className="h-3 w-3" />
-                          Cancel
+                          {t("common.cancel")}
                         </button>
                       )}
                   </div>
@@ -811,7 +846,7 @@ export function TaskDetailDrawer({
                 {detail.fields && Object.keys(detail.fields).length > 0 && (
                   <div className="text-[11px] text-fg-muted space-y-1 pt-1 border-t border-line-subtle">
                     <div className="font-medium text-fg-muted uppercase tracking-wider text-[10px]">
-                      Structured Fields
+                      {t("tasks.detail.structuredFields")}
                     </div>
                     <pre className="font-mono text-[11px] text-code-fg bg-code border border-line-subtle rounded-lg p-2 overflow-x-auto">
                       {JSON.stringify(detail.fields, null, 2)}
@@ -830,7 +865,7 @@ export function TaskDetailDrawer({
               {detail.children && detail.children.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-medium uppercase tracking-wider text-fg-muted">
-                    Downstream Tasks ({detail.children.length})
+                    {t("tasks.detail.downstreamTasks", { count: detail.children.length })}
                   </div>
                   <div className="space-y-1">
                     {detail.children.map((ch) => (
@@ -850,7 +885,7 @@ export function TaskDetailDrawer({
                             ch.status
                           )}`}
                         >
-                          {ch.status}
+                          {formatTaskStatus(ch.status, locale)}
                         </span>
                       </button>
                     ))}
@@ -861,10 +896,10 @@ export function TaskDetailDrawer({
               {/* Compact Behavior Audit Timeline */}
               <div className="space-y-2">
                 <div className="text-[11px] font-medium uppercase tracking-wider text-fg-muted">
-                  Behavior Audit Timeline ({detail.events.length})
+                  {t("tasks.detail.auditTimeline", { count: detail.events.length })}
                 </div>
                 {detail.events.length === 0 ? (
-                  <div className="text-xs text-fg-muted py-3">No events recorded yet.</div>
+                  <div className="text-xs text-fg-muted py-3">{t("tasks.detail.noEvents")}</div>
                 ) : (
                   <div className="space-y-1.5">
                     {detail.events.map((ev: TaskEventItem) => {
@@ -881,13 +916,13 @@ export function TaskDetailDrawer({
                               <span className="mt-0.5">{eventIcon(ev)}</span>
                               <div className="min-w-0">
                                 <span className="font-mono text-[10px] uppercase text-fg-muted mr-1.5">
-                                  {ev.kind}
+                                  {formatTaskEventKind(ev.kind, locale)}
                                 </span>
                                 <span className="text-fg break-words">{ev.summary}</span>
                               </div>
                             </div>
                             <span className="text-[10.5px] text-fg-muted tabular-nums shrink-0">
-                              {formatTime(ev.created_at)}
+                              {formatTime(ev.created_at, locale)}
                             </span>
                           </div>
                           {permDecision && (
@@ -901,7 +936,7 @@ export function TaskDetailDrawer({
                                     permDecision.verdict
                                   )}`}
                                 >
-                                  {permDecision.verdict}
+                                  {formatPermissionVerdict(permDecision.verdict, locale)}
                                 </span>
                               )}
                               {permDecision.toolKind && (
@@ -916,7 +951,7 @@ export function TaskDetailDrawer({
                               )}
                               {permDecision.optionId && (
                                 <span className="rounded border border-line-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-fg-muted">
-                                  option: {permDecision.optionId}
+                                  {t("tasks.detail.optionLabel", { id: permDecision.optionId })}
                                 </span>
                               )}
                               {permDecision.reason && (
@@ -938,7 +973,9 @@ export function TaskDetailDrawer({
                                 }
                                 className="text-[10.5px] text-fg-muted hover:text-fg underline"
                               >
-                                {isExpanded ? "Hide detail" : "Show detail"}
+                                {isExpanded
+                                  ? t("tasks.detail.hideDetail")
+                                  : t("tasks.detail.showDetail")}
                               </button>
                               {isExpanded && (
                                 <pre className="mt-1 font-mono text-[10.5px] text-code-fg bg-code border border-line-subtle rounded p-2 overflow-x-auto max-h-48">
