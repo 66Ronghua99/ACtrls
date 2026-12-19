@@ -53,6 +53,7 @@ import {
 } from "./NewWorkroomModal.js";
 import { RoomFeedPanel } from "./RoomFeedPanel.js";
 import {
+  getBusyTargetedMembers,
   getDefaultComposerRecipients,
   getMessageDeliveryStatus,
   getQuoteForwardRecipients,
@@ -1081,7 +1082,59 @@ describe("WorkroomRightRail", () => {
     expect(feedHtml).toContain('data-testid="msg-delivery-status-1"');
     expect(feedHtml).toContain("Delivered");
     expect(feedHtml).toContain("Queued · @staff-eng running");
-    expect(feedHtml).toContain('data-testid="composer-busy-queue-hint"');
+    // Initial empty composer draft must not show the busy queue hint even when a targeted member is running.
+    expect(feedHtml).not.toContain('data-testid="composer-busy-queue-hint"');
+
+    // Busy queue hint gating: hidden when draft is empty/whitespace or room is archived,
+    // shown only when composing a non-empty draft targeting a running or waiting_input coworker.
+    expect(
+      getBusyTargetedMembers({
+        draftBody: "",
+        effectiveRecipients: ["staff-eng"],
+        room,
+      })
+    ).toEqual([]);
+    expect(
+      getBusyTargetedMembers({
+        draftBody: "   \n\t  ",
+        effectiveRecipients: ["staff-eng"],
+        room,
+      })
+    ).toEqual([]);
+    expect(
+      getBusyTargetedMembers({
+        draftBody: "Follow-up while running",
+        effectiveRecipients: ["staff-eng"],
+        room,
+      }).map((m) => m.coworker_id)
+    ).toEqual(["staff-eng"]);
+    expect(
+      getBusyTargetedMembers({
+        draftBody: "Message to idle member",
+        effectiveRecipients: ["sec-rev"],
+        room,
+      })
+    ).toEqual([]);
+    const waitingRoom = makeWorkroom({
+      members: [
+        makeMember({ coworker_id: "staff-eng", status: "running" }),
+        makeMember({ coworker_id: "sec-rev", status: "waiting_input" }),
+      ],
+    });
+    expect(
+      getBusyTargetedMembers({
+        draftBody: "Broadcast while busy",
+        effectiveRecipients: ["all"],
+        room: waitingRoom,
+      }).map((m) => m.coworker_id)
+    ).toEqual(["staff-eng", "sec-rev"]);
+    expect(
+      getBusyTargetedMembers({
+        draftBody: "Draft in archived room",
+        effectiveRecipients: ["all"],
+        room: { ...waitingRoom, status: "archived" },
+      })
+    ).toEqual([]);
 
     const railHtml = renderToStaticMarkup(
       <WorkroomRightRail

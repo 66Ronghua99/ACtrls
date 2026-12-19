@@ -241,12 +241,12 @@ test.describe("Workroom End-to-End Audit & Regression Suite", () => {
       timeout: 15_000,
     });
 
-    // Composer shows busy queue hint when targeting running @professor.
+    // Composer hides busy queue hint when draft is empty, then shows it once composing a follow-up to running @professor.
+    await expect(page.getByTestId("composer-busy-queue-hint")).toBeHidden();
+    await feedInput.fill("@professor follow-up while busy [cw-send:@owner:DRAINED_AFTER_BUSY_OK]");
     await expect(page.getByTestId("composer-busy-queue-hint")).toBeVisible();
-    await sendFeedMessage(
-      page,
-      "@professor follow-up while busy [cw-send:@owner:DRAINED_AFTER_BUSY_OK]",
-    );
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(page.getByTestId("composer-busy-queue-hint")).toBeHidden();
 
     // Verify queued status pill in Feed and queued count badge in Right Rail while running!
     await expect(rightRail.getByTestId("member-unread-badge-professor")).toContainText(/1 queued/i);
